@@ -5,13 +5,25 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer
-from PySide6.QtGui import QBrush, QColor
+import shiboken6
+from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QIcon,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,20 +37,28 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from ..antigravity_agent import AntigravityBridgeManager, AntigravityCLIAgent
+from ..antigravity_agent import (
+    AntigravityBridgeManager,
+    AntigravityCLIAgent,
+    is_quota_exhausted_error,
+)
 from ..cad_ingest import ALL_SUPPORTED_EXTS, FORMAT_PRIORITY, ingest_source_file
 from ..config import AI_ENGINES, AppConfig
 from ..excel_tracker import (
@@ -52,28 +72,163 @@ from ..presets import get_demo_presets
 from ..schemas import BlueprintSpec, QAReport, TaskRecord
 from ..sw_engine import BuildOutput
 from ..updater import UpdateInfo
-from ..version import APP_VERSION
+from ..version import APP_NAME, APP_VERSION
 from ..workers import (
     GeminiAnalyzeRunnable,
     GeminiQARunnable,
     SolidWorksQueueWorker,
 )
+from .icons import make_icon
 from .image_viewer import ImageViewerWidget
 from .settings_dialog import SettingsDialog
+from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette, get_theme_qss
 from .update_dialog import UpdateCheckThread, UpdateDialog
 
 
 IMG_EXTS = ALL_SUPPORTED_EXTS
 
+ENGINE_SHORT_LABELS: Dict[str, str] = {
+    "antigravity_cli": "Antigravity CLI",
+    "antigravity_bridge": "Antigravity 桥接",
+    "gemini_api": "Gemini API",
+}
+
+ACTIVE_STATUS_TOKENS: Tuple[str, ...] = (
+    "排队",
+    "识图中",
+    "生成脚本",
+    "等待AGY",
+    "建模中",
+    "质检中",
+    "执行",
+)
+
+
+def _classify_analyzed_spec(
+    spec: BlueprintSpec,
+    val: Optional[ValidationResult] = None,
+) -> Tuple[str, str, ValidationResult]:
+    """Classify a BlueprintSpec into (status, notes, validation_result)."""
+    validation = validate_blueprint_spec(spec) if val is None else val
+    all_warns = list(spec.warnings) + list(validation.warnings)
+    status = "完成" if not all_warns else "完成(待复核)"
+    notes = "；".join(all_warns) if all_warns else f"识别成功({spec.category})"
+    return status, notes, validation
+
+
+def _has_recoverable_completed_spec(task: TaskRecord) -> bool:
+    """Return True when task holds a valid non-unreadable spec (and custom script when required)."""
+    spec = task.get_spec()
+    if spec is None:
+        return False
+    if (spec.drawing_number or "").strip().upper().startswith("UNREADABLE"):
+        return False
+    if spec.category == "custom_script" and not (task.custom_script or "").strip():
+        return False
+    return True
+
+
+def is_task_analyzed_complete(task: TaskRecord) -> bool:
+    """Return True when a task already has a complete, usable blueprint recognition result."""
+    if not _has_recoverable_completed_spec(task):
+        return False
+    return "完成" in task.analyze_status or "已核对" in task.analyze_status
+
+
+def has_completed_sw_artifacts(task: TaskRecord) -> bool:
+    """Return True when at least one exported SolidWorks/drawing artifact exists on disk."""
+    return any(
+        bool(p) and os.path.exists(p)
+        for p in (task.part_path, task.step_path, task.drawing_path, task.pdf_path, task.dwg_path)
+    )
+
+
+def is_task_sw_complete(task: TaskRecord) -> bool:
+    """Return True when a task finished SolidWorks modeling and still has artifacts on disk."""
+    return task.sw_status == "完成" and has_completed_sw_artifacts(task)
+
+
+def _restore_prior_complete_status_if_valid(
+    task: TaskRecord,
+    update_notes: bool = False,
+) -> bool:
+    """Restore completed analyze_status (and optionally notes) if task holds a valid spec."""
+    spec = task.get_spec()
+    if spec is None:
+        return False
+    if (spec.drawing_number or "").strip().upper().startswith("UNREADABLE"):
+        return False
+    if spec.category == "custom_script" and not (task.custom_script or "").strip():
+        return False
+    status, notes, _val = _classify_analyzed_spec(spec)
+    task.analyze_status = status
+    if update_notes:
+        task.notes = notes
+    return True
+
+
+def _normalize_loaded_task_statuses(task: TaskRecord) -> bool:
+    """Reset stale transient statuses left over from a previous crash or restart."""
+    changed = False
+    if any(tok in task.analyze_status for tok in ACTIVE_STATUS_TOKENS):
+        if not _restore_prior_complete_status_if_valid(task):
+            task.analyze_status = "待识图"
+        changed = True
+    elif "失败" in task.analyze_status and is_quota_exhausted_error(task.notes):
+        if _restore_prior_complete_status_if_valid(task, update_notes=True):
+            changed = True
+    if any(tok in task.sw_status for tok in ACTIVE_STATUS_TOKENS):
+        task.sw_status = "完成" if has_completed_sw_artifacts(task) else "待建模"
+        changed = True
+    if any(tok in task.qa_status for tok in ACTIVE_STATUS_TOKENS):
+        task.qa_status = "未质检"
+        changed = True
+    return changed
+
+
+def filter_dropped_paths(paths: List[str]) -> Tuple[List[str], List[str], List[str]]:
+    """Classify dropped local paths into (cad_or_image_files, bom_xlsx_files, directories)."""
+    media_files: List[str] = []
+    bom_files: List[str] = []
+    directories: List[str] = []
+    for raw in paths:
+        if not raw:
+            continue
+        p = os.path.abspath(raw)
+        if not os.path.exists(p):
+            continue
+        if os.path.isdir(p):
+            directories.append(p)
+            continue
+        name = os.path.basename(p)
+        if name.startswith("~$"):
+            continue
+        ext = Path(p).suffix.lower()
+        if ext == ".xlsx":
+            bom_files.append(p)
+        elif ext in ALL_SUPPORTED_EXTS:
+            media_files.append(p)
+    return media_files, bom_files, directories
+
 
 class AntigravityBridgeDialog(QDialog):
     """Shows the auto-copied 1-line Antigravity command and live watcher hint."""
 
-    def __init__(self, title: str, batch_path: Path, prompt_text: str, count: int, cfg: AppConfig, parent=None):
+    def __init__(
+        self,
+        title: str,
+        batch_path: Path,
+        prompt_text: str,
+        count: int,
+        cfg: AppConfig,
+        parent=None,
+        palette: Optional[ThemePalette] = None,
+    ):
         super().__init__(parent)
         self.cfg = cfg
         self.prompt_text = prompt_text
         self.batch_path = batch_path
+        pal = palette or get_theme_palette(cfg.theme)
         self.setWindowTitle(title)
         self.resize(680, 340)
 
@@ -81,12 +236,12 @@ class AntigravityBridgeDialog(QDialog):
         v.setSpacing(10)
 
         banner = QLabel(
-            f"<b>已导出 {count} 张蓝图到 Antigravity 并发桥接队列，并将下方指令自动复制到剪贴板！</b><br>"
+            f"<b>已导出 {count} 张蓝图到 Antigravity 并发桥接队列，并将下方指令自动复制到剪贴板。</b><br>"
             "请直接切到 <b>Antigravity 聊天窗口</b> 按 <b>Ctrl+V</b> 回车（复用你的 Antigravity 订阅额度）。<br>"
-            "本桌面窗口已在后台每 1.5 秒实时监听结果目录，每完成一张即自动热更新！"
+            "本桌面窗口已在后台每 1.5 秒实时监听结果目录，每完成一张即自动热更新。"
         )
         banner.setWordWrap(True)
-        banner.setStyleSheet("background: #132236; color: #e0f2fe; padding: 10px; border-radius: 6px; border: 1px solid #2563eb;")
+        banner.setObjectName("infoBanner")
         v.addWidget(banner)
 
         self.txt_prompt = QPlainTextEdit(prompt_text)
@@ -100,10 +255,14 @@ class AntigravityBridgeDialog(QDialog):
         v.addWidget(self.chk_auto_sw)
 
         row = QHBoxLayout()
-        btn_copy = QPushButton("📋 重新复制指令")
+        btn_copy = QPushButton("重新复制指令")
         btn_copy.setObjectName("primaryBtn")
+        btn_copy.setIconSize(QSize(14, 14))
+        btn_copy.setIcon(make_icon("copy", "#ffffff", disabled_color=pal.text_disabled, size=14))
         btn_copy.clicked.connect(self._copy_prompt)
-        btn_open_dir = QPushButton("📂 打开桥接目录")
+        btn_open_dir = QPushButton("打开桥接目录")
+        btn_open_dir.setIconSize(QSize(14, 14))
+        btn_open_dir.setIcon(make_icon("folder", pal.text_secondary, disabled_color=pal.text_disabled, size=14))
         btn_open_dir.clicked.connect(lambda: os.startfile(str(self.batch_path.parent)))
         btn_ok = QPushButton("知道了（后台持续监听）")
         btn_ok.setObjectName("successBtn")
@@ -131,10 +290,20 @@ class MainWindow(QMainWindow):
         self.bom_data: Dict[str, Dict] = {}
         self.current_task_id: Optional[str] = None
         self._active_runnables = []
+        self._batch_cancel_events: List[threading.Event] = []
+        self._pending_reanalyze_snapshots: Dict[str, dict] = {}
+        self._quota_breaker_tripped: bool = False
         self._update_thread: Optional[UpdateCheckThread] = None
         self._latest_update_info: Optional[UpdateInfo] = None
         # Active background job tracker: key=(kind, tid) -> (stage_text, start_epoch)
         self._running_jobs: Dict[Tuple[str, str], Tuple[str, float]] = {}
+        self._populating_table = False
+        self._log_expanded = True
+        self._last_log_height = 125
+        self._theme_palette: ThemePalette = get_theme_palette(self.cfg.theme)
+        self._sw_state: Optional[bool] = None
+        self._theme_actions: Dict[str, QAction] = {}
+        self._activity_running = False
 
         self.thread_pool = QThreadPool.globalInstance()
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
@@ -146,10 +315,14 @@ class MainWindow(QMainWindow):
         self.sw_worker.task_finished.connect(self._on_sw_finished)
         self.sw_worker.task_failed.connect(self._on_sw_failed)
 
-        self.setWindowTitle(f"蓝图转 SolidWorks 智能工作台 v{APP_VERSION} (Antigravity / Gemini + SolidWorks 2025)")
+        self.setWindowTitle(f"蓝图转 SolidWorks 智能工作台 v{APP_VERSION} (Antigravity / Gemini + SolidWorks 2025/2026)")
+        self.setAcceptDrops(True)
         self.resize(1540, 920)
         self._build_ui()
         self._load_saved_state()
+        self._apply_theme(self.cfg.theme, save=False)
+        self._refresh_selection_and_pipeline_counts()
+        self._refresh_stop_button_state()
         self.sw_worker.start()
 
         # Live watcher polling `_antigravity_bridge/results` every 1.5s
@@ -171,78 +344,228 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # UI Construction
     # ------------------------------------------------------------------
+    def _build_menu_bar(self):
+        mb = self.menuBar()
+        mb.clear()
+
+        # 文件(&F)
+        m_file = mb.addMenu("文件(&F)")
+        act_import_files = QAction("导入图纸/CAD文件...", self)
+        act_import_files.setShortcut(QKeySequence("Ctrl+O"))
+        act_import_files.triggered.connect(self._import_files)
+        m_file.addAction(act_import_files)
+
+        act_import_folder = QAction("导入文件夹...", self)
+        act_import_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_import_folder.triggered.connect(self._import_folder)
+        m_file.addAction(act_import_folder)
+
+        act_import_bom = QAction("导入 BOM 清单...", self)
+        act_import_bom.triggered.connect(self._import_bom)
+        m_file.addAction(act_import_bom)
+
+        act_load_demo = QAction("加载示例样板", self)
+        act_load_demo.triggered.connect(self._load_demo_presets)
+        m_file.addAction(act_load_demo)
+
+        m_file.addSeparator()
+
+        act_export_xlsx = QAction("导出进度表 (.xlsx)...", self)
+        act_export_xlsx.setShortcut(QKeySequence("Ctrl+E"))
+        act_export_xlsx.triggered.connect(self._export_excel)
+        m_file.addAction(act_export_xlsx)
+
+        act_open_out = QAction("打开输出文件夹", self)
+        act_open_out.triggered.connect(self._open_output_folder)
+        m_file.addAction(act_open_out)
+
+        m_file.addSeparator()
+
+        act_exit = QAction("退出", self)
+        act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        act_exit.triggered.connect(self.close)
+        m_file.addAction(act_exit)
+
+        # 任务(&T)
+        m_task = mb.addMenu("任务(&T)")
+        act_sel_all = QAction("全选", self)
+        act_sel_all.triggered.connect(lambda: self._batch_check("all"))
+        m_task.addAction(act_sel_all)
+
+        act_sel_none = QAction("取消全选", self)
+        act_sel_none.triggered.connect(lambda: self._batch_check("none"))
+        m_task.addAction(act_sel_none)
+
+        act_sel_todo = QAction("仅选待办", self)
+        act_sel_todo.triggered.connect(lambda: self._batch_check("todo"))
+        m_task.addAction(act_sel_todo)
+
+        m_task.addSeparator()
+
+        act_remove = QAction("移除选中任务", self)
+        act_remove.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+        # Scope to menu widget so Del never hijacks typing inside text editors;
+        # real Del handling on the table uses a dedicated QShortcut on self.tbl.
+        act_remove.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        act_remove.triggered.connect(self._remove_selected_task)
+        m_task.addAction(act_remove)
+
+        act_clear = QAction("清空任务列表", self)
+        act_clear.triggered.connect(self._clear_tasks)
+        m_task.addAction(act_clear)
+
+        # 视图(&V)
+        m_view = mb.addMenu("视图(&V)")
+        self.act_toggle_log = QAction("显示执行日志面板", self)
+        self.act_toggle_log.setCheckable(True)
+        self.act_toggle_log.setChecked(self._log_expanded)
+        self.act_toggle_log.toggled.connect(self._set_log_drawer_visible)
+        m_view.addAction(self.act_toggle_log)
+
+        m_view.addSeparator()
+        self.menu_theme = m_view.addMenu("界面主题")
+        self._theme_action_group = QActionGroup(self)
+        self._theme_action_group.setExclusive(True)
+        self._theme_actions = {}
+        for tid in THEME_ORDER:
+            act_t = QAction(THEMES[tid].label, self)
+            act_t.setCheckable(True)
+            act_t.setChecked(tid == self._theme_palette.id)
+            act_t.triggered.connect(lambda checked=False, _tid=tid: self._apply_theme(_tid, save=True) if checked else None)
+            self._theme_action_group.addAction(act_t)
+            self.menu_theme.addAction(act_t)
+            self._theme_actions[tid] = act_t
+
+        # 工具(&L)
+        m_tools = mb.addMenu("工具(&L)")
+        act_reconnect = QAction("重连 SolidWorks", self)
+        act_reconnect.triggered.connect(self.sw_worker.enqueue_check_connection)
+        m_tools.addAction(act_reconnect)
+
+        act_open_bridge = QAction("打开 Antigravity 桥接目录", self)
+        act_open_bridge.triggered.connect(self._open_bridge_folder)
+        m_tools.addAction(act_open_bridge)
+
+        m_tools.addSeparator()
+
+        act_settings = QAction("系统设置...", self)
+        act_settings.setShortcut(QKeySequence("Ctrl+,"))
+        act_settings.triggered.connect(lambda: self._open_settings(tab_index=0))
+        m_tools.addAction(act_settings)
+
+        # 帮助(&H)
+        m_help = mb.addMenu("帮助(&H)")
+        act_check_upd = QAction("检查更新", self)
+        act_check_upd.triggered.connect(lambda: self._check_for_updates(silent=False))
+        m_help.addAction(act_check_upd)
+
+        act_about = QAction("关于", self)
+        act_about.triggered.connect(self._show_about_dialog)
+        m_help.addAction(act_about)
+
+    def _build_toolbar(self):
+        tb = QToolBar("主工具栏", self)
+        tb.setObjectName("mainToolBar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        tb.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self.main_toolbar = tb
+
+        # Group 1 — Import
+        import_menu = QMenu(tb)
+        act_i_files = import_menu.addAction("导入图纸/CAD文件...")
+        act_i_files.triggered.connect(self._import_files)
+        act_i_folder = import_menu.addAction("导入文件夹...")
+        act_i_folder.triggered.connect(self._import_folder)
+        act_i_bom = import_menu.addAction("导入 BOM 清单...")
+        act_i_bom.triggered.connect(self._import_bom)
+        import_menu.addSeparator()
+        act_i_demo = import_menu.addAction("加载示例样板")
+        act_i_demo.triggered.connect(self._load_demo_presets)
+
+        self.btn_import_menu = QToolButton(tb)
+        self.btn_import_menu.setText("导入")
+        self.btn_import_menu.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_import_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_import_menu.setIconSize(QSize(15, 15))
+        self.btn_import_menu.setMenu(import_menu)
+        self.btn_import_menu.setToolTip("点击导入图纸/CAD（支持 JPG/PNG/WMF/DWG/DXF/DWF/PDF），或展开更多导入选项")
+        self.btn_import_menu.setFixedHeight(32)
+        self.btn_import_menu.clicked.connect(self._import_files)
+        tb.addWidget(self.btn_import_menu)
+
+        tb.addSeparator()
+
+        # Group 2 — Pipeline Execution
+        self.btn_analyze_batch = QPushButton("1. 识图 (0)", tb)
+        self.btn_analyze_batch.setObjectName("primaryBtn")
+        self.btn_analyze_batch.setIconSize(QSize(15, 15))
+        self.btn_analyze_batch.setFixedHeight(32)
+        self.btn_analyze_batch.setToolTip("对已勾选且包含有效蓝图图片的任务执行 AI 并发识图")
+        self.btn_analyze_batch.clicked.connect(self._run_batch_analyze)
+        tb.addWidget(self.btn_analyze_batch)
+
+        self.btn_sw_batch = QPushButton("2. SW建模出图 (0)", tb)
+        self.btn_sw_batch.setObjectName("successBtn")
+        self.btn_sw_batch.setIconSize(QSize(15, 15))
+        self.btn_sw_batch.setFixedHeight(32)
+        self.btn_sw_batch.setToolTip("将已勾选且已有规格 JSON 的任务依次排入 SolidWorks 建模与出图")
+        self.btn_sw_batch.clicked.connect(self._run_batch_sw)
+        tb.addWidget(self.btn_sw_batch)
+
+        self.btn_qa_batch = QPushButton("3. 视觉 QA (0)", tb)
+        self.btn_qa_batch.setIconSize(QSize(15, 15))
+        self.btn_qa_batch.setFixedHeight(32)
+        self.btn_qa_batch.setToolTip("对已勾选且已生成工程图预览的任务执行原图 vs 工程图视觉 QA")
+        self.btn_qa_batch.clicked.connect(self._run_batch_qa)
+        tb.addWidget(self.btn_qa_batch)
+
+        self.chk_auto_chain = QCheckBox("自动串联", tb)
+        self.chk_auto_chain.setFixedHeight(32)
+        self.chk_auto_chain.setChecked(self.cfg.auto_build_sw_after_analyze)
+        self.chk_auto_chain.setToolTip("勾选后，每完成一张蓝图识图即自动排入 SolidWorks 建模与出图流水线")
+        self.chk_auto_chain.toggled.connect(self._on_auto_chain_toggled)
+        tb.addWidget(self.chk_auto_chain)
+
+        # Expanding spacer pushing Group 3 to the right edge
+        spacer = QWidget(tb)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tb.addWidget(spacer)
+
+        # Group 3 — Engine & Settings
+        self.cb_engine_bar = QComboBox(tb)
+        self.cb_engine_bar.setFixedHeight(32)
+        self.cb_engine_bar.setFixedWidth(168)
+        self._engine_keys = list(AI_ENGINES.keys())
+        for idx, k in enumerate(self._engine_keys):
+            self.cb_engine_bar.addItem(ENGINE_SHORT_LABELS.get(k, k), k)
+            self.cb_engine_bar.setItemData(idx, AI_ENGINES[k], Qt.ItemDataRole.ToolTipRole)
+        cur_idx = self._engine_keys.index(self.cfg.ai_engine) if self.cfg.ai_engine in self._engine_keys else 0
+        self.cb_engine_bar.setCurrentIndex(cur_idx)
+        self.cb_engine_bar.setToolTip(AI_ENGINES.get(self.cfg.ai_engine, ""))
+        self.cb_engine_bar.currentIndexChanged.connect(self._on_engine_switched)
+        tb.addWidget(self.cb_engine_bar)
+
+        self.btn_settings = QPushButton("设置", tb)
+        self.btn_settings.setIconSize(QSize(15, 15))
+        self.btn_settings.setFixedHeight(32)
+        self.btn_settings.setToolTip("打开系统设置 (Ctrl+,)")
+        self.btn_settings.clicked.connect(lambda: self._open_settings(tab_index=0))
+        tb.addWidget(self.btn_settings)
+
     def _build_ui(self):
+        self._build_menu_bar()
+        self._build_toolbar()
+
         central = QWidget(self)
         self.setCentralWidget(central)
         main_vbox = QVBoxLayout(central)
-        main_vbox.setContentsMargins(8, 8, 8, 6)
+        main_vbox.setContentsMargins(8, 6, 8, 4)
         main_vbox.setSpacing(6)
 
-        # ---- Top Action Bar ----
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(6)
-
-        btn_add_files = QPushButton("＋ 导入图纸/CAD")
-        btn_add_files.setToolTip("支持导入 JPG/PNG/WMF/EMF/DWG(含样条曲线)/DXF/DWF/DWFx/PDF")
-        btn_add_files.clicked.connect(self._import_files)
-        btn_add_folder = QPushButton("📂 导入文件夹")
-        btn_add_folder.clicked.connect(self._import_folder)
-        btn_import_bom = QPushButton("📋 导入 BOM")
-        btn_import_bom.clicked.connect(self._import_bom)
-        btn_load_demo = QPushButton("★ 示例样板")
-        btn_load_demo.setObjectName("accentBtn")
-        btn_load_demo.clicked.connect(self._load_demo_presets)
-
-        # Quick Engine Switcher right on the toolbar!
-        self.cb_engine_bar = QComboBox()
-        self.cb_engine_bar.setFixedHeight(34)
-        self.cb_engine_bar.setMinimumWidth(220)
-        self._engine_keys = list(AI_ENGINES.keys())
-        for k in self._engine_keys:
-            self.cb_engine_bar.addItem(AI_ENGINES[k], k)
-        cur_idx = self._engine_keys.index(self.cfg.ai_engine) if self.cfg.ai_engine in self._engine_keys else 0
-        self.cb_engine_bar.setCurrentIndex(cur_idx)
-        self.cb_engine_bar.currentIndexChanged.connect(self._on_engine_switched)
-
-        self.chk_auto_chain = QCheckBox("识图完自动SW出图")
-        self.chk_auto_chain.setChecked(self.cfg.auto_build_sw_after_analyze)
-        self.chk_auto_chain.setToolTip("勾选后，每完成一张蓝图识图即自动排入 SolidWorks 建模与出图")
-        self.chk_auto_chain.toggled.connect(self._on_auto_chain_toggled)
-
-        btn_analyze_batch = QPushButton("⚡ 并发识图")
-        btn_analyze_batch.setObjectName("primaryBtn")
-        btn_analyze_batch.clicked.connect(self._run_batch_analyze)
-
-        btn_sw_batch = QPushButton("🔧 批量 SW 建模出图")
-        btn_sw_batch.setObjectName("successBtn")
-        btn_sw_batch.clicked.connect(self._run_batch_sw)
-
-        btn_qa_batch = QPushButton("🔍 视觉 QA")
-        btn_qa_batch.clicked.connect(self._run_batch_qa)
-
-        btn_export_excel = QPushButton("📊 进度表")
-        btn_export_excel.clicked.connect(self._export_excel)
-
-        btn_stop = QPushButton("⏹ 停止")
-        btn_stop.setObjectName("dangerBtn")
-        btn_stop.clicked.connect(self._stop_queues)
-
-        btn_settings = QPushButton("⚙ 设置")
-        btn_settings.clicked.connect(self._open_settings)
-
-        for b in (btn_add_files, btn_add_folder, btn_import_bom, btn_load_demo):
-            b.setFixedHeight(34)
-            top_bar.addWidget(b)
-        top_bar.addWidget(self.cb_engine_bar)
-        top_bar.addWidget(self.chk_auto_chain)
-        for b in (btn_analyze_batch, btn_sw_batch, btn_qa_batch, btn_export_excel, btn_stop, btn_settings):
-            b.setFixedHeight(34)
-            top_bar.addWidget(b)
-        top_bar.addStretch()
-        main_vbox.addLayout(top_bar)
-
         # ---- Main 3-Pane Horizontal Splitter + Bottom Log Vertical Splitter ----
-        v_split = QSplitter(Qt.Orientation.Vertical)
+        self.v_split = QSplitter(Qt.Orientation.Vertical)
         h_split = QSplitter(Qt.Orientation.Horizontal)
 
         # === LEFT PANE: Task Queue Table ===
@@ -252,25 +575,33 @@ class MainWindow(QMainWindow):
         left_vbox.setSpacing(6)
 
         filter_row = QHBoxLayout()
+        filter_row.setSpacing(5)
         self.ed_search = QLineEdit()
         self.ed_search.setPlaceholderText("搜索图号 / 名称...")
         self.ed_search.textChanged.connect(self._apply_table_filter)
-        btn_sel_all = QPushButton("全选")
-        btn_sel_none = QPushButton("取消")
-        btn_sel_todo = QPushButton("仅选待办")
-        btn_clear_list = QPushButton("清空")
-        for b in (btn_sel_all, btn_sel_none, btn_sel_todo, btn_clear_list):
-            b.setFixedHeight(28)
-        btn_sel_all.clicked.connect(lambda: self._batch_check("all"))
-        btn_sel_none.clicked.connect(lambda: self._batch_check("none"))
-        btn_sel_todo.clicked.connect(lambda: self._batch_check("todo"))
-        btn_clear_list.clicked.connect(self._clear_tasks)
+
+        self.lbl_sel_count = QLabel("已选 0/0")
+        self.lbl_sel_count.setObjectName("selectionBadge")
+
+        sel_menu = QMenu(self)
+        sel_menu.addAction("全选", lambda: self._batch_check("all"))
+        sel_menu.addAction("取消全选", lambda: self._batch_check("none"))
+        sel_menu.addAction("仅选待办", lambda: self._batch_check("todo"))
+        self.btn_select_menu = QPushButton("选择")
+        self.btn_select_menu.setIconSize(QSize(14, 14))
+        self.btn_select_menu.setFixedHeight(28)
+        self.btn_select_menu.setMenu(sel_menu)
+
+        self.btn_remove_task = QPushButton("移除")
+        self.btn_remove_task.setIconSize(QSize(14, 14))
+        self.btn_remove_task.setFixedHeight(28)
+        self.btn_remove_task.setToolTip("从列表中移除当前选中任务 (Del)")
+        self.btn_remove_task.clicked.connect(self._remove_selected_task)
 
         filter_row.addWidget(self.ed_search, stretch=1)
-        filter_row.addWidget(btn_sel_all)
-        filter_row.addWidget(btn_sel_none)
-        filter_row.addWidget(btn_sel_todo)
-        filter_row.addWidget(btn_clear_list)
+        filter_row.addWidget(self.lbl_sel_count)
+        filter_row.addWidget(self.btn_select_menu)
+        filter_row.addWidget(self.btn_remove_task)
         left_vbox.addLayout(filter_row)
 
         self.tbl = QTableWidget(0, 7)
@@ -280,6 +611,8 @@ class MainWindow(QMainWindow):
         self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl.setAlternatingRowColors(True)
         self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl.customContextMenuRequested.connect(self._show_table_context_menu)
         hdr = self.tbl.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl.setColumnWidth(0, 30)
@@ -290,54 +623,53 @@ class MainWindow(QMainWindow):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             self.tbl.setColumnWidth(col, w)
         self.tbl.itemSelectionChanged.connect(self._on_row_selected)
+        self.tbl.itemChanged.connect(self._on_table_item_changed)
+        self._del_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.tbl)
+        self._del_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._del_shortcut.activated.connect(self._remove_selected_task)
         left_vbox.addWidget(self.tbl, stretch=1)
         h_split.addWidget(left_panel)
 
         # === CENTER PANE: Multi-Tab Visual Preview ===
         self.center_tabs = QTabWidget()
+        self.center_tabs.setIconSize(QSize(15, 15))
 
-        self.viewer_orig = ImageViewerWidget(allow_rotate=True, empty_hint="请从左侧选择或导入一张扫描蓝图")
+        self.viewer_orig = ImageViewerWidget(
+            allow_rotate=True,
+            empty_hint="请从左侧选择或拖入扫描蓝图/CAD文件",
+            palette=self._theme_palette,
+        )
         self.viewer_orig.rotation_changed.connect(self._on_manual_rotation)
-        self.center_tabs.addTab(self.viewer_orig, "📐 原始蓝图")
+        self.center_tabs.addTab(self.viewer_orig, "原始蓝图")
 
-        tab_3d = QWidget()
-        v3d = QVBoxLayout(tab_3d)
-        v3d.setContentsMargins(4, 4, 4, 4)
-        bar3d = QHBoxLayout()
-        btn_open_part = QPushButton("在 SolidWorks 中打开 .SLDPRT")
-        btn_open_part.clicked.connect(lambda: self._open_current_sw_file("part"))
-        btn_open_out = QPushButton("打开输出文件夹")
-        btn_open_out.clicked.connect(self._open_output_folder)
-        bar3d.addWidget(btn_open_part)
-        bar3d.addWidget(btn_open_out)
-        bar3d.addStretch()
-        v3d.addLayout(bar3d)
-        self.viewer_3d = ImageViewerWidget(allow_rotate=False, empty_hint="尚未生成 3D 预览")
-        v3d.addWidget(self.viewer_3d, stretch=1)
-        self.center_tabs.addTab(tab_3d, "🧊 3D 模型预览")
+        self.viewer_3d = ImageViewerWidget(
+            allow_rotate=False,
+            empty_hint="尚未生成 3D 预览",
+            palette=self._theme_palette,
+        )
+        self.center_tabs.addTab(self.viewer_3d, "3D 模型预览")
 
-        tab_drw = QWidget()
-        vdrw = QVBoxLayout(tab_drw)
-        vdrw.setContentsMargins(4, 4, 4, 4)
-        bardrw = QHBoxLayout()
-        btn_open_drw = QPushButton("在 SolidWorks 中打开 .SLDDRW")
-        btn_open_drw.clicked.connect(lambda: self._open_current_sw_file("drw"))
-        btn_open_pdf = QPushButton("打开 PDF 工程图")
-        btn_open_pdf.clicked.connect(self._open_current_pdf)
-        bardrw.addWidget(btn_open_drw)
-        bardrw.addWidget(btn_open_pdf)
-        bardrw.addStretch()
-        vdrw.addLayout(bardrw)
-        self.viewer_drw = ImageViewerWidget(allow_rotate=False, empty_hint="尚未生成工程图预览")
-        vdrw.addWidget(self.viewer_drw, stretch=1)
-        self.center_tabs.addTab(tab_drw, "📄 国标工程图预览")
+        self.viewer_drw = ImageViewerWidget(
+            allow_rotate=False,
+            empty_hint="尚未生成工程图预览",
+            palette=self._theme_palette,
+        )
+        self.center_tabs.addTab(self.viewer_drw, "国标工程图预览")
 
         tab_cmp = QWidget()
         vcmp = QVBoxLayout(tab_cmp)
         vcmp.setContentsMargins(4, 4, 4, 4)
         cmp_split = QSplitter(Qt.Orientation.Horizontal)
-        self.viewer_cmp_left = ImageViewerWidget(allow_rotate=False, empty_hint="原蓝图")
-        self.viewer_cmp_right = ImageViewerWidget(allow_rotate=False, empty_hint="SolidWorks 生成工程图")
+        self.viewer_cmp_left = ImageViewerWidget(
+            allow_rotate=False,
+            empty_hint="原蓝图",
+            palette=self._theme_palette,
+        )
+        self.viewer_cmp_right = ImageViewerWidget(
+            allow_rotate=False,
+            empty_hint="SolidWorks 生成工程图",
+            palette=self._theme_palette,
+        )
         cmp_split.addWidget(self.viewer_cmp_left)
         cmp_split.addWidget(self.viewer_cmp_right)
         vcmp.addWidget(cmp_split, stretch=3)
@@ -346,7 +678,7 @@ class MainWindow(QMainWindow):
         self.txt_qa_report.setMaximumHeight(130)
         self.txt_qa_report.setPlaceholderText("视觉 QA 比对结果将显示在这里...")
         vcmp.addWidget(self.txt_qa_report, stretch=1)
-        self.center_tabs.addTab(tab_cmp, "⚖ 原图 vs 工程图对照 / QA")
+        self.center_tabs.addTab(tab_cmp, "对照与质检")
 
         h_split.addWidget(self.center_tabs)
 
@@ -357,25 +689,59 @@ class MainWindow(QMainWindow):
         right_vbox.setSpacing(6)
 
         grp_info = QGroupBox("当前零件摘要与物理校验")
-        grp_info.setMinimumHeight(112)
+        grp_info.setMinimumHeight(128)
         info_v = QVBoxLayout(grp_info)
+        info_v.setSpacing(8)
         self.lbl_summary = QLabel("未选择任务")
+        self.lbl_summary.setObjectName("summaryLabel")
         self.lbl_summary.setWordWrap(True)
-        self.lbl_summary.setStyleSheet("color: #e2e8f0; font-size: 12px;")
         info_v.addWidget(self.lbl_summary)
+
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(5)
+        self.artifact_chips: Dict[str, QPushButton] = {}
+        for key, label in (
+            ("sldprt", "SLDPRT"),
+            ("step", "STEP"),
+            ("slddrw", "SLDDRW"),
+            ("pdf", "PDF"),
+            ("dwg", "DWG"),
+        ):
+            chip = QPushButton(label)
+            chip.setObjectName("artifactChip")
+            chip.setFixedHeight(24)
+            chip.setEnabled(False)
+            chip.clicked.connect(lambda _checked=False, k=key: self._open_current_artifact(k))
+            self.artifact_chips[key] = chip
+            chip_row.addWidget(chip)
+
+        self.btn_chip_dir = QPushButton("目录")
+        self.btn_chip_dir.setObjectName("artifactChip")
+        self.btn_chip_dir.setIconSize(QSize(13, 13))
+        self.btn_chip_dir.setFixedHeight(24)
+        self.btn_chip_dir.setToolTip("打开输出目录")
+        self.btn_chip_dir.clicked.connect(self._open_output_folder)
+        chip_row.addWidget(self.btn_chip_dir)
+        chip_row.addStretch(1)
+        info_v.addLayout(chip_row)
         right_vbox.addWidget(grp_info)
 
+        lbl_single_cap = QLabel("当前选中零件操作")
+        lbl_single_cap.setObjectName("sectionCaption")
+        right_vbox.addWidget(lbl_single_cap)
+
         single_bar = QHBoxLayout()
-        btn_one_ai = QPushButton("单张识图")
-        btn_one_ai.setObjectName("primaryBtn")
-        btn_one_ai.clicked.connect(self._run_single_analyze)
-        btn_one_sw = QPushButton("单张 SW 建模出图")
-        btn_one_sw.setObjectName("successBtn")
-        btn_one_sw.clicked.connect(self._run_single_sw)
-        btn_one_qa = QPushButton("单张 QA")
-        btn_one_qa.clicked.connect(self._run_single_qa)
-        for b in (btn_one_ai, btn_one_sw, btn_one_qa):
-            b.setFixedHeight(32)
+        single_bar.setSpacing(6)
+        self.btn_one_ai = QPushButton("单张识图")
+        self.btn_one_ai.clicked.connect(self._run_single_analyze)
+        self.btn_one_sw = QPushButton("单张 SW 建模")
+        self.btn_one_sw.clicked.connect(self._run_single_sw)
+        self.btn_one_qa = QPushButton("单张 QA")
+        self.btn_one_qa.clicked.connect(self._run_single_qa)
+        for b in (self.btn_one_ai, self.btn_one_sw, self.btn_one_qa):
+            b.setFixedHeight(30)
+            b.setIconSize(QSize(14, 14))
+            b.setEnabled(False)
             single_bar.addWidget(b)
         right_vbox.addLayout(single_bar)
 
@@ -386,11 +752,12 @@ class MainWindow(QMainWindow):
         vj.setContentsMargins(4, 4, 4, 4)
         self.ed_spec_json = QPlainTextEdit()
         self.ed_spec_json.setObjectName("codeEditor")
-        self.ed_spec_json.setPlaceholderText("识图生成的结构化 JSON 参数将显示在这里，可直接编辑后点击【应用并校验】...")
+        self.ed_spec_json.setPlaceholderText("识图生成的结构化 JSON 参数将显示在这里，可直接编辑后点击【应用 JSON 并校验】...")
         vj.addWidget(self.ed_spec_json, stretch=1)
-        btn_apply_json = QPushButton("✓ 应用编辑的 JSON 并做重量预校验")
-        btn_apply_json.clicked.connect(self._apply_edited_spec)
-        vj.addWidget(btn_apply_json)
+        self.btn_apply_json = QPushButton("应用 JSON 并校验")
+        self.btn_apply_json.setIconSize(QSize(14, 14))
+        self.btn_apply_json.clicked.connect(self._apply_edited_spec)
+        vj.addWidget(self.btn_apply_json)
         self.spec_tabs.addTab(tab_json, "结构化规格 JSON")
 
         tab_script = QWidget()
@@ -408,82 +775,236 @@ class MainWindow(QMainWindow):
         right_vbox.addWidget(self.spec_tabs, stretch=1)
         h_split.addWidget(right_panel)
 
-        h_split.setSizes([475, 635, 420])
-        v_split.addWidget(h_split)
+        h_split.setSizes([445, 595, 420])
+        self.v_split.addWidget(h_split)
 
-        # === BOTTOM PANE: Live Log + Progress ===
-        log_panel = QWidget()
-        log_v = QVBoxLayout(log_panel)
-        log_v.setContentsMargins(0, 0, 0, 0)
+        # === BOTTOM PANE: Collapsible Live Log + Contextual Stop ===
+        self.log_panel = QWidget()
+        self.log_panel.setMinimumHeight(80)
+        log_v = QVBoxLayout(self.log_panel)
+        log_v.setContentsMargins(0, 2, 0, 0)
         log_v.setSpacing(4)
-        prog_row = QHBoxLayout()
-        prog_row.addWidget(QLabel("实时执行日志"))
+
+        self.log_header = QWidget()
+        self.log_header.setFixedHeight(32)
+        prog_row = QHBoxLayout(self.log_header)
+        prog_row.setContentsMargins(2, 0, 2, 0)
+        prog_row.setSpacing(6)
+
+        self.btn_toggle_log = QPushButton("执行日志")
+        self.btn_toggle_log.setObjectName("logToggleBtn")
+        self.btn_toggle_log.setIconSize(QSize(14, 14))
+        self.btn_toggle_log.setFixedHeight(26)
+        self.btn_toggle_log.setToolTip("折叠 / 展开执行日志面板")
+        self.btn_toggle_log.clicked.connect(lambda: self._set_log_drawer_visible(not self._log_expanded))
+        prog_row.addWidget(self.btn_toggle_log)
+
         self.lbl_activity = QLabel("空闲就绪")
-        self.lbl_activity.setStyleSheet("color: #38bdf8; font-weight: 600; padding: 0 8px;")
+        self.lbl_activity.setObjectName("activityLabel")
+        self.lbl_activity.setProperty("running", "false")
         prog_row.addWidget(self.lbl_activity)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFixedWidth(260)
+        self.progress_bar.setFixedWidth(240)
         prog_row.addWidget(self.progress_bar)
+
         prog_row.addStretch(1)
+
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setObjectName("dangerBtn")
+        self.btn_stop.setIconSize(QSize(14, 14))
+        self.btn_stop.setFixedHeight(26)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setToolTip("终止在途并发识图子进程并清空排队队列（仅在存在执行中或排队任务时可用）")
+        self.btn_stop.clicked.connect(lambda: self._stop_queues())
+        prog_row.addWidget(self.btn_stop)
+
         btn_clear_log = QPushButton("清空日志")
-        btn_clear_log.setFixedHeight(24)
+        btn_clear_log.setFixedHeight(26)
         btn_clear_log.clicked.connect(lambda: self.log_box.clear())
         prog_row.addWidget(btn_clear_log)
-        log_v.addLayout(prog_row)
+        log_v.addWidget(self.log_header)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setObjectName("logBox")
         self.log_box.setReadOnly(True)
         log_v.addWidget(self.log_box, stretch=1)
 
-        v_split.addWidget(log_panel)
-        v_split.setSizes([720, 160])
-        main_vbox.addWidget(v_split, stretch=1)
+        self.v_split.addWidget(self.log_panel)
+        self.v_split.setSizes([635, self._last_log_height])
+        main_vbox.addWidget(self.v_split, stretch=1)
 
-        # ---- Status Bar ----
+        # ---- Streamlined Honest Status Bar ----
         sb = QStatusBar(self)
         self.setStatusBar(sb)
-        self.lbl_sw_status = QLabel("SolidWorks: 正在连接...")
-        self.btn_reconnect_sw = QPushButton("重连 SW")
-        self.btn_reconnect_sw.setFixedHeight(24)
-        self.btn_reconnect_sw.setStyleSheet("padding: 2px 10px; font-size: 12px;")
-        self.btn_reconnect_sw.clicked.connect(self.sw_worker.enqueue_check_connection)
-        self.lbl_bridge_status = QLabel("● Antigravity 实时监听就绪")
-        self.lbl_bridge_status.setStyleSheet("color: #38bdf8; margin-left: 10px;")
+
+        self.btn_sw_status = QPushButton("SolidWorks: 正在连接...")
+        self.btn_sw_status.setObjectName("statusFlatBtn")
+        self.btn_sw_status.setIconSize(QSize(14, 14))
+        self.btn_sw_status.setFixedHeight(24)
+        self.btn_sw_status.setToolTip("点击重新检测并连接 SolidWorks")
+        self.btn_sw_status.clicked.connect(self.sw_worker.enqueue_check_connection)
+
+        self.lbl_bridge_status = QLabel("Antigravity 桥接监听中")
+        self.lbl_bridge_status.setObjectName("bridgeStatus")
+
         self.btn_output_cfg = QPushButton("")
+        self.btn_output_cfg.setObjectName("statusFlatBtn")
+        self.btn_output_cfg.setIconSize(QSize(14, 14))
         self.btn_output_cfg.setFixedHeight(24)
-        self.btn_output_cfg.setStyleSheet("padding: 2px 10px; font-size: 12px;")
-        self.btn_output_cfg.setToolTip("点击快速配置保存文件夹与生成类型（SLDPRT / STEP / SLDDRW / PDF / DWG）")
         self.btn_output_cfg.clicked.connect(lambda: self._open_settings(tab_index=2))
-        self.lbl_model_status = QLabel("")
-        self.lbl_stats = QLabel("进度: 0 / 0")
-        self.btn_version = QPushButton(f"v{APP_VERSION} · 检查更新")
+
+        self.lbl_stats = QLabel("总计 0 | 识图 0 | SW 0 | QA 0")
+        self.lbl_stats.setObjectName("mutedLabel")
+
+        self.btn_version = QPushButton(f"v{APP_VERSION}")
+        self.btn_version.setObjectName("statusFlatBtn")
+        self.btn_version.setIconSize(QSize(14, 14))
         self.btn_version.setFixedHeight(24)
-        self.btn_version.setStyleSheet("padding: 2px 10px; font-size: 12px;")
         self.btn_version.setToolTip("检查 GitHub Releases 最新版本并支持一键自动更新")
         self.btn_version.clicked.connect(lambda: self._check_for_updates(silent=False))
         self._refresh_engine_label()
 
-        sb.addWidget(self.lbl_sw_status)
-        sb.addWidget(self.btn_reconnect_sw)
+        sb.addWidget(self.btn_sw_status)
         sb.addWidget(self.lbl_bridge_status)
         sb.addWidget(self.btn_output_cfg)
-        sb.addPermanentWidget(self.lbl_model_status)
         sb.addPermanentWidget(self.lbl_stats)
         sb.addPermanentWidget(self.btn_version)
 
-    def _refresh_engine_label(self):
-        if self.cfg.ai_engine == "antigravity_bridge":
-            self.lbl_model_status.setText(f"引擎: Antigravity 订阅协作 (建议并发 {self.cfg.max_gemini_workers})")
-        elif self.cfg.ai_engine == "antigravity_cli":
-            m = self.cfg.agy_model or "默认订阅模型"
-            self.lbl_model_status.setText(f"引擎: Antigravity CLI ({m}, 并发 {self.cfg.max_gemini_workers})")
+    def _refresh_theme_icons(self):
+        p = self._theme_palette
+        fg = p.text_secondary
+        dis = p.text_disabled
+        white = "#ffffff"
+
+        if hasattr(self, "menu_theme"):
+            self.menu_theme.setIcon(make_icon("palette", fg, disabled_color=dis, size=14))
+
+        self.btn_import_menu.setIcon(make_icon("import", fg, disabled_color=dis, size=15))
+        self.btn_analyze_batch.setIcon(make_icon("scan", white, disabled_color=dis, size=15))
+        self.btn_sw_batch.setIcon(make_icon("cube", white, disabled_color=dis, size=15))
+        self.btn_qa_batch.setIcon(make_icon("shield-check", fg, disabled_color=dis, size=15))
+        self.btn_settings.setIcon(make_icon("settings", fg, disabled_color=dis, size=15))
+
+        self.btn_select_menu.setIcon(make_icon("list-checks", fg, disabled_color=dis, size=14))
+        self.btn_remove_task.setIcon(make_icon("trash", fg, disabled_color=dis, size=14))
+
+        for idx, name in enumerate(("blueprint", "cube", "drawing", "compare")):
+            self.center_tabs.setTabIcon(idx, make_icon(name, fg, disabled_color=dis, size=15))
+
+        self.btn_chip_dir.setIcon(make_icon("folder", p.chip_fg, disabled_color=dis, size=13))
+        self.btn_one_ai.setIcon(make_icon("scan", fg, disabled_color=dis, size=14))
+        self.btn_one_sw.setIcon(make_icon("cube", fg, disabled_color=dis, size=14))
+        self.btn_one_qa.setIcon(make_icon("shield-check", fg, disabled_color=dis, size=14))
+        self.btn_apply_json.setIcon(make_icon("check", fg, disabled_color=dis, size=14))
+
+        chevron = "chevron-down" if self._log_expanded else "chevron-right"
+        self.btn_toggle_log.setIcon(make_icon(chevron, fg, disabled_color=dis, size=14))
+        self.btn_stop.setIcon(make_icon("stop", white, disabled_color=dis, size=14))
+
+        sw_dot_color = p.sw_idle if self._sw_state is None else (p.sw_ok if self._sw_state else p.sw_err)
+        self.btn_sw_status.setIcon(make_icon("dot", sw_dot_color, size=14))
+        self.btn_output_cfg.setIcon(make_icon("export", fg, disabled_color=dis, size=14))
+
+        if self._latest_update_info is not None:
+            self.btn_version.setIcon(make_icon("download", white, disabled_color=dis, size=14))
         else:
-            self.lbl_model_status.setText(f"引擎: Gemini API ({self.cfg.gemini_model}, 并发 {self.cfg.max_gemini_workers})")
+            self.btn_version.setIcon(QIcon())
+
+    def _apply_theme(self, theme_id: str, save: bool = True):
+        palette = get_theme_palette(theme_id)
+        self._theme_palette = palette
+        self.cfg.theme = palette.id
+
+        qss = get_theme_qss(palette.id)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qss)
+        else:
+            self.setStyleSheet(qss)
+
+        for tid, act in self._theme_actions.items():
+            act.blockSignals(True)
+            act.setChecked(tid == palette.id)
+            act.blockSignals(False)
+
+        for viewer in (
+            self.viewer_orig,
+            self.viewer_3d,
+            self.viewer_drw,
+            self.viewer_cmp_left,
+            self.viewer_cmp_right,
+        ):
+            viewer.apply_theme(palette)
+
+        self._refresh_theme_icons()
+        self._set_activity_running_style(self._activity_running)
+        self._rebuild_table()
+
+        if save:
+            self.cfg.save()
+            self.log(f"已切换界面主题：{palette.label}")
+
+    def _set_activity_running_style(self, running: bool):
+        self._activity_running = running
+        self.lbl_activity.setProperty("running", "true" if running else "false")
+        self.lbl_activity.style().unpolish(self.lbl_activity)
+        self.lbl_activity.style().polish(self.lbl_activity)
+
+    def _set_log_drawer_visible(self, expanded: bool):
+        sizes = self.v_split.sizes()
+        if not expanded and self._log_expanded and len(sizes) >= 2 and sizes[1] > 48:
+            self._last_log_height = sizes[1]
+        self._log_expanded = expanded
+        self.log_box.setVisible(expanded)
+        self.btn_toggle_log.setText("执行日志")
+        chevron = "chevron-down" if expanded else "chevron-right"
+        self.btn_toggle_log.setIcon(
+            make_icon(chevron, self._theme_palette.text_secondary, disabled_color=self._theme_palette.text_disabled, size=14)
+        )
+        self.act_toggle_log.blockSignals(True)
+        self.act_toggle_log.setChecked(expanded)
+        self.act_toggle_log.blockSignals(False)
+
+        total_h = max(sum(sizes), self.v_split.height(), 400)
+        if expanded:
+            self.log_panel.setMinimumHeight(80)
+            self.log_panel.setMaximumHeight(16777215)
+            target_h = max(90, self._last_log_height)
+            self.v_split.setSizes([max(200, total_h - target_h), target_h])
+        else:
+            header_h = 36
+            self.log_panel.setMinimumHeight(header_h)
+            self.log_panel.setMaximumHeight(header_h)
+            self.v_split.setSizes([max(200, total_h - header_h), header_h])
+
+    def _open_path_external(self, path: str, label: str):
+        try:
+            os.startfile(path)
+        except OSError as e:
+            self.log(f"[打开失败] {label} ({path}): {e}")
+            QMessageBox.warning(self, "无法打开文件", f"无法打开 {label}：\n{path}\n\n{e}")
+
+    def _open_bridge_folder(self):
+        dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
+        self._open_path_external(str(dirs["root"]), "Antigravity 桥接目录")
+
+    def _show_about_dialog(self):
+        QMessageBox.about(
+            self,
+            f"关于 {APP_NAME}",
+            f"<b>{APP_NAME}</b> v{APP_VERSION}<br><br>"
+            "将扫描蓝图、AutoCAD 图纸与 BOM 清单转换为参数化 SolidWorks 零件与国标工程图。<br>"
+            "支持 Antigravity CLI、Antigravity 桥接协作与 Gemini API。",
+        )
+
+    def _refresh_engine_label(self):
+        self.cb_engine_bar.setToolTip(AI_ENGINES.get(self.cfg.ai_engine, self.cfg.ai_engine))
+        self.lbl_bridge_status.setVisible(self.cfg.ai_engine == "antigravity_bridge")
         out_name = Path(self.cfg.output_dir).name or self.cfg.output_dir
-        self.btn_output_cfg.setText(f"📁 导出: {self.cfg.export_summary_text()} → {out_name}")
+        self.btn_output_cfg.setText(f"导出: {self.cfg.export_summary_text()} → {out_name}")
         self.btn_output_cfg.setToolTip(
             f"主输出路径：{self.cfg.output_dir}\n"
             f"3D 零件路径：{self.cfg.resolve_parts_dir()}\n"
@@ -526,7 +1047,21 @@ class MainWindow(QMainWindow):
         self._running_jobs.pop((kind, tid), None)
         self._tick_running_progress()
 
+    def _has_active_or_queued_jobs(self) -> bool:
+        if self._running_jobs:
+            return True
+        for t in self.tasks:
+            for status in (t.analyze_status, t.sw_status, t.qa_status):
+                if any(tok in status for tok in ACTIVE_STATUS_TOKENS):
+                    return True
+        return False
+
+    def _refresh_stop_button_state(self):
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setEnabled(self._has_active_or_queued_jobs())
+
     def _tick_running_progress(self):
+        self._refresh_stop_button_state()
         if not self._running_jobs:
             if self.progress_bar.maximum() == 0:
                 self.progress_bar.setRange(0, 100)
@@ -534,7 +1069,7 @@ class MainWindow(QMainWindow):
             sw_done = sum(1 for t in self.tasks if "完成" in t.sw_status)
             pct = int(sw_done / total * 100) if total else 0
             self.lbl_activity.setText(f"就绪 · SW 完成 {sw_done}/{total}")
-            self.lbl_activity.setStyleSheet("color: #94a3b8; font-weight: 500; padding: 0 8px;")
+            self._set_activity_running_style(False)
             self.progress_bar.setFormat("%p%")
             self.progress_bar.setValue(pct)
             return
@@ -548,8 +1083,8 @@ class MainWindow(QMainWindow):
         dno0 = self.task_map[tid0].drawing_number if tid0 in self.task_map else tid0
         el0 = max(0, int(now - t_start0))
         extra = f" 等 {len(items)} 项并发中" if len(items) > 1 else ""
-        self.lbl_activity.setText(f"⏳ {dno0}{extra} · {stage0} (已耗时 {el0}s)")
-        self.lbl_activity.setStyleSheet("color: #38bdf8; font-weight: 700; padding: 0 8px;")
+        self.lbl_activity.setText(f"运行中 · {dno0}{extra} · {stage0} ({el0}s)")
+        self._set_activity_running_style(True)
 
         # Update table status cell text live with compact elapsed seconds
         for (kind, tid), (stage, t_start) in items:
@@ -581,12 +1116,17 @@ class MainWindow(QMainWindow):
         if sf.exists():
             try:
                 raw = json.loads(sf.read_text(encoding="utf-8"))
+                normalized = 0
                 for item in raw:
                     t = TaskRecord.model_validate(item)
+                    if _normalize_loaded_task_statuses(t):
+                        normalized += 1
                     self.tasks.append(t)
                     self.task_map[t.task_id] = t
                 self._rebuild_table()
-                self.log(f"已恢复上次项目进度：{len(self.tasks)} 张图纸。")
+                self._refresh_stop_button_state()
+                extra = f"（已重置 {normalized} 项遗留瞬态状态）" if normalized else ""
+                self.log(f"已恢复上次项目进度：{len(self.tasks)} 张图纸。{extra}")
             except Exception as e:
                 self.log(f"加载上次状态跳过: {e}")
 
@@ -645,9 +1185,7 @@ class MainWindow(QMainWindow):
 
             # Auto-trigger SolidWorks queue if user opted into streaming pipeline!
             if self.cfg.auto_build_sw_after_analyze:
-                t.sw_status = "排队中"
-                self._refresh_task_row(t.task_id)
-                self.sw_worker.enqueue_build(t)
+                self._dispatch_sw([t])
 
         for qa in qas:
             t = self.task_map.get(qa.task_id)
@@ -729,9 +1267,40 @@ class MainWindow(QMainWindow):
             self.cfg.save()
             self._add_image_paths(files)
 
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            local_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            media, boms, dirs = filter_dropped_paths(local_paths)
+            if media or boms or dirs:
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent):
+        if not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        local_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        media, boms, dirs = filter_dropped_paths(local_paths)
+        if not (media or boms or dirs):
+            event.ignore()
+            return
+        for d in dirs:
+            self._import_folder_path(d)
+        for xlsx in boms:
+            self._import_bom_path(xlsx, interactive=False)
+        if media:
+            self._add_image_paths(media)
+        event.acceptProposedAction()
+
     def _import_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "选择蓝图/CAD文件夹", self.cfg.last_import_dir)
         if not folder:
+            return
+        self._import_folder_path(folder)
+
+    def _import_folder_path(self, folder: str):
+        if not folder or not os.path.isdir(folder):
             return
         self.cfg.last_import_dir = folder
         self.cfg.save()
@@ -814,6 +1383,9 @@ class MainWindow(QMainWindow):
         )
         if not xlsx:
             return
+        self._import_bom_path(xlsx, interactive=True)
+
+    def _import_bom_path(self, xlsx: str, interactive: bool = True):
         try:
             self.bom_data = load_bom_excel(xlsx)
             matched = 0
@@ -835,7 +1407,9 @@ class MainWindow(QMainWindow):
             self._save_state()
             self.log(f"BOM 导入成功：{len(self.bom_data)} 条记录，已匹配当前列表 {matched} 项。")
         except Exception as e:
-            QMessageBox.warning(self, "BOM 导入失败", str(e))
+            self.log(f"BOM 导入失败 ({os.path.basename(xlsx)}): {e}")
+            if interactive:
+                QMessageBox.warning(self, "BOM 导入失败", str(e))
 
     def _load_demo_presets(self):
         presets = get_demo_presets()
@@ -873,69 +1447,136 @@ class MainWindow(QMainWindow):
         self._save_state()
         if self.tbl.rowCount() > 0:
             self.tbl.selectRow(0)
-        self.log(f"已加载 3 个离线示例样板预设（新增 {added} 项），可直接点击【批量 SW 建模出图】测试！")
+        self.log(f"已加载 3 个离线示例样板预设（新增 {added} 项），可直接点击【2. SW建模出图】测试。")
 
     # ------------------------------------------------------------------
     # Table Management & Selection
     # ------------------------------------------------------------------
     def _rebuild_table(self):
         prev_tid = self.current_task_id
+        checked_by_id: Dict[str, Qt.CheckState] = {}
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, 0)
+            if it is not None:
+                tid = it.data(Qt.ItemDataRole.UserRole)
+                if tid is not None:
+                    checked_by_id[str(tid)] = it.checkState()
+        self._populating_table = True
         self.tbl.blockSignals(True)
-        self.tbl.setRowCount(len(self.tasks))
-        for row, t in enumerate(self.tasks):
-            self._populate_row(row, t, keep_checked=True)
-        self.tbl.blockSignals(False)
+        try:
+            self.tbl.setRowCount(len(self.tasks))
+            for row, t in enumerate(self.tasks):
+                chk_state = checked_by_id.get(t.task_id, Qt.CheckState.Checked)
+                self._populate_row(row, t, keep_checked=True, chk_state=chk_state)
+        finally:
+            self.tbl.blockSignals(False)
+            self._populating_table = False
         self._apply_table_filter()
         self._update_stats()
+        self._refresh_stop_button_state()
+        restored = False
         if prev_tid:
             for r, t in enumerate(self.tasks):
                 if t.task_id == prev_tid:
                     self.tbl.selectRow(r)
+                    restored = True
                     break
+        if not restored:
+            self.current_task_id = None
+            self._clear_task_details()
 
-    def _color_for_status(self, text: str) -> Optional[QColor]:
+    def _style_for_status(self, text: str) -> Optional[Tuple[QColor, QColor]]:
+        p = self._theme_palette
         if any(k in text for k in ("完成", "通过", "已核对")):
-            return QColor("#14532d")
+            return QColor(p.badge_ok_bg), QColor(p.badge_ok_fg)
         if any(k in text for k in ("失败", "错误", "未通过")):
-            return QColor("#7f1d1d")
+            return QColor(p.badge_err_bg), QColor(p.badge_err_fg)
         if any(k in text for k in ("中", "排队", "执行", "等待AGY")):
-            return QColor("#1e3a8a")
+            return QColor(p.badge_run_bg), QColor(p.badge_run_fg)
         if any(k in text for k in ("警告", "待复核", "存疑")):
-            return QColor("#713f12")
+            return QColor(p.badge_warn_bg), QColor(p.badge_warn_fg)
         return None
 
-    def _populate_row(self, row: int, t: TaskRecord, keep_checked: bool = False):
-        old_chk = self.tbl.item(row, 0)
-        chk_state = old_chk.checkState() if (keep_checked and old_chk is not None) else Qt.CheckState.Checked
-        chk = QTableWidgetItem()
-        chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-        chk.setCheckState(chk_state)
-        chk.setData(Qt.ItemDataRole.UserRole, t.task_id)
-        self.tbl.setItem(row, 0, chk)
+    def _populate_row(
+        self,
+        row: int,
+        t: TaskRecord,
+        keep_checked: bool = False,
+        chk_state: Optional[Qt.CheckState] = None,
+    ):
+        prev_flag = self._populating_table
+        prev_block = self.tbl.blockSignals(True)
+        self._populating_table = True
+        p = self._theme_palette
+        try:
+            if chk_state is None:
+                old_chk = self.tbl.item(row, 0)
+                chk_state = old_chk.checkState() if (keep_checked and old_chk is not None) else Qt.CheckState.Checked
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            chk.setCheckState(chk_state)
+            chk.setData(Qt.ItemDataRole.UserRole, t.task_id)
+            self.tbl.setItem(row, 0, chk)
 
-        diff_str = f"{t.mass_diff_pct:+.1f}%" if t.mass_diff_pct is not None else "-"
-        vals = [t.drawing_number, t.part_name or (Path(t.image_path).stem if t.image_path else "-"), t.analyze_status, t.sw_status, t.qa_status, diff_str]
-        for c_off, val in enumerate(vals, start=1):
-            it = QTableWidgetItem(str(val))
-            if c_off in (3, 4, 5):
-                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                bg = self._color_for_status(str(val))
-                if bg:
-                    it.setBackground(QBrush(bg))
-            elif c_off == 6:
-                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if t.mass_diff_pct is not None and abs(t.mass_diff_pct) > 25:
-                    it.setBackground(QBrush(QColor("#713f12")))
-            self.tbl.setItem(row, c_off, it)
+            diff_str = f"{t.mass_diff_pct:+.1f}%" if t.mass_diff_pct is not None else "-"
+            vals = [t.drawing_number, t.part_name or (Path(t.image_path).stem if t.image_path else "-"), t.analyze_status, t.sw_status, t.qa_status, diff_str]
+            for c_off, val in enumerate(vals, start=1):
+                it = QTableWidgetItem(str(val))
+                if c_off in (3, 4, 5):
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    style = self._style_for_status(str(val))
+                    if style is not None:
+                        bg, fg = style
+                        it.setBackground(QBrush(bg))
+                        it.setForeground(QBrush(fg))
+                elif c_off == 6:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if t.mass_diff_pct is not None and abs(t.mass_diff_pct) > 25:
+                        it.setBackground(QBrush(QColor(p.badge_warn_bg)))
+                        it.setForeground(QBrush(QColor(p.badge_warn_fg)))
+                self.tbl.setItem(row, c_off, it)
+        finally:
+            self.tbl.blockSignals(prev_block)
+            self._populating_table = prev_flag
+
+    def _on_table_item_changed(self, item: QTableWidgetItem):
+        if self._populating_table or item is None or item.column() != 0:
+            return
+        self._refresh_selection_and_pipeline_counts()
+
+    def _refresh_selection_and_pipeline_counts(self):
+        visible_count = 0
+        checked: List[TaskRecord] = []
+        for r, t in enumerate(self.tasks):
+            if self.tbl.isRowHidden(r):
+                continue
+            visible_count += 1
+            it = self.tbl.item(r, 0)
+            if it and it.checkState() == Qt.CheckState.Checked:
+                checked.append(t)
+
+        n_ai = sum(1 for t in checked if t.image_path and os.path.exists(t.image_path))
+        n_sw = sum(1 for t in checked if t.get_spec() is not None)
+        n_qa = sum(
+            1
+            for t in checked
+            if t.preview_drw_path and os.path.exists(t.preview_drw_path)
+            and t.image_path and os.path.exists(t.image_path)
+        )
+        self.lbl_sel_count.setText(f"已选 {len(checked)}/{visible_count}")
+        self.btn_analyze_batch.setText(f"1. 识图 ({n_ai})")
+        self.btn_sw_batch.setText(f"2. SW建模出图 ({n_sw})")
+        self.btn_qa_batch.setText(f"3. 视觉 QA ({n_qa})")
 
     def _refresh_task_row(self, tid: str):
         for r, t in enumerate(self.tasks):
             if t.task_id == tid:
                 self._populate_row(r, t, keep_checked=True)
                 break
-        if self.current_task_id == tid:
+        if self.current_task_id == tid and tid in self.task_map:
             self._show_task_details(self.task_map[tid])
         self._update_stats()
+        self._refresh_stop_button_state()
         self._save_state()
 
     def _apply_table_filter(self):
@@ -943,21 +1584,29 @@ class MainWindow(QMainWindow):
         for r, t in enumerate(self.tasks):
             hay = f"{t.drawing_number} {t.part_name} {t.material} {t.image_path}".lower()
             self.tbl.setRowHidden(r, bool(q) and (q not in hay))
+        self._refresh_selection_and_pipeline_counts()
 
     def _batch_check(self, mode: str):
-        for r, t in enumerate(self.tasks):
-            if self.tbl.isRowHidden(r):
-                continue
-            it = self.tbl.item(r, 0)
-            if not it:
-                continue
-            if mode == "all":
-                it.setCheckState(Qt.CheckState.Checked)
-            elif mode == "none":
-                it.setCheckState(Qt.CheckState.Unchecked)
-            elif mode == "todo":
-                is_todo = "完成" not in t.sw_status
-                it.setCheckState(Qt.CheckState.Checked if is_todo else Qt.CheckState.Unchecked)
+        self._populating_table = True
+        self.tbl.blockSignals(True)
+        try:
+            for r, t in enumerate(self.tasks):
+                if self.tbl.isRowHidden(r):
+                    continue
+                it = self.tbl.item(r, 0)
+                if not it:
+                    continue
+                if mode == "all":
+                    it.setCheckState(Qt.CheckState.Checked)
+                elif mode == "none":
+                    it.setCheckState(Qt.CheckState.Unchecked)
+                elif mode == "todo":
+                    is_todo = "完成" not in t.sw_status
+                    it.setCheckState(Qt.CheckState.Checked if is_todo else Qt.CheckState.Unchecked)
+        finally:
+            self.tbl.blockSignals(False)
+            self._populating_table = False
+        self._refresh_selection_and_pipeline_counts()
 
     def _get_checked_tasks(self) -> List[TaskRecord]:
         res = []
@@ -969,6 +1618,49 @@ class MainWindow(QMainWindow):
                 res.append(t)
         return res
 
+    def _is_task_active(self, t: TaskRecord) -> bool:
+        if any(tid == t.task_id for _kind, tid in self._running_jobs):
+            return True
+        return any(
+            any(tok in s for tok in ACTIVE_STATUS_TOKENS)
+            for s in (t.analyze_status, t.sw_status, t.qa_status)
+        )
+
+    def _remove_selected_task(self):
+        tid = self.current_task_id
+        if not tid or tid not in self.task_map:
+            rows = self.tbl.selectionModel().selectedRows()
+            if not rows:
+                return
+            row = rows[0].row()
+            if 0 <= row < len(self.tasks):
+                tid = self.tasks[row].task_id
+            else:
+                return
+        row_idx = next((r for r, x in enumerate(self.tasks) if x.task_id == tid), -1)
+        if row_idx < 0 or self.tbl.isRowHidden(row_idx):
+            return
+        t = self.task_map[tid]
+        if self._is_task_active(t):
+            ans = QMessageBox.question(
+                self,
+                "确认移除运行中任务",
+                f"任务 {t.drawing_number or tid} 当前正在执行或排队中，确定从列表移除？\n（不会删除已生成的 SolidWorks 文件）",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self.tasks = [x for x in self.tasks if x.task_id != tid]
+        self.task_map.pop(tid, None)
+        self._pending_reanalyze_snapshots.pop(tid, None)
+        if self.tasks:
+            next_idx = min(max(0, row_idx), len(self.tasks) - 1)
+            self.current_task_id = self.tasks[next_idx].task_id
+        else:
+            self.current_task_id = None
+        self._rebuild_table()
+        self._save_state()
+        self.log(f"已从列表移除任务：{t.drawing_number or tid}")
+
     def _clear_tasks(self):
         if not self.tasks:
             return
@@ -976,19 +1668,76 @@ class MainWindow(QMainWindow):
         if ans == QMessageBox.StandardButton.Yes:
             self.tasks.clear()
             self.task_map.clear()
+            self._pending_reanalyze_snapshots.clear()
             self.current_task_id = None
             self._rebuild_table()
             self._save_state()
 
+    def _show_table_context_menu(self, pos):
+        row = self.tbl.rowAt(pos.y())
+        if row < 0 or row >= len(self.tasks):
+            return
+        self.tbl.selectRow(row)
+        t = self.tasks[row]
+
+        menu = QMenu(self)
+        sw_busy = self._is_sw_build_active()
+        act_ai = menu.addAction("单张识图", self._run_single_analyze)
+        act_ai.setEnabled(bool(t.image_path) and os.path.exists(t.image_path))
+        sw_label = "单张 SW 建模出图（优先插队）" if sw_busy else "单张 SW 建模出图"
+        act_sw = menu.addAction(sw_label, self._run_single_sw)
+        act_sw.setEnabled(t.get_spec() is not None)
+        act_qa = menu.addAction("单张视觉 QA", self._run_single_qa)
+        act_qa.setEnabled(
+            bool(t.preview_drw_path) and os.path.exists(t.preview_drw_path)
+            and bool(t.image_path) and os.path.exists(t.image_path)
+        )
+
+        menu.addSeparator()
+
+        part_label = "打开 .SLDPRT（当前零件建完即开）" if sw_busy else "打开 .SLDPRT"
+        drw_label = "打开 .SLDDRW（当前零件建完即开）" if sw_busy else "打开 .SLDDRW"
+        act_part = menu.addAction(part_label, lambda: self._open_current_sw_file("part"))
+        act_part.setEnabled(bool(t.part_path) and os.path.exists(t.part_path))
+        act_drw = menu.addAction(drw_label, lambda: self._open_current_sw_file("drw"))
+        act_drw.setEnabled(bool(t.drawing_path) and os.path.exists(t.drawing_path))
+        act_pdf = menu.addAction("打开 .pdf", self._open_current_pdf)
+        act_pdf.setEnabled(bool(t.pdf_path) and os.path.exists(t.pdf_path))
+        src_path = t.source_path or t.image_path
+        act_src = menu.addAction("打开源文件位置", lambda: self._open_source_location(t))
+        act_src.setEnabled(bool(src_path) and os.path.exists(src_path))
+
+        menu.addSeparator()
+        menu.addAction("从列表移除", self._remove_selected_task)
+
+        menu.exec(self.tbl.viewport().mapToGlobal(pos))
+
     def _on_row_selected(self):
         rows = self.tbl.selectionModel().selectedRows()
         if not rows:
+            self.current_task_id = None
+            self._clear_task_details()
             return
         row = rows[0].row()
         if 0 <= row < len(self.tasks):
             t = self.tasks[row]
             self.current_task_id = t.task_id
             self._show_task_details(t)
+
+    def _clear_task_details(self):
+        self.viewer_orig.set_image("", 0)
+        self.viewer_3d.set_image("", 0)
+        self.viewer_drw.set_image("", 0)
+        self.viewer_cmp_left.set_image("", 0)
+        self.viewer_cmp_right.set_image("", 0)
+        self.ed_spec_json.clear()
+        self.ed_custom_script.clear()
+        self.txt_qa_report.clear()
+        self.lbl_summary.setText("未选择任务")
+        for chip in self.artifact_chips.values():
+            chip.setEnabled(False)
+        for btn in (self.btn_one_ai, self.btn_one_sw, self.btn_one_qa):
+            btn.setEnabled(False)
 
     def _show_task_details(self, t: TaskRecord):
         self.viewer_orig.set_image(t.image_path, t.rotation_deg)
@@ -1017,6 +1766,23 @@ class MainWindow(QMainWindow):
             f"<b>备注：</b>{t.notes or '无'}"
         )
 
+        # Update artifact quick-open chips based on real file existence
+        artifact_paths = {
+            "sldprt": t.part_path,
+            "step": t.step_path,
+            "slddrw": t.drawing_path,
+            "pdf": t.pdf_path,
+            "dwg": t.dwg_path,
+        }
+        for key, path in artifact_paths.items():
+            exists = bool(path) and os.path.exists(path)
+            chip = self.artifact_chips[key]
+            chip.setEnabled(exists)
+            chip.setToolTip(path if exists else f"尚未生成 {key.upper()} 文件")
+
+        for btn in (self.btn_one_ai, self.btn_one_sw, self.btn_one_qa):
+            btn.setEnabled(True)
+
     def _on_manual_rotation(self, new_deg: int):
         if self.current_task_id and self.current_task_id in self.task_map:
             t = self.task_map[self.current_task_id]
@@ -1029,7 +1795,8 @@ class MainWindow(QMainWindow):
         ai_done = sum(1 for t in self.tasks if "完成" in t.analyze_status or "已核对" in t.analyze_status)
         sw_done = sum(1 for t in self.tasks if "完成" in t.sw_status)
         qa_pass = sum(1 for t in self.tasks if "通过" in t.qa_status)
-        self.lbl_stats.setText(f"总计 {total} | 识图 {ai_done} | SW建模 {sw_done} | QA通过 {qa_pass}")
+        self.lbl_stats.setText(f"总计 {total} | 识图 {ai_done} | SW {sw_done} | QA {qa_pass}")
+        self._refresh_selection_and_pipeline_counts()
         if not self._running_jobs:
             if self.progress_bar.maximum() == 0:
                 self.progress_bar.setRange(0, 100)
@@ -1086,7 +1853,7 @@ class MainWindow(QMainWindow):
         if not self.cfg.resolve_api_key():
             ans = QMessageBox.question(
                 self, "缺少 Gemini API Key",
-                "当前引擎为【Gemini API Key】但尚未填写 Key。\n点击【Yes】打开设置（也可直接在顶部切换到【Antigravity 订阅并发协作】复用订阅额度）。",
+                "当前引擎为【Gemini API Key】但尚未填写 Key。\n点击【Yes】打开设置（也可直接在顶部切换到【Antigravity 桥接】复用订阅额度）。",
             )
             if ans == QMessageBox.StandardButton.Yes:
                 self._open_settings()
@@ -1094,6 +1861,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _dispatch_analyze(self, task_list: List[TaskRecord]):
+        self._quota_breaker_tripped = False
         valid = [t for t in task_list if t.image_path and os.path.exists(t.image_path)]
         if not valid:
             QMessageBox.information(self, "提示", "请先勾选包含有效扫描蓝图图片的任务。")
@@ -1112,19 +1880,32 @@ class MainWindow(QMainWindow):
             QApplication.clipboard().setText(prompt)
             self.log(f"已导出 {len(valid)} 项待识图批次到 {batch_path}，并自动复制 Antigravity 并发指令到剪贴板！")
             dlg = AntigravityBridgeDialog(
-                "Antigravity 订阅并发识图（实时监听已开启）", batch_path, prompt, len(valid), self.cfg, self
+                "Antigravity 订阅并发识图（实时监听已开启）",
+                batch_path,
+                prompt,
+                len(valid),
+                self.cfg,
+                self,
+                palette=self._theme_palette,
             )
             dlg.exec()
             return
 
         # Mode 2 & 3: Concurrent QThreadPool (Antigravity CLI `agy` OR Gemini API Key)
         AntigravityCLIAgent.reset_cancel()
+        batch_cancel = threading.Event()
+        self._batch_cancel_events.append(batch_cancel)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
         for t in valid:
             t.analyze_status = "排队中"
             self._refresh_task_row(t.task_id)
             bom_hint = self.bom_data.get(normalize_drawing_no(t.drawing_number))
-            runnable = GeminiAnalyzeRunnable(self.cfg, t.model_copy(deep=True), bom_hint=bom_hint)
+            runnable = GeminiAnalyzeRunnable(
+                self.cfg,
+                t.model_copy(deep=True),
+                bom_hint=bom_hint,
+                cancel_event=batch_cancel,
+            )
             runnable.signals.started.connect(self._on_ai_started)
             runnable.signals.progress.connect(self._on_ai_progress)
             runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
@@ -1134,26 +1915,67 @@ class MainWindow(QMainWindow):
             runnable.signals.failed.connect(
                 lambda tid, err, _r=runnable: self._handle_ai_failed(_r, tid, err)
             )
+            runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+            runnable.setAutoDelete(False)
             self._active_runnables.append(runnable)
             self.thread_pool.start(runnable)
         self.log(f"已派发 {len(valid)} 项并发识图任务（引擎={AI_ENGINES.get(self.cfg.ai_engine)}，并发={self.cfg.max_gemini_workers}）。")
 
     def _run_batch_analyze(self):
-        self._dispatch_analyze(self._get_checked_tasks())
+        checked = self._get_checked_tasks()
+        valid = [t for t in checked if t.image_path and os.path.exists(t.image_path)]
+        if not valid:
+            self._dispatch_analyze(checked)
+            return
+        done = [t for t in valid if is_task_analyzed_complete(t)]
+        todo = [t for t in valid if not is_task_analyzed_complete(t)]
+        if done and todo:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("发现已完成识图项")
+            box.setText(
+                f"已勾选 {len(valid)} 项，其中 {len(done)} 项已完成识图、{len(todo)} 项尚未完成。"
+            )
+            btn_todo = box.addButton(f"仅识别未完成 ({len(todo)})", QMessageBox.ButtonRole.AcceptRole)
+            btn_all = box.addButton(f"全部重新识图 ({len(valid)})", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_todo)
+            box.setEscapeButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_todo:
+                self._dispatch_analyze(todo)
+            elif clicked == btn_all:
+                self._dispatch_analyze(valid)
+            return
+        if done and not todo:
+            ans = QMessageBox.question(
+                self,
+                "重新识图确认",
+                f"已勾选的 {len(done)} 项均已完成识图，是否全部重新识图？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._dispatch_analyze(valid)
+            return
+        self._dispatch_analyze(valid)
 
     def _run_single_analyze(self):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._dispatch_analyze([self.task_map[self.current_task_id]])
 
-    def _handle_ai_finished(self, runnable, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
+    def _release_runnable(self, runnable):
         if runnable in self._active_runnables:
             self._active_runnables.remove(runnable)
+
+    def _handle_ai_finished(self, runnable, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
+        self._release_runnable(runnable)
         self._clear_job_running("ai", tid)
         self._on_ai_finished(tid, spec_json, applied_rot, val, custom_script)
 
     def _handle_ai_failed(self, runnable, tid: str, err: str):
-        if runnable in self._active_runnables:
-            self._active_runnables.remove(runnable)
+        self._release_runnable(runnable)
         self._clear_job_running("ai", tid)
         self._on_ai_failed(tid, err)
 
@@ -1171,11 +1993,45 @@ class MainWindow(QMainWindow):
             self._set_job_running("ai", tid, stage, reset_start=False)
             self.log(f"[{t.drawing_number}] {stage}")
 
+    _SNAPSHOT_FIELDS: Tuple[str, ...] = (
+        "spec_json",
+        "custom_script",
+        "notes",
+        "drawing_number",
+        "part_name",
+        "material",
+        "bom_weight_kg",
+        "calculated_mass_kg",
+        "mass_diff_pct",
+        "rotation_deg",
+        "analyze_status",
+    )
+
+    def _snapshot_task_if_recoverable(self, task: TaskRecord) -> None:
+        if (
+            task.task_id not in self._pending_reanalyze_snapshots
+            and _has_recoverable_completed_spec(task)
+        ):
+            self._pending_reanalyze_snapshots[task.task_id] = {
+                field: getattr(task, field) for field in self._SNAPSHOT_FIELDS
+            }
+
+    def _rollback_reanalyze_snapshot(self, task: TaskRecord) -> bool:
+        snap = self._pending_reanalyze_snapshots.pop(task.task_id, None)
+        if snap is None:
+            return False
+        for field, value in snap.items():
+            setattr(task, field, value)
+        if not ("完成" in task.analyze_status or "已核对" in task.analyze_status):
+            _restore_prior_complete_status_if_valid(task)
+        return True
+
     def _on_ai_spec_ready(self, tid: str, spec_json: str, applied_rot: int, val: ValidationResult):
         """Immediately populate recognized dimensions when Step 1 finishes before custom_script Step 2."""
         t = self.task_map.get(tid)
         if not t:
             return
+        self._snapshot_task_if_recoverable(t)
         spec = BlueprintSpec.model_validate_json(spec_json)
         t.spec_json = spec_json
         t.rotation_deg = applied_rot
@@ -1196,6 +2052,7 @@ class MainWindow(QMainWindow):
         t = self.task_map.get(tid)
         if not t:
             return
+        self._pending_reanalyze_snapshots.pop(tid, None)
         spec = BlueprintSpec.model_validate_json(spec_json)
         t.spec_json = spec_json
         t.rotation_deg = applied_rot
@@ -1208,21 +2065,36 @@ class MainWindow(QMainWindow):
             t.custom_script = custom_script
         t.calculated_mass_kg = val.estimated_mass_kg
         t.mass_diff_pct = val.mass_diff_pct
-        all_warns = list(spec.warnings) + list(val.warnings)
-        t.analyze_status = "完成" if not all_warns else "完成(待复核)"
-        t.notes = "；".join(all_warns) if all_warns else f"识别成功({spec.category})"
+        status, notes, val = _classify_analyzed_spec(spec, val=val)
+        t.analyze_status = status
+        t.notes = notes
         self._refresh_task_row(tid)
         self.log(f"[识图完成] {t.drawing_number} {t.part_name} | 类别={spec.category} | 理论重={val.estimated_mass_kg}kg")
 
         if self.cfg.auto_build_sw_after_analyze:
-            t.sw_status = "排队中"
-            self._refresh_task_row(tid)
-            self.sw_worker.enqueue_build(t)
+            self._dispatch_sw([t])
 
     def _on_ai_failed(self, tid: str, err: str):
         t = self.task_map.get(tid)
         if not t:
             return
+        if is_quota_exhausted_error(err):
+            rolled_back = self._rollback_reanalyze_snapshot(t)
+            if rolled_back or _restore_prior_complete_status_if_valid(t):
+                self._refresh_task_row(tid)
+                self.log(f"[配额上限] {t.drawing_number} 配额不足，已保留既有识图结果")
+            else:
+                t.analyze_status = "失败"
+                t.notes = err.splitlines()[0][:160]
+                self._refresh_task_row(tid)
+                self.log(f"[识图失败] {t.drawing_number}: {err}")
+            if not self._quota_breaker_tripped:
+                self._quota_breaker_tripped = True
+                self._stop_queues(
+                    reason="检测到订阅配额已达上限，已自动暂停剩余任务（请切换模型或等待配额重置）"
+                )
+            return
+        self._pending_reanalyze_snapshots.pop(tid, None)
         t.analyze_status = "失败"
         t.notes = err.splitlines()[0][:160]
         self._refresh_task_row(tid)
@@ -1230,6 +2102,7 @@ class MainWindow(QMainWindow):
 
     # ---- Visual QA ----
     def _dispatch_qa(self, task_list: List[TaskRecord]):
+        self._quota_breaker_tripped = False
         ready = [t for t in task_list if t.preview_drw_path and os.path.exists(t.preview_drw_path) and t.image_path and os.path.exists(t.image_path)]
         if not ready:
             QMessageBox.information(self, "提示", "请先完成 SolidWorks 出图后再执行视觉 QA。")
@@ -1247,33 +2120,45 @@ class MainWindow(QMainWindow):
             QApplication.clipboard().setText(prompt)
             self.log(f"已导出 {len(ready)} 项视觉 QA 到 {batch_path}，并自动复制指令到剪贴板！")
             dlg = AntigravityBridgeDialog(
-                "Antigravity 订阅并发视觉 QA（实时监听已开启）", batch_path, prompt, len(ready), self.cfg, self
+                "Antigravity 订阅并发视觉 QA（实时监听已开启）",
+                batch_path,
+                prompt,
+                len(ready),
+                self.cfg,
+                self,
+                palette=self._theme_palette,
             )
             dlg.exec()
             return
 
         AntigravityCLIAgent.reset_cancel()
+        batch_cancel = threading.Event()
+        self._batch_cancel_events.append(batch_cancel)
         for t in ready:
             t.qa_status = "质检中..."
             self._refresh_task_row(t.task_id)
             self._set_job_running("qa", t.task_id, "AI视觉对比质检中...", reset_start=True)
-            runnable = GeminiQARunnable(self.cfg, t.model_copy(deep=True))
+            runnable = GeminiQARunnable(
+                self.cfg,
+                t.model_copy(deep=True),
+                cancel_event=batch_cancel,
+            )
             runnable.signals.progress.connect(lambda tid, msg: self._set_job_running("qa", tid, msg))
             runnable.signals.finished.connect(lambda tid, rep, _r=runnable: self._handle_qa_finished(_r, tid, rep))
             runnable.signals.failed.connect(lambda tid, err, _r=runnable: self._handle_qa_failed(_r, tid, err))
+            runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+            runnable.setAutoDelete(False)
             self._active_runnables.append(runnable)
             self.thread_pool.start(runnable)
         self.log(f"已派发 {len(ready)} 项并发视觉质检 QA 任务。")
 
     def _handle_qa_finished(self, runnable, tid: str, report: QAReport):
-        if runnable in self._active_runnables:
-            self._active_runnables.remove(runnable)
+        self._release_runnable(runnable)
         self._clear_job_running("qa", tid)
         self._on_qa_finished(tid, report)
 
     def _handle_qa_failed(self, runnable, tid: str, err: str):
-        if runnable in self._active_runnables:
-            self._active_runnables.remove(runnable)
+        self._release_runnable(runnable)
         self._clear_job_running("qa", tid)
         self._on_qa_failed(tid, err)
 
@@ -1305,31 +2190,145 @@ class MainWindow(QMainWindow):
         t.qa_summary = err
         self._refresh_task_row(tid)
         self.log(f"[视觉QA失败] {t.drawing_number}: {err}")
+        if is_quota_exhausted_error(err) and not self._quota_breaker_tripped:
+            self._quota_breaker_tripped = True
+            self._stop_queues(reason="检测到订阅配额已达上限，已自动暂停剩余质检任务")
 
     # ------------------------------------------------------------------
     # SolidWorks Single-Queue Execution
     # ------------------------------------------------------------------
-    def _dispatch_sw(self, task_list: List[TaskRecord]):
+    def _is_sw_build_active(self) -> bool:
+        return (
+            callable(getattr(self.sw_worker, "is_busy_with_builds", None))
+            and bool(self.sw_worker.is_busy_with_builds())
+        ) or any(kind == "sw" for kind, _ in self._running_jobs)
+
+    def _dispatch_sw(self, task_list: List[TaskRecord], *, high_priority: bool = False):
         ready = [t for t in task_list if t.get_spec() is not None]
         if not ready:
-            QMessageBox.information(self, "提示", "选中项尚无结构化参数 JSON。请先执行【并发识图】或点击【★ 示例样板】。")
+            QMessageBox.information(self, "提示", "选中项尚无结构化参数 JSON。请先执行【1. 识图】或点击【示例样板】。")
             return
-        for t in ready:
-            t.sw_status = "排队中"
-            self._refresh_task_row(t.task_id)
-            self.sw_worker.enqueue_build(t)
-        self.log(f"已将 {len(ready)} 项零件加入 SolidWorks 单队列，开始依次自动建模与出图...")
+        if not high_priority:
+            to_queue = [t for t in ready if t.sw_status != "建模中..."]
+            if not to_queue:
+                self.log("选中零件正在 SolidWorks 中建模，无需重复入队。")
+                return
+        else:
+            to_queue = ready
+        sw_busy_before = self._is_sw_build_active()
+        active_tid = (
+            self.sw_worker.active_build_task_id()
+            if callable(getattr(self.sw_worker, "active_build_task_id", None))
+            else None
+        )
+        added_count = 0
+        refreshed_count = 0
+        rejected_count = 0
+        first_queued: Optional[bool] = None
+        first_was_pending = False
+        for t in to_queue:
+            was_pending = t.sw_status == "排队中"
+            if high_priority:
+                queued = self.sw_worker.enqueue_build(t, high_priority=True)
+            else:
+                queued = self.sw_worker.enqueue_build(t)
+            if first_queued is None:
+                first_queued = queued
+                first_was_pending = was_pending
+            if queued is False:
+                if was_pending:
+                    refreshed_count += 1
+                else:
+                    rejected_count += 1
+                continue
+            added_count += 1
+            if t.sw_status != "建模中...":
+                t.sw_status = "排队中"
+                self._refresh_task_row(t.task_id)
+
+        if high_priority:
+            t0 = to_queue[0]
+            stopping = (
+                callable(getattr(self.sw_worker, "is_stopping", None))
+                and bool(self.sw_worker.is_stopping())
+            )
+            if first_queued is False:
+                if stopping:
+                    self.log(f"SolidWorks 队列不可用（可能正在关闭），未能加入任务 {t0.drawing_number}。")
+                elif first_was_pending:
+                    self.log(f"单张任务 {t0.drawing_number} 已在建模队列中，已刷新参数并优先置顶。")
+                elif active_tid and t0.task_id == active_tid:
+                    self.log(f"该零件 {t0.drawing_number} 正在建模中且已排队一次高优先级重算，已刷新待重跑参数。")
+                else:
+                    self.log(f"SolidWorks 队列不可用（可能正在关闭），未能加入任务 {t0.drawing_number}。")
+            elif active_tid and t0.task_id == active_tid:
+                self.log(f"该零件 {t0.drawing_number} 正在建模中，已追加一次高优先级重算（当前构建结束后立即重跑）。")
+            elif sw_busy_before:
+                self.log(f"已将单张任务 {t0.drawing_number} 插入高优先级 SolidWorks 建模队列（将在当前零件完成后优先构建）。")
+            else:
+                self.log("已将 1 项零件加入 SolidWorks 建模队列，开始依次自动建模与出图...")
+        else:
+            if added_count > 0 and refreshed_count > 0:
+                self.log(f"已将 {added_count} 项零件加入 SolidWorks 建模队列（另刷新 {refreshed_count} 项已在排队任务）。")
+            elif added_count > 0:
+                self.log(f"已将 {added_count} 项零件加入 SolidWorks 建模队列，开始依次自动建模与出图...")
+            elif refreshed_count > 0:
+                self.log(f"选中的 {refreshed_count} 项零件已在 SolidWorks 建模队列中，已刷新参数。")
+            elif rejected_count > 0:
+                self.log("SolidWorks 队列不可用（可能正在关闭），未能加入选中任务。")
 
     def _run_batch_sw(self):
-        self._dispatch_sw(self._get_checked_tasks())
+        checked = self._get_checked_tasks()
+        ready = [t for t in checked if t.get_spec() is not None]
+        if not ready:
+            self._dispatch_sw(checked)
+            return
+        done = [t for t in ready if is_task_sw_complete(t)]
+        todo = [t for t in ready if not is_task_sw_complete(t)]
+        if done and todo:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("发现已完成建模项")
+            box.setText(
+                f"已勾选 {len(ready)} 项，其中 {len(done)} 项已完成建模、{len(todo)} 项尚未完成。"
+            )
+            btn_todo = box.addButton(f"仅建模未完成 ({len(todo)})", QMessageBox.ButtonRole.AcceptRole)
+            btn_all = box.addButton(f"全部重新建模 ({len(ready)})", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_todo)
+            box.setEscapeButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_todo:
+                self._dispatch_sw(todo)
+            elif clicked == btn_all:
+                self._dispatch_sw(ready)
+            return
+        if done and not todo:
+            ans = QMessageBox.question(
+                self,
+                "重新建模确认",
+                f"已勾选的 {len(done)} 项均已完成建模，是否全部重新建模？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._dispatch_sw(ready)
+            return
+        self._dispatch_sw(ready)
 
     def _run_single_sw(self):
         if self.current_task_id and self.current_task_id in self.task_map:
-            self._dispatch_sw([self.task_map[self.current_task_id]])
+            self._dispatch_sw([self.task_map[self.current_task_id]], high_priority=True)
 
     def _on_sw_connection_changed(self, ok: bool, msg: str):
-        color = "#10b981" if ok else "#ef4444"
-        self.lbl_sw_status.setText(f"<span style='color:{color}; font-weight:600;'>● {msg}</span>")
+        self._sw_state = ok
+        self.btn_sw_status.setText(msg)
+        dot_color = self._theme_palette.sw_ok if ok else self._theme_palette.sw_err
+        self.btn_sw_status.setIcon(make_icon("dot", dot_color, size=14))
+        self.btn_sw_status.setProperty("swState", "ok" if ok else "err")
+        self.btn_sw_status.style().unpolish(self.btn_sw_status)
+        self.btn_sw_status.style().polish(self.btn_sw_status)
         self.log(msg)
 
     def _on_sw_started(self, tid: str):
@@ -1396,25 +2395,77 @@ class MainWindow(QMainWindow):
         self._refresh_task_row(tid)
         self.log(f"[SW失败] {t.drawing_number}: {err}")
 
-    def _stop_queues(self):
+    def _stop_queues(self, reason: Optional[str] = None):
         self.sw_worker.clear_pending_builds()
+        for ev in self._batch_cancel_events:
+            ev.set()
+        self._batch_cancel_events.clear()
+        for r in list(self._active_runnables):
+            if not shiboken6.isValid(r):
+                self._release_runnable(r)
+                continue
+            try:
+                if self.thread_pool.tryTake(r):
+                    self._release_runnable(r)
+            except RuntimeError:
+                self._release_runnable(r)
         self.thread_pool.clear()
         AntigravityCLIAgent.cancel_all_running()
-        self._running_jobs.clear()
+        active_sw_tid = (
+            self.sw_worker.active_build_task_id()
+            if callable(getattr(self.sw_worker, "active_build_task_id", None))
+            else None
+        )
+        self._running_jobs = {
+            k: v
+            for k, v in self._running_jobs.items()
+            if k[0] == "sw" and active_sw_tid and k[1] == active_sw_tid
+        }
         for t in self.tasks:
             if any(k in t.analyze_status for k in ("排队", "识图中", "生成脚本", "等待AGY")):
-                t.analyze_status = "待识图"
+                if not self._rollback_reanalyze_snapshot(t):
+                    if not _restore_prior_complete_status_if_valid(t):
+                        t.analyze_status = "待识图"
             if t.sw_status == "排队中":
-                t.sw_status = "待建模"
-            if "质检中" in t.qa_status:
+                t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
+            if any(k in t.qa_status for k in ("质检中", "等待AGY")):
                 t.qa_status = "未质检"
         self._rebuild_table()
         self._tick_running_progress()
-        self.log("已终止在途并发识图子进程并清空排队队列。")
+        if reason:
+            self.log(reason)
+        elif active_sw_tid:
+            self.log("已终止在途并发识图子进程并清空排队队列（当前 SolidWorks 正在建模的零件将在完成后正常结束）。")
+        else:
+            self.log("已终止在途并发识图子进程并清空排队队列。")
 
     # ------------------------------------------------------------------
     # External File Actions, Excel Export & Settings
     # ------------------------------------------------------------------
+    def _open_current_artifact(self, kind: str):
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        if kind == "sldprt":
+            self._open_current_sw_file("part")
+            return
+        if kind == "slddrw":
+            self._open_current_sw_file("drw")
+            return
+        t = self.task_map[self.current_task_id]
+        path_map = {"step": t.step_path, "pdf": t.pdf_path, "dwg": t.dwg_path}
+        path = path_map.get(kind, "")
+        if not path or not os.path.exists(path):
+            QMessageBox.information(self, "提示", f"尚未生成 {kind.upper()} 文件。")
+            return
+        self._open_path_external(path, kind.upper())
+
+    def _open_source_location(self, t: TaskRecord):
+        src = t.source_path or t.image_path
+        if not src or not os.path.exists(src):
+            QMessageBox.information(self, "提示", "源文件不存在。")
+            return
+        self._open_path_external(str(Path(src).parent), "源文件目录")
+
     def _open_current_sw_file(self, kind: str):
         if not self.current_task_id:
             return
@@ -1423,8 +2474,25 @@ class MainWindow(QMainWindow):
         if not path or not os.path.exists(path):
             QMessageBox.information(self, "提示", "尚未生成对应的 SolidWorks 文件。")
             return
-        self.sw_worker.enqueue_open_file(path)
-        self.log(f"正在 SolidWorks 中打开: {path}")
+        is_actively_building = (
+            callable(getattr(self.sw_worker, "is_building", None))
+            and bool(self.sw_worker.is_building())
+        ) or any(k == "sw" for k, _ in self._running_jobs)
+        pending_builds = (
+            self.sw_worker.pending_build_count()
+            if callable(getattr(self.sw_worker, "pending_build_count", None))
+            else 0
+        )
+        queued = self.sw_worker.enqueue_open_file(path)
+        if queued is False:
+            self.log(f"该文件已在优先打开队列中，等待当前建模步骤完成后打开: {path}")
+        elif is_actively_building:
+            if pending_builds > 0:
+                self.log(f"已插入高优先级打开队列（跳过后续 {pending_builds} 个排队零件），等待当前零件建模完成后立即在 SolidWorks 中打开: {path}")
+            else:
+                self.log(f"已插入高优先级打开队列，等待当前零件建模完成后立即在 SolidWorks 中打开: {path}")
+        else:
+            self.log(f"正在 SolidWorks 中打开: {path}")
 
     def _open_current_pdf(self):
         if not self.current_task_id:
@@ -1433,11 +2501,11 @@ class MainWindow(QMainWindow):
         if not t.pdf_path or not os.path.exists(t.pdf_path):
             QMessageBox.information(self, "提示", "尚未生成 PDF 工程图。")
             return
-        os.startfile(t.pdf_path)
+        self._open_path_external(t.pdf_path, "PDF")
 
     def _open_output_folder(self):
         Path(self.cfg.output_dir).mkdir(parents=True, exist_ok=True)
-        os.startfile(self.cfg.output_dir)
+        self._open_path_external(self.cfg.output_dir, "输出文件夹")
 
     def _export_excel(self):
         if not self.tasks:
@@ -1457,7 +2525,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "导出失败", str(e))
 
     def _open_settings(self, tab_index: int = 0):
-        dlg = SettingsDialog(self.cfg, self)
+        old_theme = self.cfg.theme
+        dlg = SettingsDialog(self.cfg, self, palette=self._theme_palette)
         if 0 <= tab_index < dlg.tabs.count():
             dlg.tabs.setCurrentIndex(tab_index)
         if dlg.exec():
@@ -1471,6 +2540,8 @@ class MainWindow(QMainWindow):
             self.chk_auto_chain.setChecked(self.cfg.auto_build_sw_after_analyze)
             self.chk_auto_chain.blockSignals(False)
             self._refresh_engine_label()
+            if self.cfg.theme != old_theme:
+                self._apply_theme(self.cfg.theme, save=False)
             self.log("设置已保存生效。")
 
     def _check_for_updates(self, silent: bool = False):
@@ -1491,20 +2562,25 @@ class MainWindow(QMainWindow):
     def _on_update_check_done(self, has_upd: bool, info: Optional[UpdateInfo], msg: str, silent: bool):
         if has_upd and info is not None:
             self._latest_update_info = info
-            self.btn_version.setText(f"🆕 更新 {info.tag_name}")
-            self.btn_version.setStyleSheet(
-                "padding: 2px 10px; font-size: 12px; background: #065f46; color: #ecfdf5; border: 1px solid #10b981; font-weight: 700;"
-            )
+            self.btn_version.setText(f"新版本 {info.tag_name}")
+            self.btn_version.setIcon(make_icon("download", "#ffffff", disabled_color=self._theme_palette.text_disabled, size=14))
+            self.btn_version.setProperty("hasUpdate", "true")
+            self.btn_version.style().unpolish(self.btn_version)
+            self.btn_version.style().polish(self.btn_version)
             self.log(f"[自动更新] {msg}")
             self._open_update_dialog(info)
         else:
-            self.btn_version.setText(f"v{APP_VERSION} · 检查更新")
+            self.btn_version.setText(f"v{APP_VERSION}")
+            self.btn_version.setIcon(QIcon())
+            self.btn_version.setProperty("hasUpdate", "false")
+            self.btn_version.style().unpolish(self.btn_version)
+            self.btn_version.style().polish(self.btn_version)
             if not silent:
                 self.log(f"[版本检查] {msg}")
                 QMessageBox.information(self, "版本检查", msg)
 
     def _open_update_dialog(self, info: UpdateInfo):
-        dlg = UpdateDialog(info, http_proxy=self.cfg.http_proxy, parent=self)
+        dlg = UpdateDialog(info, http_proxy=self.cfg.http_proxy, parent=self, palette=self._theme_palette)
         dlg.restart_requested.connect(self._shutdown_for_update)
         dlg.exec()
 
@@ -1516,7 +2592,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self.bridge_timer.stop()
         self.activity_timer.stop()
+        for ev in self._batch_cancel_events:
+            ev.set()
+        self._batch_cancel_events.clear()
+        self.thread_pool.clear()
         AntigravityCLIAgent.cancel_all_running()
+        if self.thread_pool.waitForDone(3000):
+            self._active_runnables.clear()
         self._save_state()
         self.sw_worker.shutdown()
         super().closeEvent(event)

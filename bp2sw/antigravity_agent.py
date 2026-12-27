@@ -31,6 +31,106 @@ from .image_utils import save_oriented_copy
 from .schemas import BlueprintSpec, CustomScriptResponse, QAReport, TaskRecord
 
 
+_QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
+    "individual quota reached",
+    "resource_exhausted",
+    "quota exceeded",
+    "code 429",
+    "rate limit",
+)
+
+
+def is_quota_exhausted_error(err_text: str) -> bool:
+    """Return True when an error message indicates API or subscription quota exhaustion."""
+    low = (err_text or "").lower()
+    return any(marker in low for marker in _QUOTA_ERROR_MARKERS)
+
+
+def inline_json_schema(schema: dict) -> dict:
+    """Recursively dereference local $defs/$ref and unwrap nullable two-branch anyOf."""
+    root_defs = schema.get("$defs")
+    defs: Dict[str, dict] = root_defs if isinstance(root_defs, dict) else {}
+
+    def _resolve(node: object, seen: Set[str]) -> object:
+        if isinstance(node, list):
+            return [_resolve(item, seen) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            def_name = ref[len("#/$defs/"):]
+            target = defs.get(def_name)
+            if isinstance(target, dict) and def_name not in seen:
+                resolved_target = _resolve(target, seen | {def_name})
+                merged: dict = dict(resolved_target) if isinstance(resolved_target, dict) else {}
+                for k, v in node.items():
+                    if k in ("$ref", "$defs"):
+                        continue
+                    if k == "default" and v is None:
+                        continue
+                    merged[k] = _resolve(v, seen)
+                if "default" in merged and merged["default"] is None:
+                    merged.pop("default")
+                return merged
+            out_ref = {k: _resolve(v, seen) for k, v in node.items() if k != "$defs"}
+            if "default" in out_ref and out_ref["default"] is None:
+                out_ref.pop("default")
+            return out_ref
+
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list) and len(any_of) == 2:
+            non_null = [b for b in any_of if not (isinstance(b, dict) and b.get("type") == "null")]
+            if len(non_null) == 1:
+                base = _resolve(non_null[0], seen)
+                merged = dict(base) if isinstance(base, dict) else {}
+                for k, v in node.items():
+                    if k in ("anyOf", "$defs"):
+                        continue
+                    if k == "default" and v is None:
+                        continue
+                    if v is not None:
+                        merged[k] = _resolve(v, seen)
+                if "default" in merged and merged["default"] is None:
+                    merged.pop("default")
+                return merged
+
+        out: dict = {}
+        for k, v in node.items():
+            if k == "$defs":
+                continue
+            if k == "default" and v is None:
+                continue
+            out[k] = _resolve(v, seen)
+        return out
+
+    result = _resolve(schema, set())
+    return result if isinstance(result, dict) else {}
+
+
+def _scan_json_dicts(text: str) -> List[dict]:
+    """Extract all balanced top-level JSON objects (dicts) using JSONDecoder.raw_decode."""
+    decoder = json.JSONDecoder()
+    found: List[dict] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+            pos = end
+        else:
+            pos = idx + 1
+    return found
+
+
 @dataclass
 class BridgeSpecResult:
     task_id: str
@@ -73,11 +173,11 @@ class AntigravityBridgeManager:
         spec_schema = dirs["root"] / "blueprint_spec_schema.json"
         qa_schema = dirs["root"] / "qa_report_schema.json"
         spec_schema.write_text(
-            json.dumps(BlueprintSpec.model_json_schema(), indent=2, ensure_ascii=False),
+            json.dumps(inline_json_schema(BlueprintSpec.model_json_schema()), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         qa_schema.write_text(
-            json.dumps(QAReport.model_json_schema(), indent=2, ensure_ascii=False),
+            json.dumps(inline_json_schema(QAReport.model_json_schema()), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         return spec_schema, qa_schema
@@ -243,6 +343,8 @@ class AntigravityCLIAgent:
 
     _server_lock = threading.Lock()
     _server_warmed = False
+    _agents_lock = threading.Lock()
+    _agents_cache: Dict[str, List[str]] = {}
     _proc_lock = threading.Lock()
     _active_procs: Set[subprocess.Popen] = set()
     _cancel_event = threading.Event()
@@ -253,6 +355,10 @@ class AntigravityCLIAgent:
     @classmethod
     def reset_cancel(cls):
         cls._cancel_event.clear()
+
+    @classmethod
+    def is_cancelled(cls) -> bool:
+        return cls._cancel_event.is_set()
 
     @classmethod
     def cancel_all_running(cls):
@@ -311,6 +417,41 @@ class AntigravityCLIAgent:
             return True, exe
         return False, "未在本机 PATH 找到 `agy` CLI。请使用【Antigravity 订阅并发协作】模式，或先安装 Antigravity CLI 并登录订阅账号。"
 
+    def list_available_agents(self, force_refresh: bool = False) -> List[str]:
+        """Return installed agent names from `agy agent`, cached per resolved executable on success."""
+        exe = self.resolve_cli()
+        if not exe:
+            return []
+        with AntigravityCLIAgent._agents_lock:
+            if not force_refresh and exe in AntigravityCLIAgent._agents_cache:
+                return list(AntigravityCLIAgent._agents_cache[exe])
+        try:
+            res = subprocess.run(
+                [exe, "agent"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if res.returncode != 0:
+            return []
+        agents = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+        with AntigravityCLIAgent._agents_lock:
+            AntigravityCLIAgent._agents_cache[exe] = list(agents)
+        return agents
+
+    def _resolve_agent_name(self, configured_name: str) -> Optional[str]:
+        cleaned = (configured_name or "").strip()
+        if not cleaned:
+            return None
+        if cleaned in self.list_available_agents():
+            return cleaned
+        return None
+
     def _parse_json_str(self, s: str) -> dict:
         s = s.strip()
         # 1. Try direct JSON parse FIRST so an outer envelope like
@@ -318,20 +459,22 @@ class AntigravityCLIAgent:
         #    is decoded cleanly before inspecting any inner markdown fences!
         if s.startswith("{"):
             try:
-                return json.loads(s)
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
             except json.JSONDecodeError:
                 pass
-        # 2. Strip optional ```json ... ``` markdown fences
-        fence = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", s, flags=re.IGNORECASE)
-        if fence:
-            try:
-                return json.loads(fence.group(1))
-            except json.JSONDecodeError:
-                pass
-        # 3. Fallback: outermost {...} block
-        m = re.search(r"(\{[\s\S]*\})", s)
-        if m:
-            return json.loads(m.group(1))
+        # 2. Scan markdown fenced JSON blocks using balanced raw_decode()
+        fenced_dicts: List[dict] = []
+        for fence in re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", s, flags=re.IGNORECASE):
+            fenced_dicts.extend(_scan_json_dicts(fence.group(1)))
+        if fenced_dicts:
+            return fenced_dicts[-1]
+        # 3. Balanced object scanner: return the last valid top-level dict
+        #    (handles concatenated JSON objects instead of failing with Extra data)
+        dicts = _scan_json_dicts(s)
+        if dicts:
+            return dicts[-1]
         raise RuntimeError(f"无法解析 JSON 内容：{s[:400]}")
 
     def _extract_json_from_cli_stdout(self, stdout_text: str) -> dict:
@@ -354,20 +497,27 @@ class AntigravityCLIAgent:
                         return self._parse_json_str(inner)
         return obj
 
+    def _is_cancelled(self, cancel_event: Optional[threading.Event] = None) -> bool:
+        return self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
     def _run_agy(
         self,
         prompt: str,
         schema_path: Path,
         add_dirs: List[str],
         progress_cb: Optional[Callable[[str], None]] = None,
+        agent_name: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> dict:
-        if self._cancel_event.is_set():
+        if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
         exe = self.resolve_cli()
         if not exe:
             raise RuntimeError(self.is_available()[1])
 
         self.ensure_server_started(progress_cb=progress_cb)
+        if self._is_cancelled(cancel_event):
+            raise RuntimeError("任务已被用户取消。")
 
         cmd = [
             exe,
@@ -378,23 +528,52 @@ class AntigravityCLIAgent:
         ]
         if self.cfg.agy_model.strip():
             cmd.extend(["--model", self.cfg.agy_model.strip()])
+        if agent_name:
+            resolved_agent = self._resolve_agent_name(agent_name)
+            if self._is_cancelled(cancel_event):
+                raise RuntimeError("任务已被用户取消。")
+            if resolved_agent:
+                cmd.extend(["--agent", resolved_agent])
+                if progress_cb:
+                    progress_cb(f"调用智能体 {resolved_agent} 执行中...")
+            elif agent_name.strip() and progress_cb:
+                progress_cb(f"未检测到智能体 {agent_name.strip()}，回退默认引擎...")
         for d in add_dirs:
             if d and os.path.isdir(d):
                 cmd.extend(["--add-dir", d])
 
         timeout_s = max(180, int(self.cfg.timeout_ms / 1000))
-        proc = subprocess.Popen(
-            cmd,
-            cwd=add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        cancelled_after_spawn = False
         with self._proc_lock:
-            self._active_procs.add(proc)
+            if self._is_cancelled(cancel_event):
+                raise RuntimeError("任务已被用户取消。")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if self._is_cancelled(cancel_event):
+                cancelled_after_spawn = True
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            else:
+                self._active_procs.add(proc)
+        if cancelled_after_spawn:
+            try:
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            except OSError:
+                pass
+            raise RuntimeError("任务已被用户取消。")
         try:
             stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
@@ -405,7 +584,7 @@ class AntigravityCLIAgent:
             with self._proc_lock:
                 self._active_procs.discard(proc)
 
-        if self._cancel_event.is_set():
+        if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
         if proc.returncode != 0:
             raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
@@ -418,6 +597,7 @@ class AntigravityCLIAgent:
         bom_hint: Optional[dict] = None,
         auto_retry_upright: bool = True,
         progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[BlueprintSpec, int]:
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
         spec_schema, _ = AntigravityBridgeManager.write_schemas(self.cfg.output_dir)
@@ -427,7 +607,7 @@ class AntigravityCLIAgent:
             if progress_cb:
                 progress_cb(stage_label)
             tmp_png = str(dirs["tmp"] / f"cli_{uuid.uuid4().hex[:8]}.png")
-            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rot)
+            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rot, max_side=3200)
             try:
                 hint = ""
                 if bom_hint:
@@ -443,9 +623,16 @@ class AntigravityCLIAgent:
                     f"请读取当前目录中的机械蓝图图片 `{os.path.basename(tmp_png)}`（完整路径 `{tmp_png}`，请用高分辨率仔细读取每个数字和公差）。{hint}\n"
                     f"严格识别标题栏、是否需要顺时针旋转扶正（rotation_needed_deg: 0/90/180/270，标题栏应在右下角）、"
                     f"以及全部精确几何尺寸/公差/粗糙度/技术要求（注意区分折断画法与折弯，V带轮注意区分基准直径dd上的基准宽度bd与槽距e）。\n"
-                    f"请仅输出严格符合 JSON Schema 的纯 JSON 对象。"
+                    f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
                 )
-                data = self._run_agy(prompt, spec_schema, [str(dirs["tmp"])], progress_cb=progress_cb)
+                data = self._run_agy(
+                    prompt,
+                    spec_schema,
+                    [str(dirs["tmp"])],
+                    progress_cb=progress_cb,
+                    agent_name=self.cfg.agy_agent,
+                    cancel_event=cancel_event,
+                )
                 return BlueprintSpec.model_validate(data)
             finally:
                 try:
@@ -455,6 +642,8 @@ class AntigravityCLIAgent:
 
         spec = _once(applied_rot, "AI读取蓝图尺寸中...")
         if auto_retry_upright and spec.rotation_needed_deg in (90, 180, 270):
+            if self._is_cancelled(cancel_event):
+                raise RuntimeError("任务已被用户取消。")
             rot_delta = spec.rotation_needed_deg
             applied_rot = (applied_rot + rot_delta) % 360
             spec = _once(applied_rot, f"自动扶正{rot_delta}°后二次精读...")
@@ -470,13 +659,14 @@ class AntigravityCLIAgent:
         previous_code: str = "",
         source_dxf_path: str = "",
         progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> CustomScriptResponse:
         if progress_cb:
             progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
         script_schema = dirs["root"] / "custom_script_schema.json"
         script_schema.write_text(
-            json.dumps(CustomScriptResponse.model_json_schema(), indent=2, ensure_ascii=False),
+            json.dumps(inline_json_schema(CustomScriptResponse.model_json_schema()), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         add_dirs = [str(dirs["tmp"])]
@@ -484,7 +674,7 @@ class AntigravityCLIAgent:
         tmp_png = None
         if image_path and os.path.exists(image_path):
             tmp_png = str(dirs["tmp"] / f"cli_scr_{uuid.uuid4().hex[:8]}.png")
-            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rotation_deg)
+            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rotation_deg, max_side=2400)
             img_note = f"\n参考原蓝图图片：`{tmp_png}`。"
         try:
             err_block = f"\n上次报错需修复：{previous_error}\n上次代码：\n{previous_code}" if previous_error else ""
@@ -495,7 +685,7 @@ class AntigravityCLIAgent:
                 else ""
             )
             prompt = (
-                "你是中文 SolidWorks 2025 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
+                "你是中文 SolidWorks 2025/2026 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
                 "执行环境已提供变量与辅助函数（禁止重新新建/保存/关闭 doc）：\n"
                 "- sw, doc, sm (=doc.SketchManager, 已设 AddToDB=True), fm (=doc.FeatureManager), empty, math, unwrap\n"
                 "- select_plane(doc, ['前视基准面']) / ['上视基准面'] / ['右视基准面']\n"
@@ -512,7 +702,14 @@ class AntigravityCLIAgent:
                 "5. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
                 f"{img_note}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
-            data = self._run_agy(prompt, script_schema, add_dirs, progress_cb=progress_cb)
+            data = self._run_agy(
+                prompt,
+                script_schema,
+                add_dirs,
+                progress_cb=progress_cb,
+                agent_name=None,
+                cancel_event=cancel_event,
+            )
             return CustomScriptResponse.model_validate(data)
         finally:
             if tmp_png:
@@ -528,20 +725,28 @@ class AntigravityCLIAgent:
         generated_drw_png_path: str,
         spec: Optional[BlueprintSpec] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> QAReport:
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
         _, qa_schema = AntigravityBridgeManager.write_schemas(self.cfg.output_dir)
         tmp_orig = str(dirs["tmp"] / f"qa_orig_{uuid.uuid4().hex[:8]}.png")
-        save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg)
+        save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg, max_side=2400)
         try:
             ctx = f"参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
             prompt = (
                 f"请对比原蓝图 `{tmp_orig}` 与 SolidWorks 生成工程图 `{generated_drw_png_path}`。{ctx}\n"
-                f"逐项核对几何形状、孔数/孔位、带槽/键槽、关键尺寸公差、标题栏与文字遮挡，严格按 JSON Schema 输出 QAReport。"
+                f"逐项核对几何形状、孔数/孔位、带槽/键槽、关键尺寸公差、标题栏与文字遮挡，请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
             )
-            data = self._run_agy(prompt, qa_schema, [str(dirs["tmp"]), str(Path(generated_drw_png_path).parent)], progress_cb=progress_cb)
+            data = self._run_agy(
+                prompt,
+                qa_schema,
+                [str(dirs["tmp"]), str(Path(generated_drw_png_path).parent)],
+                progress_cb=progress_cb,
+                agent_name=self.cfg.agy_qa_agent,
+                cancel_event=cancel_event,
+            )
             return QAReport.model_validate(data)
         finally:
             try:

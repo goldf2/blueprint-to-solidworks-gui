@@ -1,7 +1,7 @@
 """
-SolidWorks 2025 COM Parametric Modeling & GB Engineering Drawing Engine.
+SolidWorks 2025/2026 COM Parametric Modeling & GB Engineering Drawing Engine.
 
-Battle-tested against Chinese SolidWorks 2025 (v33):
+Battle-tested against Chinese SolidWorks 2025/2026 (v33/v34):
 - Safe CDispatch unwrap helper (never calls CDispatch.__call__ or bool())
 - AddToDB=True during sketches to prevent UI snapping bugs
 - Auto-resolves localized view names (*前视/*左视/*等轴测 or *Front/*Left/*Isometric)
@@ -21,7 +21,11 @@ from typing import Callable, List, Optional, Tuple
 import pythoncom
 import win32com.client
 
-from .config import AppConfig
+from .config import (
+    AppConfig,
+    detect_solidworks_templates,
+    solidworks_year_from_revision,
+)
 from .schemas import (
     BlueprintSpec,
     BushingOrFlangeSpec,
@@ -32,6 +36,16 @@ from .schemas import (
 )
 
 MAT_DB = "solidworks materials.sldmat"
+
+SW_PROG_IDS: Tuple[str, ...] = (
+    "SldWorks.Application",
+    "SldWorks.Application.34",  # SolidWorks 2026
+    "SldWorks.Application.33",  # SolidWorks 2025
+    "SldWorks.Application.32",  # SolidWorks 2024
+    "SldWorks.Application.31",  # SolidWorks 2023
+)
+_SW_DEFAULT_TEMPLATE_PART = 8      # swDefaultTemplatePart
+_SW_DEFAULT_TEMPLATE_DRAWING = 10  # swDefaultTemplateDrawing
 
 
 def unwrap(v):
@@ -73,24 +87,72 @@ class SolidWorksEngine:
         self.cfg = cfg
         self.sw = None
         self._empty = None
+        self.connected_version: str = ""
+        self.connected_year: Optional[int] = None
 
     def connect(self) -> Tuple[bool, str]:
         pythoncom.CoInitialize()
         self._empty = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
-        for getter in (
-            lambda: win32com.client.GetObject(Class="SldWorks.Application"),
-            lambda: win32com.client.Dispatch("SldWorks.Application"),
-        ):
+        for prog_id in SW_PROG_IDS:
+            for getter in (
+                lambda pid=prog_id: win32com.client.GetObject(Class=pid),
+                lambda pid=prog_id: win32com.client.Dispatch(pid),
+            ):
+                try:
+                    app = getter()
+                    if app is not None:
+                        app.Visible = True
+                        ver = str(unwrap(app.RevisionNumber))
+                        year = solidworks_year_from_revision(ver)
+                        self.sw = app
+                        self.connected_version = ver
+                        self.connected_year = year
+                        if year is not None:
+                            return True, f"已连接 SolidWorks {year} (v{ver})"
+                        return True, f"已连接 SolidWorks {ver}"
+                except Exception:
+                    continue
+        self.connected_version = ""
+        self.connected_year = None
+        return False, "无法连接 SolidWorks，请先启动 SolidWorks (2025 / 2026 或兼容版本)。"
+
+    def _resolve_template(
+        self,
+        configured_path: str,
+        role: str,
+        logs: Optional[List[str]] = None,
+    ) -> str:
+        """Resolve an existing SolidWorks template path with local/COM fallbacks."""
+        cfg_path = (configured_path or "").strip()
+        if cfg_path and os.path.isfile(cfg_path):
+            return cfg_path
+
+        detected = detect_solidworks_templates(preferred_year=self.connected_year)
+        fallback_roles = (role,) if role == "part" else (role, "a4" if role == "a3" else "a3")
+        for cand_role in fallback_roles:
+            cand = detected.get(cand_role, "")
+            if cand and os.path.isfile(cand):
+                if logs is not None:
+                    logs.append(f"模板路径不存在，已自动切换为本机 SolidWorks 模板: {cand}")
+                return cand
+
+        if self.sw is not None:
+            pref_id = _SW_DEFAULT_TEMPLATE_PART if role == "part" else _SW_DEFAULT_TEMPLATE_DRAWING
             try:
-                app = getter()
-                if app is not None:
-                    app.Visible = True
-                    ver = unwrap(app.RevisionNumber)
-                    self.sw = app
-                    return True, f"已连接 SolidWorks {ver}"
-            except Exception:
-                continue
-        return False, "无法连接 SolidWorks，请先启动 SolidWorks 2025。"
+                pref_path = str(self.sw.GetUserPreferenceStringValue(pref_id) or "").strip()
+                if pref_path and os.path.isfile(pref_path):
+                    if logs is not None:
+                        logs.append(f"模板路径不存在，已自动切换为 SolidWorks 默认模板: {pref_path}")
+                    return pref_path
+            except Exception as exc:
+                if logs is not None:
+                    logs.append(f"读取 SolidWorks 默认模板首选项失败 (id={pref_id}): {exc}")
+
+        missing_label = cfg_path or f"(未配置 {role} 模板)"
+        raise FileNotFoundError(
+            f"找不到 SolidWorks 模板文件: {missing_label}。"
+            "请在【系统设置】中配置有效路径，或点击【自动探测本机模板】。"
+        )
 
     def ensure_connected(self):
         if self.sw is None:
@@ -112,8 +174,9 @@ class SolidWorksEngine:
         errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
         warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
         doc = self.sw.OpenDoc6(filepath, doc_type, 0, "", errs, warns)
-        if doc:
-            self.sw.ActivateDoc3(unwrap(doc.GetTitle), False, 0, errs)
+        if doc is None:
+            raise RuntimeError(f"SolidWorks 未能打开文件 (err={getattr(errs, 'value', errs)}): {filepath}")
+        self.sw.ActivateDoc3(unwrap(doc.GetTitle), False, 0, errs)
 
     # ------------------------------------------------------------------
     # Low-level COM helpers
@@ -585,7 +648,7 @@ class SolidWorksEngine:
     ) -> str:
         """
         Import 2D vector entities (SPLINE / LINE / ARC / CIRCLE / LWPOLYLINE / ELLIPSE) from a DXF
-        (or AutoCAD-converted DWG) directly into a native SolidWorks 2025 sketch on `plane` (in meters).
+        (or AutoCAD-converted DWG) directly into a native SolidWorks 2025/2026 sketch on `plane` (in meters).
         Preserves exact NURBS SPLINE curves via `sm.CreateSpline2` with zero popup dialogs!
         """
         import ezdxf
@@ -817,9 +880,9 @@ class SolidWorksEngine:
         logs: List[str],
     ):
         use_a3 = spec.recommended_sheet_size == "A3" or spec.category in ("v_pulley", "plate_with_holes")
-        tpl = self.cfg.drawing_a3_template if use_a3 else self.cfg.drawing_a4_template
-        if not os.path.exists(tpl):
-            tpl = self.cfg.drawing_a4_template if os.path.exists(self.cfg.drawing_a4_template) else self.cfg.drawing_a3_template
+        role = "a3" if use_a3 else "a4"
+        configured_tpl = self.cfg.drawing_a3_template if use_a3 else self.cfg.drawing_a4_template
+        tpl = self._resolve_template(configured_tpl, role, logs=logs)
 
         drw = self.sw.NewDocument(tpl, 0, 0, 0)
         assert drw is not None, f"无法打开工程图模板: {tpl}"
@@ -1382,8 +1445,9 @@ class SolidWorksEngine:
         prev_3d = str(prev_dir / f"{base_name}_3d.png")
         prev_drw = str(prev_dir / f"{base_name}_drw.png") if need_drw else ""
 
-        doc = self.sw.NewDocument(self.cfg.part_template, 0, 0, 0)
-        assert doc is not None, f"无法使用零件模板创建文档: {self.cfg.part_template}"
+        part_tpl = self._resolve_template(self.cfg.part_template, "part", logs=logs)
+        doc = self.sw.NewDocument(part_tpl, 0, 0, 0)
+        assert doc is not None, f"无法使用零件模板创建文档: {part_tpl}"
 
         try:
             emit(f"正在构建 3D 模型: {base_name} (模板={spec.category})")

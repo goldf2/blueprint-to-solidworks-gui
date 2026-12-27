@@ -5,7 +5,7 @@ from __future__ import annotations
 import webbrowser
 from typing import Optional
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QSize, QThread, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from ..updater import (
@@ -25,6 +26,8 @@ from ..updater import (
     launch_updater_script,
 )
 from ..version import APP_VERSION
+from .icons import make_icon
+from .styles import ThemePalette, get_theme_palette
 
 
 class UpdateCheckThread(QThread):
@@ -66,11 +69,18 @@ class UpdateDialog(QDialog):
 
     restart_requested = Signal()
 
-    def __init__(self, info: UpdateInfo, http_proxy: str = "", parent=None):
+    def __init__(
+        self,
+        info: UpdateInfo,
+        http_proxy: str = "",
+        parent=None,
+        palette: Optional[ThemePalette] = None,
+    ):
         super().__init__(parent)
         self.info = info
         self.http_proxy = http_proxy
         self._dl_thread: Optional[UpdateDownloadThread] = None
+        pal = palette or get_theme_palette("dark_cad")
 
         self.setWindowTitle(f"发现新版本 {info.tag_name} - 自动更新")
         self.resize(560, 400)
@@ -80,13 +90,22 @@ class UpdateDialog(QDialog):
 
         mode_txt = "独立桌面 App（将自动替换程序并重启）" if is_frozen_app() else "本地源码模式（将自动更新代码并重启，保留 .venv 与个人配置）"
         size_mb = f" · 约 {info.asset_size / (1024 * 1024):.1f} MB" if (is_frozen_app() and info.asset_size) else ""
-        header = QLabel(
-            f"<b style='font-size:15px; color:#38bdf8;'>发现新版本：{info.tag_name}</b>"
-            f"&nbsp;&nbsp;<span style='color:#94a3b8;'>（当前 v{APP_VERSION} · 发布于 {info.published_at or '最新'}{size_mb}）</span><br>"
-            f"<span style='font-size:12px; color:#cbd5e1;'>更新方式：{mode_txt}</span>"
-        )
-        header.setWordWrap(True)
-        header.setStyleSheet("background: #132236; padding: 12px; border-radius: 8px; border: 1px solid #2563eb;")
+
+        header = QWidget(self)
+        header.setObjectName("updateHeader")
+        hv = QVBoxLayout(header)
+        hv.setContentsMargins(12, 10, 12, 10)
+        hv.setSpacing(4)
+
+        lbl_title = QLabel(f"发现新版本：{info.tag_name}")
+        lbl_title.setObjectName("updateTitle")
+        lbl_title.setWordWrap(True)
+        hv.addWidget(lbl_title)
+
+        lbl_meta = QLabel(f"当前 v{APP_VERSION} · 发布于 {info.published_at or '最新'}{size_mb} · 更新方式：{mode_txt}")
+        lbl_meta.setObjectName("mutedLabel")
+        lbl_meta.setWordWrap(True)
+        hv.addWidget(lbl_meta)
         v.addWidget(header)
 
         v.addWidget(QLabel("更新日志 (Release Notes)："))
@@ -96,7 +115,7 @@ class UpdateDialog(QDialog):
         v.addWidget(self.txt_notes, stretch=1)
 
         self.lbl_status = QLabel("点击下方按钮即可自动下载、校验并重启应用。")
-        self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.lbl_status.setObjectName("mutedLabel")
         v.addWidget(self.lbl_status)
 
         self.progress = QProgressBar()
@@ -106,12 +125,16 @@ class UpdateDialog(QDialog):
         v.addWidget(self.progress)
 
         row = QHBoxLayout()
-        self.btn_web = QPushButton("🌐 前往 GitHub Releases")
+        self.btn_web = QPushButton("前往 GitHub Releases")
+        self.btn_web.setIconSize(QSize(14, 14))
+        self.btn_web.setIcon(make_icon("external-link", pal.text_secondary, disabled_color=pal.text_disabled, size=14))
         self.btn_web.clicked.connect(lambda: webbrowser.open(self.info.html_url))
         self.btn_later = QPushButton("稍后提醒")
         self.btn_later.clicked.connect(self.reject)
-        self.btn_update = QPushButton("⬇ 立即自动更新并重启")
+        self.btn_update = QPushButton("立即自动更新并重启")
         self.btn_update.setObjectName("primaryBtn")
+        self.btn_update.setIconSize(QSize(14, 14))
+        self.btn_update.setIcon(make_icon("download", "#ffffff", disabled_color=pal.text_disabled, size=14))
         self.btn_update.clicked.connect(self._start_download)
 
         row.addWidget(self.btn_web)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 CONFIG_PATH = Path.home() / ".bp2sw_gui_config.json"
 
@@ -24,25 +26,156 @@ AVAILABLE_GEMINI_MODELS: List[str] = [
 ]
 
 AVAILABLE_AGY_MODELS: List[str] = [
+    "gemini-helium-medium",
+    "gemini-helium-low",
+    "gemini-4-neon-low",
     "gemini-4-neon-medium",
     "gemini-4-neon-high",
+    "gemini-4-carbon-medium",
     "gemini-4-carbon-high",
-    "gemini-helium-medium",
-    "gemini-helium-high",
     "gemini-4-hydrogen-medium",
     "",
 ]
+
+AVAILABLE_AGY_AGENTS: List[str] = ["blueprint-reader", ""]
+AVAILABLE_AGY_QA_AGENTS: List[str] = ["drawing-qa-critic", ""]
 
 AVAILABLE_RESOLUTIONS: List[str] = ["high", "ultra_high", "medium", "low"]
 AVAILABLE_THINKING_LEVELS: List[str] = ["medium", "high", "low", "minimal"]
 
 
+DEFAULT_PART_TEMPLATE = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_part.prtdot"
+DEFAULT_DRAWING_A3_TEMPLATE = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_a3.drwdot"
+DEFAULT_DRAWING_A4_TEMPLATE = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_a4.drwdot"
+
+_SW_REVISION_MAJOR_RE = re.compile(r"^\s*(\d+)(?:\.\d+)*\b")
+_SW_YEAR_DIR_RE = re.compile(r"^solidworks\s+(\d{4})$", re.IGNORECASE)
+_STANDARD_SW_TPL_RE = re.compile(
+    r"(?:^|[\\/])programdata[\\/]+solidworks[\\/]+solidworks\s+\d{4}[\\/]+templates(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+
+_TEMPLATE_PATTERNS: Dict[str, Tuple[str, ...]] = {
+    "part": ("gb_part.prtdot", "part.prtdot", "零件.prtdot", "*.prtdot"),
+    "a3": ("gb_a3.drwdot", "*a3*.drwdot", "drawing.drwdot", "工程图.drwdot", "*.drwdot"),
+    "a4": (
+        "gb_a4.drwdot",
+        "gb_a4p.drwdot",
+        "*a4*.drwdot",
+        "drawing.drwdot",
+        "工程图.drwdot",
+        "*.drwdot",
+    ),
+}
+
+
+def solidworks_year_from_revision(revision: str) -> Optional[int]:
+    """Map a SolidWorks COM RevisionNumber (e.g. '34.0.0') to release year (2026)."""
+    if not revision or not isinstance(revision, str):
+        return None
+    match = _SW_REVISION_MAJOR_RE.match(revision)
+    if not match:
+        return None
+    major = int(match.group(1))
+    if 25 <= major <= 60:
+        return major + 1992
+    return None
+
+
+def is_standard_sw_template_path(path_str: str) -> bool:
+    """Return True if path_str is blank or matches standard ProgramData SolidWorks templates."""
+    cleaned = (path_str or "").strip()
+    if not cleaned:
+        return True
+    return bool(_STANDARD_SW_TPL_RE.search(cleaned))
+
+
+def _pick_template(files: List[Path], patterns: Tuple[str, ...]) -> Optional[Path]:
+    for pat in patterns:
+        pat_l = pat.lower()
+        for candidate in files:
+            if fnmatch.fnmatchcase(candidate.name.lower(), pat_l):
+                return candidate
+    return None
+
+
+def detect_solidworks_templates(
+    preferred_year: Optional[int] = None,
+    program_data_dir: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Scan ProgramData\\SOLIDWORKS\\SOLIDWORKS <YYYY>\\templates for local template files."""
+    base_pd = (
+        Path(program_data_dir)
+        if program_data_dir is not None
+        else Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    )
+    sw_root = base_pd / "SOLIDWORKS"
+    result: Dict[str, str] = {"year": ""}
+    if not sw_root.is_dir():
+        return result
+
+    version_dirs: List[Tuple[int, Path]] = []
+    for child in sw_root.iterdir():
+        if not child.is_dir():
+            continue
+        m = _SW_YEAR_DIR_RE.match(child.name)
+        if not m:
+            continue
+        tpl_dir = child / "templates"
+        if tpl_dir.is_dir():
+            version_dirs.append((int(m.group(1)), tpl_dir))
+
+    version_dirs.sort(key=lambda item: item[0], reverse=True)
+    if preferred_year is not None:
+        preferred = [item for item in version_dirs if item[0] == preferred_year]
+        others = [item for item in version_dirs if item[0] != preferred_year]
+        version_dirs = preferred + others
+
+    for year, tpl_dir in version_dirs:
+        direct_files = sorted(
+            (p for p in tpl_dir.iterdir() if p.is_file()),
+            key=lambda p: p.name.lower(),
+        )
+        nested_files: Optional[List[Path]] = None
+        dir_matched = False
+
+        for role, patterns in _TEMPLATE_PATTERNS.items():
+            if role in result:
+                continue
+            chosen = _pick_template(direct_files, patterns)
+            if chosen is None:
+                if nested_files is None:
+                    nested_files = sorted(
+                        (p for p in tpl_dir.rglob("*") if p.is_file() and p.parent != tpl_dir),
+                        key=lambda p: str(p).lower(),
+                    )
+                chosen = _pick_template(nested_files, patterns)
+            if chosen is not None:
+                result[role] = str(chosen)
+                dir_matched = True
+
+        if dir_matched and not result["year"]:
+            result["year"] = str(year)
+        if all(role in result for role in _TEMPLATE_PATTERNS):
+            break
+
+    return result
+
+
+def _default_template_path(role: str, fallback: str) -> str:
+    found = detect_solidworks_templates().get(role, "")
+    return found if found else fallback
+
+
 @dataclass
 class AppConfig:
+    theme: str = "dark_cad"
     ai_engine: str = "antigravity_cli"
     agy_cli_path: str = str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
     agy_model: str = ""
     agy_effort: str = "high"
+    agy_agent: str = "blueprint-reader"
+    agy_qa_agent: str = "drawing-qa-critic"
 
     gemini_api_key: str = ""
     gemini_base_url: str = ""
@@ -71,9 +204,15 @@ class AppConfig:
     export_dwg: bool = False
     export_progress_xlsx: bool = True
 
-    part_template: str = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_part.prtdot"
-    drawing_a3_template: str = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_a3.drwdot"
-    drawing_a4_template: str = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_a4.drwdot"
+    part_template: str = field(
+        default_factory=lambda: _default_template_path("part", DEFAULT_PART_TEMPLATE)
+    )
+    drawing_a3_template: str = field(
+        default_factory=lambda: _default_template_path("a3", DEFAULT_DRAWING_A3_TEMPLATE)
+    )
+    drawing_a4_template: str = field(
+        default_factory=lambda: _default_template_path("a4", DEFAULT_DRAWING_A4_TEMPLATE)
+    )
     machine_model_default: str = "DEMO-100"
     last_import_dir: str = str(Path.home() / "Documents")
 
@@ -110,16 +249,52 @@ class AppConfig:
             or os.environ.get("GOOGLE_API_KEY", "").strip()
         )
 
+    def heal_missing_templates(
+        self,
+        preferred_year: Optional[int] = None,
+        program_data_dir: Optional[Path] = None,
+    ) -> bool:
+        """Replace missing standard SolidWorks template paths with detected local ones."""
+        role_attrs = (
+            ("part", "part_template"),
+            ("a3", "drawing_a3_template"),
+            ("a4", "drawing_a4_template"),
+        )
+        candidates = [
+            (role, attr, getattr(self, attr))
+            for role, attr in role_attrs
+            if not (getattr(self, attr) and Path(getattr(self, attr)).is_file())
+            and is_standard_sw_template_path(getattr(self, attr))
+        ]
+        if not candidates:
+            return False
+
+        detected = detect_solidworks_templates(
+            preferred_year=preferred_year,
+            program_data_dir=program_data_dir,
+        )
+        changed = False
+        for role, attr, current in candidates:
+            replacement = detected.get(role, "")
+            if replacement and replacement != current and Path(replacement).is_file():
+                setattr(self, attr, replacement)
+                changed = True
+        return changed
+
     @classmethod
     def load(cls) -> "AppConfig":
         if CONFIG_PATH.exists():
             try:
                 data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                 valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-                return cls(**valid)
+                cfg = cls(**valid)
+                cfg.heal_missing_templates()
+                return cfg
             except Exception:
                 pass
-        return cls()
+        cfg = cls()
+        cfg.heal_missing_templates()
+        return cfg
 
     def save(self) -> None:
         CONFIG_PATH.write_text(

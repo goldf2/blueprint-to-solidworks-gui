@@ -35,7 +35,7 @@ BLUEPRINT_SYSTEM_PROMPT = """你是一位精通中国机械制图国家标准（
 5. **只填图纸上真实可见或可严格推算出的尺寸**，看不清的尺寸必须在 `warnings` 中明确指出，绝不编造。
 """
 
-CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025 Python COM（pywin32）建模专家。
+CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin32）建模专家。
 请根据给定的零件结构化规格，编写一段干净、可靠、可直接执行的 Python 代码，在已新建的空白中文 SolidWorks 零件文档 `doc` 中构建准确的 3D 实体。
 
 运行上下文已提供以下变量和辅助函数（不要重新 import 或新建/保存/关闭 doc）：
@@ -45,7 +45,7 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025 Python COM（pywin32）�
 - `fm`: `doc.FeatureManager`
 - `empty`: `win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)`
 - `math`: Python 标准库 `math`
-- `unwrap(v)`: 安全读取 SW 2025 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
+- `unwrap(v)`: 安全读取 SW 2025/2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
 - `select_plane(doc, ["前视基准面", "Front Plane"])`: 选中基准面（支持 `前视基准面`/`上视基准面`/`右视基准面`）
 - `find_last_sketch(doc)`: 获取特征树中最后一个草图名称
 - `extrude_boss(doc, sk_name, depth_mm, mid_plane=False)`: 拉伸凸台（单位 mm）
@@ -53,7 +53,7 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025 Python COM（pywin32）�
 - `extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False)`: 给定深度拉伸切除（单位 mm）
 - `revolve_boss(doc, sk_name, angle_deg=360.0)`: 绕草图中心线旋转凸台
 
-CRITICAL SolidWorks 2025 COM 规则：
+CRITICAL SolidWorks 2025/2026 COM 规则：
 1. 所有草图绘制坐标单位均为 **米（mm / 1000.0）**！
 2. 严禁直接调用无参 COM 属性加括号（如 `doc.EditRebuild3()` 会报 `'bool' object is not callable`），必须用 `unwrap(doc.EditRebuild3)`！
 3. 草图绘制完必须调用 `sm.InsertSketch(True)` 退出草图，再调用 `extrude_boss` / `revolve_boss` / `extrude_cut_through_all`。
@@ -192,7 +192,7 @@ class GeminiBlueprintAgent:
                 f"上一次代码：\n{previous_code}\n\n报错信息：\n{previous_error}"
             )
         else:
-            text_parts.append("\n请生成在 SolidWorks 2025 中准确建模的完整 Python 脚本。")
+            text_parts.append("\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。")
 
         inputs = [{"type": "text", "text": "\n".join(text_parts)}]
         if image_path and os.path.exists(image_path):
