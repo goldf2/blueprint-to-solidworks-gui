@@ -348,103 +348,107 @@ class SolidWorksQueueWorker(QThread):
 
     def run(self):
         engine = SolidWorksEngine(self.cfg)
-        ok, msg = engine.connect()
-        _safe_emit(self, self.sw_connection_changed, ok, msg)
+        try:
+            ok, msg = engine.connect()
+            _safe_emit(self, self.sw_connection_changed, ok, msg)
 
-        while True:
-            item = self._pop_next_command(timeout=0.3)
-            if item is None:
-                continue
-            cmd, payload, cmd_cfg = item
-            if cmd == "quit":
-                break
-
-            try:
+            while True:
+                item = self._pop_next_command(timeout=0.3)
+                if item is None:
+                    continue
+                cmd, payload, cmd_cfg = item
                 engine.cfg = cmd_cfg
+                if cmd == "quit":
+                    break
 
-                if cmd == "check":
-                    ok, msg = engine.connect()
-                    _safe_emit(self, self.sw_connection_changed, ok, msg)
-                    continue
+                try:
+                    if cmd == "check":
+                        ok, msg = engine.connect()
+                        _safe_emit(self, self.sw_connection_changed, ok, msg)
+                        continue
 
-                if cmd == "open":
-                    try:
-                        engine.open_document_in_ui(str(payload))
-                        _safe_emit(self, self.task_log, "", f"已在 SolidWorks 中打开: {payload}")
-                    except Exception as e:
-                        _safe_emit(self, self.task_log, "", f"打开文件失败: {e}")
-                    continue
+                    if cmd == "open":
+                        try:
+                            engine.open_document_in_ui(str(payload))
+                            _safe_emit(self, self.task_log, "", f"已在 SolidWorks 中打开: {payload}")
+                        except Exception as e:
+                            _safe_emit(self, self.task_log, "", f"打开文件失败: {e}")
+                        continue
 
-                if cmd == "build":
-                    task: TaskRecord = payload
-                    tid = task.task_id
-                    _safe_emit(self, self.task_started, tid)
-                    try:
-                        spec = task.get_spec()
-                        if spec is None:
-                            raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
+                    if cmd == "build":
+                        task: TaskRecord = payload
+                        tid = task.task_id
+                        _safe_emit(self, self.task_started, tid)
+                        try:
+                            spec = task.get_spec()
+                            if spec is None:
+                                raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
 
-                        script = task.custom_script or ""
-                        retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
-                        out: Optional[BuildOutput] = None
+                            script = task.custom_script or ""
+                            retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
+                            out: Optional[BuildOutput] = None
 
-                        can_repair = (
-                            (cmd_cfg.ai_engine == "gemini_api" and bool(cmd_cfg.resolve_api_key()))
-                            or (cmd_cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(cmd_cfg).is_available()[0])
-                        )
-
-                        if spec.category == "custom_script" and not script.strip() and can_repair:
-                            _safe_emit(
-                                self,
-                                self.task_log,
-                                tid,
-                                "当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
+                            can_repair = (
+                                (cmd_cfg.ai_engine == "gemini_api" and bool(cmd_cfg.resolve_api_key()))
+                                or (cmd_cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(cmd_cfg).is_available()[0])
                             )
-                            agent = _make_agent(cmd_cfg)
-                            gen = agent.generate_custom_sw_script(
-                                spec,
-                                image_path=task.image_path,
-                                rotation_deg=task.rotation_deg,
-                                source_dxf_path=task.dxf_path,
-                            )
-                            script = gen.python_code
 
-                        for attempt in range(retries + 1):
-                            try:
-                                out = engine.build_part_and_drawing(
-                                    spec,
-                                    custom_script=script,
-                                    source_dxf_path=task.dxf_path,
-                                    log_cb=lambda m, _t=tid: _safe_emit(self, self.task_log, _t, m),
+                            if spec.category == "custom_script" and not script.strip() and can_repair:
+                                _safe_emit(
+                                    self,
+                                    self.task_log,
+                                    tid,
+                                    "当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
                                 )
-                                break
-                            except Exception as e:
-                                last_err = f"{e}\n{traceback.format_exc(limit=4)}"
-                                if spec.category == "custom_script" and attempt < retries and can_repair:
-                                    _safe_emit(
-                                        self,
-                                        self.task_log,
-                                        tid,
-                                        f"自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
-                                    )
-                                    agent = _make_agent(cmd_cfg)
-                                    fixed = agent.generate_custom_sw_script(
-                                        spec,
-                                        image_path=task.image_path,
-                                        rotation_deg=task.rotation_deg,
-                                        previous_error=last_err,
-                                        previous_code=script,
-                                        source_dxf_path=task.dxf_path,
-                                    )
-                                    script = fixed.python_code
-                                else:
-                                    raise
+                                agent = _make_agent(cmd_cfg)
+                                gen = agent.generate_custom_sw_script(
+                                    spec,
+                                    image_path=task.image_path,
+                                    rotation_deg=task.rotation_deg,
+                                    source_dxf_path=task.dxf_path,
+                                )
+                                script = gen.python_code
 
-                        assert out is not None
-                        _safe_emit(self, self.task_finished, tid, out, script)
-                    except Exception as e:
-                        _safe_emit(self, self.task_failed, tid, f"{e}")
-            finally:
-                with self._cond:
-                    self._active_cmd = None
-                    self._active_build_task_id = None
+                            for attempt in range(retries + 1):
+                                try:
+                                    out = engine.build_part_and_drawing(
+                                        spec,
+                                        custom_script=script,
+                                        source_dxf_path=task.dxf_path,
+                                        log_cb=lambda m, _t=tid: _safe_emit(self, self.task_log, _t, m),
+                                    )
+                                    break
+                                except Exception as e:
+                                    last_err = f"{e}\n{traceback.format_exc(limit=4)}"
+                                    if spec.category == "custom_script" and attempt < retries and can_repair:
+                                        _safe_emit(
+                                            self,
+                                            self.task_log,
+                                            tid,
+                                            f"自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
+                                        )
+                                        agent = _make_agent(cmd_cfg)
+                                        fixed = agent.generate_custom_sw_script(
+                                            spec,
+                                            image_path=task.image_path,
+                                            rotation_deg=task.rotation_deg,
+                                            previous_error=last_err,
+                                            previous_code=script,
+                                            source_dxf_path=task.dxf_path,
+                                        )
+                                        script = fixed.python_code
+                                    else:
+                                        raise
+
+                            assert out is not None
+                            _safe_emit(self, self.task_finished, tid, out, script)
+                        except Exception as e:
+                            _safe_emit(self, self.task_failed, tid, f"{e}")
+                finally:
+                    with self._cond:
+                        self._active_cmd = None
+                        self._active_build_task_id = None
+        finally:
+            shutdown_fn = getattr(engine, "shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn()

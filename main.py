@@ -31,6 +31,11 @@ def _safe_print(text: str) -> None:
 def main() -> int:
     os.environ.setdefault("PYTHONUTF8", "1")
 
+    if "--headless" in sys.argv[1:]:
+        from bp2sw.headless_runner import run_headless_cli
+
+        return run_headless_cli(sys.argv[1:])
+
     if "--smoke-check" in sys.argv:
         import traceback
 
@@ -48,6 +53,7 @@ def main() -> int:
             from PySide6.QtSvg import QSvgRenderer  # noqa: F401
             from PySide6.QtWidgets import QApplication  # noqa: F401
             from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
+            from bp2sw.headless_runner import HeadlessCADRunner, run_headless_cli  # noqa: F401
             from bp2sw.updater import check_for_updates  # noqa: F401
 
             msg = f"SMOKE_OK v{APP_VERSION} exts={len(ALL_SUPPORTED_EXTS)}"

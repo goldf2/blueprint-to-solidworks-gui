@@ -60,7 +60,7 @@ from ..antigravity_agent import (
     is_quota_exhausted_error,
 )
 from ..cad_ingest import ALL_SUPPORTED_EXTS, FORMAT_PRIORITY, ingest_source_file
-from ..config import AI_ENGINES, AppConfig
+from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig
 from ..excel_tracker import (
     export_progress_excel,
     guess_drawing_no_from_filename,
@@ -840,11 +840,13 @@ class MainWindow(QMainWindow):
         sb = QStatusBar(self)
         self.setStatusBar(sb)
 
-        self.btn_sw_status = QPushButton("SolidWorks: 正在连接...")
+        self.btn_sw_status = QPushButton(
+            "SolidWorks: 正在连接... [无头]" if self.cfg.sw_headless_mode else "SolidWorks: 正在连接..."
+        )
         self.btn_sw_status.setObjectName("statusFlatBtn")
         self.btn_sw_status.setIconSize(QSize(14, 14))
         self.btn_sw_status.setFixedHeight(24)
-        self.btn_sw_status.setToolTip("点击重新检测并连接 SolidWorks")
+        self._update_sw_status_tooltip()
         self.btn_sw_status.clicked.connect(self.sw_worker.enqueue_check_connection)
 
         self.lbl_bridge_status = QLabel("Antigravity 桥接监听中")
@@ -2321,15 +2323,27 @@ class MainWindow(QMainWindow):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._dispatch_sw([self.task_map[self.current_task_id]], high_priority=True)
 
+    def _update_sw_status_tooltip(self):
+        if self.cfg.sw_headless_mode:
+            policy_label = SW_LAUNCH_POLICIES.get(self.cfg.sw_launch_policy, self.cfg.sw_launch_policy)
+            self.btn_sw_status.setToolTip(
+                f"SolidWorks 无头静默模式已启用（策略：{policy_label}）\n"
+                "点击重新检测并连接 SolidWorks"
+            )
+        else:
+            self.btn_sw_status.setToolTip("点击重新检测并连接 SolidWorks")
+
     def _on_sw_connection_changed(self, ok: bool, msg: str):
         self._sw_state = ok
-        self.btn_sw_status.setText(msg)
+        display_msg = f"{msg} [无头]" if (self.cfg.sw_headless_mode and "无头" not in msg) else msg
+        self.btn_sw_status.setText(display_msg)
+        self._update_sw_status_tooltip()
         dot_color = self._theme_palette.sw_ok if ok else self._theme_palette.sw_err
         self.btn_sw_status.setIcon(make_icon("dot", dot_color, size=14))
         self.btn_sw_status.setProperty("swState", "ok" if ok else "err")
         self.btn_sw_status.style().unpolish(self.btn_sw_status)
         self.btn_sw_status.style().polish(self.btn_sw_status)
-        self.log(msg)
+        self.log(display_msg)
 
     def _on_sw_started(self, tid: str):
         if tid in self.task_map:
@@ -2382,7 +2396,9 @@ class MainWindow(QMainWindow):
                 pass
 
         if self.cfg.auto_qa_after_sw and self.cfg.ai_engine != "antigravity_bridge" and t.image_path:
-            if self._check_engine_ready():
+            if not (t.preview_drw_path and os.path.exists(t.preview_drw_path)):
+                self.log(f"[视觉QA跳过] {t.drawing_number}: 未生成工程图预览 PNG，已跳过自动视觉 QA。")
+            elif self._check_engine_ready():
                 self._dispatch_qa([t])
 
     def _on_sw_failed(self, tid: str, err: str):
@@ -2526,6 +2542,8 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self, tab_index: int = 0):
         old_theme = self.cfg.theme
+        old_sw_headless = self.cfg.sw_headless_mode
+        old_sw_policy = self.cfg.sw_launch_policy
         dlg = SettingsDialog(self.cfg, self, palette=self._theme_palette)
         if 0 <= tab_index < dlg.tabs.count():
             dlg.tabs.setCurrentIndex(tab_index)
@@ -2540,8 +2558,18 @@ class MainWindow(QMainWindow):
             self.chk_auto_chain.setChecked(self.cfg.auto_build_sw_after_analyze)
             self.chk_auto_chain.blockSignals(False)
             self._refresh_engine_label()
+            self._update_sw_status_tooltip()
             if self.cfg.theme != old_theme:
                 self._apply_theme(self.cfg.theme, save=False)
+            if (
+                self.cfg.sw_headless_mode != old_sw_headless
+                or self.cfg.sw_launch_policy != old_sw_policy
+            ):
+                self.sw_worker.enqueue_check_connection()
+                self.log(
+                    f"SolidWorks 模式已更新（无头={'开' if self.cfg.sw_headless_mode else '关'}，"
+                    f"策略={self.cfg.sw_launch_policy}），正在重新连接检测..."
+                )
             self.log("设置已保存生效。")
 
     def _check_for_updates(self, silent: bool = False):

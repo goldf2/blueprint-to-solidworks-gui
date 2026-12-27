@@ -10,16 +10,20 @@ Battle-tested against Chinese SolidWorks 2025/2026 (v33/v34):
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import logging
 import math
 import os
 import re
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterator, List, Optional, Tuple
 
 import pythoncom
 import win32com.client
+
+logger = logging.getLogger(__name__)
 
 from .config import (
     AppConfig,
@@ -46,6 +50,9 @@ SW_PROG_IDS: Tuple[str, ...] = (
 )
 _SW_DEFAULT_TEMPLATE_PART = 8      # swDefaultTemplatePart
 _SW_DEFAULT_TEMPLATE_DRAWING = 10  # swDefaultTemplateDrawing
+_SW_INPUT_DIM_VAL_ON_CREATE = 10   # swUserPreferenceToggle_e.swInputDimValOnCreate
+_SW_SAVE_AS_OPTIONS_SILENT = 1     # swSaveAsOptions_e.swSaveAsOptions_Silent
+_SW_DOC_TYPES: Tuple[int, ...] = (1, 2, 3)  # Part, Assembly, Drawing
 
 
 def unwrap(v):
@@ -89,32 +96,307 @@ class SolidWorksEngine:
         self._empty = None
         self.connected_version: str = ""
         self.connected_year: Optional[int] = None
+        self._owns_sw_process: bool = False
+        self._coinitialized: bool = False
+
+    @property
+    def is_headless(self) -> bool:
+        return bool(self.cfg.sw_headless_mode)
+
+    @staticmethod
+    def _try_set_com_attr(obj, attr: str, value) -> bool:
+        try:
+            setattr(obj, attr, value)
+            return True
+        except Exception as exc:
+            logger.debug("Optional SolidWorks COM attribute %s=%r skipped: %s", attr, value, exc)
+            return False
+
+    @staticmethod
+    def _is_sw_alive(app) -> bool:
+        if app is None:
+            return False
+        try:
+            _ = unwrap(app.RevisionNumber)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _try_exit_app(app) -> None:
+        if app is None:
+            return
+        try:
+            app.ExitApp()
+        except Exception as exc:
+            logger.debug("ExitApp cleanup skipped: %s", exc)
+
+    @classmethod
+    def _configure_headless_owned_app(cls, app) -> None:
+        app.Visible = False
+        cls._try_set_com_attr(app, "UserControl", False)
+        cls._try_set_com_attr(app, "FrameState", 1)
+
+    def _finalize_connection(self, app, owns_process: bool) -> Tuple[bool, str]:
+        ver = str(unwrap(app.RevisionNumber))
+        year = solidworks_year_from_revision(ver)
+        self.sw = app
+        self._owns_sw_process = owns_process
+        self.connected_version = ver
+        self.connected_year = year
+        base = f"已连接 SolidWorks {year} (v{ver})" if year is not None else f"已连接 SolidWorks {ver}"
+        if self.cfg.sw_headless_mode:
+            tag = "[无头模式-独立实例]" if owns_process else "[无头模式-静默文档]"
+            return True, f"{base} {tag}"
+        return True, base
 
     def connect(self) -> Tuple[bool, str]:
-        pythoncom.CoInitialize()
+        if not self._coinitialized:
+            pythoncom.CoInitialize()
+            self._coinitialized = True
         self._empty = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
-        for prog_id in SW_PROG_IDS:
-            for getter in (
-                lambda pid=prog_id: win32com.client.GetObject(Class=pid),
-                lambda pid=prog_id: win32com.client.Dispatch(pid),
-            ):
+
+        # Reuse an already-live COM connection where appropriate to avoid leaking hidden
+        # instances or losing ownership of an engine-spawned SW process.
+        if self.sw is not None:
+            if self._is_sw_alive(self.sw):
+                if self._owns_sw_process:
+                    if self.cfg.sw_headless_mode:
+                        return self._finalize_connection(self.sw, owns_process=True)
+                    # Switching owned headless SW -> interactive: reveal existing owned instance
+                    try:
+                        self.sw.Visible = True
+                        self._try_set_com_attr(self.sw, "UserControl", True)
+                        self._try_set_com_attr(self.sw, "FrameState", 0)
+                        return self._finalize_connection(self.sw, owns_process=True)
+                    except Exception as exc:
+                        logger.debug("Failed to reveal owned headless SW on mode switch: %s", exc)
+                        self._try_exit_app(self.sw)
+                        self.sw = None
+                        self._owns_sw_process = False
+                else:
+                    # Non-owned user desktop SW: NEVER call ExitApp() or set Visible=False
+                    if self.cfg.sw_headless_mode and self.cfg.sw_launch_policy == "spawn_dedicated":
+                        # Detach cleanly before spawning an isolated dedicated instance
+                        self.sw = None
+                    elif self.cfg.sw_headless_mode:
+                        return self._finalize_connection(self.sw, owns_process=False)
+                    else:
+                        self.sw.Visible = True
+                        self._try_set_com_attr(self.sw, "UserControl", True)
+                        return self._finalize_connection(self.sw, owns_process=False)
+            else:
+                self.sw = None
+                self._owns_sw_process = False
+
+        if self.cfg.sw_headless_mode:
+            if self.cfg.sw_launch_policy == "spawn_dedicated":
+                spawn_getters = (
+                    (lambda pid: win32com.client.DispatchEx(pid)),
+                    (lambda pid: win32com.client.Dispatch(pid)),
+                )
+                for getter in spawn_getters:
+                    for prog_id in SW_PROG_IDS:
+                        spawned_app = None
+                        try:
+                            app = getter(prog_id)
+                            if app is not None:
+                                spawned_app = app
+                                self._configure_headless_owned_app(app)
+                                return self._finalize_connection(app, owns_process=True)
+                        except Exception as exc:
+                            logger.debug("Headless dedicated spawn failed for %s: %s", prog_id, exc)
+                            self._try_exit_app(spawned_app)
+                            continue
+            else:
+                # attach_or_spawn: attach to running SW first WITHOUT flipping Visible=False
+                for prog_id in SW_PROG_IDS:
+                    try:
+                        app = win32com.client.GetObject(Class=prog_id)
+                        if app is not None:
+                            return self._finalize_connection(app, owns_process=False)
+                    except Exception as exc:
+                        logger.debug("Headless attach failed for %s: %s", prog_id, exc)
+                        continue
+                for prog_id in SW_PROG_IDS:
+                    spawned_app = None
+                    try:
+                        app = win32com.client.Dispatch(prog_id)
+                        if app is not None:
+                            spawned_app = app
+                            self._configure_headless_owned_app(app)
+                            return self._finalize_connection(app, owns_process=True)
+                    except Exception as exc:
+                        logger.debug("Headless fallback spawn failed for %s: %s", prog_id, exc)
+                        self._try_exit_app(spawned_app)
+                        continue
+        else:
+            # Interactive mode: preserve existing attach-first behavior
+            for prog_id in SW_PROG_IDS:
                 try:
-                    app = getter()
+                    app = win32com.client.GetObject(Class=prog_id)
                     if app is not None:
                         app.Visible = True
-                        ver = str(unwrap(app.RevisionNumber))
-                        year = solidworks_year_from_revision(ver)
-                        self.sw = app
-                        self.connected_version = ver
-                        self.connected_year = year
-                        if year is not None:
-                            return True, f"已连接 SolidWorks {year} (v{ver})"
-                        return True, f"已连接 SolidWorks {ver}"
-                except Exception:
+                        self._try_set_com_attr(app, "UserControl", True)
+                        return self._finalize_connection(app, owns_process=False)
+                except Exception as exc:
+                    logger.debug("Interactive attach failed for %s: %s", prog_id, exc)
                     continue
+            for prog_id in SW_PROG_IDS:
+                spawned_app = None
+                try:
+                    app = win32com.client.Dispatch(prog_id)
+                    if app is not None:
+                        spawned_app = app
+                        app.Visible = True
+                        self._try_set_com_attr(app, "UserControl", True)
+                        return self._finalize_connection(app, owns_process=True)
+                except Exception as exc:
+                    logger.debug("Interactive spawn failed for %s: %s", prog_id, exc)
+                    self._try_exit_app(spawned_app)
+                    continue
+
+        self.sw = None
+        self._owns_sw_process = False
         self.connected_version = ""
         self.connected_year = None
         return False, "无法连接 SolidWorks，请先启动 SolidWorks (2025 / 2026 或兼容版本)。"
+
+    def shutdown(self, close_owned_sw: Optional[bool] = None) -> None:
+        """Idempotently release COM references and optionally exit only an engine-owned SW instance."""
+        should_exit = self._owns_sw_process and (
+            self.cfg.sw_close_on_exit if close_owned_sw is None else bool(close_owned_sw)
+        )
+        sw_app = self.sw
+        if sw_app is not None and should_exit:
+            self._try_exit_app(sw_app)
+        self.sw = None
+        self._empty = None
+        self._owns_sw_process = False
+        self.connected_version = ""
+        self.connected_year = None
+        if self._coinitialized:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception as exc:
+                logger.debug("CoUninitialize failed during SolidWorksEngine.shutdown: %s", exc)
+            finally:
+                self._coinitialized = False
+
+    @contextmanager
+    def _headless_build_guard(self, logs: Optional[List[str]] = None) -> Iterator[None]:
+        """Suppress dialogs and hide newly opened documents during headless builds, always restoring in finally."""
+        if not self.cfg.sw_headless_mode or self.sw is None:
+            yield
+            return
+
+        prev_input_dim: Optional[bool] = None
+        changed_input_dim = False
+        set_cmd_in_progress = False
+        hidden_doc_types: List[int] = []
+
+        try:
+            if self.cfg.sw_suppress_dialogs:
+                try:
+                    prev_input_dim = bool(self.sw.GetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE))
+                    self.sw.SetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE, False)
+                    changed_input_dim = True
+                except Exception as exc:
+                    logger.debug("Failed to toggle swInputDimValOnCreate in headless guard: %s", exc)
+                    if logs is not None:
+                        logs.append(f"[提示] 无头模式设置尺寸输入弹窗开关失败: {exc}")
+                set_cmd_in_progress = self._try_set_com_attr(self.sw, "CommandInProgress", True)
+
+            if self.cfg.sw_hide_documents:
+                for doc_type in _SW_DOC_TYPES:
+                    try:
+                        self.sw.DocumentVisible(False, doc_type)
+                        hidden_doc_types.append(doc_type)
+                    except Exception as exc:
+                        logger.debug("DocumentVisible(False, %d) failed: %s", doc_type, exc)
+                        if logs is not None:
+                            logs.append(f"[提示] 隐藏文档类型 {doc_type} 失败: {exc}")
+            yield
+        finally:
+            for doc_type in hidden_doc_types:
+                try:
+                    self.sw.DocumentVisible(True, doc_type)
+                except Exception as exc:
+                    logger.debug("DocumentVisible(True, %d) restore failed: %s", doc_type, exc)
+            if changed_input_dim and prev_input_dim is not None:
+                try:
+                    self.sw.SetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE, prev_input_dim)
+                except Exception as exc:
+                    logger.debug("Failed to restore swInputDimValOnCreate: %s", exc)
+            if set_cmd_in_progress:
+                self._try_set_com_attr(self.sw, "CommandInProgress", False)
+
+    def _save_doc_silent(
+        self,
+        doc,
+        path: str,
+        logs: Optional[List[str]] = None,
+        *,
+        required: bool = True,
+    ) -> bool:
+        """Save doc silently via Extension.SaveAs3 when headless dialog suppression is active, else doc.SaveAs."""
+        if self.cfg.sw_headless_mode and self.cfg.sw_suppress_dialogs:
+            ext = getattr(doc, "Extension", None)
+            save_as3 = getattr(ext, "SaveAs3", None) if ext is not None else None
+            if callable(save_as3):
+                errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                try:
+                    ok = save_as3(path, 0, _SW_SAVE_AS_OPTIONS_SILENT, None, None, errs, warns)
+                    if ok:
+                        return True
+                    err_val = getattr(errs, "value", errs)
+                    if logs is not None:
+                        logs.append(f"SaveAs3 返回 False (err={err_val})，回退至 SaveAs: {Path(path).name}")
+                except Exception as exc:
+                    logger.debug("SaveAs3 failed for %s, falling back to SaveAs: %s", path, exc)
+                    if logs is not None:
+                        logs.append(f"SaveAs3 不可用，回退至 SaveAs ({Path(path).name}): {exc}")
+        res = doc.SaveAs(path)
+        if isinstance(res, bool):
+            save_ok = res
+        elif isinstance(res, int):
+            save_ok = res == 0
+        else:
+            save_ok = True
+        if not save_ok:
+            if logs is not None:
+                logs.append(f"[错误] SolidWorks 保存文件失败: {path}")
+            if required:
+                raise RuntimeError(f"SolidWorks 保存文件失败: {path}")
+            return False
+        return True
+
+    def _export_preview_png(self, doc, png_path: str, label: str, logs: List[str]) -> str:
+        """Export a 3D or drawing preview PNG, respecting headless preview policies."""
+        if not png_path:
+            return ""
+        if self.cfg.sw_headless_mode:
+            if not self.cfg.sw_export_previews_in_headless:
+                logs.append(f"无头模式已关闭预览导出，跳过 {label} 预览 PNG。")
+                return ""
+            try:
+                os.remove(png_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.debug("Could not clear pre-existing preview PNG %s: %s", png_path, exc)
+            try:
+                ok = self._save_doc_silent(doc, png_path, logs, required=False)
+            except Exception as exc:
+                logs.append(f"[警告] 无头模式导出 {label} 预览 PNG 失败（已忽略，不影响 CAD 输出）: {exc}")
+                return ""
+            if not ok or not os.path.isfile(png_path) or os.path.getsize(png_path) <= 0:
+                logs.append(f"[警告] 无头模式未生成有效 {label} 预览 PNG（保存失败、文件缺失或为 0 字节，已忽略）: {Path(png_path).name}")
+                return ""
+            return png_path
+        self._save_doc_silent(doc, png_path, logs, required=False)
+        return png_path
 
     def _resolve_template(
         self,
@@ -171,6 +453,12 @@ class SolidWorksEngine:
         self.ensure_connected()
         ext = Path(filepath).suffix.lower()
         doc_type = {".sldprt": 1, ".sldasm": 2, ".slddrw": 3}.get(ext, 1)
+        self._try_set_com_attr(self.sw, "Visible", True)
+        self._try_set_com_attr(self.sw, "UserControl", True)
+        try:
+            self.sw.DocumentVisible(True, doc_type)
+        except Exception as exc:
+            logger.debug("DocumentVisible(True, %d) failed before OpenDoc6: %s", doc_type, exc)
         errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
         warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
         doc = self.sw.OpenDoc6(filepath, doc_type, 0, "", errs, warns)
@@ -1387,22 +1675,34 @@ class SolidWorksEngine:
             errs_act = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
             try:
                 self.sw.ActivateDoc3(unwrap(drw.GetTitle), False, 0, errs_act)
-            except Exception:
-                pass
-            _ = unwrap(drw.ViewZoomtofit2)
+            except Exception as exc:
+                logger.debug("ActivateDoc3 on drawing skipped: %s", exc)
+            if self.cfg.sw_headless_mode:
+                try:
+                    _ = unwrap(drw.ViewZoomtofit2)
+                except Exception as exc:
+                    logger.debug("ViewZoomtofit2 on headless drawing skipped: %s", exc)
+            else:
+                _ = unwrap(drw.ViewZoomtofit2)
 
             saved_names = []
             if self.cfg.export_slddrw and drw_path:
-                drw.SaveAs(drw_path)
+                self._save_doc_silent(drw, drw_path, logs)
                 saved_names.append(Path(drw_path).name)
             if self.cfg.export_pdf and pdf_path:
-                drw.SaveAs(pdf_path)
+                self._save_doc_silent(drw, pdf_path, logs)
                 saved_names.append(Path(pdf_path).name)
             if self.cfg.export_dwg and dwg_path:
-                drw.SaveAs(dwg_path)
+                self._save_doc_silent(drw, dwg_path, logs)
                 saved_names.append(Path(dwg_path).name)
-            drw.SaveAs(drw_png_path)
-            logs.append(f"已生成国标工程图: {' & '.join(saved_names) if saved_names else Path(drw_png_path).name}")
+            actual_drw_png = self._export_preview_png(drw, drw_png_path, "工程图", logs)
+            if saved_names:
+                logs.append(f"已生成国标工程图: {' & '.join(saved_names)}")
+            elif actual_drw_png:
+                logs.append(f"已生成国标工程图: {Path(actual_drw_png).name}")
+            else:
+                logs.append("已完成国标工程图构建（未导出预览图）")
+            return actual_drw_png
         finally:
             self.sw.CloseDoc(unwrap(drw.GetTitle))
 
@@ -1446,111 +1746,123 @@ class SolidWorksEngine:
         prev_drw = str(prev_dir / f"{base_name}_drw.png") if need_drw else ""
 
         part_tpl = self._resolve_template(self.cfg.part_template, "part", logs=logs)
-        doc = self.sw.NewDocument(part_tpl, 0, 0, 0)
-        assert doc is not None, f"无法使用零件模板创建文档: {part_tpl}"
+        with self._headless_build_guard(logs):
+            doc = self.sw.NewDocument(part_tpl, 0, 0, 0)
+            assert doc is not None, f"无法使用零件模板创建文档: {part_tpl}"
 
-        try:
-            emit(f"正在构建 3D 模型: {base_name} (模板={spec.category})")
-            if spec.category == "plate_with_holes" and spec.plate:
-                self._build_plate(doc, spec.plate, logs)
-            elif spec.category == "shaft_or_bolt" and spec.shaft_or_bolt:
-                self._build_shaft_or_bolt(doc, spec.shaft_or_bolt, logs)
-            elif spec.category == "v_pulley" and spec.v_pulley:
-                self._build_v_pulley(doc, spec.v_pulley, logs)
-            elif spec.category == "bushing_or_flange" and spec.bushing_or_flange:
-                self._build_bushing_or_flange(doc, spec.bushing_or_flange, logs)
-            elif spec.category == "profile_tube" and spec.profile_tube:
-                self._build_profile_tube(doc, spec.profile_tube, logs)
-            elif custom_script.strip():
-                self._run_custom_script(doc, custom_script, logs, source_dxf_path=source_dxf_path)
-            else:
-                raise ValueError(f"类别 '{spec.category}' 缺少对应参数或自定义 SolidWorks 脚本。")
-
-            self._apply_material(doc, spec.material)
-            _ = unwrap(doc.EditRebuild3)
-
-            # Calculate actual 3D mass
-            mass_kg = 0.0
             try:
-                mp = unwrap(doc.Extension.CreateMassProperty2)
-                if mp:
-                    _ = unwrap(mp.Recalculate)
-                    mass_kg = float(mp.Mass)
-            except Exception:
-                pass
+                emit(f"正在构建 3D 模型: {base_name} (模板={spec.category})")
+                if spec.category == "plate_with_holes" and spec.plate:
+                    self._build_plate(doc, spec.plate, logs)
+                elif spec.category == "shaft_or_bolt" and spec.shaft_or_bolt:
+                    self._build_shaft_or_bolt(doc, spec.shaft_or_bolt, logs)
+                elif spec.category == "v_pulley" and spec.v_pulley:
+                    self._build_v_pulley(doc, spec.v_pulley, logs)
+                elif spec.category == "bushing_or_flange" and spec.bushing_or_flange:
+                    self._build_bushing_or_flange(doc, spec.bushing_or_flange, logs)
+                elif spec.category == "profile_tube" and spec.profile_tube:
+                    self._build_profile_tube(doc, spec.profile_tube, logs)
+                elif custom_script.strip():
+                    self._run_custom_script(doc, custom_script, logs, source_dxf_path=source_dxf_path)
+                else:
+                    raise ValueError(f"类别 '{spec.category}' 缺少对应参数或自定义 SolidWorks 脚本。")
 
-            if mass_kg <= 1e-6:
-                raise RuntimeError("3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。")
+                self._apply_material(doc, spec.material)
+                _ = unwrap(doc.EditRebuild3)
 
-            # Populate GB title block custom properties ($PRPSHEET)
-            wt_display = f"{spec.blueprint_weight_kg:g} kg" if spec.blueprint_weight_kg else f"{mass_kg:.2f} kg"
-            cpm = doc.Extension.CustomPropertyManager("")
-            for k, v in {
-                "代号": spec.drawing_number,
-                "名称": spec.part_name,
-                "材料": spec.material,
-                "零件号": spec.machine_model or self.cfg.machine_model_default,
-                "质量": wt_display,
-                "第X张": "1",
-                "共X张": "1",
-                "版本": "A",
-            }.items():
-                cpm.Add3(k, 30, str(v), 1)
-
-            view_names = self._resolve_model_view_names(doc)
-
-            # Save part & 3D preview (re-activate doc before PNG export so concurrent UI clicks never hijack snapshot)
-            errs_p = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-            try:
-                self.sw.ActivateDoc3(unwrap(doc.GetTitle), False, 0, errs_p)
-            except Exception:
-                pass
-            doc.ShowNamedView2(view_names["iso"], 7)
-            _ = unwrap(doc.ViewZoomtofit2)
-            doc.SaveAs(actual_part_path)
-            doc.SaveAs(prev_3d)
-            if step_path:
-                doc.SaveAs(step_path)
-                emit(f"已导出 3D STEP: {Path(step_path).name}")
-            if need_keep_prt:
-                emit(f"已保存 3D 零件: {Path(actual_part_path).name} (计算质量 {mass_kg:.3f} kg)")
-            else:
-                emit(f"已完成 3D 建模计算 (质量 {mass_kg:.3f} kg，按配置未保留 .SLDPRT)")
-
-            # Collect feature list & bounding box before closing part
-            feats = []
-            f = unwrap(doc.FirstFeature)
-            while f is not None:
-                ft = unwrap(f.GetTypeName2)
-                if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
-                    feats.append(f"{f.Name}({ft})")
-                f = unwrap(f.GetNextFeature)
-            view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
-            try:
-                pb = doc.GetPartBox(True)
-                if pb and len(pb) >= 6:
-                    view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
-                    view_names["_bbox_mm"] = (
-                        abs(pb[3] - pb[0]) * 1000.0,
-                        abs(pb[4] - pb[1]) * 1000.0,
-                        abs(pb[5] - pb[2]) * 1000.0,
-                    )
-            except Exception:
-                pass
-
-            # Create GB drawing only if at least one drawing output (.SLDDRW / .pdf / .dwg) is enabled!
-            if need_drw:
-                emit(f"正在生成国标工程图 ({spec.recommended_sheet_size}, {spec.recommended_scale})...")
-                self._create_gb_drawing(actual_part_path, view_names, spec, drw_path, pdf_path, dwg_path, prev_drw, logs)
-            else:
-                emit("按导出类型配置跳过工程图生成（仅输出 3D 模型）。")
-        finally:
-            self.sw.CloseDoc(unwrap(doc.GetTitle))
-            if not need_keep_prt:
+                # Calculate actual 3D mass
+                mass_kg = 0.0
                 try:
-                    os.remove(actual_part_path)
-                except OSError:
-                    pass
+                    mp = unwrap(doc.Extension.CreateMassProperty2)
+                    if mp:
+                        _ = unwrap(mp.Recalculate)
+                        mass_kg = float(mp.Mass)
+                except Exception as exc:
+                    logger.debug("CreateMassProperty2 failed: %s", exc)
+
+                if mass_kg <= 1e-6:
+                    raise RuntimeError("3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。")
+
+                # Populate GB title block custom properties ($PRPSHEET)
+                wt_display = f"{spec.blueprint_weight_kg:g} kg" if spec.blueprint_weight_kg else f"{mass_kg:.2f} kg"
+                cpm = doc.Extension.CustomPropertyManager("")
+                for k, v in {
+                    "代号": spec.drawing_number,
+                    "名称": spec.part_name,
+                    "材料": spec.material,
+                    "零件号": spec.machine_model or self.cfg.machine_model_default,
+                    "质量": wt_display,
+                    "第X张": "1",
+                    "共X张": "1",
+                    "版本": "A",
+                }.items():
+                    cpm.Add3(k, 30, str(v), 1)
+
+                view_names = self._resolve_model_view_names(doc)
+
+                # Save part & 3D preview (re-activate doc before PNG export so concurrent UI clicks never hijack snapshot)
+                errs_p = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                try:
+                    self.sw.ActivateDoc3(unwrap(doc.GetTitle), False, 0, errs_p)
+                except Exception as exc:
+                    logger.debug("ActivateDoc3 on part skipped: %s", exc)
+                if self.cfg.sw_headless_mode:
+                    if self.cfg.sw_export_previews_in_headless:
+                        try:
+                            doc.ShowNamedView2(view_names["iso"], 7)
+                            _ = unwrap(doc.ViewZoomtofit2)
+                        except Exception as exc:
+                            logger.debug("Headless viewport orient skipped: %s", exc)
+                else:
+                    doc.ShowNamedView2(view_names["iso"], 7)
+                    _ = unwrap(doc.ViewZoomtofit2)
+
+                self._save_doc_silent(doc, actual_part_path, logs)
+                prev_3d = self._export_preview_png(doc, prev_3d, "3D 模型", logs)
+                if step_path:
+                    self._save_doc_silent(doc, step_path, logs)
+                    emit(f"已导出 3D STEP: {Path(step_path).name}")
+                if need_keep_prt:
+                    emit(f"已保存 3D 零件: {Path(actual_part_path).name} (计算质量 {mass_kg:.3f} kg)")
+                else:
+                    emit(f"已完成 3D 建模计算 (质量 {mass_kg:.3f} kg，按配置未保留 .SLDPRT)")
+
+                # Collect feature list & bounding box before closing part
+                feats = []
+                f = unwrap(doc.FirstFeature)
+                while f is not None:
+                    ft = unwrap(f.GetTypeName2)
+                    if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
+                        feats.append(f"{f.Name}({ft})")
+                    f = unwrap(f.GetNextFeature)
+                view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
+                try:
+                    pb = doc.GetPartBox(True)
+                    if pb and len(pb) >= 6:
+                        view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
+                        view_names["_bbox_mm"] = (
+                            abs(pb[3] - pb[0]) * 1000.0,
+                            abs(pb[4] - pb[1]) * 1000.0,
+                            abs(pb[5] - pb[2]) * 1000.0,
+                        )
+                except Exception as exc:
+                    logger.debug("GetPartBox skipped: %s", exc)
+
+                # Create GB drawing only if at least one drawing output (.SLDDRW / .pdf / .dwg) is enabled!
+                if need_drw:
+                    emit(f"正在生成国标工程图 ({spec.recommended_sheet_size}, {spec.recommended_scale})...")
+                    prev_drw = self._create_gb_drawing(
+                        actual_part_path, view_names, spec, drw_path, pdf_path, dwg_path, prev_drw, logs
+                    )
+                else:
+                    emit("按导出类型配置跳过工程图生成（仅输出 3D 模型）。")
+            finally:
+                self.sw.CloseDoc(unwrap(doc.GetTitle))
+                if not need_keep_prt:
+                    try:
+                        os.remove(actual_part_path)
+                    except OSError:
+                        pass
 
         return BuildOutput(
             part_path=actual_part_path if need_keep_prt else "",

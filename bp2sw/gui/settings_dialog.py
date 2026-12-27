@@ -32,6 +32,7 @@ from ..config import (
     AVAILABLE_GEMINI_MODELS,
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
+    SW_LAUNCH_POLICIES,
     AppConfig,
     detect_solidworks_templates,
 )
@@ -45,7 +46,7 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self._palette = palette or get_theme_palette(cfg.theme)
         self.setWindowTitle("系统设置 - 智能体引擎、保存路径与生成类型")
-        self.resize(690, 580)
+        self.resize(700, 660)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget(self)
@@ -268,6 +269,37 @@ class SettingsDialog(QDialog):
 
         self.ed_machine = QLineEdit(cfg.machine_model_default)
         form_sw.addRow("标题栏默认型号:", self.ed_machine)
+
+        # Headless SolidWorks & SaaS worker options
+        self.chk_sw_headless = QCheckBox("启用 SolidWorks 无头静默模式（隐藏新建文档、屏蔽弹窗，面向 SaaS 批量化）")
+        self.chk_sw_headless.setChecked(cfg.sw_headless_mode)
+        form_sw.addRow("无头 SW 模式:", self.chk_sw_headless)
+
+        self.cb_sw_launch_policy = QComboBox()
+        self._sw_policy_keys = list(SW_LAUNCH_POLICIES.keys())
+        for policy_key in self._sw_policy_keys:
+            self.cb_sw_launch_policy.addItem(SW_LAUNCH_POLICIES[policy_key], policy_key)
+        pol_idx = (
+            self._sw_policy_keys.index(cfg.sw_launch_policy)
+            if cfg.sw_launch_policy in self._sw_policy_keys
+            else 0
+        )
+        self.cb_sw_launch_policy.setCurrentIndex(pol_idx)
+        form_sw.addRow("SW 实例连接策略:", self.cb_sw_launch_policy)
+
+        self.chk_sw_hide_docs = QCheckBox("隐藏新建文档窗口 (DocumentVisible=False)")
+        self.chk_sw_hide_docs.setChecked(cfg.sw_hide_documents)
+        form_sw.addRow("", self.chk_sw_hide_docs)
+
+        self.chk_sw_headless_previews = QCheckBox("无头模式下导出 3D/工程图预览 PNG")
+        self.chk_sw_headless_previews.setChecked(cfg.sw_export_previews_in_headless)
+        form_sw.addRow("", self.chk_sw_headless_previews)
+
+        self.chk_sw_close_exit = QCheckBox("退出工作台时自动关闭本工具自启的无头 SW 实例")
+        self.chk_sw_close_exit.setChecked(cfg.sw_close_on_exit)
+        self.chk_sw_close_exit.setToolTip("仅关闭由本工具自行拉起的隐藏实例，绝不会关闭用户已手动打开的桌面 SolidWorks。")
+        form_sw.addRow("", self.chk_sw_close_exit)
+
         tabs.addTab(tab_sw, "保存位置与生成类型")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -384,5 +416,12 @@ class SettingsDialog(QDialog):
         self.cfg.drawing_a3_template = self.ed_a3_tpl.text().strip()
         self.cfg.drawing_a4_template = self.ed_a4_tpl.text().strip()
         self.cfg.machine_model_default = self.ed_machine.text().strip() or "DEMO-100"
+
+        self.cfg.sw_headless_mode = self.chk_sw_headless.isChecked()
+        self.cfg.sw_launch_policy = self.cb_sw_launch_policy.currentData() or "attach_or_spawn"
+        self.cfg.sw_hide_documents = self.chk_sw_hide_docs.isChecked()
+        self.cfg.sw_export_previews_in_headless = self.chk_sw_headless_previews.isChecked()
+        self.cfg.sw_close_on_exit = self.chk_sw_close_exit.isChecked()
+
         self.cfg.save()
         self.accept()
