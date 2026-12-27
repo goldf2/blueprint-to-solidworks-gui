@@ -779,8 +779,39 @@ class HeadlessCADRunner:
 # ----------------------------------------------------------------------
 # CLI Entrypoint (Zero-Qt)
 # ----------------------------------------------------------------------
+def _safe_write_text(stream, text: str) -> None:
+    """Write text safely to stdio streams, handling None and non-UTF8 (cp1252/ascii) consoles."""
+    if stream is None or not text:
+        return
+    try:
+        stream.write(text)
+        stream.flush()
+        return
+    except UnicodeEncodeError:
+        pass
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    try:
+        safe_text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        stream.write(safe_text)
+        stream.flush()
+    except (UnicodeEncodeError, LookupError):
+        ascii_text = text.encode("ascii", errors="replace").decode("ascii")
+        stream.write(ascii_text)
+        stream.flush()
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass resilient to cp1252/ascii consoles and None stdio streams."""
+
+    def _print_message(self, message: str, file=None) -> None:
+        if not message:
+            return
+        target = sys.stderr if file is None else file
+        _safe_write_text(target, message)
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SafeArgumentParser(
         prog="bp2sw --headless",
         description=f"Blueprint-to-SolidWorks Studio v{APP_VERSION} — 无头 SolidWorks SaaS Worker CLI (Zero-Qt)",
     )
@@ -842,24 +873,21 @@ def _write_stdout_json(resp: HeadlessJobResponse) -> None:
         sys.stdout.flush()
     except UnicodeEncodeError:
         ascii_payload = json.dumps(resp.model_dump(), indent=2, ensure_ascii=True) + "\n"
-        sys.stdout.write(ascii_payload)
-        sys.stdout.flush()
+        _safe_write_text(sys.stdout, ascii_payload)
 
 
 def _write_stderr(msg: str) -> None:
-    if sys.stderr is None:
-        return
-    try:
-        sys.stderr.write(msg + "\n")
-        sys.stderr.flush()
-    except UnicodeEncodeError:
-        sys.stderr.write(msg.encode("ascii", errors="replace").decode("ascii") + "\n")
-        sys.stderr.flush()
+    _safe_write_text(sys.stderr, msg + "\n")
 
 
 def _request_from_cli_args(args: argparse.Namespace) -> HeadlessJobRequest:
     if args.job:
-        raw_json = sys.stdin.read() if args.job == "-" else Path(args.job).read_text(encoding="utf-8")
+        if args.job == "-":
+            if sys.stdin is None:
+                raise ValueError("标准输入不可用 (sys.stdin is None)")
+            raw_json = sys.stdin.read()
+        else:
+            raw_json = Path(args.job).read_text(encoding="utf-8")
         req = HeadlessJobRequest.model_validate_json(raw_json)
         updates: dict = {}
         extra_inputs = list(req.input_files)

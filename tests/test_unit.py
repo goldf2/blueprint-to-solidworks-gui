@@ -3578,9 +3578,11 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             part_tpl = root / "gb_part.prtdot"
-            drw_tpl = root / "gb_a4.drwdot"
+            a3_tpl = root / "gb_a3.drwdot"
+            a4_tpl = root / "gb_a4.drwdot"
             part_tpl.write_text("tpl", encoding="utf-8")
-            drw_tpl.write_text("tpl", encoding="utf-8")
+            a3_tpl.write_text("tpl", encoding="utf-8")
+            a4_tpl.write_text("tpl", encoding="utf-8")
             spec = self._plate_spec()
 
             # A) Headless with SaveAs3 + previews skipped
@@ -3588,7 +3590,8 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
             cfg_a = AppConfig(
                 output_dir=str(root / "out_a"),
                 part_template=str(part_tpl),
-                drawing_a4_template=str(drw_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
                 export_sldprt=True,
                 export_step=True,
                 export_slddrw=True,
@@ -3619,7 +3622,8 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
             cfg_b = AppConfig(
                 output_dir=str(root / "out_b"),
                 part_template=str(part_tpl),
-                drawing_a4_template=str(drw_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
                 export_sldprt=True,
                 export_slddrw=True,
                 export_pdf=False,
@@ -3644,7 +3648,8 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
             cfg_c = AppConfig(
                 output_dir=str(root / "out_c"),
                 part_template=str(part_tpl),
-                drawing_a4_template=str(drw_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
                 export_sldprt=True,
                 export_slddrw=False,
                 export_pdf=False,
@@ -3794,7 +3799,11 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             part_tpl = root / "gb_part.prtdot"
+            a3_tpl = root / "gb_a3.drwdot"
+            a4_tpl = root / "gb_a4.drwdot"
             part_tpl.write_text("tpl", encoding="utf-8")
+            a3_tpl.write_text("tpl", encoding="utf-8")
+            a4_tpl.write_text("tpl", encoding="utf-8")
             spec = self._plate_spec("FAILSAVE-01", "保存失败测试")
 
             # 1) Both SaveAs3 (False) and SaveAs (non-zero error code 2) fail -> raises RuntimeError
@@ -3803,6 +3812,8 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
             cfg_fail = AppConfig(
                 output_dir=str(root / "out_fail"),
                 part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
                 export_sldprt=True,
                 export_step=True,
                 export_slddrw=False,
@@ -3847,6 +3858,8 @@ class TestHeadlessSolidWorksEngine(unittest.TestCase):
             cfg_stale = AppConfig(
                 output_dir=str(out_stale),
                 part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
                 export_sldprt=True,
                 export_slddrw=False,
                 export_pdf=False,
@@ -3893,10 +3906,112 @@ class TestHeadlessRunnerAndCLI(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
         self.assertIn("ZERO_QT_OK", proc.stdout)
+
+    def test_headless_cli_cp1252_and_none_stdio_resilience(self):
+        import io
+        import subprocess
+        from bp2sw.headless_runner import HeadlessCADRunner, run_headless_cli
+        from bp2sw.sw_engine import BuildOutput
+
+        # 1) --help under strict cp1252 stdout/stderr streams
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        cp_out = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        cp_err = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        with patch("sys.stdout", cp_out), patch("sys.stderr", cp_err):
+            rc_help = run_headless_cli(["--help"])
+        cp_out.flush()
+        cp_err.flush()
+        self.assertEqual(rc_help, 0)
+        self.assertIn("usage: bp2sw --headless", raw_out.getvalue().decode("cp1252"))
+
+        # 2) --help under None stdio streams (PyInstaller console=False)
+        with patch("sys.stdout", None), patch("sys.stderr", None):
+            self.assertEqual(run_headless_cli(["--headless", "--help"]), 0)
+
+        # 3) Invalid flag under strict cp1252 stderr
+        raw_bad_err = io.BytesIO()
+        cp_bad_err = io.TextIOWrapper(raw_bad_err, encoding="cp1252", errors="strict")
+        with patch("sys.stderr", cp_bad_err):
+            rc_unknown = run_headless_cli(["--headless", "--definitely-unknown-flag"])
+        cp_bad_err.flush()
+        self.assertEqual(rc_unknown, 1)
+        self.assertIn("usage: bp2sw --headless", raw_bad_err.getvalue().decode("cp1252"))
+
+        # 4) Chinese JSON response & Chinese progress logs under strict cp1252 streams
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec_file = root / "cn_part.json"
+            spec_file.write_text(
+                self._plate_spec("CN-01", "中文底板部件").model_dump_json(),
+                encoding="utf-8",
+            )
+
+            class ChineseStubEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+                    self.connected_version = "33.0.0.5050"
+
+                def connect(self):
+                    return True, "已连接 SolidWorks 2025 [无头模式-独立实例]"
+
+                def build_part_and_drawing(self, spec, custom_script="", source_dxf_path="", log_cb=None):
+                    if log_cb:
+                        log_cb("正在生成中文工程图与模型")
+                    return BuildOutput(
+                        part_path=str(root / "CN-01_中文底板部件.SLDPRT"),
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.5,
+                        features=["板主体(Extrusion)"],
+                        log_lines=["完成中文建模"],
+                    )
+
+                def shutdown(self):
+                    pass
+
+            runner = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out")),
+                engine_factory=ChineseStubEngine,
+            )
+            raw_json_out = io.BytesIO()
+            raw_prog_err = io.BytesIO()
+            cp_json_out = io.TextIOWrapper(raw_json_out, encoding="cp1252", errors="strict")
+            cp_prog_err = io.TextIOWrapper(raw_prog_err, encoding="cp1252", errors="strict")
+            with patch("sys.stdout", cp_json_out), patch("sys.stderr", cp_prog_err):
+                rc_spec = run_headless_cli(["--headless", "--spec", str(spec_file)], runner=runner)
+            cp_json_out.flush()
+            cp_prog_err.flush()
+            self.assertEqual(rc_spec, 0)
+            parsed = json.loads(raw_json_out.getvalue().decode("cp1252"))
+            self.assertEqual(parsed["status"], "ok")
+            self.assertEqual(parsed["results"][0]["part_name"], "中文底板部件")
+            self.assertIn("[bp2sw-headless]", raw_prog_err.getvalue().decode("cp1252"))
+
+        # 5) Fresh subprocess simulating English Windows CI (PYTHONUTF8=0, PYTHONIOENCODING=cp1252)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp1252"
+        proc_cp = subprocess.run(
+            [sys.executable, "main.py", "--headless", "--help"],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="cp1252",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(proc_cp.returncode, 0, msg=proc_cp.stderr + proc_cp.stdout)
+        self.assertIn("usage: bp2sw --headless", proc_cp.stdout)
+        self.assertNotIn("UnicodeEncodeError", proc_cp.stderr)
 
     def test_health_check_connected_and_disconnected_always_shuts_down(self):
         from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
