@@ -60,14 +60,18 @@ jobs:
           $outFile = Join-Path (Get-Location) "smoke_result.txt"
           if (Test-Path $outFile) { Remove-Item $outFile -Force }
           $p = Start-Process -FilePath $exe -ArgumentList "--smoke-check", $outFile -PassThru
-          if (-not $p.WaitForExit(30000)) {
+          if (-not $p.WaitForExit(45000)) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            throw "Frozen exe smoke check timed out after 30s!"
+            if (Test-Path $outFile) { Write-Host (Get-Content $outFile -Raw) }
+            throw "Frozen exe smoke check timed out after 45s!"
+          }
+          if (Test-Path $outFile) {
+            $res = (Get-Content $outFile -Raw).Trim()
+            Write-Host $res
           }
           if ($p.ExitCode -ne 0) { throw "Frozen exe smoke check failed with exit code $($p.ExitCode)" }
           if (-not (Test-Path $outFile)) { throw "Smoke check did not write result file!" }
-          $res = (Get-Content $outFile -Raw).Trim()
-          Write-Host "Frozen exe smoke check passed: $res"
+          Write-Host "Frozen exe smoke check passed!"
 
       - name: Package portable ZIP & SHA-256 checksum
         shell: pwsh

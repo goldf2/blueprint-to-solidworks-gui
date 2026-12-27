@@ -26,10 +26,10 @@ hiddenimports = [
     "matplotlib.backends.backend_agg",
 ]
 hiddenimports += collect_submodules("ezdxf.addons.drawing")
+hiddenimports += collect_submodules("google.genai")
 
 excludes = [
     "tkinter",
-    "unittest",
     "pytest",
     "IPython",
     "jupyter",

@@ -32,24 +32,34 @@ def main() -> int:
     os.environ.setdefault("PYTHONUTF8", "1")
 
     if "--smoke-check" in sys.argv:
+        import traceback
+
         idx = sys.argv.index("--smoke-check")
         out_file = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
-        # Verify core bundled runtime imports inside frozen PyInstaller builds without requiring GUI/SolidWorks
-        import ezdxf  # noqa: F401
-        import matplotlib  # noqa: F401
-        import openpyxl  # noqa: F401
-        import pydantic  # noqa: F401
-        import pymupdf  # noqa: F401
-        from PIL import Image  # noqa: F401
-        from PySide6.QtWidgets import QApplication  # noqa: F401
-        from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
-        from bp2sw.updater import check_for_updates  # noqa: F401
+        try:
+            # Verify core bundled runtime imports inside frozen PyInstaller builds without requiring GUI/SolidWorks
+            import ezdxf  # noqa: F401
+            import matplotlib  # noqa: F401
+            import openpyxl  # noqa: F401
+            import pydantic  # noqa: F401
+            import pymupdf  # noqa: F401
+            from google import genai  # noqa: F401
+            from PIL import Image  # noqa: F401
+            from PySide6.QtWidgets import QApplication  # noqa: F401
+            from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
+            from bp2sw.updater import check_for_updates  # noqa: F401
 
-        msg = f"SMOKE_OK v{APP_VERSION} exts={len(ALL_SUPPORTED_EXTS)}"
-        if out_file:
-            Path(out_file).write_text(msg, encoding="utf-8")
-        _safe_print(msg)
-        return 0
+            msg = f"SMOKE_OK v{APP_VERSION} exts={len(ALL_SUPPORTED_EXTS)}"
+            if out_file:
+                Path(out_file).write_text(msg, encoding="utf-8")
+            _safe_print(msg)
+            return 0
+        except BaseException:
+            tb = traceback.format_exc()
+            if out_file:
+                Path(out_file).write_text("SMOKE_ERROR:\n" + tb, encoding="utf-8")
+            _safe_print(tb)
+            return 1
 
     if "--version" in sys.argv or "-V" in sys.argv:
         _safe_print(f"Blueprint2SolidWorksStudio v{APP_VERSION}")
