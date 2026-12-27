@@ -18,6 +18,7 @@ jobs:
   build-windows-app:
     name: build-windows-app
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,14 +52,22 @@ jobs:
       - name: Build Windows portable app with PyInstaller
         run: pyinstaller --clean --noconfirm packaging/bp2sw.spec
 
-      - name: Smoke-test frozen executable (--version)
+      - name: Smoke-test frozen executable (--smoke-check)
         shell: pwsh
         run: |
           $exe = "dist\Blueprint2SolidWorksStudio\Blueprint2SolidWorksStudio.exe"
           if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
-          $p = Start-Process -FilePath $exe -ArgumentList "--version" -NoNewWindow -Wait -PassThru
+          $outFile = Join-Path (Get-Location) "smoke_result.txt"
+          if (Test-Path $outFile) { Remove-Item $outFile -Force }
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-check", $outFile -PassThru
+          if (-not $p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "Frozen exe smoke check timed out after 30s!"
+          }
           if ($p.ExitCode -ne 0) { throw "Frozen exe smoke check failed with exit code $($p.ExitCode)" }
-          Write-Host "Frozen exe smoke check passed!"
+          if (-not (Test-Path $outFile)) { throw "Smoke check did not write result file!" }
+          $res = (Get-Content $outFile -Raw).Trim()
+          Write-Host "Frozen exe smoke check passed: $res"
 
       - name: Package portable ZIP & SHA-256 checksum
         shell: pwsh

@@ -14,12 +14,47 @@ def _resource_path(rel: str) -> Path:
     return base / rel
 
 
+def _safe_print(text: str) -> None:
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except Exception:
+        try:
+            sys.stdout.write(text.encode("ascii", errors="replace").decode("ascii") + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+
 def main() -> int:
-    if "--version" in sys.argv or "-V" in sys.argv:
-        print(f"{APP_NAME} v{APP_VERSION}")
+    os.environ.setdefault("PYTHONUTF8", "1")
+
+    if "--smoke-check" in sys.argv:
+        idx = sys.argv.index("--smoke-check")
+        out_file = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
+        # Verify core bundled runtime imports inside frozen PyInstaller builds without requiring GUI/SolidWorks
+        import ezdxf  # noqa: F401
+        import matplotlib  # noqa: F401
+        import openpyxl  # noqa: F401
+        import pydantic  # noqa: F401
+        import pymupdf  # noqa: F401
+        from PIL import Image  # noqa: F401
+        from PySide6.QtWidgets import QApplication  # noqa: F401
+        from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
+        from bp2sw.updater import check_for_updates  # noqa: F401
+
+        msg = f"SMOKE_OK v{APP_VERSION} exts={len(ALL_SUPPORTED_EXTS)}"
+        if out_file:
+            Path(out_file).write_text(msg, encoding="utf-8")
+        _safe_print(msg)
         return 0
 
-    os.environ.setdefault("PYTHONUTF8", "1")
+    if "--version" in sys.argv or "-V" in sys.argv:
+        _safe_print(f"Blueprint2SolidWorksStudio v{APP_VERSION}")
+        return 0
+
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
