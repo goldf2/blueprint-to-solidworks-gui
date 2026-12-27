@@ -1615,9 +1615,13 @@ class TestSolidWorksMultiVersionSupport(unittest.TestCase):
                 pd, 2026, ("gb_part.prtdot", "gb_a3.drwdot", "gb_a4.drwdot")
             )
             cfg_path = root / "cfg.json"
-            stale_part = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_part.prtdot"
+            stale_part = str(
+                root / "ProgramData" / "SolidWorks" / "SOLIDWORKS 2018" / "templates" / "gb_part.prtdot"
+            )
             custom_a3 = r"D:\Custom\my_a3.drwdot"
-            stale_a4 = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templates\gb_a4.drwdot"
+            stale_a4 = str(
+                root / "ProgramData" / "SolidWorks" / "SOLIDWORKS 2018" / "templates" / "gb_a4.drwdot"
+            )
             raw_payload = {
                 "part_template": stale_part,
                 "drawing_a3_template": custom_a3,
@@ -3270,6 +3274,1388 @@ class TestSolidWorksQueuePriority(unittest.TestCase):
                 worker.deleteLater()
 
         self.assertTrue(any("打开文件失败:" in m for _, m in logs))
+
+
+class TestHeadlessSolidWorksEngine(unittest.TestCase):
+    def _plate_spec(self, dno: str = "HL-01", name: str = "无头测试板") -> BlueprintSpec:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            material="Q235-A",
+            category="plate_with_holes",
+            recommended_sheet_size="A4",
+            recommended_scale="1:1",
+            plate=PlateSpec(length_mm=120.0, width_mm=80.0, thickness_mm=10.0),
+        )
+
+    def _make_mock_part_and_drawing(
+        self,
+        *,
+        create_png_bytes: bytes = b"\x89PNG\r\n\x1a\nfakepng",
+        save_as3_mode: str = "ok",
+        png_raises: bool = False,
+    ):
+        """Create offline mocked SW app, part doc, and drawing doc with zero real COM."""
+        sw_app = MagicMock()
+        sw_app.RevisionNumber = "33.0.0.5050"
+        sw_app.GetUserPreferenceToggle.return_value = True
+
+        saved_calls = []
+
+        def _make_doc(title: str, is_drawing: bool = False):
+            doc = MagicMock()
+            doc.GetTitle = title
+            doc.EditRebuild3 = True
+            doc.ViewZoomtofit2 = True
+            doc.GetModelViewNames = ["*前视", "*左视", "*右视", "*上视", "*等轴测"]
+            doc.GetPartBox.return_value = [0.0, 0.0, 0.0, 0.12, 0.08, 0.01]
+
+            feat_sk = MagicMock()
+            feat_sk.GetTypeName2 = "ProfileFeature"
+            feat_sk.Name = "草图1"
+            feat_ext = MagicMock()
+            feat_ext.GetTypeName2 = "Extrusion"
+            feat_ext.Name = "板主体_120x80x10"
+            feat_ext.GetNextFeature = None
+            feat_sk.GetNextFeature = feat_ext
+            doc.FirstFeature = feat_sk
+
+            mp = MagicMock()
+            mp.Recalculate = True
+            mp.Mass = 0.754
+            doc.Extension.CreateMassProperty2 = mp
+            doc.Extension.SelectByID2.return_value = True
+            doc.FeatureManager.FeatureExtrusion2.return_value = feat_ext
+
+            if is_drawing:
+                sheet = MagicMock()
+                sheet.GetProperties2 = [0, 0, 0, 0, 0, 0.297, 0.210]
+                doc.GetCurrentSheet = sheet
+                doc.CreateDrawViewFromModelView3.return_value = None
+                doc.CreateUnfoldedViewAt3.return_value = None
+                doc.InsertNote.return_value = None
+
+            def _write_target(path: str):
+                if path.lower().endswith(".png"):
+                    if png_raises:
+                        raise RuntimeError("Headless graphics context unavailable")
+                    if create_png_bytes is not None:
+                        Path(path).parent.mkdir(parents=True, exist_ok=True)
+                        Path(path).write_bytes(create_png_bytes)
+                else:
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(path).write_bytes(b"CAD_DATA")
+
+            def _save_as3(path, version, options, export_data, adv_opts, errs, warns):
+                saved_calls.append(("SaveAs3", path, options))
+                if save_as3_mode == "raise":
+                    raise AttributeError("SaveAs3 unsupported")
+                if save_as3_mode == "false":
+                    return False
+                _write_target(path)
+                return True
+
+            def _save_as(path):
+                saved_calls.append(("SaveAs", path, None))
+                _write_target(path)
+                return 0
+
+            if save_as3_mode == "missing":
+                doc.Extension.SaveAs3 = None
+            else:
+                doc.Extension.SaveAs3.side_effect = _save_as3
+            doc.SaveAs.side_effect = _save_as
+            return doc
+
+        part_doc = _make_doc("Part1.SLDPRT", is_drawing=False)
+        drw_doc = _make_doc("Drawing1.SLDDRW", is_drawing=True)
+
+        def _new_doc(tpl_path, *_args):
+            if str(tpl_path).lower().endswith(".drwdot"):
+                return drw_doc
+            return part_doc
+
+        sw_app.NewDocument.side_effect = _new_doc
+        return sw_app, part_doc, drw_doc, saved_calls
+
+    def test_app_config_persists_all_headless_fields_and_legacy_defaults(self):
+        import bp2sw.config as cfg_mod
+        from bp2sw.config import SW_LAUNCH_POLICIES
+
+        self.assertIn("attach_or_spawn", SW_LAUNCH_POLICIES)
+        self.assertIn("spawn_dedicated", SW_LAUNCH_POLICIES)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = AppConfig(
+                    sw_headless_mode=True,
+                    sw_launch_policy="spawn_dedicated",
+                    sw_hide_documents=False,
+                    sw_suppress_dialogs=False,
+                    sw_export_previews_in_headless=False,
+                    sw_close_on_exit=True,
+                )
+                cfg.save()
+                loaded = AppConfig.load()
+                self.assertTrue(loaded.sw_headless_mode)
+                self.assertEqual(loaded.sw_launch_policy, "spawn_dedicated")
+                self.assertFalse(loaded.sw_hide_documents)
+                self.assertFalse(loaded.sw_suppress_dialogs)
+                self.assertFalse(loaded.sw_export_previews_in_headless)
+                self.assertTrue(loaded.sw_close_on_exit)
+
+                # Legacy config without headless keys loads safe backward-compatible defaults
+                cfg_path.write_text(json.dumps({"ai_engine": "antigravity_cli"}), encoding="utf-8")
+                legacy = AppConfig.load()
+                self.assertFalse(legacy.sw_headless_mode)
+                self.assertEqual(legacy.sw_launch_policy, "attach_or_spawn")
+                self.assertTrue(legacy.sw_hide_documents)
+                self.assertTrue(legacy.sw_suppress_dialogs)
+                self.assertTrue(legacy.sw_export_previews_in_headless)
+                self.assertFalse(legacy.sw_close_on_exit)
+
+                # Invalid launch policy normalizes safely
+                cfg_path.write_text(json.dumps({"sw_launch_policy": "invalid_policy"}), encoding="utf-8")
+                sanitized = AppConfig.load()
+                self.assertEqual(sanitized.sw_launch_policy, "attach_or_spawn")
+
+    def test_connect_and_shutdown_modes_and_safety_invariants(self):
+        import bp2sw.sw_engine as sw_mod
+
+        # 1) Interactive mode: attaches to existing SW -> Visible=True, _owns_sw_process=False
+        interactive_app = MagicMock()
+        interactive_app.RevisionNumber = "33.0.0.5050"
+        interactive_app.Visible = True
+        eng1 = sw_mod.SolidWorksEngine(AppConfig(sw_headless_mode=False))
+        with patch.object(sw_mod.pythoncom, "CoInitialize") as mock_coinit, \
+             patch.object(sw_mod.pythoncom, "CoUninitialize") as mock_couninit, \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "GetObject", return_value=interactive_app):
+            ok, msg = eng1.connect()
+            self.assertTrue(ok)
+            self.assertFalse(eng1.is_headless)
+            self.assertFalse(eng1._owns_sw_process)
+            self.assertTrue(interactive_app.Visible)
+            self.assertNotIn("无头", msg)
+            mock_coinit.assert_called_once()
+            eng1.shutdown(close_owned_sw=True)
+            interactive_app.ExitApp.assert_not_called()
+            mock_couninit.assert_called_once()
+            # Idempotent second shutdown does not double-CoUninitialize
+            eng1.shutdown(close_owned_sw=True)
+            mock_couninit.assert_called_once()
+
+        # 2) Headless attach_or_spawn attaching to existing desktop SW:
+        #    MUST NOT set Visible=False and MUST NEVER call ExitApp() even if sw_close_on_exit=True!
+        user_desktop_app = MagicMock()
+        user_desktop_app.RevisionNumber = "33.0.0.5050"
+        user_desktop_app.Visible = True
+        eng2 = sw_mod.SolidWorksEngine(
+            AppConfig(
+                sw_headless_mode=True,
+                sw_launch_policy="attach_or_spawn",
+                sw_close_on_exit=True,
+            )
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "GetObject", return_value=user_desktop_app), \
+             patch.object(sw_mod.win32com.client, "Dispatch") as mock_disp:
+            ok, msg = eng2.connect()
+            self.assertTrue(ok)
+            self.assertTrue(eng2.is_headless)
+            self.assertFalse(eng2._owns_sw_process)
+            self.assertTrue(user_desktop_app.Visible)
+            self.assertIn("[无头模式-静默文档]", msg)
+            mock_disp.assert_not_called()
+            eng2.shutdown(close_owned_sw=True)
+            user_desktop_app.ExitApp.assert_not_called()
+
+        # 3) Headless attach_or_spawn when no SW running -> spawns via Dispatch, Visible=False, owns process
+        spawned_app = MagicMock()
+        spawned_app.RevisionNumber = "34.0.0"
+        eng3 = sw_mod.SolidWorksEngine(
+            AppConfig(
+                sw_headless_mode=True,
+                sw_launch_policy="attach_or_spawn",
+                sw_close_on_exit=True,
+            )
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "GetObject", side_effect=RuntimeError("no sw")), \
+             patch.object(sw_mod.win32com.client, "Dispatch", return_value=spawned_app):
+            ok, msg = eng3.connect()
+            self.assertTrue(ok)
+            self.assertTrue(eng3._owns_sw_process)
+            self.assertFalse(spawned_app.Visible)
+            self.assertFalse(spawned_app.UserControl)
+            self.assertEqual(spawned_app.FrameState, 1)
+            self.assertIn("[无头模式-独立实例]", msg)
+            eng3.shutdown()
+            spawned_app.ExitApp.assert_called_once()
+
+        # 4) Headless spawn_dedicated -> uses DispatchEx, Visible=False, UserControl=False, ExitApp on shutdown
+        dedicated_app = MagicMock()
+        dedicated_app.RevisionNumber = "33.0.0.5050"
+        eng4 = sw_mod.SolidWorksEngine(
+            AppConfig(
+                sw_headless_mode=True,
+                sw_launch_policy="spawn_dedicated",
+                sw_close_on_exit=False,
+            )
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "GetObject") as mock_get, \
+             patch.object(sw_mod.win32com.client, "DispatchEx", return_value=dedicated_app) as mock_dispatchex:
+            ok, msg = eng4.connect()
+            self.assertTrue(ok)
+            self.assertTrue(eng4._owns_sw_process)
+            self.assertFalse(dedicated_app.Visible)
+            self.assertFalse(dedicated_app.UserControl)
+            self.assertEqual(dedicated_app.FrameState, 1)
+            self.assertIn("[无头模式-独立实例]", msg)
+            mock_get.assert_not_called()
+            mock_dispatchex.assert_called()
+            eng4.shutdown(close_owned_sw=True)
+            dedicated_app.ExitApp.assert_called_once()
+
+        # 5) Headless spawn_dedicated falls back cleanly from DispatchEx to Dispatch
+        fallback_app = MagicMock()
+        fallback_app.RevisionNumber = "33.0.0.5050"
+        eng5 = sw_mod.SolidWorksEngine(
+            AppConfig(sw_headless_mode=True, sw_launch_policy="spawn_dedicated")
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "DispatchEx", side_effect=RuntimeError("no dispatchex")), \
+             patch.object(sw_mod.win32com.client, "Dispatch", return_value=fallback_app):
+            ok, _msg = eng5.connect()
+            self.assertTrue(ok)
+            self.assertTrue(eng5._owns_sw_process)
+            self.assertFalse(fallback_app.Visible)
+            eng5.shutdown(close_owned_sw=False)
+            fallback_app.ExitApp.assert_not_called()
+
+    def test_headless_build_guard_restores_state_even_on_exception(self):
+        import bp2sw.sw_engine as sw_mod
+
+        fake_sw = MagicMock()
+        fake_sw.GetUserPreferenceToggle.return_value = True
+        fake_sw.CommandInProgress = False
+        eng = sw_mod.SolidWorksEngine(
+            AppConfig(
+                sw_headless_mode=True,
+                sw_hide_documents=True,
+                sw_suppress_dialogs=True,
+            )
+        )
+        eng.sw = fake_sw
+
+        with self.assertRaises(RuntimeError):
+            with eng._headless_build_guard([]):
+                fake_sw.SetUserPreferenceToggle.assert_called_with(10, False)
+                self.assertTrue(fake_sw.CommandInProgress)
+                for doc_type in (1, 2, 3):
+                    fake_sw.DocumentVisible.assert_any_call(False, doc_type)
+                raise RuntimeError("simulated mid-build crash")
+
+        # Restoration MUST happen in finally
+        for doc_type in (1, 2, 3):
+            fake_sw.DocumentVisible.assert_any_call(True, doc_type)
+        fake_sw.SetUserPreferenceToggle.assert_called_with(10, True)
+        self.assertFalse(fake_sw.CommandInProgress)
+
+    def test_silent_saveas3_fallback_and_headless_preview_policies(self):
+        import bp2sw.sw_engine as sw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            part_tpl = root / "gb_part.prtdot"
+            a3_tpl = root / "gb_a3.drwdot"
+            a4_tpl = root / "gb_a4.drwdot"
+            part_tpl.write_text("tpl", encoding="utf-8")
+            a3_tpl.write_text("tpl", encoding="utf-8")
+            a4_tpl.write_text("tpl", encoding="utf-8")
+            spec = self._plate_spec()
+
+            # A) Headless with SaveAs3 + previews skipped
+            sw_a, _p_a, _d_a, calls_a = self._make_mock_part_and_drawing(save_as3_mode="ok")
+            cfg_a = AppConfig(
+                output_dir=str(root / "out_a"),
+                part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
+                export_sldprt=True,
+                export_step=True,
+                export_slddrw=True,
+                export_pdf=True,
+                export_dwg=True,
+                sw_headless_mode=True,
+                sw_suppress_dialogs=True,
+                sw_export_previews_in_headless=False,
+            )
+            eng_a = sw_mod.SolidWorksEngine(cfg_a)
+            eng_a.sw = sw_a
+            with patch.object(sw_mod.win32com.client, "VARIANT", return_value=None):
+                out_a = eng_a.build_part_and_drawing(spec)
+            self.assertEqual(out_a.preview_3d_path, "")
+            self.assertEqual(out_a.preview_drw_path, "")
+            self.assertTrue(any(m == "SaveAs3" and opt == 1 and p.endswith(".SLDPRT") for m, p, opt in calls_a))
+            self.assertTrue(any(m == "SaveAs3" and opt == 1 and p.endswith(".STEP") for m, p, opt in calls_a))
+            self.assertTrue(any(m == "SaveAs3" and opt == 1 and p.endswith(".SLDDRW") for m, p, opt in calls_a))
+            self.assertTrue(any(m == "SaveAs3" and opt == 1 and p.endswith(".pdf") for m, p, opt in calls_a))
+            self.assertTrue(any(m == "SaveAs3" and opt == 1 and p.endswith(".dwg") for m, p, opt in calls_a))
+            self.assertFalse(any(p.endswith(".png") for _, p, _ in calls_a))
+
+            # B) Headless with SaveAs3 raising -> falls back cleanly to SaveAs, and 0-byte PNG is non-fatal
+            sw_b, _p_b, _d_b, calls_b = self._make_mock_part_and_drawing(
+                create_png_bytes=b"",
+                save_as3_mode="raise",
+            )
+            cfg_b = AppConfig(
+                output_dir=str(root / "out_b"),
+                part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
+                export_sldprt=True,
+                export_slddrw=True,
+                export_pdf=False,
+                sw_headless_mode=True,
+                sw_suppress_dialogs=True,
+                sw_export_previews_in_headless=True,
+            )
+            eng_b = sw_mod.SolidWorksEngine(cfg_b)
+            eng_b.sw = sw_b
+            with patch.object(sw_mod.win32com.client, "VARIANT", return_value=None):
+                out_b = eng_b.build_part_and_drawing(spec)
+            self.assertTrue(any(m == "SaveAs" and p.endswith(".SLDPRT") for m, p, _ in calls_b))
+            self.assertEqual(out_b.preview_3d_path, "")
+            self.assertEqual(out_b.preview_drw_path, "")
+            self.assertTrue(any("0 字节" in line or "警告" in line for line in out_b.log_lines))
+
+            # C) Headless with PNG save exception -> non-fatal warning, CAD build still succeeds
+            sw_c, _p_c, _d_c, _calls_c = self._make_mock_part_and_drawing(
+                png_raises=True,
+                save_as3_mode="ok",
+            )
+            cfg_c = AppConfig(
+                output_dir=str(root / "out_c"),
+                part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
+                export_sldprt=True,
+                export_slddrw=False,
+                export_pdf=False,
+                sw_headless_mode=True,
+                sw_export_previews_in_headless=True,
+            )
+            eng_c = sw_mod.SolidWorksEngine(cfg_c)
+            eng_c.sw = sw_c
+            with patch.object(sw_mod.win32com.client, "VARIANT", return_value=None):
+                out_c = eng_c.build_part_and_drawing(spec)
+            self.assertTrue(out_c.part_path.endswith(".SLDPRT"))
+            self.assertEqual(out_c.preview_3d_path, "")
+            self.assertTrue(any("警告" in line for line in out_c.log_lines))
+
+    def test_open_document_in_ui_restores_visibility_before_opendoc6(self):
+        import bp2sw.sw_engine as sw_mod
+
+        fake_sw = MagicMock()
+        fake_sw.RevisionNumber = "33.0.0.5050"
+        fake_sw.Visible = False
+        fake_sw.UserControl = False
+        fake_doc = MagicMock()
+        fake_doc.GetTitle = "Part1.SLDPRT"
+
+        events = []
+        fake_sw.DocumentVisible.side_effect = lambda vis, dt: events.append(("DocumentVisible", vis, dt))
+
+        def _open_doc6(path, dt, *_args):
+            events.append(("OpenDoc6", fake_sw.Visible, fake_sw.UserControl, dt))
+            return fake_doc
+
+        fake_sw.OpenDoc6.side_effect = _open_doc6
+
+        eng = sw_mod.SolidWorksEngine(AppConfig(sw_headless_mode=True))
+        eng.sw = fake_sw
+        with patch.object(sw_mod.win32com.client, "VARIANT", return_value=None):
+            eng.open_document_in_ui(r"C:\parts\demo.SLDDRW")
+
+        self.assertTrue(fake_sw.Visible)
+        self.assertTrue(fake_sw.UserControl)
+        self.assertEqual(events[0], ("DocumentVisible", True, 3))
+        self.assertEqual(events[1], ("OpenDoc6", True, True, 3))
+        fake_sw.ActivateDoc3.assert_called_once()
+
+    def test_connect_reconnect_and_mode_switch_preserve_ownership_and_prevent_leaks(self):
+        import bp2sw.sw_engine as sw_mod
+
+        # (a) Repeated connect() in spawn_dedicated reuses live owned instance without second DispatchEx
+        ded_app = MagicMock()
+        ded_app.RevisionNumber = "33.0.0.5050"
+        eng_a = sw_mod.SolidWorksEngine(
+            AppConfig(sw_headless_mode=True, sw_launch_policy="spawn_dedicated", sw_close_on_exit=True)
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "DispatchEx", return_value=ded_app) as mock_dispatchex:
+            ok1, msg1 = eng_a.connect()
+            ok2, msg2 = eng_a.connect()
+            self.assertTrue(ok1 and ok2)
+            self.assertEqual(mock_dispatchex.call_count, 1)
+            self.assertTrue(eng_a._owns_sw_process)
+            self.assertIn("[无头模式-独立实例]", msg1)
+            self.assertIn("[无头模式-独立实例]", msg2)
+            eng_a.shutdown()
+            ded_app.ExitApp.assert_called_once()
+
+        # (b) Repeated connect() after self-spawn in attach_or_spawn preserves _owns_sw_process=True
+        self_spawned = MagicMock()
+        self_spawned.RevisionNumber = "34.0.0"
+        eng_b = sw_mod.SolidWorksEngine(
+            AppConfig(sw_headless_mode=True, sw_launch_policy="attach_or_spawn", sw_close_on_exit=True)
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "GetObject", side_effect=RuntimeError("not running")) as mock_get, \
+             patch.object(sw_mod.win32com.client, "Dispatch", return_value=self_spawned) as mock_disp:
+            ok1, _ = eng_b.connect()
+            self.assertTrue(ok1)
+            self.assertTrue(eng_b._owns_sw_process)
+            # Now simulate ROT returning the same app on GetObject during a subsequent reconnect
+            mock_get.side_effect = None
+            mock_get.return_value = self_spawned
+            ok2, msg2 = eng_b.connect()
+            self.assertTrue(ok2)
+            self.assertTrue(eng_b._owns_sw_process)
+            self.assertIn("[无头模式-独立实例]", msg2)
+            self.assertEqual(mock_disp.call_count, 1)
+            eng_b.shutdown()
+            self_spawned.ExitApp.assert_called_once()
+
+        # (c) Switching owned headless -> interactive reveals owned app (no hidden orphan)
+        owned_app = MagicMock()
+        owned_app.RevisionNumber = "33.0.0.5050"
+        eng_c = sw_mod.SolidWorksEngine(
+            AppConfig(sw_headless_mode=True, sw_launch_policy="spawn_dedicated", sw_close_on_exit=True)
+        )
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "DispatchEx", return_value=owned_app), \
+             patch.object(sw_mod.win32com.client, "GetObject") as mock_get_c:
+            ok1, _ = eng_c.connect()
+            self.assertTrue(ok1)
+            self.assertFalse(owned_app.Visible)
+            eng_c.cfg = AppConfig(sw_headless_mode=False, sw_close_on_exit=True)
+            ok2, msg2 = eng_c.connect()
+            self.assertTrue(ok2)
+            self.assertIs(eng_c.sw, owned_app)
+            self.assertTrue(owned_app.Visible)
+            self.assertTrue(owned_app.UserControl)
+            self.assertTrue(eng_c._owns_sw_process)
+            self.assertNotIn("无头", msg2)
+            mock_get_c.assert_not_called()
+            eng_c.shutdown()
+            owned_app.ExitApp.assert_called_once()
+
+        # (d) Partial spawn failure exits broken spawned instance before trying next ProgID
+        broken_app = MagicMock()
+        type(broken_app).RevisionNumber = property(lambda _self: (_ for _ in ()).throw(RuntimeError("COM init broken")))
+        good_app = MagicMock()
+        good_app.RevisionNumber = "34.0.0"
+
+        def _dispatchex_side(pid):
+            if pid == "SldWorks.Application":
+                return broken_app
+            if pid == "SldWorks.Application.34":
+                return good_app
+            raise RuntimeError("unused")
+
+        eng_d = sw_mod.SolidWorksEngine(AppConfig(sw_headless_mode=True, sw_launch_policy="spawn_dedicated"))
+        with patch.object(sw_mod.pythoncom, "CoInitialize"), \
+             patch.object(sw_mod.pythoncom, "CoUninitialize"), \
+             patch.object(sw_mod.win32com.client, "VARIANT", return_value=None), \
+             patch.object(sw_mod.win32com.client, "DispatchEx", side_effect=_dispatchex_side):
+            ok, _ = eng_d.connect()
+            self.assertTrue(ok)
+            self.assertIs(eng_d.sw, good_app)
+            broken_app.ExitApp.assert_called_once()
+            eng_d.shutdown(close_owned_sw=True)
+            good_app.ExitApp.assert_called_once()
+
+    def test_save_doc_silent_raises_on_required_failure_and_rejects_stale_headless_png(self):
+        import bp2sw.sw_engine as sw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            part_tpl = root / "gb_part.prtdot"
+            a3_tpl = root / "gb_a3.drwdot"
+            a4_tpl = root / "gb_a4.drwdot"
+            part_tpl.write_text("tpl", encoding="utf-8")
+            a3_tpl.write_text("tpl", encoding="utf-8")
+            a4_tpl.write_text("tpl", encoding="utf-8")
+            spec = self._plate_spec("FAILSAVE-01", "保存失败测试")
+
+            # 1) Both SaveAs3 (False) and SaveAs (non-zero error code 2) fail -> raises RuntimeError
+            sw_fail, part_fail, _drw_fail, _calls = self._make_mock_part_and_drawing(save_as3_mode="false")
+            part_fail.SaveAs.side_effect = lambda _path: 2  # non-zero swFileSaveError_e
+            cfg_fail = AppConfig(
+                output_dir=str(root / "out_fail"),
+                part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
+                export_sldprt=True,
+                export_step=True,
+                export_slddrw=False,
+                export_pdf=False,
+                sw_headless_mode=True,
+                sw_suppress_dialogs=True,
+                sw_export_previews_in_headless=False,
+            )
+            eng_fail = sw_mod.SolidWorksEngine(cfg_fail)
+            eng_fail.sw = sw_fail
+            with patch.object(sw_mod.win32com.client, "VARIANT", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    eng_fail.build_part_and_drawing(spec)
+            self.assertIn("保存文件失败", str(ctx.exception))
+
+            # 2) Failed headless PNG save over an existing stale PNG on disk MUST return "" (not reuse stale PNG)
+            out_stale = root / "out_stale"
+            prev_dir = out_stale / "_previews"
+            prev_dir.mkdir(parents=True, exist_ok=True)
+            stale_png = prev_dir / "FAILSAVE-01_保存失败测试_3d.png"
+            stale_png.write_bytes(b"\x89PNG\r\n\x1a\nOLD_STALE_BYTES")
+
+            sw_stale, part_stale, _drw_stale, _calls_stale = self._make_mock_part_and_drawing(save_as3_mode="ok")
+
+            def _save_as3_fail_png(path, version, options, export_data, adv_opts, errs, warns):
+                if str(path).lower().endswith(".png"):
+                    return False
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_bytes(b"CAD_DATA")
+                return True
+
+            def _save_as_fail_png(path):
+                if str(path).lower().endswith(".png"):
+                    return 1  # failed
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_bytes(b"CAD_DATA")
+                return 0
+
+            part_stale.Extension.SaveAs3.side_effect = _save_as3_fail_png
+            part_stale.SaveAs.side_effect = _save_as_fail_png
+
+            cfg_stale = AppConfig(
+                output_dir=str(out_stale),
+                part_template=str(part_tpl),
+                drawing_a3_template=str(a3_tpl),
+                drawing_a4_template=str(a4_tpl),
+                export_sldprt=True,
+                export_slddrw=False,
+                export_pdf=False,
+                sw_headless_mode=True,
+                sw_suppress_dialogs=True,
+                sw_export_previews_in_headless=True,
+            )
+            eng_stale = sw_mod.SolidWorksEngine(cfg_stale)
+            eng_stale.sw = sw_stale
+            with patch.object(sw_mod.win32com.client, "VARIANT", return_value=None):
+                out = eng_stale.build_part_and_drawing(spec)
+            self.assertTrue(out.part_path.endswith(".SLDPRT"))
+            self.assertEqual(out.preview_3d_path, "")
+            self.assertFalse(stale_png.exists())
+
+
+class TestHeadlessRunnerAndCLI(unittest.TestCase):
+    def _plate_spec(self, dno: str = "SAAS-01", name: str = "法兰底板") -> BlueprintSpec:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            material="Q235-A",
+            category="plate_with_holes",
+            recommended_sheet_size="A4",
+            recommended_scale="1:1",
+            plate=PlateSpec(length_mm=150.0, width_mm=90.0, thickness_mm=12.0),
+        )
+
+    def test_headless_runner_zero_pyside6_import_in_fresh_subprocess(self):
+        import subprocess
+
+        code = (
+            "import sys; "
+            "import bp2sw.headless_runner as hr; "
+            "assert 'PySide6' not in sys.modules, 'PySide6 leaked on import'; "
+            "rc = hr.run_headless_cli(['--headless', '--help']); "
+            "assert rc == 0, f'expected 0 got {rc}'; "
+            "assert 'PySide6' not in sys.modules, 'PySide6 leaked after --help'; "
+            "print('ZERO_QT_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("ZERO_QT_OK", proc.stdout)
+
+    def test_headless_cli_cp1252_and_none_stdio_resilience(self):
+        import io
+        import subprocess
+        from bp2sw.headless_runner import HeadlessCADRunner, run_headless_cli
+        from bp2sw.sw_engine import BuildOutput
+
+        # 1) --help under strict cp1252 stdout/stderr streams
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        cp_out = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        cp_err = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        with patch("sys.stdout", cp_out), patch("sys.stderr", cp_err):
+            rc_help = run_headless_cli(["--help"])
+        cp_out.flush()
+        cp_err.flush()
+        self.assertEqual(rc_help, 0)
+        self.assertIn("usage: bp2sw --headless", raw_out.getvalue().decode("cp1252"))
+
+        # 2) --help under None stdio streams (PyInstaller console=False)
+        with patch("sys.stdout", None), patch("sys.stderr", None):
+            self.assertEqual(run_headless_cli(["--headless", "--help"]), 0)
+
+        # 3) Invalid flag under strict cp1252 stderr
+        raw_bad_err = io.BytesIO()
+        cp_bad_err = io.TextIOWrapper(raw_bad_err, encoding="cp1252", errors="strict")
+        with patch("sys.stderr", cp_bad_err):
+            rc_unknown = run_headless_cli(["--headless", "--definitely-unknown-flag"])
+        cp_bad_err.flush()
+        self.assertEqual(rc_unknown, 1)
+        self.assertIn("usage: bp2sw --headless", raw_bad_err.getvalue().decode("cp1252"))
+
+        # 4) Chinese JSON response & Chinese progress logs under strict cp1252 streams
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec_file = root / "cn_part.json"
+            spec_file.write_text(
+                self._plate_spec("CN-01", "中文底板部件").model_dump_json(),
+                encoding="utf-8",
+            )
+
+            class ChineseStubEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+                    self.connected_version = "33.0.0.5050"
+
+                def connect(self):
+                    return True, "已连接 SolidWorks 2025 [无头模式-独立实例]"
+
+                def build_part_and_drawing(self, spec, custom_script="", source_dxf_path="", log_cb=None):
+                    if log_cb:
+                        log_cb("正在生成中文工程图与模型")
+                    return BuildOutput(
+                        part_path=str(root / "CN-01_中文底板部件.SLDPRT"),
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.5,
+                        features=["板主体(Extrusion)"],
+                        log_lines=["完成中文建模"],
+                    )
+
+                def shutdown(self):
+                    pass
+
+            runner = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out")),
+                engine_factory=ChineseStubEngine,
+            )
+            raw_json_out = io.BytesIO()
+            raw_prog_err = io.BytesIO()
+            cp_json_out = io.TextIOWrapper(raw_json_out, encoding="cp1252", errors="strict")
+            cp_prog_err = io.TextIOWrapper(raw_prog_err, encoding="cp1252", errors="strict")
+            with patch("sys.stdout", cp_json_out), patch("sys.stderr", cp_prog_err):
+                rc_spec = run_headless_cli(["--headless", "--spec", str(spec_file)], runner=runner)
+            cp_json_out.flush()
+            cp_prog_err.flush()
+            self.assertEqual(rc_spec, 0)
+            parsed = json.loads(raw_json_out.getvalue().decode("cp1252"))
+            self.assertEqual(parsed["status"], "ok")
+            self.assertEqual(parsed["results"][0]["part_name"], "中文底板部件")
+            self.assertIn("[bp2sw-headless]", raw_prog_err.getvalue().decode("cp1252"))
+
+        # 5) Fresh subprocess simulating English Windows CI (PYTHONUTF8=0, PYTHONIOENCODING=cp1252)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp1252"
+        proc_cp = subprocess.run(
+            [sys.executable, "main.py", "--headless", "--help"],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="cp1252",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(proc_cp.returncode, 0, msg=proc_cp.stderr + proc_cp.stdout)
+        self.assertIn("usage: bp2sw --headless", proc_cp.stdout)
+        self.assertNotIn("UnicodeEncodeError", proc_cp.stderr)
+
+    def test_health_check_connected_and_disconnected_always_shuts_down(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+
+        shutdown_calls = []
+
+        class OkEngine:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.connected_version = "33.0.0.5050"
+
+            def connect(self):
+                return True, "已连接 SolidWorks 2025 (v33.0.0.5050) [无头模式-独立实例]"
+
+            def shutdown(self, close_owned_sw=None):
+                shutdown_calls.append(("ok", close_owned_sw))
+
+        class FailEngine:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.connected_version = ""
+
+            def connect(self):
+                return False, "无法连接 SolidWorks"
+
+            def shutdown(self, close_owned_sw=None):
+                shutdown_calls.append(("fail", close_owned_sw))
+
+        runner_ok = HeadlessCADRunner(base_cfg=AppConfig(), engine_factory=OkEngine)
+        resp_ok = runner_ok.run_job(HeadlessJobRequest(mode="health_check"))
+        self.assertEqual(resp_ok.status, "ok")
+        self.assertTrue(resp_ok.sw_connected)
+        self.assertEqual(resp_ok.sw_version, "33.0.0.5050")
+        self.assertTrue(resp_ok.sw_headless)
+        self.assertEqual(len(shutdown_calls), 1)
+
+        runner_fail = HeadlessCADRunner(base_cfg=AppConfig(), engine_factory=FailEngine)
+        resp_fail = runner_fail.run_job(HeadlessJobRequest(mode="health_check"))
+        self.assertEqual(resp_fail.status, "failed")
+        self.assertFalse(resp_fail.sw_connected)
+        self.assertIn("无法连接 SolidWorks", resp_fail.error)
+        self.assertEqual(len(shutdown_calls), 2)
+
+    def test_build_from_spec_inline_and_file_with_overrides_and_non_mutation(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec_file = root / "part_a.json"
+            spec_file.write_text(self._plate_spec("F-01", "文件板").model_dump_json(indent=2), encoding="utf-8")
+            base_cfg = AppConfig(output_dir=str(root / "base_out"), export_step=False, sw_headless_mode=False)
+            seen_cfgs = []
+            shutdown_count = 0
+
+            class StubEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+                    seen_cfgs.append(cfg)
+                    self.connected_version = "34.0.0"
+
+                def connect(self):
+                    return True, "ok"
+
+                def build_part_and_drawing(self, spec, custom_script="", source_dxf_path="", log_cb=None):
+                    if log_cb:
+                        log_cb(f"building {spec.drawing_number}")
+                    return BuildOutput(
+                        part_path=str(Path(self.cfg.output_dir) / f"{spec.drawing_number}.SLDPRT"),
+                        step_path=str(Path(self.cfg.output_dir) / f"{spec.drawing_number}.STEP") if self.cfg.export_step else "",
+                        drawing_path="",
+                        pdf_path="",
+                        dwg_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.25,
+                        features=["板主体(Extrusion)"],
+                        log_lines=[f"built {spec.drawing_number}"],
+                    )
+
+                def shutdown(self):
+                    nonlocal shutdown_count
+                    shutdown_count += 1
+
+            runner = HeadlessCADRunner(base_cfg=base_cfg, engine_factory=StubEngine)
+            req = HeadlessJobRequest(
+                mode="build_from_spec",
+                spec_inline=self._plate_spec("INL-01", "内联板"),
+                input_files=[str(spec_file)],
+                output_dir=str(root / "job_out"),
+                export_step=True,
+                sw_launch_policy="spawn_dedicated",
+                sw_close_on_exit=True,
+            )
+            resp = runner.run_job(req)
+
+            self.assertEqual(resp.status, "ok")
+            self.assertEqual(resp.total, 2)
+            self.assertEqual(resp.succeeded, 2)
+            self.assertEqual(resp.failed, 0)
+            self.assertEqual(shutdown_count, 1)
+            self.assertTrue(seen_cfgs[0].export_step)
+            self.assertEqual(seen_cfgs[0].sw_launch_policy, "spawn_dedicated")
+            self.assertTrue(seen_cfgs[0].sw_close_on_exit)
+            # base_cfg must never be mutated
+            self.assertFalse(base_cfg.export_step)
+            self.assertFalse(base_cfg.sw_headless_mode)
+            # Resolved spec_json persisted
+            self.assertTrue(resp.results[0].artifacts.spec_json)
+            self.assertTrue(Path(resp.results[0].artifacts.spec_json).is_file())
+            self.assertTrue(resp.results[1].artifacts.step.endswith(".STEP"))
+
+    def test_batch_specs_partial_failure_continues_and_shuts_down_once(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            specs_dir = root / "specs"
+            specs_dir.mkdir()
+            (specs_dir / "01_ok.json").write_text(self._plate_spec("OK-01", "正常件").model_dump_json(), encoding="utf-8")
+            (specs_dir / "02_boom.json").write_text(self._plate_spec("BOOM-02", "失败件").model_dump_json(), encoding="utf-8")
+
+            shutdown_calls = []
+
+            class PartialEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+                    self.connected_version = "33.0.0"
+
+                def connect(self):
+                    return True, "ok"
+
+                def build_part_and_drawing(self, spec, custom_script="", source_dxf_path="", log_cb=None):
+                    if spec.drawing_number == "BOOM-02":
+                        raise RuntimeError("zero mass solid")
+                    return BuildOutput(
+                        part_path="ok.SLDPRT",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=0.9,
+                        features=["板主体(Extrusion)"],
+                        log_lines=["done"],
+                    )
+
+                def shutdown(self):
+                    shutdown_calls.append(1)
+
+            runner = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out")),
+                engine_factory=PartialEngine,
+            )
+            resp = runner.run_job(HeadlessJobRequest(mode="batch_specs", input_files=[str(specs_dir)]))
+            self.assertEqual(resp.status, "partial")
+            self.assertEqual(resp.total, 2)
+            self.assertEqual(resp.succeeded, 1)
+            self.assertEqual(resp.failed, 1)
+            self.assertEqual(len(shutdown_calls), 1)
+            self.assertEqual(resp.results[0].status, "ok")
+            self.assertEqual(resp.results[1].status, "failed")
+            self.assertIn("zero mass solid", resp.results[1].error)
+
+    def test_full_pipeline_with_mocked_agent_script_repair_and_qa(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = root / "bp01.png"
+            drw_png = root / "bp01_drw.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\norig")
+            drw_png.write_bytes(b"\x89PNG\r\n\x1a\ndrw")
+
+            custom_spec = BlueprintSpec(
+                drawing_number="C-99",
+                part_name="异形支架",
+                material="Q235-A",
+                category="custom_script",
+                custom_geometry_summary="L-bracket",
+            )
+            agent_calls = []
+
+            class FakeAgent:
+                def analyze_blueprint(self, image_path, **kwargs):
+                    agent_calls.append("analyze")
+                    return custom_spec, 90
+
+                def generate_custom_sw_script(self, spec, previous_error="", **kwargs):
+                    if previous_error:
+                        agent_calls.append("repair")
+                        return CustomScriptResponse(explanation="fixed", python_code="GOOD_SCRIPT")
+                    agent_calls.append("script")
+                    return CustomScriptResponse(explanation="v1", python_code="BAD_SCRIPT")
+
+                def qa_compare_drawing(self, orig_image_path, orig_rotation_deg, generated_drw_png_path, spec=None, **kwargs):
+                    agent_calls.append("qa")
+                    return QAReport(passed=True, score=94, summary="尺寸一致", issues=[])
+
+            shutdown_calls = []
+
+            class RepairEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+                    self.connected_version = "33.0.0"
+
+                def connect(self):
+                    return True, "ok"
+
+                def build_part_and_drawing(self, spec, custom_script="", source_dxf_path="", log_cb=None):
+                    if custom_script == "BAD_SCRIPT":
+                        raise RuntimeError("sketch unclosed")
+                    return BuildOutput(
+                        part_path=str(root / "C-99.SLDPRT"),
+                        drawing_path=str(root / "C-99.SLDDRW"),
+                        pdf_path=str(root / "C-99.pdf"),
+                        preview_3d_path="",
+                        preview_drw_path=str(drw_png),
+                        calculated_mass_kg=2.1,
+                        features=["Extrusion1(Extrusion)"],
+                        log_lines=["repaired ok"],
+                    )
+
+                def shutdown(self):
+                    shutdown_calls.append(1)
+
+            runner = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out"), auto_repair_script_retries=2),
+                engine_factory=RepairEngine,
+                agent_factory=lambda _cfg: FakeAgent(),
+            )
+            resp = runner.run_job(
+                HeadlessJobRequest(mode="full_pipeline", input_files=[str(img)], run_qa=True)
+            )
+            self.assertEqual(resp.status, "ok")
+            self.assertEqual(agent_calls, ["analyze", "script", "repair", "qa"])
+            self.assertEqual(resp.results[0].qa_passed, True)
+            self.assertEqual(resp.results[0].qa_score, 94)
+            self.assertEqual(len(shutdown_calls), 1)
+
+    def test_run_headless_cli_exit_codes_job_stdin_and_result_json(self):
+        import io
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest, run_headless_cli
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s_ok = root / "ok.json"
+            s_bad = root / "bad.json"
+            s_ok.write_text(self._plate_spec("CLI-1", "件1").model_dump_json(), encoding="utf-8")
+            s_bad.write_text(self._plate_spec("CLI-BAD", "件2").model_dump_json(), encoding="utf-8")
+
+            class CliEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+                    self.connected_version = "34.0.0"
+
+                def connect(self):
+                    return True, "ok"
+
+                def build_part_and_drawing(self, spec, custom_script="", source_dxf_path="", log_cb=None):
+                    if spec.drawing_number == "CLI-BAD":
+                        raise RuntimeError("boom")
+                    return BuildOutput(
+                        part_path="p.SLDPRT",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=0.5,
+                        features=[],
+                        log_lines=[],
+                    )
+
+                def shutdown(self):
+                    pass
+
+            runner = HeadlessCADRunner(base_cfg=AppConfig(output_dir=str(root / "out")), engine_factory=CliEngine)
+
+            # 1) --health -> exit 0
+            out_buf = io.StringIO()
+            with patch("sys.stdout", out_buf):
+                rc_h = run_headless_cli(["--headless", "--health"], runner=runner)
+            self.assertEqual(rc_h, 0)
+            self.assertEqual(json.loads(out_buf.getvalue())["status"], "ok")
+
+            # 2) --spec + --result-json -> exit 0
+            res_json = root / "res_ok.json"
+            with patch("sys.stdout", io.StringIO()):
+                rc_ok = run_headless_cli(
+                    ["--headless", "--spec", str(s_ok), "--step", "--no-previews", "--spawn-isolated", "--close-sw", "--result-json", str(res_json)],
+                    runner=runner,
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(res_json.is_file())
+            parsed_ok = json.loads(res_json.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_ok["status"], "ok")
+            self.assertEqual(parsed_ok["succeeded"], 1)
+
+            # 3) --batch-specs with 1 ok + 1 bad -> partial exit 2
+            batch_dir = root / "batch"
+            batch_dir.mkdir()
+            (batch_dir / "a.json").write_text(s_ok.read_text(encoding="utf-8"), encoding="utf-8")
+            (batch_dir / "b.json").write_text(s_bad.read_text(encoding="utf-8"), encoding="utf-8")
+            with patch("sys.stdout", io.StringIO()):
+                rc_part = run_headless_cli(["--headless", "--batch-specs", str(batch_dir)], runner=runner)
+            self.assertEqual(rc_part, 2)
+
+            # 4) --job - (stdin) -> exit 0
+            job_payload = HeadlessJobRequest(mode="build_from_spec", input_files=[str(s_ok)]).model_dump_json()
+            out_stdin = io.StringIO()
+            with patch("sys.stdin", io.StringIO(job_payload)), patch("sys.stdout", out_stdin):
+                rc_stdin = run_headless_cli(["--headless", "--job", "-"], runner=runner)
+            self.assertEqual(rc_stdin, 0)
+            self.assertEqual(json.loads(out_stdin.getvalue())["status"], "ok")
+
+            # 5) Missing mode -> bad CLI input exit 1
+            with patch("sys.stderr", io.StringIO()):
+                rc_bad = run_headless_cli(["--headless"], runner=runner)
+            self.assertEqual(rc_bad, 1)
+
+    def test_build_job_config_isolates_parts_and_drawings_dirs_and_ignores_blank_output_dir(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_cfg = AppConfig(
+                output_dir=str(root / "desktop_out"),
+                parts_output_dir=str(root / "custom_desktop_parts"),
+                drawings_output_dir=str(root / "custom_desktop_drawings"),
+                use_type_subfolders=True,
+            )
+            runner = HeadlessCADRunner(base_cfg=base_cfg)
+
+            job_out = root / "saas_job_001"
+            cfg_override = runner._build_job_config(
+                HeadlessJobRequest(mode="build_from_spec", output_dir=f"  {job_out}  ")
+            )
+            self.assertEqual(cfg_override.output_dir, str(job_out))
+            self.assertEqual(cfg_override.parts_output_dir, "")
+            self.assertEqual(cfg_override.drawings_output_dir, "")
+            self.assertEqual(cfg_override.resolve_parts_dir(), job_out / "01_零件_Parts")
+            self.assertEqual(cfg_override.resolve_drawings_dir(), job_out / "03_工程图_Drawings")
+            # base_cfg remains completely unmutated
+            self.assertEqual(base_cfg.parts_output_dir, str(root / "custom_desktop_parts"))
+            self.assertEqual(base_cfg.drawings_output_dir, str(root / "custom_desktop_drawings"))
+
+            # Whitespace/empty output_dir does not clobber base_cfg.output_dir
+            cfg_blank = runner._build_job_config(
+                HeadlessJobRequest(mode="build_from_spec", output_dir="   ")
+            )
+            self.assertEqual(cfg_blank.output_dir, str(root / "desktop_out"))
+            self.assertEqual(cfg_blank.parts_output_dir, str(root / "custom_desktop_parts"))
+
+    def test_connect_and_agent_factory_exceptions_return_structured_json_and_shutdown(self):
+        import io
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest, run_headless_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec_file = root / "p1.json"
+            spec_file.write_text(self._plate_spec("ERR-01", "异常测试").model_dump_json(), encoding="utf-8")
+            img_file = root / "bp1.png"
+            img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+            shutdown_calls = []
+
+            class ExplodingConnectEngine:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+
+                def connect(self):
+                    raise RuntimeError("CoInitialize COM failure 0x80010106")
+
+                def shutdown(self):
+                    shutdown_calls.append(1)
+
+            # 1) build_from_spec connect() exception -> valid JSON, --result-json written, exit 1, shutdown called
+            runner_spec = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out")),
+                engine_factory=ExplodingConnectEngine,
+            )
+            res_path = root / "err_result.json"
+            out_buf = io.StringIO()
+            with patch("sys.stdout", out_buf), patch("sys.stderr", io.StringIO()):
+                rc = run_headless_cli(
+                    ["--headless", "--spec", str(spec_file), "--result-json", str(res_path)],
+                    runner=runner_spec,
+                )
+            self.assertEqual(rc, 1)
+            self.assertTrue(res_path.is_file())
+            parsed = json.loads(out_buf.getvalue())
+            self.assertEqual(parsed["status"], "failed")
+            self.assertFalse(parsed["sw_connected"])
+            self.assertIn("CoInitialize COM failure", parsed["error"])
+            self.assertEqual(len(shutdown_calls), 1)
+            self.assertEqual(json.loads(res_path.read_text(encoding="utf-8"))["status"], "failed")
+
+            # 2) full_pipeline connect() exception -> structured response + shutdown called
+            runner_pipe = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out")),
+                engine_factory=ExplodingConnectEngine,
+                agent_factory=lambda _cfg: MagicMock(),
+            )
+            resp_pipe = runner_pipe.run_job(
+                HeadlessJobRequest(mode="full_pipeline", input_files=[str(img_file)])
+            )
+            self.assertEqual(resp_pipe.status, "failed")
+            self.assertFalse(resp_pipe.sw_connected)
+            self.assertIn("CoInitialize COM failure", resp_pipe.error)
+            self.assertEqual(len(shutdown_calls), 2)
+
+            # 3) _default_agent_factory rejects antigravity_bridge cleanly in full_pipeline
+            runner_bridge = HeadlessCADRunner(
+                base_cfg=AppConfig(output_dir=str(root / "out"), ai_engine="antigravity_bridge"),
+                engine_factory=ExplodingConnectEngine,
+            )
+            resp_bridge = runner_bridge.run_job(
+                HeadlessJobRequest(mode="full_pipeline", input_files=[str(img_file)])
+            )
+            self.assertEqual(resp_bridge.status, "failed")
+            self.assertIn("antigravity_bridge", resp_bridge.error)
+            # Engine was not even constructed/connected before agent factory rejected bridge mode
+            self.assertEqual(len(shutdown_calls), 2)
+
+
+class TestHeadlessGUIAndWorker(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_settings_dialog_headless_controls_persist(self):
+        import bp2sw.config as cfg_mod
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = AppConfig(export_sldprt=True)
+                dlg = SettingsDialog(cfg)
+                try:
+                    self.assertFalse(dlg.chk_sw_headless.isChecked())
+                    self.assertTrue(dlg.chk_sw_hide_docs.isChecked())
+                    self.assertTrue(dlg.chk_sw_headless_previews.isChecked())
+                    self.assertFalse(dlg.chk_sw_close_exit.isChecked())
+
+                    dlg.chk_sw_headless.setChecked(True)
+                    idx = dlg.cb_sw_launch_policy.findData("spawn_dedicated")
+                    self.assertGreaterEqual(idx, 0)
+                    dlg.cb_sw_launch_policy.setCurrentIndex(idx)
+                    dlg.chk_sw_hide_docs.setChecked(False)
+                    dlg.chk_sw_headless_previews.setChecked(False)
+                    dlg.chk_sw_close_exit.setChecked(True)
+                    dlg._on_accept()
+
+                    reloaded = AppConfig.load()
+                    self.assertTrue(reloaded.sw_headless_mode)
+                    self.assertEqual(reloaded.sw_launch_policy, "spawn_dedicated")
+                    self.assertFalse(reloaded.sw_hide_documents)
+                    self.assertFalse(reloaded.sw_export_previews_in_headless)
+                    self.assertTrue(reloaded.sw_close_on_exit)
+                finally:
+                    dlg.close()
+
+    def test_mainwindow_headless_status_display_and_reconnect_on_settings_change(self):
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from PySide6.QtCore import QObject, Signal
+
+        class DummySWWorker(QObject):
+            sw_connection_changed = Signal(bool, str)
+            task_started = Signal(str)
+            task_log = Signal(str, str)
+            task_finished = Signal(str, object, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, cfg):
+                super().__init__()
+                self.cfg = cfg
+                self.check_calls = 0
+
+            def start(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+            def update_config(self, cfg):
+                self.cfg = cfg
+
+            def enqueue_check_connection(self):
+                self.check_calls += 1
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            base = AppConfig(output_dir=str(root / "out"), auto_check_updates=False, sw_headless_mode=False)
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", DummySWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                base.save()
+                win = mw_mod.MainWindow()
+                try:
+                    # Simulate settings saving headless toggle ON
+                    class FakeSettingsDialog:
+                        def __init__(self, cfg, parent=None, palette=None):
+                            self.cfg = cfg
+                            self.tabs = MagicMock()
+                            self.tabs.count.return_value = 3
+
+                        def exec(self):
+                            self.cfg.sw_headless_mode = True
+                            self.cfg.sw_launch_policy = "spawn_dedicated"
+                            return 1
+
+                    with patch.object(mw_mod, "SettingsDialog", FakeSettingsDialog):
+                        win._open_settings(tab_index=2)
+
+                    self.assertEqual(win.sw_worker.check_calls, 1)
+                    self.assertIn("无头", win.btn_sw_status.toolTip())
+
+                    win._on_sw_connection_changed(True, "已连接 SolidWorks 2025 (v33.0.0)")
+                    self.assertIn("无头", win.btn_sw_status.text())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    self.app.processEvents()
+
+    def test_sw_queue_worker_calls_engine_shutdown_in_finally(self):
+        import bp2sw.workers as workers_mod
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        shutdown_called = []
+
+        class ShutdownTrackingEngine:
+            def __init__(self, cfg):
+                self.cfg = cfg
+
+            def connect(self):
+                return True, "ok"
+
+            def shutdown(self):
+                shutdown_called.append(self.cfg.sw_close_on_exit)
+
+        worker = SolidWorksQueueWorker(AppConfig(sw_headless_mode=True, sw_close_on_exit=False))
+        with patch.object(workers_mod, "SolidWorksEngine", ShutdownTrackingEngine):
+            worker.start()
+            time.sleep(0.05)
+            worker.update_config(AppConfig(sw_headless_mode=True, sw_close_on_exit=True))
+            worker.shutdown()
+            worker.deleteLater()
+
+        self.assertEqual(shutdown_called, [True])
+
+    def test_mainwindow_auto_qa_skips_without_modal_dialog_when_headless_preview_missing(self):
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtWidgets import QMessageBox
+        from bp2sw.sw_engine import BuildOutput
+
+        class DummySWWorker(QObject):
+            sw_connection_changed = Signal(bool, str)
+            task_started = Signal(str)
+            task_log = Signal(str, str)
+            task_finished = Signal(str, object, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, cfg):
+                super().__init__()
+                self.cfg = cfg
+
+            def start(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+            def update_config(self, cfg):
+                self.cfg = cfg
+
+            def enqueue_check_connection(self):
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            img = root / "scan.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nscan")
+            base = AppConfig(
+                output_dir=str(root / "out"),
+                auto_check_updates=False,
+                auto_qa_after_sw=True,
+                sw_headless_mode=True,
+                sw_export_previews_in_headless=False,
+                export_progress_xlsx=False,
+            )
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", DummySWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                base.save()
+                win = mw_mod.MainWindow()
+                try:
+                    t = TaskRecord(task_id="h1", drawing_number="HL-QA-01", image_path=str(img))
+                    win.tasks = [t]
+                    win.task_map = {t.task_id: t}
+                    win._rebuild_table()
+
+                    out = BuildOutput(
+                        part_path=str(root / "HL-QA-01.SLDPRT"),
+                        drawing_path=str(root / "HL-QA-01.SLDDRW"),
+                        pdf_path=str(root / "HL-QA-01.pdf"),
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.2,
+                        features=["板主体(Extrusion)"],
+                        log_lines=[],
+                    )
+                    with patch.object(QMessageBox, "information") as mock_info, \
+                         patch.object(win, "_check_engine_ready", return_value=True):
+                        win._on_sw_finished("h1", out, "")
+                        mock_info.assert_not_called()
+
+                    self.assertIn("跳过自动视觉 QA", win.log_box.toPlainText())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    self.app.processEvents()
 
 
 if __name__ == "__main__":

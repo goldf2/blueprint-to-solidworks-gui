@@ -96,14 +96,14 @@ jobs:
 
           ### 使用说明
           1. 下载下方 **$zipName** 并解压到任意英文/中文目录（无需安装 Python）；
-          2. 确保本机已打开 **SolidWorks 2025**，双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
+          2. 确保本机已安装 **SolidWorks 2025 / 2026**（或兼容版本），双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
           3. 本版本已内置 **GitHub Releases 自动检查更新与一键自更新**（状态栏右下角显示当前版本与更新提示）。
 
           ### 核心特性
-          - 支持多格式蓝图与 CAD 导入：`JPG/PNG/WMF/EMF/DWG(含样条曲线 SPLINE)/DXF/DWF/DWFx/PDF`
-          - 支持 3 种智能体引擎：Antigravity 自动并发（免粘贴）、Antigravity 桥接、Gemini Interactions API
-          - 可自定义保存路径、目录结构及导出格式：`SLDPRT / STEP / SLDDRW / PDF / DWG / XLSX`
-          - 实时动画进度条、每秒耗时计时与单线程 SolidWorks COM 建模出图队列
+          - **工作台 UI 重构与 4 套 CAD 主题**：25 枚矢量 SVG 图标、拖拽导入、右键快捷菜单、可折叠日志抽屉，支持 `dark_cad / solidworks_light / graphite_pro / blueprint_slate` 实时切换
+          - **SolidWorks 2025 / 2026 多版本兼容与优先级建模队列**：自动探测本机模板、支持打开/单件建模优先插队与防重跑保护
+          - **无头 SolidWorks 模式与 SaaS Worker CLI**：支持后台隐藏文档静默建模（`DocumentVisible=False` / 屏蔽弹窗 / 独立实例隔离）及零 Qt 依赖的 `--headless` JSON 任务接口（`--health / --spec / --batch-specs / --job / --result-json`）
+          - 支持多格式蓝图与 CAD 导入（`JPG/PNG/WMF/EMF/DWG/DXF/DWF/DWFx/PDF`）、3 种智能体引擎与自定义导出格式（`SLDPRT / STEP / SLDDRW / PDF / DWG / XLSX`）
           "@
           $notesFile = "release_notes.md"
           $notes | Out-File -FilePath $notesFile -Encoding utf8

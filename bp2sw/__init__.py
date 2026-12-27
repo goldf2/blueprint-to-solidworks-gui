@@ -1,3 +1,3 @@
 """Blueprint-to-SolidWorks Desktop GUI & Gemini Agent Package."""
 
-__version__ = "1.0.0"
+from .version import APP_VERSION as __version__

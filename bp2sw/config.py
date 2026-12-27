@@ -18,6 +18,11 @@ AI_ENGINES: Dict[str, str] = {
     "gemini_api": "Gemini API Key (Google AI Studio)",
 }
 
+SW_LAUNCH_POLICIES: Dict[str, str] = {
+    "attach_or_spawn": "优先复用已运行的 SW，否则后台静默启动 (推荐)",
+    "spawn_dedicated": "独立拉起无头 SW 实例 (DispatchEx · SaaS 隔离)",
+}
+
 AVAILABLE_GEMINI_MODELS: List[str] = [
     "gemini-4-neon",
     "gemini-4-carbon",
@@ -204,6 +209,13 @@ class AppConfig:
     export_dwg: bool = False
     export_progress_xlsx: bool = True
 
+    sw_headless_mode: bool = False
+    sw_launch_policy: str = "attach_or_spawn"
+    sw_hide_documents: bool = True
+    sw_suppress_dialogs: bool = True
+    sw_export_previews_in_headless: bool = True
+    sw_close_on_exit: bool = False
+
     part_template: str = field(
         default_factory=lambda: _default_template_path("part", DEFAULT_PART_TEMPLATE)
     )
@@ -215,6 +227,10 @@ class AppConfig:
     )
     machine_model_default: str = "DEMO-100"
     last_import_dir: str = str(Path.home() / "Documents")
+
+    def __post_init__(self) -> None:
+        if self.sw_launch_policy not in SW_LAUNCH_POLICIES:
+            self.sw_launch_policy = "attach_or_spawn"
 
     def resolve_parts_dir(self) -> Path:
         if self.parts_output_dir.strip():

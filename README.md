@@ -60,7 +60,33 @@ flowchart LR
 
 ### 5. 实时进度监控、版本管理与一键自动更新
 - **实时流动进度条与每秒耗时计时**：分阶段展示 `AI读取 → 自动扶正 → 生成脚本 → SW建模出图`，第 1 步识图完成后立刻刷新右侧参数 JSON；
-- **内置自动更新器**：启动时静默检查 GitHub Releases 最新版本，也可随时点击右下角 **`v1.0.0 · 检查更新`**，支持 **SHA-256 完整性校验 + 一键下载替换并自动重启**（同时支持独立 `.exe` 便携版与本地源码版）。
+- **内置自动更新器**：启动时静默检查 GitHub Releases 最新版本，也可随时点击右下角 **`v1.1.0 · 检查更新`**，支持 **SHA-256 完整性校验 + 一键下载替换并自动重启**（同时支持独立 `.exe` 便携版与本地源码版）。
+
+### 6. 无头 SolidWorks 模式与 SaaS Worker CLI 用法（`bp2sw/headless_runner.py`）
+面向无人值守批量出图与未来云端 SaaS Worker 队列部署，提供**零 Qt（不加载 PySide6）**的静默 SolidWorks 执行内核与结构化 JSON 契约：
+- **桌面端一键开启**：在 **【⚙ 设置 → 保存位置与生成类型】** 勾选 **启用 SolidWorks 无头静默模式**，可选连接策略：
+  - `attach_or_spawn`（推荐）：若本机已打开桌面 SolidWorks，则无侵入静默复用（不隐藏主窗口、退出时不关闭桌面进程），仅在新建文档期间隐藏文档窗口并屏蔽弹窗；若未运行则后台拉起隐藏实例。
+  - `spawn_dedicated`：通过 `DispatchEx` 拉起独立隐藏实例（`Visible=False` / `UserControl=False`），并支持任务结束后安全回收自启实例（`sw_close_on_exit`）。
+- **无头 CLI / SaaS Worker 调用示例**：
+  ```powershell
+  # 查看全部无头 CLI 参数（不加载 PySide6）
+  .\.venv\Scripts\python.exe main.py --headless --help
+
+  # 健康检查（检测 SolidWorks 连接与本机模板）
+  .\.venv\Scripts\python.exe main.py --headless --health
+
+  # 从单个或批量规格 JSON 无头出图（导出 STEP + PDF，独立实例并在退出时清理）
+  .\.venv\Scripts\python.exe main.py --headless --spec .\part_spec.json --out .\out --step --pdf --spawn-isolated --close-sw --result-json .\result.json
+  .\.venv\Scripts\python.exe main.py --headless --batch-specs .\specs_dir --out .\out --no-previews
+
+  # 从完整 HeadlessJobRequest JSON 文件或标准输入（-）执行 SaaS 作业
+  .\.venv\Scripts\python.exe main.py --headless --job .\job_request.json --result-json .\job_response.json
+  Get-Content .\job_request.json -Raw | .\.venv\Scripts\python.exe main.py --headless --job -
+
+  # 全流程（识图 -> 物理校验 -> 无头 SW 建模出图 -> 可选视觉 QA）
+  .\.venv\Scripts\python.exe main.py --headless --blueprint .\scan01.png --out .\out --qa
+  ```
+- **退出码契约**：`0` = 全部成功（`ok`），`2` = 批次部分成功（`partial`），`1` = 全部失败或参数错误（`failed`）；标准输出返回严格符合 `HeadlessJobResponse` Schema（`schema_version: "1.0"`）的 JSON。
 
 ---
 
@@ -120,7 +146,8 @@ blueprint-to-solidworks-gui/
 │   ├── excel_tracker.py           # BOM 自动匹配解析与彩色 Excel 进度表导出
 │   ├── antigravity_agent.py       # Antigravity CLI 并发引擎与文件桥接管理器
 │   ├── gemini_agent.py            # 官方 google-genai Interactions API 引擎
-│   ├── sw_engine.py               # SolidWorks 2025 COM 建模、样条草图导入与国标出图引擎
+│   ├── sw_engine.py               # SolidWorks 2025/2026 COM 建模、无头静默保护、样条草图导入与国标出图引擎
+│   ├── headless_runner.py         # Zero-Qt 无头 SolidWorks SaaS Worker 编排器与 JSON CLI 入口
 │   ├── workers.py                 # 并发识图 QThreadPool + 单线程 STA SolidWorks 队列
 │   ├── presets.py                 # 内置 3 个离线示例样板（无需 API Key 可直接测试出图）
 │   └── gui/                       # PySide6 暗色 CAD 桌面界面、更新弹窗与设置窗口
