@@ -1,0 +1,7 @@
+# Default owner & mandatory reviewer for core CAD/AI/workflow files
+* @goldf2
+/bp2sw/sw_engine.py @goldf2
+/bp2sw/antigravity_agent.py @goldf2
+/bp2sw/gemini_agent.py @goldf2
+/bp2sw/cad_ingest.py @goldf2
+/.github/ @goldf2

@@ -1,0 +1,16 @@
+name: 新功能建议 / Feature Request
+description: 建议新的参数化零件模板、CAD 格式支持或工作台交互改进
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 需求场景与目标
+      description: 描述你想解决的机械制图或自动化场景
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案（可选）
+      description: 例如希望新增哪种国标工程图视图、导出格式或界面入口

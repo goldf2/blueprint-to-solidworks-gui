@@ -1,0 +1,35 @@
+name: Bug 反馈 / Bug Report
+description: 反馈识图、CAD 导入、SolidWorks 建模出图或 GUI 异常
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述遇到的现象以及预期行为
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: 涉及模块
+      options:
+        - Antigravity / Gemini 智能体识图
+        - 多格式导入 (WMF / DWG / DXF / DWF / PDF)
+        - SolidWorks 3D 建模或国标工程图
+        - 桌面 GUI / 进度条 / 设置项
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与日志
+      description: 请贴出实时日志中的报错片段（注意去除个人路径或 API Key）
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: 例如 Windows 11 + SolidWorks 2025 中文版 + Python 3.12 + AutoCAD 2022
