@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import queue
+import heapq
+import os
+import threading
 import traceback
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
+import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
 
 from .antigravity_agent import AntigravityCLIAgent
@@ -22,29 +25,62 @@ def _make_agent(cfg: AppConfig):
     return GeminiBlueprintAgent(cfg)
 
 
+def _safe_emit(signals_obj: QObject, sig, *args) -> bool:
+    """Emit a Qt signal only if its owning QObject C++ wrapper is still alive."""
+    if not shiboken6.isValid(signals_obj):
+        return False
+    try:
+        sig.emit(*args)
+        return True
+    except RuntimeError:
+        return False
+
+
 class GeminiAnalyzeSignals(QObject):
     started = Signal(str)
     progress = Signal(str, str)  # task_id, stage_text
     spec_ready = Signal(str, str, int, object)  # task_id, spec_json, applied_rot, val_result (before custom_script)
     finished = Signal(str, str, int, object, str)  # task_id, spec_json, applied_rot, val_result, custom_script
     failed = Signal(str, str)
+    settled = Signal()
 
 
 class GeminiAnalyzeRunnable(QRunnable):
     """Concurrent worker for Gemini API or Antigravity CLI blueprint reading + physics check."""
 
-    def __init__(self, cfg: AppConfig, task: TaskRecord, bom_hint: Optional[Dict] = None):
+    def __init__(
+        self,
+        cfg: AppConfig,
+        task: TaskRecord,
+        bom_hint: Optional[Dict] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         super().__init__()
         self.cfg = cfg
         self.task = task
         self.bom_hint = bom_hint
+        self._cancel_event = cancel_event
         self.signals = GeminiAnalyzeSignals()
+
+    def _is_cancelled(self) -> bool:
+        return (self._cancel_event is not None and self._cancel_event.is_set()) or (
+            self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled()
+        )
 
     def run(self):
         tid = self.task.task_id
-        self.signals.started.emit(tid)
+
+        def _emit_progress(msg: str) -> None:
+            if not self._is_cancelled():
+                _safe_emit(self.signals, self.signals.progress, tid, msg)
+
         try:
+            if self._is_cancelled():
+                return
+            _safe_emit(self.signals, self.signals.started, tid)
+
             agent = _make_agent(self.cfg)
+            cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
             merged_hint = dict(self.bom_hint or {})
             if self.task.vector_summary:
                 merged_hint["vector_summary"] = self.task.vector_summary
@@ -55,27 +91,37 @@ class GeminiAnalyzeRunnable(QRunnable):
                 current_rotation_deg=self.task.rotation_deg,
                 bom_hint=merged_hint or None,
                 auto_retry_upright=True,
-                progress_cb=lambda msg: self.signals.progress.emit(tid, msg),
+                progress_cb=_emit_progress,
+                **cancel_kw,
             )
             val = validate_blueprint_spec(spec)
             spec_json = spec.model_dump_json(indent=2)
 
             custom_code = ""
             if spec.category == "custom_script":
+                if self._is_cancelled():
+                    return
                 # Emit intermediate spec immediately so user sees recognized dimensions right away!
-                self.signals.spec_ready.emit(tid, spec_json, applied_rot, val)
+                _safe_emit(self.signals, self.signals.spec_ready, tid, spec_json, applied_rot, val)
                 script_resp = agent.generate_custom_sw_script(
                     spec,
                     image_path=self.task.image_path,
                     rotation_deg=applied_rot,
                     source_dxf_path=self.task.dxf_path,
-                    progress_cb=lambda msg: self.signals.progress.emit(tid, msg),
+                    progress_cb=_emit_progress,
+                    **cancel_kw,
                 )
                 custom_code = script_resp.python_code
 
-            self.signals.finished.emit(tid, spec_json, applied_rot, val, custom_code)
+            if self._is_cancelled():
+                return
+            _safe_emit(self.signals, self.signals.finished, tid, spec_json, applied_rot, val, custom_code)
         except Exception as e:
-            self.signals.failed.emit(tid, f"{e}\n{traceback.format_exc(limit=3)}")
+            if self._is_cancelled():
+                return
+            _safe_emit(self.signals, self.signals.failed, tid, f"{e}\n{traceback.format_exc(limit=3)}")
+        finally:
+            _safe_emit(self.signals, self.signals.settled)
 
 
 class GeminiQASignals(QObject):
@@ -83,39 +129,73 @@ class GeminiQASignals(QObject):
     progress = Signal(str, str)
     finished = Signal(str, object)  # task_id, QAReport
     failed = Signal(str, str)
+    settled = Signal()
 
 
 class GeminiQARunnable(QRunnable):
     """Concurrent visual QA worker comparing original scan vs generated SW drawing PNG."""
 
-    def __init__(self, cfg: AppConfig, task: TaskRecord):
+    def __init__(
+        self,
+        cfg: AppConfig,
+        task: TaskRecord,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         super().__init__()
         self.cfg = cfg
         self.task = task
+        self._cancel_event = cancel_event
         self.signals = GeminiQASignals()
+
+    def _is_cancelled(self) -> bool:
+        return (self._cancel_event is not None and self._cancel_event.is_set()) or (
+            self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled()
+        )
 
     def run(self):
         tid = self.task.task_id
-        self.signals.started.emit(tid)
+
+        def _emit_progress(msg: str) -> None:
+            if not self._is_cancelled():
+                _safe_emit(self.signals, self.signals.progress, tid, msg)
+
         try:
+            if self._is_cancelled():
+                return
+            _safe_emit(self.signals, self.signals.started, tid)
+
             agent = _make_agent(self.cfg)
+            cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
             report = agent.qa_compare_drawing(
                 orig_image_path=self.task.image_path,
                 orig_rotation_deg=self.task.rotation_deg,
                 generated_drw_png_path=self.task.preview_drw_path,
                 spec=self.task.get_spec(),
-                progress_cb=lambda msg: self.signals.progress.emit(tid, msg),
+                progress_cb=_emit_progress,
+                **cancel_kw,
             )
-            self.signals.finished.emit(tid, report)
+            if self._is_cancelled():
+                return
+            _safe_emit(self.signals, self.signals.finished, tid, report)
         except Exception as e:
-            self.signals.failed.emit(tid, f"{e}")
+            if self._is_cancelled():
+                return
+            _safe_emit(self.signals, self.signals.failed, tid, f"{e}")
+        finally:
+            _safe_emit(self.signals, self.signals.settled)
 
 
 class SolidWorksQueueWorker(QThread):
     """
-    Dedicated single-threaded STA COM queue for SolidWorks 2025.
-    Ensures zero COM thread/ActiveDoc collisions while processing batches cleanly.
+    Dedicated single-threaded STA COM queue for SolidWorks 2025/2026.
+    Ensures zero COM thread/ActiveDoc collisions while prioritizing interactive
+    requests ("open", "check") and single-part rebuilds ahead of batch builds.
     """
+
+    PRIORITY_QUIT: int = 0
+    PRIORITY_INTERACTIVE: int = 10
+    PRIORITY_SINGLE_BUILD: int = 20
+    PRIORITY_BATCH_BUILD: int = 30
 
     sw_connection_changed = Signal(bool, str)
     task_started = Signal(str)
@@ -126,123 +206,245 @@ class SolidWorksQueueWorker(QThread):
     def __init__(self, cfg: AppConfig):
         super().__init__()
         self.cfg = cfg
-        self._queue: "queue.Queue[tuple]" = queue.Queue()
-        self._stop_flag = False
-        self._cancel_pending = False
+        self._cond = threading.Condition()
+        self._pending: List[Tuple[int, int, str, object]] = []
+        self._seq: int = 0
+        self._stop_flag: bool = False
+        self._build_generation: int = 0
+        self._active_cmd: Optional[str] = None
+        self._active_build_task_id: Optional[str] = None
 
-    def update_config(self, cfg: AppConfig):
-        self.cfg = cfg
+    def _next_seq(self) -> int:
+        seq = self._seq
+        self._seq += 1
+        return seq
 
-    def enqueue_check_connection(self):
-        self._queue.put(("check", None))
+    @staticmethod
+    def _normalize_path_key(filepath: str) -> str:
+        return os.path.normcase(os.path.abspath(filepath))
 
-    def enqueue_build(self, task: TaskRecord):
-        self._cancel_pending = False
-        self._queue.put(("build", task.model_copy(deep=True)))
+    def update_config(self, cfg: AppConfig) -> None:
+        with self._cond:
+            self.cfg = cfg
 
-    def enqueue_open_file(self, filepath: str):
-        self._queue.put(("open", filepath))
+    def enqueue_check_connection(self) -> bool:
+        with self._cond:
+            if self._stop_flag:
+                return False
+            if any(cmd == "check" for _prio, _seq, cmd, _payload in self._pending):
+                return False
+            heapq.heappush(
+                self._pending,
+                (self.PRIORITY_INTERACTIVE, self._next_seq(), "check", None),
+            )
+            self._cond.notify()
+            return True
 
-    def clear_pending_builds(self):
-        self._cancel_pending = True
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
+    def enqueue_open_file(self, filepath: str) -> bool:
+        norm_key = self._normalize_path_key(filepath)
+        with self._cond:
+            if self._stop_flag:
+                return False
+            for _prio, _seq, cmd, payload in self._pending:
+                if cmd == "open" and self._normalize_path_key(str(payload)) == norm_key:
+                    return False
+            heapq.heappush(
+                self._pending,
+                (self.PRIORITY_INTERACTIVE, self._next_seq(), "open", filepath),
+            )
+            self._cond.notify()
+            return True
 
-    def shutdown(self):
-        self._stop_flag = True
-        self.clear_pending_builds()
-        self._queue.put(("quit", None))
+    def enqueue_build(self, task: TaskRecord, *, high_priority: bool = False) -> bool:
+        task_copy = task.model_copy(deep=True)
+        prio = self.PRIORITY_SINGLE_BUILD if high_priority else self.PRIORITY_BATCH_BUILD
+        with self._cond:
+            if self._stop_flag:
+                return False
+            for idx, (old_prio, old_seq, cmd, payload) in enumerate(self._pending):
+                if cmd == "build" and isinstance(payload, tuple) and len(payload) == 2:
+                    _gen, existing_task = payload
+                    if existing_task.task_id == task_copy.task_id:
+                        new_prio = min(old_prio, prio)
+                        new_seq = self._next_seq() if new_prio < old_prio else old_seq
+                        self._pending[idx] = (
+                            new_prio,
+                            new_seq,
+                            "build",
+                            (self._build_generation, task_copy),
+                        )
+                        heapq.heapify(self._pending)
+                        self._cond.notify()
+                        return False
+            heapq.heappush(
+                self._pending,
+                (prio, self._next_seq(), "build", (self._build_generation, task_copy)),
+            )
+            self._cond.notify()
+            return True
+
+    def clear_pending_builds(self) -> int:
+        with self._cond:
+            self._build_generation += 1
+            before = len(self._pending)
+            self._pending = [item for item in self._pending if item[2] != "build"]
+            removed = before - len(self._pending)
+            if removed:
+                heapq.heapify(self._pending)
+            return removed
+
+    def is_building(self) -> bool:
+        with self._cond:
+            return self._active_cmd == "build"
+
+    def active_build_task_id(self) -> Optional[str]:
+        with self._cond:
+            return self._active_build_task_id
+
+    def pending_build_count(self) -> int:
+        with self._cond:
+            return sum(1 for item in self._pending if item[2] == "build")
+
+    def is_busy_with_builds(self) -> bool:
+        with self._cond:
+            return self._active_cmd == "build" or any(item[2] == "build" for item in self._pending)
+
+    def is_stopping(self) -> bool:
+        with self._cond:
+            return self._stop_flag
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._stop_flag = True
+            self._build_generation += 1
+            self._pending.clear()
+            heapq.heappush(self._pending, (self.PRIORITY_QUIT, self._next_seq(), "quit", None))
+            self._cond.notify_all()
         self.wait(4000)
+
+    def _pop_next_command(self, timeout: float = 0.3) -> Optional[Tuple[str, object, AppConfig]]:
+        with self._cond:
+            if not self._pending and not self._stop_flag:
+                self._cond.wait(timeout=timeout)
+            if self._stop_flag:
+                return ("quit", None, self.cfg)
+            while self._pending:
+                _prio, _seq, cmd, payload = heapq.heappop(self._pending)
+                if cmd == "quit":
+                    return ("quit", None, self.cfg)
+                if cmd == "build":
+                    if not isinstance(payload, tuple) or len(payload) != 2:
+                        continue
+                    gen, task = payload
+                    if gen != self._build_generation:
+                        continue
+                    self._active_cmd = "build"
+                    self._active_build_task_id = task.task_id
+                    return ("build", task, self.cfg)
+                self._active_cmd = cmd
+                self._active_build_task_id = None
+                return (cmd, payload, self.cfg)
+            return None
 
     def run(self):
         engine = SolidWorksEngine(self.cfg)
         ok, msg = engine.connect()
-        self.sw_connection_changed.emit(ok, msg)
+        _safe_emit(self, self.sw_connection_changed, ok, msg)
 
-        while not self._stop_flag:
-            try:
-                cmd, payload = self._queue.get(timeout=0.3)
-            except queue.Empty:
+        while True:
+            item = self._pop_next_command(timeout=0.3)
+            if item is None:
                 continue
-
+            cmd, payload, cmd_cfg = item
             if cmd == "quit":
                 break
 
-            engine.cfg = self.cfg
+            try:
+                engine.cfg = cmd_cfg
 
-            if cmd == "check":
-                ok, msg = engine.connect()
-                self.sw_connection_changed.emit(ok, msg)
-                continue
-
-            if cmd == "open":
-                try:
-                    engine.open_document_in_ui(str(payload))
-                except Exception as e:
-                    self.task_log.emit("", f"打开文件失败: {e}")
-                continue
-
-            if cmd == "build":
-                if self._cancel_pending:
+                if cmd == "check":
+                    ok, msg = engine.connect()
+                    _safe_emit(self, self.sw_connection_changed, ok, msg)
                     continue
-                task: TaskRecord = payload
-                tid = task.task_id
-                self.task_started.emit(tid)
-                try:
-                    spec = task.get_spec()
-                    if spec is None:
-                        raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
 
-                    script = task.custom_script or ""
-                    retries = max(0, int(self.cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
-                    out: Optional[BuildOutput] = None
+                if cmd == "open":
+                    try:
+                        engine.open_document_in_ui(str(payload))
+                        _safe_emit(self, self.task_log, "", f"已在 SolidWorks 中打开: {payload}")
+                    except Exception as e:
+                        _safe_emit(self, self.task_log, "", f"打开文件失败: {e}")
+                    continue
 
-                    can_repair = (
-                        (self.cfg.ai_engine == "gemini_api" and bool(self.cfg.resolve_api_key()))
-                        or (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(self.cfg).is_available()[0])
-                    )
+                if cmd == "build":
+                    task: TaskRecord = payload
+                    tid = task.task_id
+                    _safe_emit(self, self.task_started, tid)
+                    try:
+                        spec = task.get_spec()
+                        if spec is None:
+                            raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
 
-                    if spec.category == "custom_script" and not script.strip() and can_repair:
-                        self.task_log.emit(tid, "当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...")
-                        agent = _make_agent(self.cfg)
-                        gen = agent.generate_custom_sw_script(
-                            spec,
-                            image_path=task.image_path,
-                            rotation_deg=task.rotation_deg,
-                            source_dxf_path=task.dxf_path,
+                        script = task.custom_script or ""
+                        retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
+                        out: Optional[BuildOutput] = None
+
+                        can_repair = (
+                            (cmd_cfg.ai_engine == "gemini_api" and bool(cmd_cfg.resolve_api_key()))
+                            or (cmd_cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(cmd_cfg).is_available()[0])
                         )
-                        script = gen.python_code
 
-                    for attempt in range(retries + 1):
-                        try:
-                            out = engine.build_part_and_drawing(
-                                spec,
-                                custom_script=script,
-                                source_dxf_path=task.dxf_path,
-                                log_cb=lambda m, _t=tid: self.task_log.emit(_t, m),
+                        if spec.category == "custom_script" and not script.strip() and can_repair:
+                            _safe_emit(
+                                self,
+                                self.task_log,
+                                tid,
+                                "当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
                             )
-                            break
-                        except Exception as e:
-                            last_err = f"{e}\n{traceback.format_exc(limit=4)}"
-                            if spec.category == "custom_script" and attempt < retries and can_repair:
-                                self.task_log.emit(tid, f"自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...")
-                                agent = _make_agent(self.cfg)
-                                fixed = agent.generate_custom_sw_script(
-                                    spec,
-                                    image_path=task.image_path,
-                                    rotation_deg=task.rotation_deg,
-                                    previous_error=last_err,
-                                    previous_code=script,
-                                    source_dxf_path=task.dxf_path,
-                                )
-                                script = fixed.python_code
-                            else:
-                                raise
+                            agent = _make_agent(cmd_cfg)
+                            gen = agent.generate_custom_sw_script(
+                                spec,
+                                image_path=task.image_path,
+                                rotation_deg=task.rotation_deg,
+                                source_dxf_path=task.dxf_path,
+                            )
+                            script = gen.python_code
 
-                    assert out is not None
-                    self.task_finished.emit(tid, out, script)
-                except Exception as e:
-                    self.task_failed.emit(tid, f"{e}")
+                        for attempt in range(retries + 1):
+                            try:
+                                out = engine.build_part_and_drawing(
+                                    spec,
+                                    custom_script=script,
+                                    source_dxf_path=task.dxf_path,
+                                    log_cb=lambda m, _t=tid: _safe_emit(self, self.task_log, _t, m),
+                                )
+                                break
+                            except Exception as e:
+                                last_err = f"{e}\n{traceback.format_exc(limit=4)}"
+                                if spec.category == "custom_script" and attempt < retries and can_repair:
+                                    _safe_emit(
+                                        self,
+                                        self.task_log,
+                                        tid,
+                                        f"自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
+                                    )
+                                    agent = _make_agent(cmd_cfg)
+                                    fixed = agent.generate_custom_sw_script(
+                                        spec,
+                                        image_path=task.image_path,
+                                        rotation_deg=task.rotation_deg,
+                                        previous_error=last_err,
+                                        previous_code=script,
+                                        source_dxf_path=task.dxf_path,
+                                    )
+                                    script = fixed.python_code
+                                else:
+                                    raise
+
+                        assert out is not None
+                        _safe_emit(self, self.task_finished, tid, out, script)
+                    except Exception as e:
+                        _safe_emit(self, self.task_failed, tid, f"{e}")
+            finally:
+                with self._cond:
+                    self._active_cmd = None
+                    self._active_build_task_id = None

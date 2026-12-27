@@ -45,6 +45,7 @@ def main() -> int:
             import pymupdf  # noqa: F401
             from google import genai  # noqa: F401
             from PIL import Image  # noqa: F401
+            from PySide6.QtSvg import QSvgRenderer  # noqa: F401
             from PySide6.QtWidgets import QApplication  # noqa: F401
             from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
             from bp2sw.updater import check_for_updates  # noqa: F401
@@ -68,16 +69,18 @@ def main() -> int:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
+    from bp2sw.config import AppConfig
     from bp2sw.gui.main_window import MainWindow
-    from bp2sw.gui.styles import DARK_CAD_QSS
+    from bp2sw.gui.styles import get_theme_qss
 
+    cfg = AppConfig.load()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     ico = _resource_path("assets/app_icon.ico")
     if ico.exists():
         app.setWindowIcon(QIcon(str(ico)))
-    app.setStyleSheet(DARK_CAD_QSS)
+    app.setStyleSheet(get_theme_qss(cfg.theme))
 
     win = MainWindow()
     win.show()

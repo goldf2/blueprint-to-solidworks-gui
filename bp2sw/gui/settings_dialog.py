@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,18 +26,24 @@ from PySide6.QtWidgets import (
 from ..antigravity_agent import AntigravityCLIAgent
 from ..config import (
     AI_ENGINES,
+    AVAILABLE_AGY_AGENTS,
     AVAILABLE_AGY_MODELS,
+    AVAILABLE_AGY_QA_AGENTS,
     AVAILABLE_GEMINI_MODELS,
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
     AppConfig,
+    detect_solidworks_templates,
 )
+from .icons import make_icon
+from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, cfg: AppConfig, parent=None):
+    def __init__(self, cfg: AppConfig, parent=None, palette: Optional[ThemePalette] = None):
         super().__init__(parent)
         self.cfg = cfg
+        self._palette = palette or get_theme_palette(cfg.theme)
         self.setWindowTitle("系统设置 - 智能体引擎、保存路径与生成类型")
         self.resize(690, 580)
 
@@ -55,6 +64,13 @@ class SettingsDialog(QDialog):
         idx = self._engine_keys.index(cfg.ai_engine) if cfg.ai_engine in self._engine_keys else 0
         self.cb_engine.setCurrentIndex(idx)
         form_agy.addRow("当前识图智能体引擎:", self.cb_engine)
+
+        self.cb_theme = QComboBox()
+        for tid in THEME_ORDER:
+            self.cb_theme.addItem(THEMES[tid].label, tid)
+        active_tid = get_theme_palette(cfg.theme).id
+        self.cb_theme.setCurrentIndex(THEME_ORDER.index(active_tid))
+        form_agy.addRow("界面主题:", self.cb_theme)
 
         self.sp_workers = QSpinBox()
         self.sp_workers.setRange(1, 12)
@@ -89,11 +105,25 @@ class SettingsDialog(QDialog):
         self.cb_agy_model.setCurrentText(cfg.agy_model)
         form_agy.addRow("agy CLI 模型 (medium快/high准):", self.cb_agy_model)
 
+        self.cb_agy_agent = QComboBox()
+        self.cb_agy_agent.setEditable(True)
+        self.cb_agy_agent.addItems(AVAILABLE_AGY_AGENTS)
+        self.cb_agy_agent.setCurrentText(cfg.agy_agent)
+        self.cb_agy_agent.setToolTip("留空则使用默认智能体；若本机未安装对应插件会自动回退。")
+        form_agy.addRow("agy 识图智能体:", self.cb_agy_agent)
+
+        self.cb_agy_qa_agent = QComboBox()
+        self.cb_agy_qa_agent.setEditable(True)
+        self.cb_agy_qa_agent.addItems(AVAILABLE_AGY_QA_AGENTS)
+        self.cb_agy_qa_agent.setCurrentText(cfg.agy_qa_agent)
+        self.cb_agy_qa_agent.setToolTip("留空则使用默认智能体；若本机未安装对应插件会自动回退。")
+        form_agy.addRow("agy 质检智能体:", self.cb_agy_qa_agent)
+
         tip_agy = QLabel(
-            "💡 使用【Antigravity 自动并发 (订阅套餐·免粘贴)】无需购买 Gemini API Key，也无需手动粘贴，\n"
-            "点击【⚡ 并发识图】后后台自动多线程调用本机已登录订阅账号的 agy.exe 全自动完成！"
+            "使用【Antigravity 自动并发 (订阅套餐·免粘贴)】无需购买 Gemini API Key，也无需手动粘贴，\n"
+            "点击【1. 识图】后后台自动多线程调用本机已登录订阅账号的 agy.exe 全自动完成。"
         )
-        tip_agy.setStyleSheet("color: #38bdf8; font-size: 12px; padding: 6px; background: #132236; border-radius: 5px;")
+        tip_agy.setObjectName("tipBanner")
         tip_agy.setWordWrap(True)
         form_agy.addRow("", tip_agy)
         tabs.addTab(tab_agy, "Antigravity 订阅 (推荐)")
@@ -204,10 +234,10 @@ class SettingsDialog(QDialog):
         form_sw.addRow("生成文件类型:", exp_box)
 
         tip_exp = QLabel(
-            "💡 仅勾选 3D 模型（不勾选工程图/PDF/DWG）时，会自动跳过工程图步骤使批量建模提速约 2 倍；\n"
+            "仅勾选 3D 模型（不勾选工程图/PDF/DWG）时，会自动跳过工程图步骤使批量建模提速约 2 倍；\n"
             "勾选 .SLDDRW 时会自动保留其关联的 .SLDPRT 文件，防止工程图丢失参考模型。"
         )
-        tip_exp.setStyleSheet("color: #93c5fd; font-size: 11px; padding: 5px; background: #132236; border-radius: 5px;")
+        tip_exp.setObjectName("tipBanner")
         tip_exp.setWordWrap(True)
         form_sw.addRow("", tip_exp)
 
@@ -220,6 +250,22 @@ class SettingsDialog(QDialog):
         self.ed_a4_tpl = QLineEdit(cfg.drawing_a4_template)
         form_sw.addRow("A4 国标工程图模板:", self._browse_row(self.ed_a4_tpl, "SolidWorks Drawing (*.drwdot)"))
 
+        tpl_action_row = QHBoxLayout()
+        self.btn_detect_sw_tpl = QPushButton("自动探测本机模板")
+        self.btn_detect_sw_tpl.setIconSize(QSize(14, 14))
+        self.btn_detect_sw_tpl.setIcon(
+            make_icon(
+                "scan",
+                self._palette.text_secondary,
+                disabled_color=self._palette.text_disabled,
+                size=14,
+            )
+        )
+        self.btn_detect_sw_tpl.clicked.connect(self._detect_sw_templates)
+        tpl_action_row.addWidget(self.btn_detect_sw_tpl)
+        tpl_action_row.addStretch()
+        form_sw.addRow("", tpl_action_row)
+
         self.ed_machine = QLineEdit(cfg.machine_model_default)
         form_sw.addRow("标题栏默认型号:", self.ed_machine)
         tabs.addTab(tab_sw, "保存位置与生成类型")
@@ -228,6 +274,36 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _detect_sw_templates(self) -> None:
+        detected = detect_solidworks_templates()
+        mapping = (
+            ("part", self.ed_part_tpl, "零件模板"),
+            ("a3", self.ed_a3_tpl, "A3 工程图模板"),
+            ("a4", self.ed_a4_tpl, "A4 工程图模板"),
+        )
+        updated_lines = []
+        for role, edit, label in mapping:
+            found_path = detected.get(role, "")
+            if found_path:
+                edit.setText(found_path)
+                updated_lines.append(f"- {label}: {found_path}")
+
+        if updated_lines:
+            year = detected.get("year", "")
+            year_label = f"SolidWorks {year}" if year else "SolidWorks"
+            QMessageBox.information(
+                self,
+                "探测成功",
+                f"已探测到本机 {year_label} 模板：\n" + "\n".join(updated_lines),
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "未检测到模板",
+                "未在 ProgramData\\SOLIDWORKS 下检测到可用的 .prtdot / .drwdot 模板文件。\n"
+                "请确认已安装 SolidWorks，或手动点击【浏览...】选择模板。",
+            )
 
     def _test_agy_cli(self):
         tmp = AppConfig(agy_cli_path=self.ed_agy_path.text().strip() or "agy")
@@ -273,9 +349,12 @@ class SettingsDialog(QDialog):
             self.tabs.setCurrentIndex(2)
             return
 
+        self.cfg.theme = self.cb_theme.currentData() or "dark_cad"
         self.cfg.ai_engine = self.cb_engine.currentData() or "antigravity_cli"
         self.cfg.agy_cli_path = self.ed_agy_path.text().strip() or "agy"
         self.cfg.agy_model = self.cb_agy_model.currentText().strip()
+        self.cfg.agy_agent = self.cb_agy_agent.currentText().strip()
+        self.cfg.agy_qa_agent = self.cb_agy_qa_agent.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
         self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
         self.cfg.auto_check_updates = self.chk_auto_upd.isChecked()

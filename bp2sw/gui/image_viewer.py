@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPainter, QPixmap, QWheelEvent
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QGraphicsPixmapItem,
     QGraphicsScene,
@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..image_utils import load_oriented_pil_image
+from .icons import make_icon
+from .styles import ThemePalette, get_theme_palette
 
 
 def pil_to_qpixmap(pil_img) -> QPixmap:
@@ -31,13 +33,12 @@ def pil_to_qpixmap(pil_img) -> QPixmap:
 class _ZoomGraphicsView(QGraphicsView):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("viewportCanvas")
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setBackgroundBrush(Qt.GlobalColor.darkGray)
-        self.setStyleSheet("QGraphicsView { background-color: #18202c; border: 1px solid #263244; border-radius: 6px; }")
 
     def wheelEvent(self, event: QWheelEvent):
         factor = 1.18 if event.angleDelta().y() > 0 else 1.0 / 1.18
@@ -49,12 +50,21 @@ class ImageViewerWidget(QWidget):
 
     rotation_changed = Signal(int)
 
-    def __init__(self, allow_rotate: bool = False, empty_hint: str = "暂无图片", parent=None):
+    def __init__(
+        self,
+        allow_rotate: bool = False,
+        empty_hint: str = "暂无图片",
+        palette: Optional[ThemePalette] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self._allow_rotate = allow_rotate
         self._empty_hint = empty_hint
         self._image_path: str = ""
         self._rotation_deg: int = 0
+        self._btn_ccw: Optional[QPushButton] = None
+        self._btn_cw: Optional[QPushButton] = None
+        self._btn_180: Optional[QPushButton] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -62,24 +72,26 @@ class ImageViewerWidget(QWidget):
 
         bar = QHBoxLayout()
         self.lbl_info = QLabel(empty_hint)
-        self.lbl_info.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.lbl_info.setObjectName("mutedLabel")
         bar.addWidget(self.lbl_info, stretch=1)
 
         if allow_rotate:
-            btn_ccw = QPushButton("↺ 左旋90°")
-            btn_cw = QPushButton("↻ 右旋90°")
-            btn_180 = QPushButton("⇅ 180°")
-            btn_ccw.clicked.connect(lambda: self._rotate_by(270))
-            btn_cw.clicked.connect(lambda: self._rotate_by(90))
-            btn_180.clicked.connect(lambda: self._rotate_by(180))
-            for b in (btn_ccw, btn_cw, btn_180):
+            self._btn_ccw = QPushButton("左旋 90°")
+            self._btn_cw = QPushButton("右旋 90°")
+            self._btn_180 = QPushButton("180°")
+            self._btn_ccw.clicked.connect(lambda: self._rotate_by(270))
+            self._btn_cw.clicked.connect(lambda: self._rotate_by(90))
+            self._btn_180.clicked.connect(lambda: self._rotate_by(180))
+            for b in (self._btn_ccw, self._btn_cw, self._btn_180):
                 b.setFixedHeight(28)
+                b.setIconSize(QSize(14, 14))
                 bar.addWidget(b)
 
-        btn_fit = QPushButton("适应窗口")
-        btn_fit.setFixedHeight(28)
-        btn_fit.clicked.connect(self.fit_to_view)
-        bar.addWidget(btn_fit)
+        self._btn_fit = QPushButton("适应窗口")
+        self._btn_fit.setFixedHeight(28)
+        self._btn_fit.setIconSize(QSize(14, 14))
+        self._btn_fit.clicked.connect(self.fit_to_view)
+        bar.addWidget(self._btn_fit)
         layout.addLayout(bar)
 
         self.scene = QGraphicsScene(self)
@@ -90,6 +102,20 @@ class ImageViewerWidget(QWidget):
         self.view.setScene(self.scene)
         layout.addWidget(self.view, stretch=1)
 
+        self.apply_theme(palette or get_theme_palette("dark_cad"))
+
+    def apply_theme(self, palette: ThemePalette):
+        self.view.setBackgroundBrush(QColor(palette.canvas_bg))
+        fg = palette.text_secondary
+        dis = palette.text_disabled
+        if self._btn_ccw is not None:
+            self._btn_ccw.setIcon(make_icon("rotate-ccw", fg, disabled_color=dis, size=14))
+        if self._btn_cw is not None:
+            self._btn_cw.setIcon(make_icon("rotate-cw", fg, disabled_color=dis, size=14))
+        if self._btn_180 is not None:
+            self._btn_180.setIcon(make_icon("flip-180", fg, disabled_color=dis, size=14))
+        self._btn_fit.setIcon(make_icon("maximize", fg, disabled_color=dis, size=14))
+
     def set_image(self, path: str, rotation_deg: int = 0):
         self._image_path = path or ""
         self._rotation_deg = rotation_deg % 360
@@ -99,7 +125,7 @@ class ImageViewerWidget(QWidget):
             return
 
         try:
-            pil_img = load_oriented_pil_image(self._image_path, self._rotation_deg)
+            pil_img = load_oriented_pil_image(self._image_path, self._rotation_deg, max_side=4096)
             pm = pil_to_qpixmap(pil_img)
             self.pixmap_item.setPixmap(pm)
             self.scene.setSceneRect(pm.rect())
