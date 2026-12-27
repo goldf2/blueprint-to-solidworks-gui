@@ -1,0 +1,550 @@
+"""
+Antigravity subscription-powered concurrent blueprint recognition backends:
+
+1. AntigravityBridgeManager:
+   Zero-install, 100% sanctioned file-bridge + live watcher that pairs this Desktop GUI
+   with Antigravity's parallel subagents (using the user's active Antigravity subscription).
+   - Exports pending batch manifest + BlueprintSpec JSON schema
+   - Generates a 1-click prompt that triggers global skill `bp2sw-concurrent-reader`
+   - Live-polls `_antigravity_bridge/results/*.json` & `qa_results/*.json` as subagents finish!
+
+2. AntigravityCLIAgent:
+   Calls the official Antigravity CLI (`agy -p ... --json-schema ... --output-format json`)
+   concurrently across QThreadPool workers using the user's signed-in Antigravity subscription.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+from .config import AppConfig
+from .image_utils import save_oriented_copy
+from .schemas import BlueprintSpec, CustomScriptResponse, QAReport, TaskRecord
+
+
+@dataclass
+class BridgeSpecResult:
+    task_id: str
+    drawing_number: str
+    spec: BlueprintSpec
+    applied_rotation_deg: int
+    custom_script: str
+    source_file: str
+
+
+@dataclass
+class BridgeQAResult:
+    task_id: str
+    drawing_number: str
+    report: QAReport
+    source_file: str
+
+
+class AntigravityBridgeManager:
+    """Manages file-based real-time collaboration between the Desktop GUI and Antigravity subagents."""
+
+    @staticmethod
+    def ensure_dirs(output_dir: str) -> Dict[str, Path]:
+        root = Path(output_dir) / "_antigravity_bridge"
+        dirs = {
+            "root": root,
+            "results": root / "results",
+            "processed": root / "results_processed",
+            "qa_results": root / "qa_results",
+            "qa_processed": root / "qa_results_processed",
+            "tmp": root / "tmp_oriented",
+        }
+        for d in dirs.values():
+            d.mkdir(parents=True, exist_ok=True)
+        return dirs
+
+    @classmethod
+    def write_schemas(cls, output_dir: str) -> Tuple[Path, Path]:
+        dirs = cls.ensure_dirs(output_dir)
+        spec_schema = dirs["root"] / "blueprint_spec_schema.json"
+        qa_schema = dirs["root"] / "qa_report_schema.json"
+        spec_schema.write_text(
+            json.dumps(BlueprintSpec.model_json_schema(), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        qa_schema.write_text(
+            json.dumps(QAReport.model_json_schema(), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return spec_schema, qa_schema
+
+    @classmethod
+    def export_pending_analyze_batch(
+        cls,
+        tasks: List[TaskRecord],
+        bom_data: Dict[str, Dict],
+        output_dir: str,
+        max_parallel: int = 4,
+    ) -> Tuple[Path, str]:
+        """Write pending_batch.json and return (batch_path, copy_ready_antigravity_prompt)."""
+        dirs = cls.ensure_dirs(output_dir)
+        spec_schema, _ = cls.write_schemas(output_dir)
+
+        items = []
+        for t in tasks:
+            items.append(
+                {
+                    "task_id": t.task_id,
+                    "drawing_number": t.drawing_number,
+                    "part_name": t.part_name,
+                    "material": t.material,
+                    "bom_qty": t.bom_qty,
+                    "bom_weight_kg": t.bom_weight_kg,
+                    "image_path": t.image_path,
+                    "current_rotation_deg": t.rotation_deg,
+                    "output_result_path": str(dirs["results"] / f"{t.task_id}.json"),
+                }
+            )
+
+        batch_path = dirs["root"] / "pending_batch.json"
+        payload = {
+            "mode": "analyze_blueprints",
+            "schema_path": str(spec_schema),
+            "results_dir": str(dirs["results"]),
+            "oriented_tmp_dir": str(dirs["tmp"]),
+            "recommended_parallel_subagents": max(1, int(max_parallel)),
+            "count": len(items),
+            "items": items,
+        }
+        batch_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        prompt = (
+            f"请使用 `bp2sw-concurrent-reader` 技能，读取 `{batch_path}` 中的 {len(items)} 张待识图蓝图，"
+            f"开启最多 {max(1, int(max_parallel))} 个并发子代理完成扶正识图与重量验算，"
+            f"每完成一张立即按 Schema 写入对应的 `output_result_path`（JSON 文件），桌面 GUI 正在实时监听自动导入。"
+        )
+        return batch_path, prompt
+
+    @classmethod
+    def export_pending_qa_batch(
+        cls,
+        tasks: List[TaskRecord],
+        output_dir: str,
+        max_parallel: int = 4,
+    ) -> Tuple[Path, str]:
+        dirs = cls.ensure_dirs(output_dir)
+        _, qa_schema = cls.write_schemas(output_dir)
+
+        items = []
+        for t in tasks:
+            items.append(
+                {
+                    "task_id": t.task_id,
+                    "drawing_number": t.drawing_number,
+                    "part_name": t.part_name,
+                    "orig_image_path": t.image_path,
+                    "orig_rotation_deg": t.rotation_deg,
+                    "generated_drw_png_path": t.preview_drw_path,
+                    "output_qa_path": str(dirs["qa_results"] / f"{t.task_id}.json"),
+                }
+            )
+
+        batch_path = dirs["root"] / "pending_qa_batch.json"
+        payload = {
+            "mode": "visual_qa",
+            "schema_path": str(qa_schema),
+            "qa_results_dir": str(dirs["qa_results"]),
+            "recommended_parallel_subagents": max(1, int(max_parallel)),
+            "count": len(items),
+            "items": items,
+        }
+        batch_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        prompt = (
+            f"请使用 `bp2sw-concurrent-reader` 技能执行视觉 QA：读取 `{batch_path}` 中的 {len(items)} 组原蓝图与工程图，"
+            f"开启并发子代理逐张比对并把 QAReport JSON 写入各自的 `output_qa_path`，桌面 GUI 正在实时监听刷新。"
+        )
+        return batch_path, prompt
+
+    @classmethod
+    def poll_results(cls, output_dir: str) -> Tuple[List[BridgeSpecResult], List[BridgeQAResult], List[str]]:
+        """Poll `_antigravity_bridge/results` and `qa_results` for newly completed JSON files."""
+        dirs = cls.ensure_dirs(output_dir)
+        spec_results: List[BridgeSpecResult] = []
+        qa_results: List[BridgeQAResult] = []
+        errors: List[str] = []
+
+        # 1. Poll blueprint spec results
+        for jf in sorted(dirs["results"].glob("*.json")):
+            try:
+                raw = json.loads(jf.read_text(encoding="utf-8-sig"))
+                # Accept either envelope {"task_id": ..., "applied_rotation_deg": ..., "spec": {...}, "custom_script": "..."}
+                # OR raw BlueprintSpec directly (with filename stem as task_id)
+                if "spec" in raw and isinstance(raw["spec"], dict):
+                    task_id = str(raw.get("task_id") or jf.stem)
+                    applied_rot = int(raw.get("applied_rotation_deg", 0)) % 360
+                    custom_script = str(raw.get("custom_script") or "")
+                    spec = BlueprintSpec.model_validate(raw["spec"])
+                else:
+                    task_id = str(raw.pop("task_id", jf.stem))
+                    applied_rot = int(raw.pop("applied_rotation_deg", 0)) % 360
+                    custom_script = str(raw.pop("custom_script", ""))
+                    spec = BlueprintSpec.model_validate(raw)
+
+                dst = dirs["processed"] / jf.name
+                if dst.exists():
+                    dst.unlink()
+                jf.replace(dst)
+                spec_results.append(
+                    BridgeSpecResult(
+                        task_id=task_id,
+                        drawing_number=spec.drawing_number,
+                        spec=spec,
+                        applied_rotation_deg=applied_rot,
+                        custom_script=custom_script,
+                        source_file=str(dst),
+                    )
+                )
+            except Exception as e:
+                errors.append(f"解析桥接结果 {jf.name} 失败: {e}")
+
+        # 2. Poll visual QA results
+        for jf in sorted(dirs["qa_results"].glob("*.json")):
+            try:
+                raw = json.loads(jf.read_text(encoding="utf-8-sig"))
+                if "report" in raw and isinstance(raw["report"], dict):
+                    task_id = str(raw.get("task_id") or jf.stem)
+                    dno = str(raw.get("drawing_number") or "")
+                    report = QAReport.model_validate(raw["report"])
+                else:
+                    task_id = str(raw.pop("task_id", jf.stem))
+                    dno = str(raw.pop("drawing_number", ""))
+                    report = QAReport.model_validate(raw)
+
+                dst = dirs["qa_processed"] / jf.name
+                if dst.exists():
+                    dst.unlink()
+                jf.replace(dst)
+                qa_results.append(
+                    BridgeQAResult(task_id=task_id, drawing_number=dno, report=report, source_file=str(dst))
+                )
+            except Exception as e:
+                errors.append(f"解析 QA 桥接结果 {jf.name} 失败: {e}")
+
+        return spec_results, qa_results, errors
+
+
+class AntigravityCLIAgent:
+    """Official Antigravity CLI (`agy -p --json-schema --output-format json`) headless runner."""
+
+    _server_lock = threading.Lock()
+    _server_warmed = False
+    _proc_lock = threading.Lock()
+    _active_procs: Set[subprocess.Popen] = set()
+    _cancel_event = threading.Event()
+
+    def __init__(self, cfg: AppConfig):
+        self.cfg = cfg
+
+    @classmethod
+    def reset_cancel(cls):
+        cls._cancel_event.clear()
+
+    @classmethod
+    def cancel_all_running(cls):
+        """Terminate all in-flight agy CLI subprocesses cleanly."""
+        cls._cancel_event.set()
+        with cls._proc_lock:
+            for p in list(cls._active_procs):
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            cls._active_procs.clear()
+
+    def ensure_server_started(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
+        """Warm up the shared local agy server once so concurrent workers never race."""
+        if AntigravityCLIAgent._server_warmed:
+            return
+        with AntigravityCLIAgent._server_lock:
+            if AntigravityCLIAgent._server_warmed:
+                return
+            exe = self.resolve_cli()
+            if not exe:
+                return
+            if progress_cb:
+                progress_cb("启动本地 Antigravity 服务...")
+            try:
+                subprocess.run(
+                    [exe, "server", "start"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+            AntigravityCLIAgent._server_warmed = True
+
+    def resolve_cli(self) -> Optional[str]:
+        cand = (self.cfg.agy_cli_path or "agy").strip()
+        if os.path.isfile(cand):
+            return cand
+        found = shutil.which(cand)
+        if found:
+            return found
+        # Standard Windows user install location from antigravity.google/cli/install.ps1
+        default_win = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+        if default_win.is_file():
+            return str(default_win)
+        return None
+
+    def is_available(self) -> Tuple[bool, str]:
+        exe = self.resolve_cli()
+        if exe:
+            return True, exe
+        return False, "未在本机 PATH 找到 `agy` CLI。请使用【Antigravity 订阅并发协作】模式，或先安装 Antigravity CLI 并登录订阅账号。"
+
+    def _parse_json_str(self, s: str) -> dict:
+        s = s.strip()
+        # 1. Try direct JSON parse FIRST so an outer envelope like
+        #    {"status":"SUCCESS","response":"```json\n{...}\n```"}
+        #    is decoded cleanly before inspecting any inner markdown fences!
+        if s.startswith("{"):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                pass
+        # 2. Strip optional ```json ... ``` markdown fences
+        fence = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", s, flags=re.IGNORECASE)
+        if fence:
+            try:
+                return json.loads(fence.group(1))
+            except json.JSONDecodeError:
+                pass
+        # 3. Fallback: outermost {...} block
+        m = re.search(r"(\{[\s\S]*\})", s)
+        if m:
+            return json.loads(m.group(1))
+        raise RuntimeError(f"无法解析 JSON 内容：{s[:400]}")
+
+    def _extract_json_from_cli_stdout(self, stdout_text: str) -> dict:
+        text = stdout_text.strip()
+        if not text:
+            raise RuntimeError("agy CLI 未返回任何输出。")
+        obj = self._parse_json_str(text)
+
+        # Unwrap official `agy --output-format json` envelope:
+        # {"conversation_id": ..., "status": "SUCCESS", "response": "...", ...}
+        if isinstance(obj, dict):
+            if obj.get("status") and str(obj.get("status")).upper() not in ("SUCCESS", "OK", "COMPLETED"):
+                raise RuntimeError(f"agy 返回状态异常: {obj.get('status')} | {obj.get('error') or obj.get('response')}")
+            for key in ("structured_output", "response", "output", "result", "text"):
+                if key in obj and obj[key]:
+                    inner = obj[key]
+                    if isinstance(inner, dict):
+                        return inner
+                    if isinstance(inner, str):
+                        return self._parse_json_str(inner)
+        return obj
+
+    def _run_agy(
+        self,
+        prompt: str,
+        schema_path: Path,
+        add_dirs: List[str],
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> dict:
+        if self._cancel_event.is_set():
+            raise RuntimeError("任务已被用户取消。")
+        exe = self.resolve_cli()
+        if not exe:
+            raise RuntimeError(self.is_available()[1])
+
+        self.ensure_server_started(progress_cb=progress_cb)
+
+        cmd = [
+            exe,
+            "-p", prompt,
+            "--output-format", "json",
+            "--json-schema", str(schema_path),
+            "--disable-slash-commands",
+        ]
+        if self.cfg.agy_model.strip():
+            cmd.extend(["--model", self.cfg.agy_model.strip()])
+        for d in add_dirs:
+            if d and os.path.isdir(d):
+                cmd.extend(["--add-dir", d])
+
+        timeout_s = max(180, int(self.cfg.timeout_ms / 1000))
+        proc = subprocess.Popen(
+            cmd,
+            cwd=add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        with self._proc_lock:
+            self._active_procs.add(proc)
+        try:
+            stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+        finally:
+            with self._proc_lock:
+                self._active_procs.discard(proc)
+
+        if self._cancel_event.is_set():
+            raise RuntimeError("任务已被用户取消。")
+        if proc.returncode != 0:
+            raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
+        return self._extract_json_from_cli_stdout(stdout_s)
+
+    def analyze_blueprint(
+        self,
+        image_path: str,
+        current_rotation_deg: int = 0,
+        bom_hint: Optional[dict] = None,
+        auto_retry_upright: bool = True,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[BlueprintSpec, int]:
+        dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
+        spec_schema, _ = AntigravityBridgeManager.write_schemas(self.cfg.output_dir)
+        applied_rot = current_rotation_deg % 360
+
+        def _once(rot: int, stage_label: str) -> BlueprintSpec:
+            if progress_cb:
+                progress_cb(stage_label)
+            tmp_png = str(dirs["tmp"] / f"cli_{uuid.uuid4().hex[:8]}.png")
+            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rot)
+            try:
+                hint = ""
+                if bom_hint:
+                    hint = (
+                        f"BOM/CAD参考：图号={bom_hint.get('drawing_number','')}, 名称={bom_hint.get('part_name','')}, "
+                        f"材料={bom_hint.get('material','')}, 净重={bom_hint.get('weight_kg','')}kg。"
+                    )
+                    if bom_hint.get("vector_summary"):
+                        hint += f"\nCAD矢量解析摘要（来自原始 DWG/DXF/PDF/DWF）：{bom_hint['vector_summary']}"
+                    if bom_hint.get("dxf_path"):
+                        hint += "\n注意：本图纸来自含矢量轮廓/样条曲线的 DWG/DXF 文件，如含复杂样条轮廓请选 category='custom_script'，后续建模脚本可直接调用 import_dxf_sketch 1:1 导入真实样条草图！"
+                prompt = (
+                    f"请读取当前目录中的机械蓝图图片 `{os.path.basename(tmp_png)}`（完整路径 `{tmp_png}`，请用高分辨率仔细读取每个数字和公差）。{hint}\n"
+                    f"严格识别标题栏、是否需要顺时针旋转扶正（rotation_needed_deg: 0/90/180/270，标题栏应在右下角）、"
+                    f"以及全部精确几何尺寸/公差/粗糙度/技术要求（注意区分折断画法与折弯，V带轮注意区分基准直径dd上的基准宽度bd与槽距e）。\n"
+                    f"请仅输出严格符合 JSON Schema 的纯 JSON 对象。"
+                )
+                data = self._run_agy(prompt, spec_schema, [str(dirs["tmp"])], progress_cb=progress_cb)
+                return BlueprintSpec.model_validate(data)
+            finally:
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+
+        spec = _once(applied_rot, "AI读取蓝图尺寸中...")
+        if auto_retry_upright and spec.rotation_needed_deg in (90, 180, 270):
+            rot_delta = spec.rotation_needed_deg
+            applied_rot = (applied_rot + rot_delta) % 360
+            spec = _once(applied_rot, f"自动扶正{rot_delta}°后二次精读...")
+            spec.rotation_needed_deg = 0
+        return spec, applied_rot
+
+    def generate_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        image_path: Optional[str] = None,
+        rotation_deg: int = 0,
+        previous_error: str = "",
+        previous_code: str = "",
+        source_dxf_path: str = "",
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> CustomScriptResponse:
+        if progress_cb:
+            progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
+        dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
+        script_schema = dirs["root"] / "custom_script_schema.json"
+        script_schema.write_text(
+            json.dumps(CustomScriptResponse.model_json_schema(), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        add_dirs = [str(dirs["tmp"])]
+        img_note = ""
+        tmp_png = None
+        if image_path and os.path.exists(image_path):
+            tmp_png = str(dirs["tmp"] / f"cli_scr_{uuid.uuid4().hex[:8]}.png")
+            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rotation_deg)
+            img_note = f"\n参考原蓝图图片：`{tmp_png}`。"
+        try:
+            err_block = f"\n上次报错需修复：{previous_error}\n上次代码：\n{previous_code}" if previous_error else ""
+            dxf_block = (
+                f"\n- source_dxf_path (当前已提取原始 DXF 路径: `{source_dxf_path}`)\n"
+                "- import_dxf_sketch(doc, source_dxf_path, plane='front', offset_xy_mm=(0,0), bbox_filter_mm=None, layer_include=None, spline_tol_mm=0.12) -> 直接将 DXF/DWG 中的真实样条曲线(SPLINE)/圆弧/圆/多段线 1:1 绘入 SolidWorks 草图并返回草图名！含样条曲线轮廓的零件请务必优先调用 import_dxf_sketch 再 extrude_boss/revolve_boss！"
+                if source_dxf_path
+                else ""
+            )
+            prompt = (
+                "你是中文 SolidWorks 2025 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
+                "执行环境已提供变量与辅助函数（禁止重新新建/保存/关闭 doc）：\n"
+                "- sw, doc, sm (=doc.SketchManager, 已设 AddToDB=True), fm (=doc.FeatureManager), empty, math, unwrap\n"
+                "- select_plane(doc, ['前视基准面']) / ['上视基准面'] / ['右视基准面']\n"
+                "- find_last_sketch(doc)\n"
+                "- extrude_boss(doc, sk_name, depth_mm, mid_plane=False)\n"
+                "- extrude_cut_through_all(doc, sk_name)\n"
+                "- extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False)\n"
+                f"- revolve_boss(doc, sk_name, angle_deg=360.0){dxf_block}\n"
+                "关键规则：\n"
+                "1. 所有草图坐标单位为【米】（mm / 1000.0）！\n"
+                "2. 画半圆弧槽或圆弧请优先使用 sm.Create3PointArc(x1, y1, 0, x2, y2, 0, xm, ym, 0)（起点、终点、弧上中点），绝对不要反转方向！\n"
+                "3. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
+                "4. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
+                "5. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
+                f"{img_note}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
+            )
+            data = self._run_agy(prompt, script_schema, add_dirs, progress_cb=progress_cb)
+            return CustomScriptResponse.model_validate(data)
+        finally:
+            if tmp_png:
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+
+    def qa_compare_drawing(
+        self,
+        orig_image_path: str,
+        orig_rotation_deg: int,
+        generated_drw_png_path: str,
+        spec: Optional[BlueprintSpec] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> QAReport:
+        if progress_cb:
+            progress_cb("AI视觉对比质检中...")
+        dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
+        _, qa_schema = AntigravityBridgeManager.write_schemas(self.cfg.output_dir)
+        tmp_orig = str(dirs["tmp"] / f"qa_orig_{uuid.uuid4().hex[:8]}.png")
+        save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg)
+        try:
+            ctx = f"参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
+            prompt = (
+                f"请对比原蓝图 `{tmp_orig}` 与 SolidWorks 生成工程图 `{generated_drw_png_path}`。{ctx}\n"
+                f"逐项核对几何形状、孔数/孔位、带槽/键槽、关键尺寸公差、标题栏与文字遮挡，严格按 JSON Schema 输出 QAReport。"
+            )
+            data = self._run_agy(prompt, qa_schema, [str(dirs["tmp"]), str(Path(generated_drw_png_path).parent)], progress_cb=progress_cb)
+            return QAReport.model_validate(data)
+        finally:
+            try:
+                os.remove(tmp_orig)
+            except OSError:
+                pass

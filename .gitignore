@@ -1,0 +1,32 @@
+# Python virtual environment & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime state & caches
+*.log
+.bp2sw_gui_config.json
+bp2sw_project_state.json
+_antigravity_bridge/
+_cad_cache/
+_previews/
+
+# Generated CAD / Office outputs
+*.SLDPRT
+*.SLDASM
+*.SLDDRW
+*.STEP
+*.STP
+*.dwg
+*.dxf
+*.pdf
+*.xlsx
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

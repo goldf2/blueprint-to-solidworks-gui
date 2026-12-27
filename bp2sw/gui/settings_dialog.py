@@ -1,0 +1,304 @@
+"""Settings dialog for Antigravity Subscription / CLI, Gemini API, and SolidWorks paths."""
+
+from __future__ import annotations
+
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..antigravity_agent import AntigravityCLIAgent
+from ..config import (
+    AI_ENGINES,
+    AVAILABLE_AGY_MODELS,
+    AVAILABLE_GEMINI_MODELS,
+    AVAILABLE_RESOLUTIONS,
+    AVAILABLE_THINKING_LEVELS,
+    AppConfig,
+)
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, cfg: AppConfig, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.setWindowTitle("系统设置 - 智能体引擎、保存路径与生成类型")
+        self.resize(690, 580)
+
+        root = QVBoxLayout(self)
+        tabs = QTabWidget(self)
+        self.tabs = tabs
+        root.addWidget(tabs)
+
+        # ---- Tab 1: Antigravity Subscription & Concurrency ----
+        tab_agy = QWidget()
+        form_agy = QFormLayout(tab_agy)
+        form_agy.setSpacing(10)
+
+        self.cb_engine = QComboBox()
+        self._engine_keys = list(AI_ENGINES.keys())
+        for k in self._engine_keys:
+            self.cb_engine.addItem(AI_ENGINES[k], k)
+        idx = self._engine_keys.index(cfg.ai_engine) if cfg.ai_engine in self._engine_keys else 0
+        self.cb_engine.setCurrentIndex(idx)
+        form_agy.addRow("当前识图智能体引擎:", self.cb_engine)
+
+        self.sp_workers = QSpinBox()
+        self.sp_workers.setRange(1, 12)
+        self.sp_workers.setValue(cfg.max_gemini_workers)
+        form_agy.addRow("并发识图子代理 / 线程数:", self.sp_workers)
+
+        self.chk_auto_sw = QCheckBox("识图结果回传后自动排入 SolidWorks 建模与出图（全自动流式流水线）")
+        self.chk_auto_sw.setChecked(cfg.auto_build_sw_after_analyze)
+        form_agy.addRow("", self.chk_auto_sw)
+
+        self.chk_auto_qa = QCheckBox("SolidWorks 建模出图完成后自动触发视觉质检 QA")
+        self.chk_auto_qa.setChecked(cfg.auto_qa_after_sw)
+        form_agy.addRow("", self.chk_auto_qa)
+
+        agy_row = QHBoxLayout()
+        self.ed_agy_path = QLineEdit(cfg.agy_cli_path)
+        self.ed_agy_path.setPlaceholderText("默认 agy（安装 Antigravity CLI 后可用）")
+        btn_test_agy = QPushButton("检测 agy")
+        btn_test_agy.setFixedWidth(82)
+        btn_test_agy.clicked.connect(self._test_agy_cli)
+        agy_row.addWidget(self.ed_agy_path, stretch=1)
+        agy_row.addWidget(btn_test_agy)
+        form_agy.addRow("Antigravity CLI 路径:", agy_row)
+
+        self.cb_agy_model = QComboBox()
+        self.cb_agy_model.setEditable(True)
+        self.cb_agy_model.addItems(AVAILABLE_AGY_MODELS)
+        self.cb_agy_model.setCurrentText(cfg.agy_model)
+        form_agy.addRow("agy CLI 模型 (medium快/high准):", self.cb_agy_model)
+
+        tip_agy = QLabel(
+            "💡 使用【Antigravity 自动并发 (订阅套餐·免粘贴)】无需购买 Gemini API Key，也无需手动粘贴，\n"
+            "点击【⚡ 并发识图】后后台自动多线程调用本机已登录订阅账号的 agy.exe 全自动完成！"
+        )
+        tip_agy.setStyleSheet("color: #38bdf8; font-size: 12px; padding: 6px; background: #132236; border-radius: 5px;")
+        tip_agy.setWordWrap(True)
+        form_agy.addRow("", tip_agy)
+        tabs.addTab(tab_agy, "Antigravity 订阅 (推荐)")
+
+        # ---- Tab 2: Gemini API Key (Optional Standalone) ----
+        tab_ai = QWidget()
+        form_ai = QFormLayout(tab_ai)
+        form_ai.setSpacing(10)
+
+        key_row = QHBoxLayout()
+        self.ed_api_key = QLineEdit(cfg.gemini_api_key)
+        self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_api_key.setPlaceholderText("Google AI Studio API Key（仅切换为 Gemini API 模式时需要）")
+        btn_toggle_key = QPushButton("显示")
+        btn_toggle_key.setCheckable(True)
+        btn_toggle_key.toggled.connect(
+            lambda checked: self.ed_api_key.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        key_row.addWidget(self.ed_api_key, stretch=1)
+        key_row.addWidget(btn_toggle_key)
+        form_ai.addRow("Gemini API Key:", key_row)
+
+        self.cb_model = QComboBox()
+        self.cb_model.setEditable(True)
+        self.cb_model.addItems(AVAILABLE_GEMINI_MODELS)
+        self.cb_model.setCurrentText(cfg.gemini_model)
+        form_ai.addRow("主识图/建模模型:", self.cb_model)
+
+        self.cb_qa_model = QComboBox()
+        self.cb_qa_model.setEditable(True)
+        self.cb_qa_model.addItems(AVAILABLE_GEMINI_MODELS)
+        self.cb_qa_model.setCurrentText(cfg.qa_model)
+        form_ai.addRow("视觉质检 QA 模型:", self.cb_qa_model)
+
+        self.cb_res = QComboBox()
+        self.cb_res.addItems(AVAILABLE_RESOLUTIONS)
+        self.cb_res.setCurrentText(cfg.media_resolution)
+        form_ai.addRow("图像识图清晰度:", self.cb_res)
+
+        self.cb_think = QComboBox()
+        self.cb_think.addItems(AVAILABLE_THINKING_LEVELS)
+        self.cb_think.setCurrentText(cfg.thinking_level)
+        form_ai.addRow("思考深度 (thinking_level):", self.cb_think)
+
+        self.sp_retries = QSpinBox()
+        self.sp_retries.setRange(0, 5)
+        self.sp_retries.setValue(cfg.auto_repair_script_retries)
+        form_ai.addRow("自定义脚本自动修复次数:", self.sp_retries)
+
+        self.ed_base_url = QLineEdit(cfg.gemini_base_url)
+        self.ed_base_url.setPlaceholderText("可选，默认官方端点（留空）")
+        form_ai.addRow("自定义 Base URL:", self.ed_base_url)
+
+        self.ed_proxy = QLineEdit(cfg.http_proxy)
+        self.ed_proxy.setPlaceholderText("可选，如 http://127.0.0.1:7890")
+        form_ai.addRow("HTTP/HTTPS 代理:", self.ed_proxy)
+        tabs.addTab(tab_ai, "Gemini API Key (独立)")
+
+        # ---- Tab 3: Output Location, Export File Types & SolidWorks Templates ----
+        tab_sw = QWidget()
+        form_sw = QFormLayout(tab_sw)
+        form_sw.setSpacing(9)
+
+        self.ed_out_dir = QLineEdit(cfg.output_dir)
+        form_sw.addRow("主输出文件夹:", self._browse_row(self.ed_out_dir, is_dir=True))
+
+        self.chk_subfolders = QCheckBox("按类型自动分子目录存放 (01_零件_Parts / 03_工程图_Drawings)")
+        self.chk_subfolders.setChecked(cfg.use_type_subfolders)
+        form_sw.addRow("", self.chk_subfolders)
+
+        self.ed_parts_dir = QLineEdit(cfg.parts_output_dir)
+        self.ed_parts_dir.setPlaceholderText("可选：单独指定 3D 零件(.SLDPRT/.STEP)保存位置，留空跟随主输出文件夹")
+        form_sw.addRow("3D 零件独立目录:", self._browse_row(self.ed_parts_dir, is_dir=True))
+
+        self.ed_drws_dir = QLineEdit(cfg.drawings_output_dir)
+        self.ed_drws_dir.setPlaceholderText("可选：单独指定工程图(.SLDDRW/.pdf/.dwg)保存位置，留空跟随主输出文件夹")
+        form_sw.addRow("工程图/PDF 独立目录:", self._browse_row(self.ed_drws_dir, is_dir=True))
+
+        # Export file types checkboxes
+        exp_box = QVBoxLayout()
+        exp_row1 = QHBoxLayout()
+        self.chk_exp_prt = QCheckBox("3D 建模 (.SLDPRT)")
+        self.chk_exp_prt.setChecked(cfg.export_sldprt)
+        self.chk_exp_step = QCheckBox("通用 3D (.STEP)")
+        self.chk_exp_step.setChecked(cfg.export_step)
+        self.chk_exp_xlsx = QCheckBox("自动更新进度表 (.xlsx)")
+        self.chk_exp_xlsx.setChecked(cfg.export_progress_xlsx)
+        exp_row1.addWidget(self.chk_exp_prt)
+        exp_row1.addWidget(self.chk_exp_step)
+        exp_row1.addWidget(self.chk_exp_xlsx)
+        exp_row1.addStretch()
+
+        exp_row2 = QHBoxLayout()
+        self.chk_exp_drw = QCheckBox("国标工程图 (.SLDDRW)")
+        self.chk_exp_drw.setChecked(cfg.export_slddrw)
+        self.chk_exp_pdf = QCheckBox("工程图 PDF (.pdf)")
+        self.chk_exp_pdf.setChecked(cfg.export_pdf)
+        self.chk_exp_dwg = QCheckBox("AutoCAD 图纸 (.dwg)")
+        self.chk_exp_dwg.setChecked(cfg.export_dwg)
+        exp_row2.addWidget(self.chk_exp_drw)
+        exp_row2.addWidget(self.chk_exp_pdf)
+        exp_row2.addWidget(self.chk_exp_dwg)
+        exp_row2.addStretch()
+        exp_box.addLayout(exp_row1)
+        exp_box.addLayout(exp_row2)
+        form_sw.addRow("生成文件类型:", exp_box)
+
+        tip_exp = QLabel(
+            "💡 仅勾选 3D 模型（不勾选工程图/PDF/DWG）时，会自动跳过工程图步骤使批量建模提速约 2 倍；\n"
+            "勾选 .SLDDRW 时会自动保留其关联的 .SLDPRT 文件，防止工程图丢失参考模型。"
+        )
+        tip_exp.setStyleSheet("color: #93c5fd; font-size: 11px; padding: 5px; background: #132236; border-radius: 5px;")
+        tip_exp.setWordWrap(True)
+        form_sw.addRow("", tip_exp)
+
+        self.ed_part_tpl = QLineEdit(cfg.part_template)
+        form_sw.addRow("零件模板 (.prtdot):", self._browse_row(self.ed_part_tpl, "SolidWorks Template (*.prtdot)"))
+
+        self.ed_a3_tpl = QLineEdit(cfg.drawing_a3_template)
+        form_sw.addRow("A3 国标工程图模板:", self._browse_row(self.ed_a3_tpl, "SolidWorks Drawing (*.drwdot)"))
+
+        self.ed_a4_tpl = QLineEdit(cfg.drawing_a4_template)
+        form_sw.addRow("A4 国标工程图模板:", self._browse_row(self.ed_a4_tpl, "SolidWorks Drawing (*.drwdot)"))
+
+        self.ed_machine = QLineEdit(cfg.machine_model_default)
+        form_sw.addRow("标题栏默认型号:", self.ed_machine)
+        tabs.addTab(tab_sw, "保存位置与生成类型")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _test_agy_cli(self):
+        tmp = AppConfig(agy_cli_path=self.ed_agy_path.text().strip() or "agy")
+        ok, msg = AntigravityCLIAgent(tmp).is_available()
+        if ok:
+            QMessageBox.information(self, "检测成功", f"已找到 Antigravity CLI：\n{msg}")
+        else:
+            QMessageBox.warning(self, "未检测到 agy CLI", msg)
+
+    def _browse_row(self, line_edit: QLineEdit, file_filter: str = "", is_dir: bool = False) -> QHBoxLayout:
+        row = QHBoxLayout()
+        btn = QPushButton("浏览...")
+        btn.setFixedWidth(72)
+        if is_dir:
+            btn.clicked.connect(lambda: self._pick_dir(line_edit))
+        else:
+            btn.clicked.connect(lambda: self._pick_file(line_edit, file_filter))
+        row.addWidget(line_edit, stretch=1)
+        row.addWidget(btn)
+        return row
+
+    def _pick_dir(self, ed: QLineEdit):
+        d = QFileDialog.getExistingDirectory(self, "选择文件夹", ed.text())
+        if d:
+            ed.setText(d)
+
+    def _pick_file(self, ed: QLineEdit, flt: str):
+        f, _ = QFileDialog.getOpenFileName(self, "选择文件", ed.text(), flt)
+        if f:
+            ed.setText(f)
+
+    def _on_accept(self):
+        if not any(
+            (
+                self.chk_exp_prt.isChecked(),
+                self.chk_exp_step.isChecked(),
+                self.chk_exp_drw.isChecked(),
+                self.chk_exp_pdf.isChecked(),
+                self.chk_exp_dwg.isChecked(),
+            )
+        ):
+            QMessageBox.warning(self, "请至少选择一种生成类型", "请至少勾选一种要生成的文件类型（如 .SLDPRT / .STEP / .SLDDRW / .pdf / .dwg）。")
+            self.tabs.setCurrentIndex(2)
+            return
+
+        self.cfg.ai_engine = self.cb_engine.currentData() or "antigravity_cli"
+        self.cfg.agy_cli_path = self.ed_agy_path.text().strip() or "agy"
+        self.cfg.agy_model = self.cb_agy_model.currentText().strip()
+        self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
+        self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
+
+        self.cfg.gemini_api_key = self.ed_api_key.text().strip()
+        self.cfg.gemini_model = self.cb_model.currentText().strip() or "gemini-4-neon"
+        self.cfg.qa_model = self.cb_qa_model.currentText().strip() or "gemini-helium"
+        self.cfg.media_resolution = self.cb_res.currentText()
+        self.cfg.thinking_level = self.cb_think.currentText()
+        self.cfg.max_gemini_workers = self.sp_workers.value()
+        self.cfg.auto_repair_script_retries = self.sp_retries.value()
+        self.cfg.gemini_base_url = self.ed_base_url.text().strip()
+        self.cfg.http_proxy = self.ed_proxy.text().strip()
+
+        self.cfg.output_dir = self.ed_out_dir.text().strip()
+        self.cfg.use_type_subfolders = self.chk_subfolders.isChecked()
+        self.cfg.parts_output_dir = self.ed_parts_dir.text().strip()
+        self.cfg.drawings_output_dir = self.ed_drws_dir.text().strip()
+        self.cfg.export_sldprt = self.chk_exp_prt.isChecked()
+        self.cfg.export_step = self.chk_exp_step.isChecked()
+        self.cfg.export_slddrw = self.chk_exp_drw.isChecked()
+        self.cfg.export_pdf = self.chk_exp_pdf.isChecked()
+        self.cfg.export_dwg = self.chk_exp_dwg.isChecked()
+        self.cfg.export_progress_xlsx = self.chk_exp_xlsx.isChecked()
+
+        self.cfg.part_template = self.ed_part_tpl.text().strip()
+        self.cfg.drawing_a3_template = self.ed_a3_tpl.text().strip()
+        self.cfg.drawing_a4_template = self.ed_a4_tpl.text().strip()
+        self.cfg.machine_model_default = self.ed_machine.text().strip() or "DEMO-100"
+        self.cfg.save()
+        self.accept()
