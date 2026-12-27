@@ -23,6 +23,8 @@ from bp2sw.excel_tracker import (
 )
 from bp2sw.physics_validator import validate_blueprint_spec
 from bp2sw.presets import get_demo_presets
+from bp2sw.updater import parse_release_payload
+from bp2sw.version import APP_VERSION, is_newer_version, parse_version
 from bp2sw.schemas import (
     BlueprintSpec,
     BushingOrFlangeSpec,
@@ -239,6 +241,45 @@ class TestExcelAndBridge(unittest.TestCase):
         cfg.drawings_output_dir = r"D:\CustomDrws"
         self.assertEqual(cfg.resolve_parts_dir(), Path(r"D:\CustomParts"))
         self.assertEqual(cfg.resolve_drawings_dir(), Path(r"D:\CustomDrws"))
+
+
+class TestVersioningAndUpdater(unittest.TestCase):
+    def test_semver_comparison(self):
+        self.assertEqual(parse_version("v1.0.0"), (1, 0, 0))
+        self.assertEqual(parse_version("1.2"), (1, 2, 0))
+        self.assertTrue(is_newer_version("v1.1.0", "1.0.0"))
+        self.assertTrue(is_newer_version("2.0.0", "1.9.9"))
+        self.assertFalse(is_newer_version("v1.0.0", "1.0.0"))
+        self.assertFalse(is_newer_version("v0.9.9", "1.0.0"))
+        self.assertEqual(parse_version(APP_VERSION)[0], 1)
+
+    def test_parse_github_release_payload(self):
+        payload = {
+            "tag_name": "v1.2.0",
+            "name": "Studio v1.2.0",
+            "html_url": "https://github.com/goldf2/blueprint-to-solidworks-gui/releases/tag/v1.2.0",
+            "body": "Added auto-updater",
+            "published_at": "2026-12-27T10:00:00Z",
+            "zipball_url": "https://api.github.com/repos/goldf2/blueprint-to-solidworks-gui/zipball/v1.2.0",
+            "assets": [
+                {
+                    "name": "Blueprint2SolidWorksStudio-v1.2.0-win64.zip",
+                    "browser_download_url": "https://example.com/app.zip",
+                    "size": 123456789,
+                },
+                {
+                    "name": "Blueprint2SolidWorksStudio-v1.2.0-win64.zip.sha256",
+                    "browser_download_url": "https://example.com/app.zip.sha256",
+                    "size": 128,
+                },
+            ],
+        }
+        info = parse_release_payload(payload)
+        self.assertEqual(info.version, "1.2.0")
+        self.assertEqual(info.tag_name, "v1.2.0")
+        self.assertEqual(info.asset_name, "Blueprint2SolidWorksStudio-v1.2.0-win64.zip")
+        self.assertEqual(info.sha256_url, "https://example.com/app.zip.sha256")
+        self.assertEqual(info.published_at, "2026-12-27")
 
 
 if __name__ == "__main__":

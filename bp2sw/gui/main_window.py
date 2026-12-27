@@ -51,6 +51,8 @@ from ..physics_validator import ValidationResult, validate_blueprint_spec
 from ..presets import get_demo_presets
 from ..schemas import BlueprintSpec, QAReport, TaskRecord
 from ..sw_engine import BuildOutput
+from ..updater import UpdateInfo
+from ..version import APP_VERSION
 from ..workers import (
     GeminiAnalyzeRunnable,
     GeminiQARunnable,
@@ -58,6 +60,7 @@ from ..workers import (
 )
 from .image_viewer import ImageViewerWidget
 from .settings_dialog import SettingsDialog
+from .update_dialog import UpdateCheckThread, UpdateDialog
 
 
 IMG_EXTS = ALL_SUPPORTED_EXTS
@@ -128,6 +131,8 @@ class MainWindow(QMainWindow):
         self.bom_data: Dict[str, Dict] = {}
         self.current_task_id: Optional[str] = None
         self._active_runnables = []
+        self._update_thread: Optional[UpdateCheckThread] = None
+        self._latest_update_info: Optional[UpdateInfo] = None
         # Active background job tracker: key=(kind, tid) -> (stage_text, start_epoch)
         self._running_jobs: Dict[Tuple[str, str], Tuple[str, float]] = {}
 
@@ -141,7 +146,7 @@ class MainWindow(QMainWindow):
         self.sw_worker.task_finished.connect(self._on_sw_finished)
         self.sw_worker.task_failed.connect(self._on_sw_failed)
 
-        self.setWindowTitle("蓝图转 SolidWorks 智能工作台 (Antigravity / Gemini + SolidWorks 2025)")
+        self.setWindowTitle(f"蓝图转 SolidWorks 智能工作台 v{APP_VERSION} (Antigravity / Gemini + SolidWorks 2025)")
         self.resize(1540, 920)
         self._build_ui()
         self._load_saved_state()
@@ -158,6 +163,10 @@ class MainWindow(QMainWindow):
         self.activity_timer.setInterval(1000)
         self.activity_timer.timeout.connect(self._tick_running_progress)
         self.activity_timer.start()
+
+        # Silent startup check for new GitHub Release (3s after UI loads)
+        if self.cfg.auto_check_updates:
+            QTimer.singleShot(3000, lambda: self._check_for_updates(silent=True))
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -450,6 +459,11 @@ class MainWindow(QMainWindow):
         self.btn_output_cfg.clicked.connect(lambda: self._open_settings(tab_index=2))
         self.lbl_model_status = QLabel("")
         self.lbl_stats = QLabel("进度: 0 / 0")
+        self.btn_version = QPushButton(f"v{APP_VERSION} · 检查更新")
+        self.btn_version.setFixedHeight(24)
+        self.btn_version.setStyleSheet("padding: 2px 10px; font-size: 12px;")
+        self.btn_version.setToolTip("检查 GitHub Releases 最新版本并支持一键自动更新")
+        self.btn_version.clicked.connect(lambda: self._check_for_updates(silent=False))
         self._refresh_engine_label()
 
         sb.addWidget(self.lbl_sw_status)
@@ -458,6 +472,7 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.btn_output_cfg)
         sb.addPermanentWidget(self.lbl_model_status)
         sb.addPermanentWidget(self.lbl_stats)
+        sb.addPermanentWidget(self.btn_version)
 
     def _refresh_engine_label(self):
         if self.cfg.ai_engine == "antigravity_bridge":
@@ -1457,6 +1472,46 @@ class MainWindow(QMainWindow):
             self.chk_auto_chain.blockSignals(False)
             self._refresh_engine_label()
             self.log("设置已保存生效。")
+
+    def _check_for_updates(self, silent: bool = False):
+        if self._latest_update_info is not None and not silent:
+            self._open_update_dialog(self._latest_update_info)
+            return
+        if self._update_thread is not None and self._update_thread.isRunning():
+            return
+        if not silent:
+            self.btn_version.setText(f"v{APP_VERSION} · 检查中...")
+            self.log("正在连接 GitHub Releases 检查新版本...")
+        self._update_thread = UpdateCheckThread(http_proxy=self.cfg.http_proxy, parent=self)
+        self._update_thread.result_ready.connect(
+            lambda has_upd, info, msg, _s=silent: self._on_update_check_done(has_upd, info, msg, _s)
+        )
+        self._update_thread.start()
+
+    def _on_update_check_done(self, has_upd: bool, info: Optional[UpdateInfo], msg: str, silent: bool):
+        if has_upd and info is not None:
+            self._latest_update_info = info
+            self.btn_version.setText(f"🆕 更新 {info.tag_name}")
+            self.btn_version.setStyleSheet(
+                "padding: 2px 10px; font-size: 12px; background: #065f46; color: #ecfdf5; border: 1px solid #10b981; font-weight: 700;"
+            )
+            self.log(f"[自动更新] {msg}")
+            self._open_update_dialog(info)
+        else:
+            self.btn_version.setText(f"v{APP_VERSION} · 检查更新")
+            if not silent:
+                self.log(f"[版本检查] {msg}")
+                QMessageBox.information(self, "版本检查", msg)
+
+    def _open_update_dialog(self, info: UpdateInfo):
+        dlg = UpdateDialog(info, http_proxy=self.cfg.http_proxy, parent=self)
+        dlg.restart_requested.connect(self._shutdown_for_update)
+        dlg.exec()
+
+    def _shutdown_for_update(self):
+        self.log("正在退出以应用最新版本更新...")
+        self.close()
+        QApplication.quit()
 
     def closeEvent(self, event):
         self.bridge_timer.stop()

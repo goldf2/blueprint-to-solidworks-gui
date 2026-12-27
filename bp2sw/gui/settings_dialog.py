@@ -69,6 +69,10 @@ class SettingsDialog(QDialog):
         self.chk_auto_qa.setChecked(cfg.auto_qa_after_sw)
         form_agy.addRow("", self.chk_auto_qa)
 
+        self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
+        self.chk_auto_upd.setChecked(cfg.auto_check_updates)
+        form_agy.addRow("", self.chk_auto_upd)
+
         agy_row = QHBoxLayout()
         self.ed_agy_path = QLineEdit(cfg.agy_cli_path)
         self.ed_agy_path.setPlaceholderText("默认 agy（安装 Antigravity CLI 后可用）")
@@ -274,6 +278,7 @@ class SettingsDialog(QDialog):
         self.cfg.agy_model = self.cb_agy_model.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
         self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
+        self.cfg.auto_check_updates = self.chk_auto_upd.isChecked()
 
         self.cfg.gemini_api_key = self.ed_api_key.text().strip()
         self.cfg.gemini_model = self.cb_model.currentText().strip() or "gemini-4-neon"

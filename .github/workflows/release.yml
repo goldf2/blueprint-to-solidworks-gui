@@ -1,0 +1,106 @@
+name: Build & Publish Windows App Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-app:
+    name: build-windows-app
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install runtime & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests before packaging
+        run: |
+          python -m compileall -q main.py bp2sw tests
+          python tests/test_unit.py
+
+      - name: Resolve release tag & verify version sync
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $appVer = (python -c "from bp2sw.version import APP_VERSION; print(APP_VERSION)").Trim()
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "app_ver=$appVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building release $tag (APP_VERSION=$appVer)"
+
+      - name: Build Windows portable app with PyInstaller
+        run: pyinstaller --clean --noconfirm packaging/bp2sw.spec
+
+      - name: Smoke-test frozen executable (--version)
+        shell: pwsh
+        run: |
+          $exe = "dist\Blueprint2SolidWorksStudio\Blueprint2SolidWorksStudio.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--version" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Frozen exe smoke check failed with exit code $($p.ExitCode)" }
+          Write-Host "Frozen exe smoke check passed!"
+
+      - name: Package portable ZIP & SHA-256 checksum
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "Blueprint2SolidWorksStudio-$tag-win64.zip"
+          Compress-Archive -Path "dist\Blueprint2SolidWorksStudio" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath "$zipName.sha256" -Encoding ascii
+          Write-Host "Packaged $zipName ($((Get-Item $zipName).Length) bytes), SHA256=$hash"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "Blueprint2SolidWorksStudio-$tag-win64.zip"
+          $shaName = "$zipName.sha256"
+          $notes = @"
+          ## Blueprint-to-SolidWorks Studio $tag (Windows x64 Portable App)
+
+          ### 使用说明
+          1. 下载下方 **$zipName** 并解压到任意英文/中文目录（无需安装 Python）；
+          2. 确保本机已打开 **SolidWorks 2025**，双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
+          3. 本版本已内置 **GitHub Releases 自动检查更新与一键自更新**（状态栏右下角显示当前版本与更新提示）。
+
+          ### 核心特性
+          - 支持多格式蓝图与 CAD 导入：`JPG/PNG/WMF/EMF/DWG(含样条曲线 SPLINE)/DXF/DWF/DWFx/PDF`
+          - 支持 3 种智能体引擎：Antigravity 自动并发（免粘贴）、Antigravity 桥接、Gemini Interactions API
+          - 可自定义保存路径、目录结构及导出格式：`SLDPRT / STEP / SLDDRW / PDF / DWG / XLSX`
+          - 实时动画进度条、每秒耗时计时与单线程 SolidWorks COM 建模出图队列
+          "@
+          $notesFile = "release_notes.md"
+          $notes | Out-File -FilePath $notesFile -Encoding utf8
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            gh release upload $tag $zipName $shaName --clobber
+            gh release edit $tag --notes-file $notesFile
+          } else {
+            gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile
+          }

@@ -55,6 +55,7 @@ class AppConfig:
     timeout_ms: int = 180000
     auto_build_sw_after_analyze: bool = False
     auto_qa_after_sw: bool = False
+    auto_check_updates: bool = True
     auto_repair_script_retries: int = 2
 
     output_dir: str = str(

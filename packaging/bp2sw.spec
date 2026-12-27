@@ -1,0 +1,77 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller build specification for Blueprint-to-SolidWorks Studio (Windows x64 portable app)."""
+
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+ROOT = Path(SPECPATH).resolve().parent
+
+datas = [
+    (str(ROOT / "assets" / "app_icon.ico"), "assets"),
+    (str(ROOT / "README.md"), "."),
+]
+datas += collect_data_files("ezdxf")
+
+hiddenimports = [
+    "win32com.client",
+    "win32com.gen_py",
+    "pythoncom",
+    "pywintypes",
+    "PIL.WmfImagePlugin",
+    "PIL.BmpImagePlugin",
+    "PIL.JpegImagePlugin",
+    "PIL.PngImagePlugin",
+    "PIL.TiffImagePlugin",
+    "PIL.WebPImagePlugin",
+    "matplotlib.backends.backend_agg",
+]
+hiddenimports += collect_submodules("ezdxf.addons.drawing")
+
+excludes = [
+    "tkinter",
+    "unittest",
+    "pytest",
+    "IPython",
+    "jupyter",
+    "PyQt5",
+    "PyQt6",
+]
+
+a = Analysis(
+    [str(ROOT / "main.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="Blueprint2SolidWorksStudio",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    icon=str(ROOT / "assets" / "app_icon.ico"),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="Blueprint2SolidWorksStudio",
+)
