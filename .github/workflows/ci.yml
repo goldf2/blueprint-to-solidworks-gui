@@ -33,3 +33,82 @@ jobs:
 
       - name: Run offline unit tests
         run: python tests/test_unit.py
+
+  package-windows-preview:
+    name: package-windows-preview
+    if: github.event_name == 'pull_request'
+    needs: unit-tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install runtime & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Windows portable app with PyInstaller
+        run: pyinstaller --clean --noconfirm packaging/bp2sw.spec
+
+      - name: Smoke-test frozen executable (--smoke-check & --headless --help)
+        shell: pwsh
+        run: |
+          $exe = "dist\Blueprint2SolidWorksStudio\Blueprint2SolidWorksStudio.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
+          $outFile = Join-Path (Get-Location) "smoke_result.txt"
+          if (Test-Path $outFile) { Remove-Item $outFile -Force }
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-check", $outFile -PassThru
+          if (-not $p.WaitForExit(45000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path $outFile) { Write-Host (Get-Content $outFile -Raw) }
+            throw "Frozen exe smoke check timed out after 45s!"
+          }
+          if (-not (Test-Path $outFile)) { throw "Smoke check did not write result file!" }
+          $res = (Get-Content $outFile -Raw).Trim()
+          Write-Host $res
+          if ($p.ExitCode -ne 0) { throw "Frozen exe smoke check failed with exit code $($p.ExitCode)" }
+          if (-not $res.StartsWith("SMOKE_OK")) { throw "Unexpected smoke check output: $res" }
+
+          $p2 = Start-Process -FilePath $exe -ArgumentList "--headless", "--help" -PassThru
+          if (-not $p2.WaitForExit(30000)) {
+            Stop-Process -Id $p2.Id -Force -ErrorAction SilentlyContinue
+            throw "Frozen exe --headless --help timed out after 30s!"
+          }
+          if ($p2.ExitCode -ne 0) { throw "Frozen exe --headless --help failed with exit code $($p2.ExitCode)" }
+          Write-Host "Frozen exe smoke check and --headless --help passed!"
+
+      - name: Package portable ZIP & SHA-256 checksum
+        id: pkg
+        shell: pwsh
+        run: |
+          $prNum = "${{ github.event.pull_request.number }}"
+          $shortSha = "${{ github.event.pull_request.head.sha }}".Substring(0, 7)
+          $artifactName = "Blueprint2SolidWorksStudio-pr$prNum-$shortSha-win64"
+          $zipName = "$artifactName.zip"
+          $shaName = "$zipName.sha256"
+          Compress-Archive -Path "dist\Blueprint2SolidWorksStudio" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath $shaName -Encoding ascii
+          Write-Output "artifact_name=$artifactName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "sha_name=$shaName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Packaged $zipName ($((Get-Item $zipName).Length) bytes), SHA256=$hash"
+
+      - name: Upload PR Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: |
+            ${{ steps.pkg.outputs.zip_name }}
+            ${{ steps.pkg.outputs.sha_name }}
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
