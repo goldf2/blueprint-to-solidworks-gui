@@ -29,6 +29,7 @@ from ..config import (
     AVAILABLE_AGY_AGENTS,
     AVAILABLE_AGY_MODELS,
     AVAILABLE_AGY_QA_AGENTS,
+    AVAILABLE_AGY_SCRIPT_AGENTS,
     AVAILABLE_GEMINI_MODELS,
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
@@ -112,6 +113,13 @@ class SettingsDialog(QDialog):
         self.cb_agy_agent.setCurrentText(cfg.agy_agent)
         self.cb_agy_agent.setToolTip("留空则使用默认智能体；若本机未安装对应插件会自动回退。")
         form_agy.addRow("agy 识图智能体:", self.cb_agy_agent)
+
+        self.cb_agy_script_agent = QComboBox()
+        self.cb_agy_script_agent.setEditable(True)
+        self.cb_agy_script_agent.addItems(AVAILABLE_AGY_SCRIPT_AGENTS)
+        self.cb_agy_script_agent.setCurrentText(cfg.agy_script_agent)
+        self.cb_agy_script_agent.setToolTip("用于异形件自定义 SW 脚本生成（推荐只读 sw-script-generator，避免终端权限中断）；留空则自动回退。")
+        form_agy.addRow("agy 脚本智能体:", self.cb_agy_script_agent)
 
         self.cb_agy_qa_agent = QComboBox()
         self.cb_agy_qa_agent.setEditable(True)
@@ -386,6 +394,7 @@ class SettingsDialog(QDialog):
         self.cfg.agy_cli_path = self.ed_agy_path.text().strip() or "agy"
         self.cfg.agy_model = self.cb_agy_model.currentText().strip()
         self.cfg.agy_agent = self.cb_agy_agent.currentText().strip()
+        self.cfg.agy_script_agent = self.cb_agy_script_agent.currentText().strip()
         self.cfg.agy_qa_agent = self.cb_agy_qa_agent.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
         self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
@@ -401,7 +410,13 @@ class SettingsDialog(QDialog):
         self.cfg.gemini_base_url = self.ed_base_url.text().strip()
         self.cfg.http_proxy = self.ed_proxy.text().strip()
 
-        self.cfg.output_dir = self.ed_out_dir.text().strip()
+        out_dir = self.ed_out_dir.text().strip()
+        if not out_dir:
+            QMessageBox.warning(self, "路径无效", "请设置有效的主输出文件夹。")
+            self.tabs.setCurrentIndex(2)
+            return
+
+        self.cfg.output_dir = out_dir
         self.cfg.use_type_subfolders = self.chk_subfolders.isChecked()
         self.cfg.parts_output_dir = self.ed_parts_dir.text().strip()
         self.cfg.drawings_output_dir = self.ed_drws_dir.text().strip()

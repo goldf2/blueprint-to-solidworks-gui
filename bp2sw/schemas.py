@@ -206,6 +206,7 @@ class TaskRecord(BaseModel):
     image_path: str
     source_path: str = ""
     source_kind: str = "image"  # image | wmf | dwg | dxf | dwf | dwfx | pdf
+    source_group: str = ""
     dxf_path: str = ""
     vector_summary: str = ""
     rotation_deg: int = 0  # User/auto clockwise rotation applied to original image

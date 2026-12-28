@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import hashlib
 import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +72,31 @@ def find_accoreconsole() -> Optional[str]:
     return shutil.which("accoreconsole.exe")
 
 
+def _create_ascii_staging_dir() -> Path:
+    """Create a temporary staging directory whose path is pure ASCII when possible for AutoCAD .scr."""
+    p = Path(tempfile.mkdtemp(prefix="bp2sw_cad_"))
+    if str(p).isascii():
+        return p
+    if os.name == "nt":
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            res = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, len(buf))
+            if res > 0:
+                short_p = Path(buf.value)
+                if str(short_p).isascii() and short_p.is_dir():
+                    return short_p
+        except Exception:
+            pass
+    try:
+        shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass
+    public_base = Path(os.environ.get("SystemDrive", "C:") + "\\") / "Users" / "Public"
+    fallback = public_base / f"bp2sw_cad_{uuid.uuid4().hex[:8]}"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 def _file_cache_key(path: str) -> str:
     st = os.stat(path)
     raw = f"{os.path.abspath(path).lower()}|{st.st_size}|{int(st.st_mtime)}"
@@ -96,11 +123,9 @@ def _render_wmf_emf(src_path: str, out_png: str) -> None:
         pass
 
     # 2. Windows GDI+ via .NET System.Drawing (supports ALL raw/placeable WMF & EMF files natively!)
-    src_esc = os.path.abspath(src_path).replace("'", "''")
-    out_esc = os.path.abspath(out_png).replace("'", "''")
     ps_cmd = (
         "Add-Type -AssemblyName System.Drawing; "
-        f"$img = [System.Drawing.Image]::FromFile('{src_esc}'); "
+        "$img = [System.Drawing.Image]::FromFile($env:BP2SW_WMF_SRC); "
         "$w = [Math]::Max(2000, [Math]::Min(3600, $img.Width * 2)); "
         "$h = [int]([Math]::Round($w * ($img.Height / [double][Math]::Max(1, $img.Width)))); "
         "$h = [Math]::Max(400, [Math]::Min(3600, $h)); "
@@ -110,9 +135,14 @@ def _render_wmf_emf(src_path: str, out_png: str) -> None:
         "$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality; "
         "$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; "
         "$g.DrawImage($img, 0, 0, $w, $h); "
-        f"$bmp.Save('{out_esc}', [System.Drawing.Imaging.ImageFormat]::Png); "
+        "$bmp.Save($env:BP2SW_WMF_OUT, [System.Drawing.Imaging.ImageFormat]::Png); "
         "$g.Dispose(); $bmp.Dispose(); $img.Dispose();"
     )
+    ps_env = {
+        **os.environ,
+        "BP2SW_WMF_SRC": os.path.abspath(src_path),
+        "BP2SW_WMF_OUT": os.path.abspath(out_png),
+    }
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-Command", ps_cmd],
         capture_output=True,
@@ -120,6 +150,7 @@ def _render_wmf_emf(src_path: str, out_png: str) -> None:
         encoding="utf-8",
         errors="replace",
         timeout=30,
+        env=ps_env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0 or not os.path.exists(out_png):
@@ -197,13 +228,12 @@ def _render_dwf(src_path: str, out_png: str, cache_dir: Path, key: str) -> str:
     # 4. AutoCAD 2022 headless accoreconsole fallback: attach DWF & plot/pngout
     acc = find_accoreconsole()
     if acc:
-        tmp_dwf = cache_dir / f"in_{key}{ext}"
-        tmp_scr = cache_dir / f"dwf_{key}.scr"
-        tmp_png_ascii = cache_dir / f"dwf_{key}_raw.png"
-        shutil.copy2(src_path, tmp_dwf)
-        if tmp_png_ascii.exists():
-            tmp_png_ascii.unlink()
+        stage_dir = _create_ascii_staging_dir()
+        tmp_dwf = stage_dir / f"in_{key}{ext}"
+        tmp_scr = stage_dir / f"dwf_{key}.scr"
+        tmp_png_ascii = stage_dir / f"dwf_{key}_raw.png"
         try:
+            shutil.copy2(src_path, tmp_dwf)
             tmp_scr.write_text(
                 f'_-DWFATTACH\n"{tmp_dwf}"\n1\n0,0\n1\n0\n_.ZOOM\n_E\n_.PNGOUT\n"{tmp_png_ascii}"\n_ALL\n\n_.QUIT\n_Y\n',
                 encoding="ascii",
@@ -215,15 +245,11 @@ def _render_dwf(src_path: str, out_png: str, cache_dir: Path, key: str) -> str:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if tmp_png_ascii.exists() and tmp_png_ascii.stat().st_size > 500:
+                Path(out_png).parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(tmp_png_ascii), out_png)
                 return "通过 AutoCAD Core Console 渲染 DWF 成功"
         finally:
-            for p in (tmp_dwf, tmp_scr, tmp_png_ascii):
-                try:
-                    if p.exists():
-                        p.unlink()
-                except OSError:
-                    pass
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     # Last-resort small thumbnail from ZIP if anything existed
     if zipfile.is_zipfile(src_path):
@@ -250,14 +276,13 @@ def _convert_dwg_to_dxf(src_dwg: str, out_dxf: str, cache_dir: Path, key: str) -
             "请安装 AutoCAD 或先将图纸另存为 .dxf 导入。"
         )
 
-    # Copy to pure-ASCII path inside cache_dir so AutoCAD .scr handles Chinese folder/file names 100% cleanly
-    tmp_dwg = cache_dir / f"in_{key}.dwg"
-    tmp_dxf = cache_dir / f"out_{key}.dxf"
-    tmp_scr = cache_dir / f"conv_{key}.scr"
-    shutil.copy2(src_dwg, tmp_dwg)
-    if tmp_dxf.exists():
-        tmp_dxf.unlink()
+    # Copy to pure-ASCII staging directory so AutoCAD .scr handles non-ASCII folder/file names cleanly
+    stage_dir = _create_ascii_staging_dir()
+    tmp_dwg = stage_dir / f"in_{key}.dwg"
+    tmp_dxf = stage_dir / f"out_{key}.dxf"
+    tmp_scr = stage_dir / f"conv_{key}.scr"
     try:
+        shutil.copy2(src_dwg, tmp_dwg)
         tmp_scr.write_text(f'_.DXFOUT\n"{tmp_dxf}"\n16\n_.QUIT\n_Y\n', encoding="ascii")
         proc = subprocess.run(
             [acc, "/i", str(tmp_dwg), "/s", str(tmp_scr)],
@@ -270,33 +295,28 @@ def _convert_dwg_to_dxf(src_dwg: str, out_dxf: str, cache_dir: Path, key: str) -
         )
         if not tmp_dxf.exists() or tmp_dxf.stat().st_size < 100:
             raise RuntimeError(f"AutoCAD 转换 DWG->DXF 失败 (exit {proc.returncode}): {(proc.stdout or proc.stderr)[-400:]}")
+        Path(out_dxf).parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(tmp_dxf), out_dxf)
         return out_dxf
     finally:
-        for p in (tmp_dwg, tmp_scr, tmp_dxf):
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _parse_and_render_dxf(dxf_path: str, out_png: str) -> Tuple[int, str]:
     """Parse DXF (with SPLINE/ARC/CIRCLE/TEXT/DIMENSION extraction) and render crisp high-res PNG."""
     import ezdxf
     from ezdxf import bbox as ezdxf_bbox
+    from ezdxf import recover as ezdxf_recover
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
 
     try:
         doc = ezdxf.readfile(dxf_path)
     except Exception:
-        doc, _auditor = ezdxf.recover.readfile(dxf_path)
+        doc, _auditor = ezdxf_recover.readfile(dxf_path)
 
     msp = doc.modelspace()
     counts = {}
@@ -346,17 +366,20 @@ def _parse_and_render_dxf(dxf_path: str, out_png: str) -> Tuple[int, str]:
     except Exception:
         pass
 
-    # Render crisp white-background black-ink PNG via ezdxf + matplotlib
-    fig = plt.figure(figsize=(11, 8), dpi=220)
-    ax = fig.add_axes([0.02, 0.02, 0.96, 0.96])
-    ctx = RenderContext(doc)
-    backend = MatplotlibBackend(ax)
-    cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
-    Frontend(ctx, backend, config=cfg).draw_layout(msp, finalize=True)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    fig.savefig(out_png, dpi=220, facecolor="white")
-    plt.close(fig)
+    # Render crisp white-background black-ink PNG via ezdxf + OO matplotlib Figure (thread/cleanup safe)
+    fig = Figure(figsize=(11, 8), dpi=220)
+    try:
+        FigureCanvasAgg(fig)
+        ax = fig.add_axes([0.02, 0.02, 0.96, 0.96])
+        ctx = RenderContext(doc)
+        backend = MatplotlibBackend(ax)
+        cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
+        Frontend(ctx, backend, config=cfg).draw_layout(msp, finalize=True)
+        ax.set_aspect("equal")
+        ax.axis("off")
+        fig.savefig(out_png, dpi=220, facecolor="white")
+    finally:
+        fig.clear()
 
     parts = []
     if spline_count > 0:

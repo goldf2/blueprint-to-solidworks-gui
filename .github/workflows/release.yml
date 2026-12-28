@@ -45,6 +45,9 @@ jobs:
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $appVer = (python -c "from bp2sw.version import APP_VERSION; print(APP_VERSION)").Trim()
+          if ($tag.TrimStart('v', 'V') -ne $appVer) {
+            throw "Release tag '$tag' does not match APP_VERSION '$appVer'!"
+          }
           Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Output "app_ver=$appVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building release $tag (APP_VERSION=$appVer)"

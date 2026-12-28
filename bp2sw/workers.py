@@ -2,27 +2,57 @@
 
 from __future__ import annotations
 
+import dataclasses
 import heapq
+import inspect
 import os
 import threading
 import traceback
+import uuid
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
 
 from .antigravity_agent import AntigravityCLIAgent
+from .cad_ingest import ingest_source_file
 from .config import AppConfig
+from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
 from .gemini_agent import GeminiBlueprintAgent
 from .physics_validator import validate_blueprint_spec
 from .schemas import BlueprintSpec, QAReport, TaskRecord
 from .sw_engine import BuildOutput, SolidWorksEngine
 
 
-def _make_agent(cfg: AppConfig):
+def _make_agent(cfg: AppConfig, *, ignore_global_cancel: bool = False):
     if cfg.ai_engine == "antigravity_cli":
-        return AntigravityCLIAgent(cfg)
+        return AntigravityCLIAgent(cfg, ignore_global_cancel=ignore_global_cancel)
     return GeminiBlueprintAgent(cfg)
+
+
+def _call_build_part_and_drawing(
+    engine,
+    spec: BlueprintSpec,
+    custom_script: str,
+    source_dxf_path: str,
+    log_cb,
+    output_subdir: str = "",
+    preview_tag: str = "",
+):
+    """Call engine.build_part_and_drawing passing optional disambiguation kwargs when supported."""
+    params = inspect.signature(engine.build_part_and_drawing).parameters
+    kwargs = {
+        "custom_script": custom_script,
+        "source_dxf_path": source_dxf_path,
+        "log_cb": log_cb,
+    }
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or "output_subdir" in params:
+        kwargs["output_subdir"] = output_subdir
+    if has_var_kw or "preview_tag" in params:
+        kwargs["preview_tag"] = preview_tag
+    return engine.build_part_and_drawing(spec, **kwargs)
 
 
 def _safe_emit(signals_obj: QObject, sig, *args) -> bool:
@@ -56,7 +86,7 @@ class GeminiAnalyzeRunnable(QRunnable):
         cancel_event: Optional[threading.Event] = None,
     ):
         super().__init__()
-        self.cfg = cfg
+        self.cfg = dataclasses.replace(cfg)
         self.task = task
         self.bom_hint = bom_hint
         self._cancel_event = cancel_event
@@ -108,6 +138,7 @@ class GeminiAnalyzeRunnable(QRunnable):
                     image_path=self.task.image_path,
                     rotation_deg=applied_rot,
                     source_dxf_path=self.task.dxf_path,
+                    vector_summary=self.task.vector_summary,
                     progress_cb=_emit_progress,
                     **cancel_kw,
                 )
@@ -142,7 +173,7 @@ class GeminiQARunnable(QRunnable):
         cancel_event: Optional[threading.Event] = None,
     ):
         super().__init__()
-        self.cfg = cfg
+        self.cfg = dataclasses.replace(cfg)
         self.task = task
         self._cancel_event = cancel_event
         self.signals = GeminiQASignals()
@@ -205,7 +236,7 @@ class SolidWorksQueueWorker(QThread):
 
     def __init__(self, cfg: AppConfig):
         super().__init__()
-        self.cfg = cfg
+        self.cfg = dataclasses.replace(cfg)
         self._cond = threading.Condition()
         self._pending: List[Tuple[int, int, str, object]] = []
         self._seq: int = 0
@@ -213,6 +244,8 @@ class SolidWorksQueueWorker(QThread):
         self._build_generation: int = 0
         self._active_cmd: Optional[str] = None
         self._active_build_task_id: Optional[str] = None
+        self._active_build_gen: Optional[int] = None
+        self._active_script_cancel: Optional[threading.Event] = None
 
     def _next_seq(self) -> int:
         seq = self._seq
@@ -225,7 +258,7 @@ class SolidWorksQueueWorker(QThread):
 
     def update_config(self, cfg: AppConfig) -> None:
         with self._cond:
-            self.cfg = cfg
+            self.cfg = dataclasses.replace(cfg)
 
     def enqueue_check_connection(self) -> bool:
         with self._cond:
@@ -286,6 +319,8 @@ class SolidWorksQueueWorker(QThread):
     def clear_pending_builds(self) -> int:
         with self._cond:
             self._build_generation += 1
+            if self._active_script_cancel is not None:
+                self._active_script_cancel.set()
             before = len(self._pending)
             self._pending = [item for item in self._pending if item[2] != "build"]
             removed = before - len(self._pending)
@@ -313,14 +348,22 @@ class SolidWorksQueueWorker(QThread):
         with self._cond:
             return self._stop_flag
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout_ms: int = 4000) -> bool:
         with self._cond:
             self._stop_flag = True
             self._build_generation += 1
+            if self._active_script_cancel is not None:
+                self._active_script_cancel.set()
             self._pending.clear()
             heapq.heappush(self._pending, (self.PRIORITY_QUIT, self._next_seq(), "quit", None))
             self._cond.notify_all()
-        self.wait(4000)
+        return bool(self.wait(timeout_ms))
+
+    def _is_build_cancelled(self, cancel_ev: threading.Event, build_gen: int) -> bool:
+        if cancel_ev.is_set():
+            return True
+        with self._cond:
+            return build_gen != self._build_generation or self._stop_flag
 
     def _pop_next_command(self, timeout: float = 0.3) -> Optional[Tuple[str, object, AppConfig]]:
         with self._cond:
@@ -340,15 +383,36 @@ class SolidWorksQueueWorker(QThread):
                         continue
                     self._active_cmd = "build"
                     self._active_build_task_id = task.task_id
+                    self._active_build_gen = gen
+                    self._active_script_cancel = threading.Event()
                     return ("build", task, self.cfg)
                 self._active_cmd = cmd
                 self._active_build_task_id = None
+                self._active_build_gen = None
+                self._active_script_cancel = None
                 return (cmd, payload, self.cfg)
             return None
 
     def run(self):
-        engine = SolidWorksEngine(self.cfg)
         try:
+            import pythoncom as _pythoncom
+        except ImportError:
+            _pythoncom = None
+
+        com_initialized = False
+        if _pythoncom is not None:
+            _pythoncom.CoInitialize()
+            com_initialized = True
+
+        engine = None
+        try:
+            with self._cond:
+                init_cfg = dataclasses.replace(self.cfg)
+            engine_params = inspect.signature(SolidWorksEngine.__init__).parameters
+            if "manage_com" in engine_params:
+                engine = SolidWorksEngine(init_cfg, manage_com=False)
+            else:
+                engine = SolidWorksEngine(init_cfg)
             ok, msg = engine.connect()
             _safe_emit(self, self.sw_connection_changed, ok, msg)
 
@@ -378,6 +442,14 @@ class SolidWorksQueueWorker(QThread):
                     if cmd == "build":
                         task: TaskRecord = payload
                         tid = task.task_id
+                        with self._cond:
+                            cmd_cancel = self._active_script_cancel
+                            cmd_gen = self._active_build_gen
+                        if cmd_cancel is None:
+                            cmd_cancel = threading.Event()
+                        if cmd_gen is None:
+                            with self._cond:
+                                cmd_gen = self._build_generation
                         _safe_emit(self, self.task_started, tid)
                         try:
                             spec = task.get_spec()
@@ -390,7 +462,7 @@ class SolidWorksQueueWorker(QThread):
 
                             can_repair = (
                                 (cmd_cfg.ai_engine == "gemini_api" and bool(cmd_cfg.resolve_api_key()))
-                                or (cmd_cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(cmd_cfg).is_available()[0])
+                                or (cmd_cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(cmd_cfg, ignore_global_cancel=True).is_available()[0])
                             )
 
                             if spec.category == "custom_script" and not script.strip() and can_repair:
@@ -400,34 +472,47 @@ class SolidWorksQueueWorker(QThread):
                                     tid,
                                     "当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
                                 )
-                                agent = _make_agent(cmd_cfg)
+                                agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                                cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
                                 gen = agent.generate_custom_sw_script(
                                     spec,
                                     image_path=task.image_path,
                                     rotation_deg=task.rotation_deg,
                                     source_dxf_path=task.dxf_path,
+                                    vector_summary=task.vector_summary,
+                                    **cancel_kw,
                                 )
+                                if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                                    raise RuntimeError("建模任务已被用户取消。")
                                 script = gen.python_code
 
                             for attempt in range(retries + 1):
+                                if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                                    raise RuntimeError("建模任务已被用户取消。")
                                 try:
-                                    out = engine.build_part_and_drawing(
+                                    out = _call_build_part_and_drawing(
+                                        engine,
                                         spec,
                                         custom_script=script,
                                         source_dxf_path=task.dxf_path,
                                         log_cb=lambda m, _t=tid: _safe_emit(self, self.task_log, _t, m),
+                                        output_subdir=task.source_group,
+                                        preview_tag=task.task_id,
                                     )
                                     break
                                 except Exception as e:
                                     last_err = f"{e}\n{traceback.format_exc(limit=4)}"
                                     if spec.category == "custom_script" and attempt < retries and can_repair:
+                                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                                            raise RuntimeError("建模任务已被用户取消。")
                                         _safe_emit(
                                             self,
                                             self.task_log,
                                             tid,
                                             f"自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
                                         )
-                                        agent = _make_agent(cmd_cfg)
+                                        agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                                        cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
                                         fixed = agent.generate_custom_sw_script(
                                             spec,
                                             image_path=task.image_path,
@@ -435,7 +520,11 @@ class SolidWorksQueueWorker(QThread):
                                             previous_error=last_err,
                                             previous_code=script,
                                             source_dxf_path=task.dxf_path,
+                                            vector_summary=task.vector_summary,
+                                            **cancel_kw,
                                         )
+                                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                                            raise RuntimeError("建模任务已被用户取消。")
                                         script = fixed.python_code
                                     else:
                                         raise
@@ -448,7 +537,105 @@ class SolidWorksQueueWorker(QThread):
                     with self._cond:
                         self._active_cmd = None
                         self._active_build_task_id = None
+                        self._active_build_gen = None
+                        self._active_script_cancel = None
         finally:
-            shutdown_fn = getattr(engine, "shutdown", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
+            try:
+                if engine is not None:
+                    shutdown_fn = getattr(engine, "shutdown", None)
+                    if callable(shutdown_fn):
+                        shutdown_fn()
+                    engine.sw = None
+                    engine._empty = None
+            finally:
+                if com_initialized and _pythoncom is not None:
+                    try:
+                        _pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+
+
+class ImportIngestWorker(QThread):
+    """Sequential background worker for non-raster CAD/WMF/PDF/DWF ingestion.
+
+    Runs sequentially rather than in parallel because matplotlib (used by ezdxf
+    rendering) is not thread-safe.
+    """
+
+    progress = Signal(int, int, str)  # done_index, total, filename
+    item_ready = Signal(object)  # TaskRecord
+    item_failed = Signal(str, str)  # filename, error_message
+    batch_finished = Signal(int, int, bool)  # added, failed, cancelled
+
+    def __init__(
+        self,
+        items: List[Tuple[str, str]],
+        output_dir: str,
+        bom_data: Dict[str, Dict],
+        parent: Optional[QObject] = None,
+    ):
+        super().__init__(parent)
+        self.items: List[Tuple[str, str]] = list(items)
+        self.output_dir: str = output_dir
+        self.bom_data: Dict[str, Dict] = {k: dict(v) for k, v in (bom_data or {}).items()}
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def shutdown(self, timeout_ms: int = 3000) -> bool:
+        self.cancel()
+        return bool(self.wait(timeout_ms))
+
+    def run(self) -> None:
+        total = len(self.items)
+        added = 0
+        failed = 0
+        cancelled = False
+        try:
+            for idx, (raw_path, group) in enumerate(self.items, start=1):
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
+                ap = os.path.abspath(raw_path)
+                name = Path(ap).name
+                _safe_emit(self, self.progress, idx, total, name)
+                try:
+                    ing = ingest_source_file(ap, self.output_dir)
+                except Exception as e:
+                    failed += 1
+                    _safe_emit(self, self.item_failed, name, str(e))
+                    continue
+
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
+
+                dno = guess_drawing_no_from_filename(ap)
+                norm = normalize_drawing_no(dno)
+                bom_hit = self.bom_data.get(norm, {})
+                note_init = ing.vector_summary[:180] if ing.vector_summary else ""
+                task = TaskRecord(
+                    task_id=str(uuid.uuid4())[:8],
+                    drawing_number=bom_hit.get("drawing_number") or dno,
+                    part_name=bom_hit.get("part_name", ""),
+                    material=bom_hit.get("material", ""),
+                    bom_qty=bom_hit.get("qty", ""),
+                    bom_weight_kg=bom_hit.get("weight_kg"),
+                    image_path=ing.render_png_path,
+                    source_path=ing.source_path,
+                    source_kind=ing.source_kind,
+                    source_group=group,
+                    dxf_path=ing.dxf_path,
+                    vector_summary=ing.vector_summary,
+                    notes=note_init,
+                )
+                added += 1
+                _safe_emit(self, self.item_ready, task)
+        finally:
+            if self._cancel_event.is_set():
+                cancelled = True
+            _safe_emit(self, self.batch_finished, added, failed, cancelled)

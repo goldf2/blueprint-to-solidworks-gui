@@ -11,6 +11,7 @@ Battle-tested against Chinese SolidWorks 2025/2026 (v33/v34):
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ast
 import logging
 import math
 import os
@@ -69,8 +70,60 @@ def sanitize_filename(name: str) -> str:
 def parse_scale(scale_str: str) -> Tuple[float, float]:
     m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$", str(scale_str or "1:1"))
     if m:
-        return float(m.group(1)), float(m.group(2))
+        num, den = float(m.group(1)), float(m.group(2))
+        if num > 0 and den > 0:
+            return num, den
     return 1.0, 1.0
+
+
+_FORBIDDEN_CALL_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "input",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+    }
+)
+
+
+_FORBIDDEN_REF_NAMES = frozenset({"win32com", "pythoncom"})
+
+
+def _validate_custom_script_ast(code: str) -> None:
+    """Validate AI-generated SolidWorks custom script AST against unsafe imports/calls/dunders.
+
+    Note: `sw` and `doc` remain trusted SolidWorks COM proxies; this check guards against
+    Python/COM module escapes rather than arbitrary SolidWorks API calls.
+    """
+    tree = ast.parse(code)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name != "math":
+                    raise ValueError(f"自定义脚本禁止导入模块: {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or node.module != "math":
+                raise ValueError(f"自定义脚本禁止从模块导入: {node.module or '.'}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr.endswith("__"):
+                raise ValueError(f"自定义脚本禁止访问双下划线属性: {node.attr}")
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("__") and node.id.endswith("__"):
+                raise ValueError(f"自定义脚本禁止访问双下划线标识符: {node.id}")
+            if node.id in _FORBIDDEN_REF_NAMES:
+                raise ValueError(f"自定义脚本禁止直接引用模块: {node.id}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALL_NAMES:
+                raise ValueError(f"自定义脚本禁止调用危险函数: {node.func.id}")
 
 
 @dataclass
@@ -90,8 +143,9 @@ class BuildOutput:
 class SolidWorksEngine:
     """Single-threaded STA SolidWorks COM controller."""
 
-    def __init__(self, cfg: AppConfig):
+    def __init__(self, cfg: AppConfig, manage_com: bool = True):
         self.cfg = cfg
+        self._manage_com = bool(manage_com)
         self.sw = None
         self._empty = None
         self.connected_version: str = ""
@@ -151,7 +205,7 @@ class SolidWorksEngine:
         return True, base
 
     def connect(self) -> Tuple[bool, str]:
-        if not self._coinitialized:
+        if self._manage_com and not self._coinitialized:
             pythoncom.CoInitialize()
             self._coinitialized = True
         self._empty = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
@@ -338,8 +392,10 @@ class SolidWorksEngine:
         logs: Optional[List[str]] = None,
         *,
         required: bool = True,
+        label: str = "",
     ) -> bool:
         """Save doc silently via Extension.SaveAs3 when headless dialog suppression is active, else doc.SaveAs."""
+        err_prefix = f"SolidWorks 保存 {label} 失败" if label else "SolidWorks 保存文件失败"
         if self.cfg.sw_headless_mode and self.cfg.sw_suppress_dialogs:
             ext = getattr(doc, "Extension", None)
             save_as3 = getattr(ext, "SaveAs3", None) if ext is not None else None
@@ -349,10 +405,14 @@ class SolidWorksEngine:
                 try:
                     ok = save_as3(path, 0, _SW_SAVE_AS_OPTIONS_SILENT, None, None, errs, warns)
                     if ok:
-                        return True
-                    err_val = getattr(errs, "value", errs)
-                    if logs is not None:
-                        logs.append(f"SaveAs3 返回 False (err={err_val})，回退至 SaveAs: {Path(path).name}")
+                        if not required or (os.path.isfile(path) and os.path.getsize(path) > 0):
+                            return True
+                        if logs is not None:
+                            logs.append(f"SaveAs3 返回成功但文件缺失或为空，回退至 SaveAs: {Path(path).name}")
+                    else:
+                        err_val = getattr(errs, "value", errs)
+                        if logs is not None:
+                            logs.append(f"SaveAs3 返回 False (err={err_val})，回退至 SaveAs: {Path(path).name}")
                 except Exception as exc:
                     logger.debug("SaveAs3 failed for %s, falling back to SaveAs: %s", path, exc)
                     if logs is not None:
@@ -366,11 +426,18 @@ class SolidWorksEngine:
             save_ok = True
         if not save_ok:
             if logs is not None:
-                logs.append(f"[错误] SolidWorks 保存文件失败: {path}")
+                logs.append(f"[错误] {err_prefix}: {path}")
             if required:
-                raise RuntimeError(f"SolidWorks 保存文件失败: {path}")
+                raise RuntimeError(f"{err_prefix}: {path}")
             return False
+        if required and not (os.path.isfile(path) and os.path.getsize(path) > 0):
+            if logs is not None:
+                logs.append(f"[错误] {err_prefix}（文件缺失或为空）: {path}")
+            raise RuntimeError(f"{err_prefix}（文件缺失或为空）: {path}")
         return True
+
+    def _save_doc(self, doc, path: str, label: str = "", logs: Optional[List[str]] = None) -> None:
+        self._save_doc_silent(doc, path, logs, required=True, label=label)
 
     def _export_preview_png(self, doc, png_path: str, label: str, logs: List[str]) -> str:
         """Export a 3D or drawing preview PNG, respecting headless preview policies."""
@@ -940,11 +1007,12 @@ class SolidWorksEngine:
         Preserves exact NURBS SPLINE curves via `sm.CreateSpline2` with zero popup dialogs!
         """
         import ezdxf
+        from ezdxf import recover as ezdxf_recover
 
         try:
             dxf_doc = ezdxf.readfile(dxf_path)
         except Exception:
-            dxf_doc, _ = ezdxf.recover.readfile(dxf_path)
+            dxf_doc, _ = ezdxf_recover.readfile(dxf_path)
 
         msp = dxf_doc.modelspace()
         ox, oy = offset_xy_mm
@@ -1044,26 +1112,82 @@ class SolidWorksEngine:
             sm.AddToDB = prev_db
 
     def _run_custom_script(self, doc, code: str, logs: List[str], source_dxf_path: str = ""):
+        _validate_custom_script_ast(code)
+
+        def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "math" and level == 0:
+                return math
+            raise ImportError(f"自定义脚本禁止导入模块: {name}")
+
+        def _select_plane_helper(d, names):
+            seq = [names] if isinstance(names, str) else list(names)
+            lowered = [str(n).lower() for n in seq]
+            if any("top" in n or "上" in n for n in lowered):
+                return self._select_plane(d, "top")
+            if any("right" in n or "右" in n for n in lowered):
+                return self._select_plane(d, "right")
+            return self._select_plane(d, "front")
+
+        safe_builtins = {
+            "abs": abs,
+            "all": all,
+            "any": any,
+            "bool": bool,
+            "dict": dict,
+            "enumerate": enumerate,
+            "float": float,
+            "int": int,
+            "isinstance": isinstance,
+            "len": len,
+            "list": list,
+            "map": map,
+            "max": max,
+            "min": min,
+            "pow": pow,
+            "range": range,
+            "reversed": reversed,
+            "round": round,
+            "set": set,
+            "sorted": sorted,
+            "str": str,
+            "sum": sum,
+            "tuple": tuple,
+            "zip": zip,
+            "Exception": Exception,
+            "RuntimeError": RuntimeError,
+            "ValueError": ValueError,
+            "AssertionError": AssertionError,
+            "TypeError": TypeError,
+            "ZeroDivisionError": ZeroDivisionError,
+            "KeyError": KeyError,
+            "IndexError": IndexError,
+            "print": lambda *a, **kw: logs.append(" ".join(str(x) for x in a)),
+            "__import__": _safe_import,
+        }
+
         sm = doc.SketchManager
         sm.AddToDB = True
         try:
             env = {
+                "__builtins__": safe_builtins,
                 "sw": self.sw,
                 "doc": doc,
                 "sm": sm,
                 "fm": doc.FeatureManager,
                 "empty": self._empty,
                 "math": math,
-                "win32com": win32com,
-                "pythoncom": pythoncom,
+                "VARIANT": win32com.client.VARIANT,
+                "VT_ARRAY": pythoncom.VT_ARRAY,
+                "VT_DISPATCH": pythoncom.VT_DISPATCH,
+                "VT_R8": pythoncom.VT_R8,
+                "VT_I4": pythoncom.VT_I4,
+                "VT_BSTR": pythoncom.VT_BSTR,
+                "VT_BYREF": pythoncom.VT_BYREF,
+                "make_variant": lambda vt, val: win32com.client.VARIANT(vt, val),
                 "unwrap": unwrap,
                 "source_dxf_path": source_dxf_path,
                 "import_dxf_sketch": lambda d, path=source_dxf_path, plane="front", **kw: self._import_dxf_sketch(d, path, plane=plane, **kw),
-                "select_plane": lambda d, names: self._select_plane(
-                    d,
-                    "top" if any("上" in n or "Top" in n for n in names)
-                    else ("right" if any("右" in n or "Right" in n for n in names) else "front"),
-                ),
+                "select_plane": _select_plane_helper,
                 "find_last_sketch": self._find_last_sketch,
                 "extrude_boss": self._extrude_boss,
                 "extrude_cut_through_all": self._extrude_cut_through_all,
@@ -1715,6 +1839,8 @@ class SolidWorksEngine:
         custom_script: str = "",
         source_dxf_path: str = "",
         log_cb: Optional[Callable[[str], None]] = None,
+        output_subdir: str = "",
+        preview_tag: str = "",
     ) -> BuildOutput:
         self.ensure_connected()
         logs: List[str] = []
@@ -1727,23 +1853,35 @@ class SolidWorksEngine:
         out_root = Path(self.cfg.output_dir)
         parts_dir = self.cfg.resolve_parts_dir()
         drws_dir = self.cfg.resolve_drawings_dir()
+        subdir_clean = ""
+        if output_subdir and output_subdir.strip():
+            subdir_clean = sanitize_filename(
+                output_subdir.replace("/", "_").replace("\\", "_")
+            ).strip(". ")[:48]
+            if subdir_clean and subdir_clean not in (".", ".."):
+                cand_parts = (parts_dir / subdir_clean).resolve()
+                cand_drws = (drws_dir / subdir_clean).resolve()
+                if cand_parts.is_relative_to(parts_dir.resolve()) and cand_drws.is_relative_to(drws_dir.resolve()):
+                    parts_dir = parts_dir / subdir_clean
+                    drws_dir = drws_dir / subdir_clean
         prev_dir = out_root / "_previews"
         for d in (out_root, parts_dir, drws_dir, prev_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         base_name = sanitize_filename(f"{spec.drawing_number}_{spec.part_name}")
+        prev_suffix = f"_{sanitize_filename(preview_tag)[:16]}" if (preview_tag and preview_tag.strip()) else ""
         need_keep_prt = bool(self.cfg.export_sldprt or self.cfg.export_slddrw)
         need_drw = bool(self.cfg.export_slddrw or self.cfg.export_pdf or self.cfg.export_dwg)
         if not (need_keep_prt or self.cfg.export_step or need_drw):
             raise ValueError("当前设置未勾选任何导出类型（SLDPRT / STEP / SLDDRW / PDF / DWG），请至少勾选一项。")
 
-        actual_part_path = str(parts_dir / f"{base_name}.SLDPRT") if need_keep_prt else str(prev_dir / f"_tmp_{base_name}.SLDPRT")
+        actual_part_path = str(parts_dir / f"{base_name}.SLDPRT") if need_keep_prt else str(prev_dir / f"_tmp_{base_name}{prev_suffix}.SLDPRT")
         step_path = str(parts_dir / f"{base_name}.STEP") if self.cfg.export_step else ""
         drw_path = str(drws_dir / f"{base_name}.SLDDRW") if self.cfg.export_slddrw else ""
         pdf_path = str(drws_dir / f"{base_name}.pdf") if self.cfg.export_pdf else ""
         dwg_path = str(drws_dir / f"{base_name}.dwg") if self.cfg.export_dwg else ""
-        prev_3d = str(prev_dir / f"{base_name}_3d.png")
-        prev_drw = str(prev_dir / f"{base_name}_drw.png") if need_drw else ""
+        prev_3d = str(prev_dir / f"{base_name}{prev_suffix}_3d.png")
+        prev_drw = str(prev_dir / f"{base_name}{prev_suffix}_drw.png") if need_drw else ""
 
         part_tpl = self._resolve_template(self.cfg.part_template, "part", logs=logs)
         with self._headless_build_guard(logs):
