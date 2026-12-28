@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -10,6 +11,15 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+
+def _drain_qt_deletes(app) -> None:
+    """Flush queued Qt DeferredDelete events while QApplication is still alive."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    if app is not None:
+        app.processEvents()
 
 import openpyxl
 
@@ -547,7 +557,10 @@ class TestMainWindowUILayout(unittest.TestCase):
         self.win.bridge_timer.stop()
         self.win.activity_timer.stop()
         self.win.close()
+        self.win.deleteLater()
         self.app.processEvents()
+        _drain_qt_deletes(self.app)
+        self.win = None
         self._p_upd.stop()
         self._p_sw.stop()
         self._p_cfg.stop()
@@ -2084,6 +2097,8 @@ class TestAgyAgentSelection(unittest.TestCase):
                     self.assertEqual(reloaded.agy_qa_agent, "")
                 finally:
                     dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(self.app)
 
     def test_is_transient_cli_error_and_run_agy_retry_behavior(self):
         import subprocess
@@ -4857,6 +4872,8 @@ class TestHeadlessGUIAndWorker(unittest.TestCase):
                     self.assertTrue(reloaded.sw_close_on_exit)
                 finally:
                     dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(self.app)
 
     def test_mainwindow_headless_status_display_and_reconnect_on_settings_change(self):
         import bp2sw.config as cfg_mod
@@ -5302,7 +5319,10 @@ class TestMultiFolderImportDialogAndMainWindow(unittest.TestCase):
         self.win.bridge_timer.stop()
         self.win.activity_timer.stop()
         self.win.close()
+        self.win.deleteLater()
         self.app.processEvents()
+        _drain_qt_deletes(self.app)
+        self.win = None
         self._p_upd.stop()
         self._p_sw.stop()
         self._p_cfg.stop()
@@ -6076,6 +6096,8 @@ class TestHardeningRegressions(unittest.TestCase):
                     self.assertEqual(dlg.cfg.output_dir, str(Path(td) / "out"))
                 finally:
                     dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(self.app)
 
     def test_cad_ingest_recover_wmf_env_ascii_stage_and_mpl_cleanup(self):
         import bp2sw.cad_ingest as ci_mod
@@ -6289,6 +6311,7 @@ class TestHardeningRegressions(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(t.wait(1000))
         self.app.processEvents()
+        _drain_qt_deletes(self.app)
         self.assertNotIn(t, mw_mod._RETIRING_QTHREADS)
 
     def test_updater_safe_zip_sha256_asset_match_and_ps1(self):
@@ -6536,11 +6559,16 @@ class TestHardeningRegressions(unittest.TestCase):
             w_cfg = AppConfig(output_dir=td, ai_engine="gemini_api")
             worker = SolidWorksQueueWorker(w_cfg)
             com_events = []
-            with patch.object(pythoncom, "CoInitialize", side_effect=lambda: com_events.append("init")), \
-                 patch.object(pythoncom, "CoUninitialize", side_effect=lambda: com_events.append("uninit")), \
-                 patch.object(SolidWorksEngine, "connect", return_value=(False, "mock")):
-                worker.start()
-                self.assertTrue(worker.shutdown(3000))
+            try:
+                with patch.object(pythoncom, "CoInitialize", side_effect=lambda: com_events.append("init")), \
+                     patch.object(pythoncom, "CoUninitialize", side_effect=lambda: com_events.append("uninit")), \
+                     patch.object(SolidWorksEngine, "connect", return_value=(False, "mock")):
+                    worker.start()
+                    self.assertTrue(worker.shutdown(3000))
+            finally:
+                worker.shutdown(3000)
+                worker.deleteLater()
+                _drain_qt_deletes(self.app)
             self.assertEqual(com_events, ["init", "uninit"])
 
             # 6) enqueue_check_connection / enqueue_open_file after clear_pending_builds() must NOT
@@ -6589,19 +6617,25 @@ class TestHardeningRegressions(unittest.TestCase):
                 Qt.ConnectionType.DirectConnection,
             )
             fake_cli_agent = _FakeCancelAgent(w_cfg_cancel)
-            with patch("bp2sw.workers._make_agent", return_value=fake_cli_agent), \
-                 patch.object(AntigravityCLIAgent, "is_available", return_value=(True, "ok")), \
-                 patch.object(SolidWorksEngine, "connect", return_value=(True, "ok")), \
-                 patch.object(SolidWorksEngine, "open_document_in_ui"), \
-                 patch.object(SolidWorksEngine, "build_part_and_drawing", side_effect=lambda *a, **kw: build_called.append(1)):
-                w_cancel.start()
-                self.assertTrue(w_cancel.enqueue_build(t_cancel))
-                self.assertTrue(started_gen.wait(timeout=5.0))
-                w_cancel.clear_pending_builds()
-                w_cancel.enqueue_check_connection()
-                w_cancel.enqueue_open_file(str(Path(td) / "dummy.SLDPRT"))
+            try:
+                with patch("bp2sw.workers._make_agent", return_value=fake_cli_agent), \
+                     patch.object(AntigravityCLIAgent, "is_available", return_value=(True, "ok")), \
+                     patch.object(SolidWorksEngine, "connect", return_value=(True, "ok")), \
+                     patch.object(SolidWorksEngine, "open_document_in_ui"), \
+                     patch.object(SolidWorksEngine, "build_part_and_drawing", side_effect=lambda *a, **kw: build_called.append(1)):
+                    w_cancel.start()
+                    self.assertTrue(w_cancel.enqueue_build(t_cancel))
+                    self.assertTrue(started_gen.wait(timeout=5.0))
+                    w_cancel.clear_pending_builds()
+                    w_cancel.enqueue_check_connection()
+                    w_cancel.enqueue_open_file(str(Path(td) / "dummy.SLDPRT"))
+                    release_gen.set()
+                    self.assertTrue(w_cancel.shutdown(4000))
+            finally:
                 release_gen.set()
-                self.assertTrue(w_cancel.shutdown(4000))
+                w_cancel.shutdown(4000)
+                w_cancel.deleteLater()
+                _drain_qt_deletes(self.app)
             self.assertEqual(observed_cancel_states, [True])
             self.assertEqual(build_called, [])
             self.assertTrue(any("取消" in m for m in failed_msgs), f"expected cancel failure, got {failed_msgs}")
@@ -6724,8 +6758,36 @@ class TestHardeningRegressions(unittest.TestCase):
                     self.assertIn("G&lt;1&gt;&amp;2", summary_html)
                     self.assertIn("n&lt;1&gt;&amp;2", summary_html)
                 finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
                     win.close()
-                    self.app.processEvents()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+
+def tearDownModule() -> None:
+    """Deterministically destroy leftover Qt objects before Python/shiboken finalization."""
+    if "PySide6.QtWidgets" not in sys.modules:
+        return
+    from PySide6.QtCore import QThreadPool
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        return
+    QThreadPool.globalInstance().waitForDone(5000)
+    for widget in list(app.topLevelWidgets()):
+        try:
+            widget.close()
+        except Exception:
+            pass
+        try:
+            widget.deleteLater()
+        except Exception:
+            pass
+    for _ in range(2):
+        gc.collect()
+        _drain_qt_deletes(app)
 
 
 if __name__ == "__main__":
