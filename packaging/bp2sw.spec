@@ -15,6 +15,8 @@ datas += collect_data_files("ezdxf")
 hiddenimports = [
     "PySide6.QtSvg",
     "bp2sw.headless_runner",
+    "shiboken6",
+    "ezdxf.recover",
     "win32com.client",
     "win32com.gen_py",
     "pythoncom",

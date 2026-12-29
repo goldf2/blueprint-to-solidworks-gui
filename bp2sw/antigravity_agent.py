@@ -21,14 +21,30 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .config import AppConfig
+from .config import AppConfig, atomic_write_text
 from .image_utils import save_oriented_copy
 from .schemas import BlueprintSpec, CustomScriptResponse, QAReport, TaskRecord
+
+
+_schema_lock = threading.Lock()
+
+
+def _write_schema_if_changed(path: Path, schema_dict: dict) -> None:
+    """Atomically write a JSON schema file only when content differs from disk."""
+    content = json.dumps(schema_dict, indent=2, ensure_ascii=False)
+    with _schema_lock:
+        try:
+            if path.exists() and path.read_text(encoding="utf-8") == content:
+                return
+        except OSError:
+            pass
+        atomic_write_text(path, content, encoding="utf-8")
 
 
 _QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
@@ -40,10 +56,48 @@ _QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
 )
 
 
+_QUOTA_429_RE = re.compile(
+    r"\b(?:(?:http|status|code)\s*[:=/]?\s*429|429\s+too many requests)\b",
+    re.IGNORECASE,
+)
+
+_TRANSIENT_ERROR_MARKERS: Tuple[str, ...] = (
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "tls handshake",
+    "i/o timeout",
+    "broken pipe",
+    "fetchuserinfo",
+    "temporarily unavailable",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "返回空结构化响应",
+    "agy cli 调用超时",
+)
+
+_TRANSIENT_ERROR_RE = re.compile(
+    r"\beof\b"
+    r"|\b(?:http|status|code|error)\s*[:=/]?\s*50[234]\b"
+    r"|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b",
+    re.IGNORECASE,
+)
+
+
 def is_quota_exhausted_error(err_text: str) -> bool:
     """Return True when an error message indicates API or subscription quota exhaustion."""
     low = (err_text or "").lower()
-    return any(marker in low for marker in _QUOTA_ERROR_MARKERS)
+    return any(marker in low for marker in _QUOTA_ERROR_MARKERS) or bool(_QUOTA_429_RE.search(low))
+
+
+def is_transient_cli_error(err_text: str) -> bool:
+    """Return True for retryable transient network, timeout, or empty-envelope CLI errors."""
+    raw = err_text or ""
+    if is_quota_exhausted_error(raw) or "任务已被用户取消" in raw:
+        return False
+    low = raw.lower()
+    return any(marker in low for marker in _TRANSIENT_ERROR_MARKERS) or bool(_TRANSIENT_ERROR_RE.search(low))
 
 
 def inline_json_schema(schema: dict) -> dict:
@@ -93,6 +147,12 @@ def inline_json_schema(schema: dict) -> dict:
                         merged[k] = _resolve(v, seen)
                 if "default" in merged and merged["default"] is None:
                     merged.pop("default")
+                desc = merged.get("description")
+                if isinstance(desc, str) and desc.strip():
+                    if "do not pass null" not in desc.lower():
+                        merged["description"] = f"{desc.rstrip()} (omit if unknown/unused; do not pass null)"
+                else:
+                    merged["description"] = "Omit if unknown/unused; do not pass null."
                 return merged
 
         out: dict = {}
@@ -159,8 +219,10 @@ class AntigravityBridgeManager:
             "root": root,
             "results": root / "results",
             "processed": root / "results_processed",
+            "failed": root / "results_failed",
             "qa_results": root / "qa_results",
             "qa_processed": root / "qa_results_processed",
+            "qa_failed": root / "qa_results_failed",
             "tmp": root / "tmp_oriented",
         }
         for d in dirs.values():
@@ -172,14 +234,8 @@ class AntigravityBridgeManager:
         dirs = cls.ensure_dirs(output_dir)
         spec_schema = dirs["root"] / "blueprint_spec_schema.json"
         qa_schema = dirs["root"] / "qa_report_schema.json"
-        spec_schema.write_text(
-            json.dumps(inline_json_schema(BlueprintSpec.model_json_schema()), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        qa_schema.write_text(
-            json.dumps(inline_json_schema(QAReport.model_json_schema()), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        _write_schema_if_changed(spec_schema, inline_json_schema(BlueprintSpec.model_json_schema()))
+        _write_schema_if_changed(qa_schema, inline_json_schema(QAReport.model_json_schema()))
         return spec_schema, qa_schema
 
     @classmethod
@@ -311,6 +367,13 @@ class AntigravityBridgeManager:
                 )
             except Exception as e:
                 errors.append(f"解析桥接结果 {jf.name} 失败: {e}")
+                try:
+                    failed_dst = dirs["failed"] / jf.name
+                    if failed_dst.exists():
+                        failed_dst.unlink()
+                    jf.replace(failed_dst)
+                except OSError:
+                    pass
 
         # 2. Poll visual QA results
         for jf in sorted(dirs["qa_results"].glob("*.json")):
@@ -334,6 +397,13 @@ class AntigravityBridgeManager:
                 )
             except Exception as e:
                 errors.append(f"解析 QA 桥接结果 {jf.name} 失败: {e}")
+                try:
+                    failed_dst = dirs["qa_failed"] / jf.name
+                    if failed_dst.exists():
+                        failed_dst.unlink()
+                    jf.replace(failed_dst)
+                except OSError:
+                    pass
 
         return spec_results, qa_results, errors
 
@@ -349,8 +419,9 @@ class AntigravityCLIAgent:
     _active_procs: Set[subprocess.Popen] = set()
     _cancel_event = threading.Event()
 
-    def __init__(self, cfg: AppConfig):
+    def __init__(self, cfg: AppConfig, ignore_global_cancel: bool = False):
         self.cfg = cfg
+        self._ignore_global_cancel = bool(ignore_global_cancel)
 
     @classmethod
     def reset_cancel(cls):
@@ -491,14 +562,37 @@ class AntigravityCLIAgent:
             for key in ("structured_output", "response", "output", "result", "text"):
                 if key in obj and obj[key]:
                     inner = obj[key]
+                    if isinstance(inner, str) and not inner.strip():
+                        continue
                     if isinstance(inner, dict):
                         return inner
                     if isinstance(inner, str):
                         return self._parse_json_str(inner)
+            if (
+                "status" in obj
+                and any(k in obj for k in ("conversation_id", "session_id", "response", "structured_output"))
+            ):
+                raise RuntimeError("agy CLI 返回空结构化响应（未提交结果，可能因工具权限受限或会话提前中止）")
         return obj
 
     def _is_cancelled(self, cancel_event: Optional[threading.Event] = None) -> bool:
-        return self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+        return (not self._ignore_global_cancel and self._cancel_event.is_set()) or (
+            cancel_event is not None and cancel_event.is_set()
+        )
+
+    def _sleep_interruptible(
+        self,
+        seconds: float,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        remaining = max(0.0, float(seconds))
+        while remaining > 0.0:
+            if self._is_cancelled(cancel_event):
+                return False
+            step = min(0.1, remaining)
+            time.sleep(step)
+            remaining -= step
+        return not self._is_cancelled(cancel_event)
 
     def _run_agy(
         self,
@@ -528,67 +622,106 @@ class AntigravityCLIAgent:
         ]
         if self.cfg.agy_model.strip():
             cmd.extend(["--model", self.cfg.agy_model.strip()])
-        if agent_name:
-            resolved_agent = self._resolve_agent_name(agent_name)
+        if agent_name and agent_name.strip():
+            cleaned_agent = agent_name.strip()
+            resolved_agent = self._resolve_agent_name(cleaned_agent)
             if self._is_cancelled(cancel_event):
                 raise RuntimeError("任务已被用户取消。")
+            used_fallback = False
+            if (
+                not resolved_agent
+                and cleaned_agent == self.cfg.agy_script_agent.strip()
+                and self.cfg.agy_agent.strip()
+            ):
+                fallback_agent = self._resolve_agent_name(self.cfg.agy_agent)
+                if self._is_cancelled(cancel_event):
+                    raise RuntimeError("任务已被用户取消。")
+                if fallback_agent:
+                    resolved_agent = fallback_agent
+                    used_fallback = True
+                    if progress_cb:
+                        progress_cb(f"未检测到脚本智能体 {cleaned_agent}，回退只读智能体 {resolved_agent}...")
             if resolved_agent:
                 cmd.extend(["--agent", resolved_agent])
-                if progress_cb:
+                if progress_cb and not used_fallback:
                     progress_cb(f"调用智能体 {resolved_agent} 执行中...")
-            elif agent_name.strip() and progress_cb:
-                progress_cb(f"未检测到智能体 {agent_name.strip()}，回退默认引擎...")
+            elif progress_cb:
+                progress_cb(f"未检测到智能体 {cleaned_agent}，回退默认引擎...")
         for d in add_dirs:
             if d and os.path.isdir(d):
                 cmd.extend(["--add-dir", d])
 
         timeout_s = max(180, int(self.cfg.timeout_ms / 1000))
-        cancelled_after_spawn = False
-        with self._proc_lock:
-            if self._is_cancelled(cancel_event):
-                raise RuntimeError("任务已被用户取消。")
-            proc = subprocess.Popen(
-                cmd,
-                cwd=add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if self._is_cancelled(cancel_event):
-                cancelled_after_spawn = True
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            else:
-                self._active_procs.add(proc)
-        if cancelled_after_spawn:
-            try:
-                proc.communicate(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-            except OSError:
-                pass
-            raise RuntimeError("任务已被用户取消。")
-        try:
-            stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
-        finally:
-            with self._proc_lock:
-                self._active_procs.discard(proc)
+        cwd = add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None
+        max_retries = 2
+        backoff_delays: Tuple[float, ...] = (1.5, 3.5)
+        timeout_retries = 0
+        attempt = 0
 
-        if self._is_cancelled(cancel_event):
-            raise RuntimeError("任务已被用户取消。")
-        if proc.returncode != 0:
-            raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
-        return self._extract_json_from_cli_stdout(stdout_s)
+        while True:
+            try:
+                cancelled_after_spawn = False
+                with self._proc_lock:
+                    if self._is_cancelled(cancel_event):
+                        raise RuntimeError("任务已被用户取消。")
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=cwd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if self._is_cancelled(cancel_event):
+                        cancelled_after_spawn = True
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                    else:
+                        self._active_procs.add(proc)
+                if cancelled_after_spawn:
+                    try:
+                        proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                    except OSError:
+                        pass
+                    raise RuntimeError("任务已被用户取消。")
+                try:
+                    stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+                finally:
+                    with self._proc_lock:
+                        self._active_procs.discard(proc)
+
+                if self._is_cancelled(cancel_event):
+                    raise RuntimeError("任务已被用户取消。")
+                if proc.returncode != 0:
+                    raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
+                return self._extract_json_from_cli_stdout(stdout_s)
+            except RuntimeError as exc:
+                err_text = str(exc)
+                if self._is_cancelled(cancel_event) or not is_transient_cli_error(err_text):
+                    raise
+                if "agy cli 调用超时" in err_text.lower():
+                    if timeout_retries >= 1:
+                        raise
+                    timeout_retries += 1
+                if attempt >= max_retries:
+                    raise
+                attempt += 1
+                delay = backoff_delays[min(attempt - 1, len(backoff_delays) - 1)]
+                if progress_cb:
+                    progress_cb(f"网络/响应异常，自动重试 ({attempt}/{max_retries})...")
+                if not self._sleep_interruptible(delay, cancel_event=cancel_event):
+                    raise RuntimeError("任务已被用户取消。")
 
     def analyze_blueprint(
         self,
@@ -623,7 +756,7 @@ class AntigravityCLIAgent:
                     f"请读取当前目录中的机械蓝图图片 `{os.path.basename(tmp_png)}`（完整路径 `{tmp_png}`，请用高分辨率仔细读取每个数字和公差）。{hint}\n"
                     f"严格识别标题栏、是否需要顺时针旋转扶正（rotation_needed_deg: 0/90/180/270，标题栏应在右下角）、"
                     f"以及全部精确几何尺寸/公差/粗糙度/技术要求（注意区分折断画法与折弯，V带轮注意区分基准直径dd上的基准宽度bd与槽距e）。\n"
-                    f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
+                    f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
                 )
                 data = self._run_agy(
                     prompt,
@@ -658,6 +791,7 @@ class AntigravityCLIAgent:
         previous_error: str = "",
         previous_code: str = "",
         source_dxf_path: str = "",
+        vector_summary: str = "",
         progress_cb: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> CustomScriptResponse:
@@ -665,10 +799,7 @@ class AntigravityCLIAgent:
             progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
         script_schema = dirs["root"] / "custom_script_schema.json"
-        script_schema.write_text(
-            json.dumps(inline_json_schema(CustomScriptResponse.model_json_schema()), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        _write_schema_if_changed(script_schema, inline_json_schema(CustomScriptResponse.model_json_schema()))
         add_dirs = [str(dirs["tmp"])]
         img_note = ""
         tmp_png = None
@@ -684,10 +815,12 @@ class AntigravityCLIAgent:
                 if source_dxf_path
                 else ""
             )
+            vec_block = f"\nCAD 矢量解析摘要：{vector_summary}" if vector_summary.strip() else ""
             prompt = (
                 "你是中文 SolidWorks 2025/2026 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
-                "执行环境已提供变量与辅助函数（禁止重新新建/保存/关闭 doc）：\n"
-                "- sw, doc, sm (=doc.SketchManager, 已设 AddToDB=True), fm (=doc.FeatureManager), empty, math, unwrap\n"
+                "执行环境已提供变量与辅助函数（禁止重新 import 或新建/保存/关闭 doc）：\n"
+                "- sw, doc, sm (=doc.SketchManager, 已设 AddToDB=True), fm (=doc.FeatureManager), math, unwrap\n"
+                "- empty: VARIANT(VT_DISPATCH, None)（已提供 VARIANT、make_variant(vt, val) 及 VT_ARRAY/VT_DISPATCH/VT_R8/VT_I4/VT_BSTR/VT_BYREF 常量；严禁 import 或引用 win32com/pythoncom）\n"
                 "- select_plane(doc, ['前视基准面']) / ['上视基准面'] / ['右视基准面']\n"
                 "- find_last_sketch(doc)\n"
                 "- extrude_boss(doc, sk_name, depth_mm, mid_plane=False)\n"
@@ -700,14 +833,15 @@ class AntigravityCLIAgent:
                 "3. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
                 "4. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
                 "5. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
-                f"{img_note}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
+                "6. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可调用 read_file 读取上述 PNG 一次，随后立即调用 finish 工具提交 explanation 与 python_code（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
+                f"{img_note}{vec_block}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
             data = self._run_agy(
                 prompt,
                 script_schema,
                 add_dirs,
                 progress_cb=progress_cb,
-                agent_name=None,
+                agent_name=self.cfg.agy_script_agent,
                 cancel_event=cancel_event,
             )
             return CustomScriptResponse.model_validate(data)

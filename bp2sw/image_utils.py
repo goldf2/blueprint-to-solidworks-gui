@@ -42,11 +42,7 @@ def image_to_base64_png(
     max_side: int = 2400,
 ) -> Tuple[str, str]:
     """Return (base64_str, mime_type) of an oriented image resized cleanly for Gemini vision."""
-    img = load_oriented_pil_image(image_path, rotation_cw_deg)
-    w, h = img.size
-    if max(w, h) > max_side:
-        scale = max_side / float(max(w, h))
-        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    img = load_oriented_pil_image(image_path, rotation_cw_deg, max_side=max_side)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)

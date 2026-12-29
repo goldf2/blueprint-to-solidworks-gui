@@ -21,7 +21,7 @@ from typing import Callable, List, Literal, Optional, Sequence, Tuple
 from pydantic import BaseModel, Field
 
 from .cad_ingest import RASTER_EXTS, ingest_source_file
-from .config import AppConfig
+from .config import AppConfig, atomic_write_text
 from .physics_validator import validate_blueprint_spec
 from .schemas import BlueprintSpec, QAReport
 from .sw_engine import BuildOutput, SolidWorksEngine, sanitize_filename
@@ -124,7 +124,7 @@ def _persist_spec_json(spec: BlueprintSpec, output_dir: str, task_id: str) -> st
     spec_dir.mkdir(parents=True, exist_ok=True)
     stem = sanitize_filename(f"{spec.drawing_number}_{spec.part_name}") or task_id
     target = spec_dir / f"{stem}_spec.json"
-    target.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+    atomic_write_text(target, spec.model_dump_json(indent=2), encoding="utf-8")
     return str(target)
 
 
@@ -647,6 +647,7 @@ class HeadlessCADRunner:
                                 image_path=render_png,
                                 rotation_deg=applied_rot,
                                 source_dxf_path=dxf_path,
+                                vector_summary=vector_summary,
                                 progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
                             )
                             script = gen.python_code
@@ -682,6 +683,7 @@ class HeadlessCADRunner:
                                         previous_error=last_err,
                                         previous_code=script,
                                         source_dxf_path=dxf_path,
+                                        vector_summary=vector_summary,
                                         progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
                                     )
                                     script = fixed.python_code
@@ -1001,8 +1003,7 @@ def run_headless_cli(
 
     if args.result_json:
         out_path = Path(args.result_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(response.model_dump_json(indent=2), encoding="utf-8")
+        atomic_write_text(out_path, response.model_dump_json(indent=2), encoding="utf-8")
 
     _write_stdout_json(response)
 

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
+import html
+import inspect
 import json
 import os
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import shiboken6
-from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer
+from PySide6.QtCore import QSize, Qt, QThread, QThreadPool, QTimer
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -59,14 +62,15 @@ from ..antigravity_agent import (
     AntigravityCLIAgent,
     is_quota_exhausted_error,
 )
-from ..cad_ingest import ALL_SUPPORTED_EXTS, FORMAT_PRIORITY, ingest_source_file
-from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig
+from ..cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
+from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig, atomic_write_text
 from ..excel_tracker import (
     export_progress_excel,
     guess_drawing_no_from_filename,
     load_bom_excel,
     normalize_drawing_no,
 )
+from ..folder_scanner import is_ignored_dir_name, is_ignored_file_name, scan_folders
 from ..physics_validator import ValidationResult, validate_blueprint_spec
 from ..presets import get_demo_presets
 from ..schemas import BlueprintSpec, QAReport, TaskRecord
@@ -76,8 +80,10 @@ from ..version import APP_NAME, APP_VERSION
 from ..workers import (
     GeminiAnalyzeRunnable,
     GeminiQARunnable,
+    ImportIngestWorker,
     SolidWorksQueueWorker,
 )
+from .folder_import_dialog import MultiFolderImportDialog
 from .icons import make_icon
 from .image_viewer import ImageViewerWidget
 from .settings_dialog import SettingsDialog
@@ -186,6 +192,13 @@ def _normalize_loaded_task_statuses(task: TaskRecord) -> bool:
     return changed
 
 
+def _task_source_key(task: TaskRecord) -> str:
+    src = task.source_path or task.image_path
+    if src:
+        return os.path.normcase(os.path.abspath(src))
+    return f"__no_path__:{task.task_id}"
+
+
 def filter_dropped_paths(paths: List[str]) -> Tuple[List[str], List[str], List[str]]:
     """Classify dropped local paths into (cad_or_image_files, bom_xlsx_files, directories)."""
     media_files: List[str] = []
@@ -198,10 +211,11 @@ def filter_dropped_paths(paths: List[str]) -> Tuple[List[str], List[str], List[s
         if not os.path.exists(p):
             continue
         if os.path.isdir(p):
-            directories.append(p)
+            if not is_ignored_dir_name(os.path.basename(p)):
+                directories.append(p)
             continue
         name = os.path.basename(p)
-        if name.startswith("~$"):
+        if is_ignored_file_name(name):
             continue
         ext = Path(p).suffix.lower()
         if ext == ".xlsx":
@@ -209,6 +223,54 @@ def filter_dropped_paths(paths: List[str]) -> Tuple[List[str], List[str], List[s
         elif ext in ALL_SUPPORTED_EXTS:
             media_files.append(p)
     return media_files, bom_files, directories
+
+
+_RETIRING_QTHREADS: List[QThread] = []
+
+
+def _retire_qthread(thread: QThread) -> None:
+    """Detach and keep a timed-out QThread alive until it exits cleanly."""
+    for sig_name in (
+        "progress",
+        "item_ready",
+        "item_failed",
+        "batch_finished",
+        "result_ready",
+        "sw_connection_changed",
+        "task_started",
+        "task_log",
+        "task_finished",
+        "task_failed",
+    ):
+        sig = getattr(thread, sig_name, None)
+        if sig is not None:
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+    try:
+        thread.setParent(None)
+    except (RuntimeError, TypeError):
+        pass
+    _RETIRING_QTHREADS[:] = [t for t in _RETIRING_QTHREADS if t.isRunning()]
+    _RETIRING_QTHREADS.append(thread)
+
+    def _prune(_t: QThread = thread) -> None:
+        if _t in _RETIRING_QTHREADS:
+            _RETIRING_QTHREADS.remove(_t)
+        try:
+            _t.deleteLater()
+        except RuntimeError:
+            pass
+
+    thread.finished.connect(_prune)
+    if thread.isFinished():
+        _prune()
+
+
+def _retire_import_worker(worker: ImportIngestWorker) -> None:
+    """Backward-compatible wrapper retiring an ImportIngestWorker QThread."""
+    _retire_qthread(worker)
 
 
 class AntigravityBridgeDialog(QDialog):
@@ -263,7 +325,7 @@ class AntigravityBridgeDialog(QDialog):
         btn_open_dir = QPushButton("打开桥接目录")
         btn_open_dir.setIconSize(QSize(14, 14))
         btn_open_dir.setIcon(make_icon("folder", pal.text_secondary, disabled_color=pal.text_disabled, size=14))
-        btn_open_dir.clicked.connect(lambda: os.startfile(str(self.batch_path.parent)))
+        btn_open_dir.clicked.connect(self._open_bridge_dir)
         btn_ok = QPushButton("知道了（后台持续监听）")
         btn_ok.setObjectName("successBtn")
         btn_ok.clicked.connect(self.accept)
@@ -272,6 +334,13 @@ class AntigravityBridgeDialog(QDialog):
         row.addStretch()
         row.addWidget(btn_ok)
         v.addLayout(row)
+
+    def _open_bridge_dir(self):
+        target = str(self.batch_path.parent)
+        try:
+            os.startfile(target)
+        except OSError as e:
+            QMessageBox.warning(self, "无法打开目录", f"无法打开桥接目录：\n{target}\n\n{e}")
 
     def _toggle_auto_sw(self, checked: bool):
         self.cfg.auto_build_sw_after_analyze = checked
@@ -304,11 +373,17 @@ class MainWindow(QMainWindow):
         self._sw_state: Optional[bool] = None
         self._theme_actions: Dict[str, QAction] = {}
         self._activity_running = False
+        self._import_worker: Optional[ImportIngestWorker] = None
+        self._pending_import_batches: List[List[Tuple[str, str]]] = []
+        self._import_dirty_count: int = 0
+        self._closing: bool = False
+        self._saving_state: bool = False
+        self._spec_valid_cache: Dict[str, Tuple[str, bool]] = {}
 
         self.thread_pool = QThreadPool.globalInstance()
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
 
-        self.sw_worker = SolidWorksQueueWorker(self.cfg)
+        self.sw_worker = SolidWorksQueueWorker(dataclasses.replace(self.cfg))
         self.sw_worker.sw_connection_changed.connect(self._on_sw_connection_changed)
         self.sw_worker.task_started.connect(self._on_sw_started)
         self.sw_worker.task_log.connect(self._on_sw_log)
@@ -325,11 +400,11 @@ class MainWindow(QMainWindow):
         self._refresh_stop_button_state()
         self.sw_worker.start()
 
-        # Live watcher polling `_antigravity_bridge/results` every 1.5s
+        # Live watcher polling `_antigravity_bridge/results` every 1.5s (active only in bridge mode)
         self.bridge_timer = QTimer(self)
         self.bridge_timer.setInterval(1500)
         self.bridge_timer.timeout.connect(self._poll_antigravity_bridge)
-        self.bridge_timer.start()
+        self._sync_bridge_timer()
 
         # Live 1-second activity heartbeat so progress bar & table show elapsed seconds in real time
         self.activity_timer = QTimer(self)
@@ -359,6 +434,10 @@ class MainWindow(QMainWindow):
         act_import_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
         act_import_folder.triggered.connect(self._import_folder)
         m_file.addAction(act_import_folder)
+
+        act_import_multi = QAction("多文件夹扫描导入...", self)
+        act_import_multi.triggered.connect(lambda: self._open_multi_folder_import())
+        m_file.addAction(act_import_multi)
 
         act_import_bom = QAction("导入 BOM 清单...", self)
         act_import_bom.triggered.connect(self._import_bom)
@@ -478,6 +557,8 @@ class MainWindow(QMainWindow):
         act_i_files.triggered.connect(self._import_files)
         act_i_folder = import_menu.addAction("导入文件夹...")
         act_i_folder.triggered.connect(self._import_folder)
+        act_i_multi = import_menu.addAction("多文件夹扫描导入...")
+        act_i_multi.triggered.connect(lambda: self._open_multi_folder_import())
         act_i_bom = import_menu.addAction("导入 BOM 清单...")
         act_i_bom.triggered.connect(self._import_bom)
         import_menu.addSeparator()
@@ -603,6 +684,20 @@ class MainWindow(QMainWindow):
         filter_row.addWidget(self.btn_select_menu)
         filter_row.addWidget(self.btn_remove_task)
         left_vbox.addLayout(filter_row)
+
+        self.group_filter_bar = QWidget()
+        group_row = QHBoxLayout(self.group_filter_bar)
+        group_row.setContentsMargins(0, 0, 0, 0)
+        group_row.setSpacing(5)
+        lbl_group_cap = QLabel("分组")
+        lbl_group_cap.setObjectName("mutedLabel")
+        self.cb_group_filter = QComboBox()
+        self.cb_group_filter.setFixedHeight(26)
+        self.cb_group_filter.currentIndexChanged.connect(self._apply_table_filter)
+        group_row.addWidget(lbl_group_cap)
+        group_row.addWidget(self.cb_group_filter, stretch=1)
+        self.group_filter_bar.setVisible(False)
+        left_vbox.addWidget(self.group_filter_bar)
 
         self.tbl = QTableWidget(0, 7)
         self.tbl.setHorizontalHeaderLabels(["选", "图号", "名称", "识图", "SW建模", "QA", "重量偏差"])
@@ -1014,11 +1109,22 @@ class MainWindow(QMainWindow):
             f"点击修改保存位置与导出文件类型"
         )
 
+    def _sync_bridge_timer(self) -> None:
+        if not hasattr(self, "bridge_timer"):
+            return
+        if self.cfg.ai_engine == "antigravity_bridge" and not self._closing:
+            if not self.bridge_timer.isActive():
+                self.bridge_timer.start()
+        else:
+            if self.bridge_timer.isActive():
+                self.bridge_timer.stop()
+
     def _on_engine_switched(self, idx: int):
         eng = self.cb_engine_bar.itemData(idx)
         if eng:
             self.cfg.ai_engine = eng
             self.cfg.save()
+            self._sync_bridge_timer()
             self._refresh_engine_label()
             self.log(f"已切换识图引擎为：{AI_ENGINES.get(eng, eng)}")
 
@@ -1052,6 +1158,10 @@ class MainWindow(QMainWindow):
     def _has_active_or_queued_jobs(self) -> bool:
         if self._running_jobs:
             return True
+        if self._import_worker is not None and self._import_worker.isRunning():
+            return True
+        if self._pending_import_batches:
+            return True
         for t in self.tasks:
             for status in (t.analyze_status, t.sw_status, t.qa_status):
                 if any(tok in status for tok in ACTIVE_STATUS_TOKENS):
@@ -1082,7 +1192,10 @@ class MainWindow(QMainWindow):
         now = time.time()
         items = list(self._running_jobs.items())
         (k0, tid0), (stage0, t_start0) = items[0]
-        dno0 = self.task_map[tid0].drawing_number if tid0 in self.task_map else tid0
+        if k0 == "import":
+            dno0 = "导入解析"
+        else:
+            dno0 = self.task_map[tid0].drawing_number if tid0 in self.task_map else tid0
         el0 = max(0, int(now - t_start0))
         extra = f" 等 {len(items)} 项并发中" if len(items) > 1 else ""
         self.lbl_activity.setText(f"运行中 · {dno0}{extra} · {stage0} ({el0}s)")
@@ -1090,6 +1203,8 @@ class MainWindow(QMainWindow):
 
         # Update table status cell text live with compact elapsed seconds
         for (kind, tid), (stage, t_start) in items:
+            if kind == "import":
+                continue
             el = max(0, int(now - t_start))
             col = 3 if kind == "ai" else (4 if kind == "sw" else 5)
             tag = "脚本" if "脚本" in stage else ("扶正" if "扶正" in stage else ("建模" if kind == "sw" else ("质检" if kind == "qa" else "识图")))
@@ -1107,11 +1222,23 @@ class MainWindow(QMainWindow):
         return out_dir / "bp2sw_project_state.json"
 
     def _save_state(self):
+        if self._saving_state:
+            return
+        self._saving_state = True
         try:
             payload = [t.model_dump() for t in self.tasks]
-            self._state_file().write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+            atomic_write_text(
+                self._state_file(),
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            try:
+                self.log(f"[状态保存失败] {e}")
+            except Exception:
+                pass
+        finally:
+            self._saving_state = False
 
     def _load_saved_state(self):
         sf = self._state_file()
@@ -1200,23 +1327,50 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Import & Preset Loading
     # ------------------------------------------------------------------
-    def _add_image_paths(self, paths: List[str]):
+    def _add_image_paths(
+        self,
+        paths: List[str],
+        *,
+        source_groups: Optional[Dict[str, str]] = None,
+    ):
         existing_sources = {
             os.path.normcase(os.path.abspath(t.source_path or t.image_path))
             for t in self.tasks
             if (t.source_path or t.image_path)
         }
-        added = 0
-        failed = 0
+        norm_groups: Dict[str, str] = {}
+        if source_groups:
+            for k, v in source_groups.items():
+                if k:
+                    norm_groups[os.path.normcase(os.path.abspath(k))] = v
+
+        new_items: List[Tuple[str, str]] = []
+        seen_in_batch = set()
         for p in paths:
             ap = os.path.abspath(p)
-            if os.path.normcase(ap) in existing_sources:
+            key = os.path.normcase(ap)
+            if key in existing_sources or key in seen_in_batch:
                 continue
-            ext = Path(ap).suffix.lower()
+            seen_in_batch.add(key)
+            group = norm_groups.get(key, "")
+            if not group and source_groups and p in source_groups:
+                group = source_groups[p]
+            new_items.append((ap, group))
+
+        if not new_items:
+            return
+
+        has_non_raster = any(Path(ap).suffix.lower() not in RASTER_EXTS for ap, _grp in new_items)
+        if has_non_raster:
+            self._pending_import_batches.append(new_items)
+            self._start_next_import_batch()
+            self._refresh_stop_button_state()
+            return
+
+        added = 0
+        failed = 0
+        for ap, group in new_items:
             try:
-                if ext not in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"):
-                    self.log(f"[导入解析] 正在转换 {Path(ap).name} ({ext.upper()}) ...")
-                    QApplication.processEvents()
                 ing = ingest_source_file(ap, self.cfg.output_dir)
             except Exception as e:
                 failed += 1
@@ -1237,6 +1391,7 @@ class MainWindow(QMainWindow):
                 image_path=ing.render_png_path,
                 source_path=ing.source_path,
                 source_kind=ing.source_kind,
+                source_group=group,
                 dxf_path=ing.dxf_path,
                 vector_summary=ing.vector_summary,
                 notes=note_init,
@@ -1245,14 +1400,177 @@ class MainWindow(QMainWindow):
             self.task_map[task.task_id] = task
             existing_sources.add(os.path.normcase(ap))
             added += 1
-            if ing.source_kind != "image":
-                spl_tag = f"（含 {ing.spline_count} 条样条曲线 SPLINE）" if ing.has_splines else ""
-                self.log(f"[导入完成] {Path(ap).name} [{ing.source_kind.upper()}]{spl_tag}")
 
         if added:
             self._rebuild_table()
             self._save_state()
             self.log(f"已导入 {added} 份图纸/CAD文件（失败 {failed}，当前共 {len(self.tasks)} 项）。")
+
+    def _start_next_import_batch(self) -> None:
+        if self._import_worker is not None and self._import_worker.isRunning():
+            return
+        if not self._pending_import_batches:
+            return
+        items = self._pending_import_batches.pop(0)
+        self._import_dirty_count = 0
+        worker = ImportIngestWorker(items, self.cfg.output_dir, self.bom_data, parent=self)
+        worker.progress.connect(self._on_import_progress)
+        worker.item_ready.connect(self._on_import_item_ready)
+        worker.item_failed.connect(self._on_import_item_failed)
+        worker.batch_finished.connect(self._on_import_batch_finished)
+        self._import_worker = worker
+        self._set_job_running("import", "__import__", f"0/{len(items)} 准备解析...", reset_start=True)
+        self.log(f"[导入解析] 后台开始解析 {len(items)} 份图纸/CAD文件...")
+        worker.start()
+
+    def _on_import_progress(self, done: int, total: int, name: str) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        self._set_job_running("import", "__import__", f"{done}/{total} · {name}", reset_start=False)
+
+    def _on_import_item_ready(self, task: TaskRecord) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        worker = self._import_worker
+        if worker is None or (self.sender() is not None and self.sender() is not worker) or worker.is_cancelled():
+            return
+        src = task.source_path or task.image_path
+        if src:
+            key = os.path.normcase(os.path.abspath(src))
+            for existing in self.tasks:
+                esrc = existing.source_path or existing.image_path
+                if esrc and os.path.normcase(os.path.abspath(esrc)) == key:
+                    return
+        self._enrich_task_from_bom(task, overwrite_existing=False)
+        self.tasks.append(task)
+        self.task_map[task.task_id] = task
+        self._import_dirty_count += 1
+        if task.source_kind != "image":
+            self.log(f"[导入完成] {Path(src).name if src else task.drawing_number} [{task.source_kind.upper()}]")
+        if self._import_dirty_count >= 10:
+            self._import_dirty_count = 0
+            self._rebuild_table()
+
+    def _on_import_item_failed(self, name: str, err: str) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        self.log(f"[导入失败] {name}: {err}")
+
+    def _on_import_batch_finished(self, added: int, failed: int, cancelled: bool) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        old_worker = self._import_worker
+        self._import_worker = None
+        if old_worker is not None:
+            old_worker.wait(2000)
+            old_worker.deleteLater()
+        self._clear_job_running("import", "__import__")
+        self._import_dirty_count = 0
+        self._rebuild_table()
+        self._save_state()
+        status_note = "（已取消）" if cancelled else ""
+        self.log(f"后台导入结束{status_note}：新增 {added} 份，失败 {failed} 份（当前共 {len(self.tasks)} 项）。")
+        if not self._closing and self._pending_import_batches:
+            self._start_next_import_batch()
+        self._refresh_stop_button_state()
+
+    def _prune_tasks_outside(self, keep_keys: Set[str]) -> Tuple[bool, int]:
+        to_remove = [t for t in self.tasks if _task_source_key(t) not in keep_keys]
+        if not to_remove:
+            return True, 0
+        has_active = (
+            any(self._is_task_active(t) for t in to_remove)
+            or (self._import_worker is not None and self._import_worker.isRunning())
+            or bool(self._pending_import_batches)
+        )
+        if has_active:
+            ans = QMessageBox.question(
+                self,
+                "切换文件夹确认",
+                f"当前有后台任务正在运行或排队，清理 {len(to_remove)} 项旧任务将先停止排队中的任务（不删除磁盘文件），是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False, 0
+            self._stop_queues(reason="切换导入文件夹，已停止旧队列并准备清理非当前目录任务。")
+        remove_ids = {t.task_id for t in to_remove}
+        self.tasks = [t for t in self.tasks if t.task_id not in remove_ids]
+        for tid in remove_ids:
+            self.task_map.pop(tid, None)
+            self._pending_reanalyze_snapshots.pop(tid, None)
+        if self.current_task_id in remove_ids:
+            self.current_task_id = None
+        if self.bom_data:
+            keep_dnos = {
+                normalize_drawing_no(
+                    t.drawing_number or guess_drawing_no_from_filename(t.source_path or t.image_path)
+                )
+                for t in self.tasks
+            }
+            self.bom_data = {k: v for k, v in self.bom_data.items() if k in keep_dnos}
+        self._rebuild_table()
+        self._save_state()
+        self.log(f"已清理非本次导入文件夹的旧任务 {len(to_remove)} 项（不删除磁盘文件）。")
+        return True, len(to_remove)
+
+    def _open_multi_folder_import(
+        self,
+        initial_folders: Optional[List[str]] = None,
+        *,
+        dropped_boms: Optional[List[str]] = None,
+    ) -> bool:
+        dlg = MultiFolderImportDialog(
+            initial_folders=initial_folders,
+            last_dir=self.cfg.last_import_dir,
+            parent=self,
+            palette=self._theme_palette,
+            existing_task_keys=[_task_source_key(t) for t in self.tasks],
+        )
+        try:
+            if not dlg.exec():
+                return False
+            roots = dlg.root_folders()
+            selected = dlg.selected_files()
+            paths = [f.path for f in selected]
+            groups = {
+                os.path.normcase(os.path.abspath(f.path)): f.source_group
+                for f in selected
+            }
+            selected_keys = set(groups.keys())
+
+            if dlg.replace_outside_tasks():
+                ok, _removed = self._prune_tasks_outside(selected_keys)
+                if not ok:
+                    return False
+
+            if roots:
+                self.cfg.last_import_dir = roots[-1]
+                self.cfg.save()
+
+            groups_changed = False
+            for t in self.tasks:
+                key = _task_source_key(t)
+                if key in groups and t.source_group != groups[key]:
+                    t.source_group = groups[key]
+                    groups_changed = True
+            if groups_changed:
+                self._rebuild_table()
+                self._save_state()
+
+            loaded_boms: Set[str] = set()
+            for xlsx in dropped_boms or []:
+                self._import_bom_path(xlsx, interactive=False)
+                loaded_boms.add(os.path.normcase(os.path.abspath(xlsx)))
+            bom_path = dlg.selected_bom_path()
+            if bom_path and os.path.normcase(os.path.abspath(bom_path)) not in loaded_boms:
+                self._import_bom_path(bom_path, interactive=False)
+
+            if paths:
+                self._add_image_paths(paths, source_groups=groups)
+            return True
+        finally:
+            dlg.deleteLater()
 
     def _import_files(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -1287,10 +1605,11 @@ class MainWindow(QMainWindow):
         if not (media or boms or dirs):
             event.ignore()
             return
-        for d in dirs:
-            self._import_folder_path(d)
-        for xlsx in boms:
-            self._import_bom_path(xlsx, interactive=False)
+        if dirs:
+            self._open_multi_folder_import(initial_folders=dirs, dropped_boms=boms)
+        elif boms:
+            for xlsx in boms:
+                self._import_bom_path(xlsx, interactive=False)
         if media:
             self._add_image_paths(media)
         event.acceptProposedAction()
@@ -1299,82 +1618,88 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "选择蓝图/CAD文件夹", self.cfg.last_import_dir)
         if not folder:
             return
-        self._import_folder_path(folder)
+        self._open_multi_folder_import(initial_folders=[folder])
 
-    def _import_folder_path(self, folder: str):
+    def _enrich_task_from_bom(self, task: TaskRecord, *, overwrite_existing: bool = False) -> bool:
+        if not self.bom_data:
+            return False
+        norm = normalize_drawing_no(
+            task.drawing_number or guess_drawing_no_from_filename(task.source_path or task.image_path)
+        )
+        b = self.bom_data.get(norm)
+        if not b:
+            return False
+        changed = False
+        if overwrite_existing:
+            if b.get("drawing_number") and task.drawing_number != b["drawing_number"]:
+                task.drawing_number = b["drawing_number"]
+                changed = True
+            if b.get("part_name") and task.part_name != b["part_name"]:
+                task.part_name = b["part_name"]
+                changed = True
+            if b.get("material") and task.material != b["material"]:
+                task.material = b["material"]
+                changed = True
+            if b.get("qty") and task.bom_qty != b["qty"]:
+                task.bom_qty = b["qty"]
+                changed = True
+            if b.get("weight_kg") is not None and task.bom_weight_kg != b["weight_kg"]:
+                task.bom_weight_kg = b["weight_kg"]
+                changed = True
+        else:
+            if not task.part_name and b.get("part_name"):
+                task.part_name = b["part_name"]
+                changed = True
+            if not task.material and b.get("material"):
+                task.material = b["material"]
+                changed = True
+            if not task.bom_qty and b.get("qty"):
+                task.bom_qty = b["qty"]
+                changed = True
+            if task.bom_weight_kg is None and b.get("weight_kg") is not None:
+                task.bom_weight_kg = b["weight_kg"]
+                changed = True
+        return changed
+
+    def _import_folder_path(self, folder: str, *, replace_outside: bool = False):
         if not folder or not os.path.isdir(folder):
             return
+
+        scan = scan_folders([folder])
+        if scan.skipped_junk_dirs or scan.skipped_junk_files:
+            self.log(
+                f"已自动过滤垃圾目录 {scan.skipped_junk_dirs} 个 / 文件 {scan.skipped_junk_files} 个（__MACOSX / ._*）。"
+            )
+
+        found: List[str] = []
+        source_groups: Dict[str, str] = {}
+        for root_node in scan.roots:
+            for sf in root_node.iter_files():
+                found.append(sf.path)
+                source_groups[os.path.normcase(os.path.abspath(sf.path))] = sf.source_group
+
+        if replace_outside:
+            ok, _removed = self._prune_tasks_outside(set(source_groups.keys()))
+            if not ok:
+                return
+
         self.cfg.last_import_dir = folder
         self.cfg.save()
 
-        # Deduplicate same-stem files in the same subfolder by format priority (e.g. prefer DWG/JPG over duplicate PDF)
-        best_by_key: Dict[Tuple[str, str], Tuple[int, str]] = {}
-        auto_bom = None
-        def _is_bom_xlsx(filename: str) -> bool:
-            up = filename.upper()
-            if not up.endswith(".XLSX") or up.startswith("~$") or "进度表" in filename:
-                return False
-            return any(k in up for k in ("BOM", "清单", "明细", "零件表"))
-
-        fallback_xlsx = None
-        for root, _, filenames in os.walk(folder):
-            for fn in sorted(filenames):
-                ext = Path(fn).suffix.lower()
-                full = os.path.join(root, fn)
-                if ext == ".xlsx" and not fn.startswith("~$") and "进度表" not in fn:
-                    if _is_bom_xlsx(fn) and auto_bom is None:
-                        auto_bom = full
-                    elif fallback_xlsx is None:
-                        fallback_xlsx = full
-                if ext in IMG_EXTS:
-                    if "gigapixel" in fn.lower() or fn.lower().startswith("thumbs"):
-                        continue
-                    stem_key = (os.path.normcase(root), Path(fn).stem.lower())
-                    prio = FORMAT_PRIORITY.get(ext, 99)
-                    if stem_key not in best_by_key or prio < best_by_key[stem_key][0]:
-                        best_by_key[stem_key] = (prio, full)
-        found = [v[1] for v in best_by_key.values()]
-
-        if auto_bom is None:
-            # Also check parent folder & sibling A4 folder for a BOM workbook
-            pdir = Path(folder).parent
-            for probe_dir in (pdir, pdir / "A4"):
-                if probe_dir.is_dir():
-                    for cand in sorted(probe_dir.glob("*.xlsx")):
-                        if _is_bom_xlsx(cand.name):
-                            auto_bom = str(cand)
-                            break
-                        elif not cand.name.startswith("~$") and "进度表" not in cand.name and fallback_xlsx is None:
-                            fallback_xlsx = str(cand)
-                if auto_bom:
-                    break
-        if auto_bom is None:
-            auto_bom = fallback_xlsx
-
-        if auto_bom and not self.bom_data:
+        auto_bom = scan.bom_candidates[0] if scan.bom_candidates else None
+        if auto_bom and (replace_outside or not self.bom_data):
             try:
                 self.bom_data = load_bom_excel(auto_bom)
                 self.log(f"已自动识别并加载 BOM 表: {os.path.basename(auto_bom)} ({len(self.bom_data)} 项)")
             except Exception as e:
                 self.log(f"自动解析 BOM 失败: {e}")
 
-        self._add_image_paths(found)
+        self._add_image_paths(found, source_groups=source_groups)
         # Also enrich any already-loaded tasks with newly found BOM info!
         if self.bom_data:
-            enriched = 0
-            for t in self.tasks:
-                norm = normalize_drawing_no(t.drawing_number or guess_drawing_no_from_filename(t.image_path))
-                if norm in self.bom_data:
-                    b = self.bom_data[norm]
-                    if not t.part_name and b["part_name"]:
-                        t.part_name = b["part_name"]
-                        enriched += 1
-                    if not t.material and b["material"]:
-                        t.material = b["material"]
-                    if not t.bom_qty and b["qty"]:
-                        t.bom_qty = b["qty"]
-                    if t.bom_weight_kg is None and b["weight_kg"] is not None:
-                        t.bom_weight_kg = b["weight_kg"]
+            enriched = sum(
+                1 for t in self.tasks if self._enrich_task_from_bom(t, overwrite_existing=False)
+            )
             if enriched:
                 self._rebuild_table()
                 self._save_state()
@@ -1392,18 +1717,11 @@ class MainWindow(QMainWindow):
             self.bom_data = load_bom_excel(xlsx)
             matched = 0
             for t in self.tasks:
-                norm = normalize_drawing_no(t.drawing_number or guess_drawing_no_from_filename(t.image_path))
+                norm = normalize_drawing_no(
+                    t.drawing_number or guess_drawing_no_from_filename(t.source_path or t.image_path)
+                )
                 if norm in self.bom_data:
-                    b = self.bom_data[norm]
-                    t.drawing_number = b["drawing_number"] or t.drawing_number
-                    if b["part_name"]:
-                        t.part_name = b["part_name"]
-                    if b["material"]:
-                        t.material = b["material"]
-                    if b["qty"]:
-                        t.bom_qty = b["qty"]
-                    if b["weight_kg"] is not None:
-                        t.bom_weight_kg = b["weight_kg"]
+                    self._enrich_task_from_bom(t, overwrite_existing=True)
                     matched += 1
             self._rebuild_table()
             self._save_state()
@@ -1473,6 +1791,7 @@ class MainWindow(QMainWindow):
         finally:
             self.tbl.blockSignals(False)
             self._populating_table = False
+        self._refresh_group_filter_items()
         self._apply_table_filter()
         self._update_stats()
         self._refresh_stop_button_state()
@@ -1521,9 +1840,17 @@ class MainWindow(QMainWindow):
             self.tbl.setItem(row, 0, chk)
 
             diff_str = f"{t.mass_diff_pct:+.1f}%" if t.mass_diff_pct is not None else "-"
+            tip_lines: List[str] = []
+            if t.source_group:
+                tip_lines.append(f"分组: {t.source_group}")
+            if t.source_path:
+                tip_lines.append(f"源文件: {t.source_path}")
+            row_tip = "\n".join(tip_lines)
             vals = [t.drawing_number, t.part_name or (Path(t.image_path).stem if t.image_path else "-"), t.analyze_status, t.sw_status, t.qa_status, diff_str]
             for c_off, val in enumerate(vals, start=1):
                 it = QTableWidgetItem(str(val))
+                if c_off in (1, 2) and row_tip:
+                    it.setToolTip(row_tip)
                 if c_off in (3, 4, 5):
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     style = self._style_for_status(str(val))
@@ -1546,6 +1873,18 @@ class MainWindow(QMainWindow):
             return
         self._refresh_selection_and_pipeline_counts()
 
+    def _has_valid_spec(self, task: TaskRecord) -> bool:
+        raw = task.spec_json or ""
+        if not raw.strip():
+            self._spec_valid_cache.pop(task.task_id, None)
+            return False
+        cached = self._spec_valid_cache.get(task.task_id)
+        if cached is not None and len(cached[0]) == len(raw) and cached[0] == raw:
+            return cached[1]
+        is_valid = task.get_spec() is not None
+        self._spec_valid_cache[task.task_id] = (raw, is_valid)
+        return is_valid
+
     def _refresh_selection_and_pipeline_counts(self):
         visible_count = 0
         checked: List[TaskRecord] = []
@@ -1558,7 +1897,7 @@ class MainWindow(QMainWindow):
                 checked.append(t)
 
         n_ai = sum(1 for t in checked if t.image_path and os.path.exists(t.image_path))
-        n_sw = sum(1 for t in checked if t.get_spec() is not None)
+        n_sw = sum(1 for t in checked if self._has_valid_spec(t))
         n_qa = sum(
             1
             for t in checked
@@ -1581,11 +1920,42 @@ class MainWindow(QMainWindow):
         self._refresh_stop_button_state()
         self._save_state()
 
+    def _refresh_group_filter_items(self):
+        if not hasattr(self, "cb_group_filter"):
+            return
+        counts: Dict[str, int] = {}
+        for t in self.tasks:
+            grp = (t.source_group or "").strip()
+            if grp:
+                counts[grp] = counts.get(grp, 0) + 1
+        prev_group = str(self.cb_group_filter.currentData() or "")
+        self.cb_group_filter.blockSignals(True)
+        try:
+            self.cb_group_filter.clear()
+            if not counts:
+                self.group_filter_bar.setVisible(False)
+                return
+            self.group_filter_bar.setVisible(True)
+            self.cb_group_filter.addItem(f"全部分组 ({len(self.tasks)})", "")
+            restore_idx = 0
+            for idx, grp in enumerate(sorted(counts.keys()), start=1):
+                self.cb_group_filter.addItem(f"{grp} ({counts[grp]})", grp)
+                if grp == prev_group:
+                    restore_idx = idx
+            self.cb_group_filter.setCurrentIndex(restore_idx)
+        finally:
+            self.cb_group_filter.blockSignals(False)
+
     def _apply_table_filter(self):
         q = self.ed_search.text().strip().lower()
+        selected_group = ""
+        if hasattr(self, "cb_group_filter") and self.cb_group_filter.count() > 0:
+            selected_group = str(self.cb_group_filter.currentData() or "")
         for r, t in enumerate(self.tasks):
-            hay = f"{t.drawing_number} {t.part_name} {t.material} {t.image_path}".lower()
-            self.tbl.setRowHidden(r, bool(q) and (q not in hay))
+            group_mismatch = bool(selected_group) and (t.source_group != selected_group)
+            hay = f"{t.drawing_number} {t.part_name} {t.material} {t.source_group} {t.image_path}".lower()
+            search_mismatch = bool(q) and (q not in hay)
+            self.tbl.setRowHidden(r, group_mismatch or search_mismatch)
         self._refresh_selection_and_pipeline_counts()
 
     def _batch_check(self, mode: str):
@@ -1653,6 +2023,7 @@ class MainWindow(QMainWindow):
                 return
         self.tasks = [x for x in self.tasks if x.task_id != tid]
         self.task_map.pop(tid, None)
+        self._spec_valid_cache.pop(tid, None)
         self._pending_reanalyze_snapshots.pop(tid, None)
         if self.tasks:
             next_idx = min(max(0, row_idx), len(self.tasks) - 1)
@@ -1670,6 +2041,7 @@ class MainWindow(QMainWindow):
         if ans == QMessageBox.StandardButton.Yes:
             self.tasks.clear()
             self.task_map.clear()
+            self._spec_valid_cache.clear()
             self._pending_reanalyze_snapshots.clear()
             self.current_task_id = None
             self._rebuild_table()
@@ -1761,11 +2133,12 @@ class MainWindow(QMainWindow):
         src_tag = (t.source_kind or "image").upper()
         if t.dxf_path:
             src_tag += " (矢量DXF已提取)"
+        group_html = f" &nbsp;|&nbsp; <b>分组：</b>{html.escape(t.source_group)}" if t.source_group else ""
         self.lbl_summary.setText(
-            f"<b>图号：</b>{t.drawing_number or '-'} &nbsp;|&nbsp; <b>名称：</b>{t.part_name or '-'} &nbsp;|&nbsp; <b>材料：</b>{t.material or '-'}<br>"
-            f"<b>源文件：</b>{src_tag} &nbsp;|&nbsp; <b>建模类别：</b>{cat_txt} &nbsp;|&nbsp; <b>识图置信度：</b>{conf_txt}<br>"
-            f"<b>重量核对：</b>蓝图 {wt_bp} vs 3D计算 {wt_3d} {diff}<br>"
-            f"<b>备注：</b>{t.notes or '无'}"
+            f"<b>图号：</b>{html.escape(t.drawing_number or '-')} &nbsp;|&nbsp; <b>名称：</b>{html.escape(t.part_name or '-')} &nbsp;|&nbsp; <b>材料：</b>{html.escape(t.material or '-')}{group_html}<br>"
+            f"<b>源文件：</b>{html.escape(src_tag)} &nbsp;|&nbsp; <b>建模类别：</b>{html.escape(cat_txt)} &nbsp;|&nbsp; <b>识图置信度：</b>{html.escape(conf_txt)}<br>"
+            f"<b>重量核对：</b>蓝图 {html.escape(wt_bp)} vs 3D计算 {html.escape(wt_3d)} {html.escape(diff)}<br>"
+            f"<b>备注：</b>{html.escape(t.notes or '无')}"
         )
 
         # Update artifact quick-open chips based on real file existence
@@ -1809,7 +2182,7 @@ class MainWindow(QMainWindow):
     # Editing Spec JSON / Custom Script
     # ------------------------------------------------------------------
     def _apply_edited_spec(self):
-        if not self.current_task_id:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
             return
         t = self.task_map[self.current_task_id]
         raw = self.ed_spec_json.toPlainText().strip()
@@ -1833,7 +2206,7 @@ class MainWindow(QMainWindow):
         self.log(f"[{t.drawing_number}] 已应用人工编辑的规格 JSON，理论质量={val.estimated_mass_kg} kg。")
 
     def _apply_edited_script(self):
-        if not self.current_task_id:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
             return
         t = self.task_map[self.current_task_id]
         t.custom_script = self.ed_custom_script.toPlainText()
@@ -1843,16 +2216,18 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Concurrent Blueprint Analysis & Visual QA (Antigravity Bridge / CLI / Gemini API)
     # ------------------------------------------------------------------
-    def _check_engine_ready(self) -> bool:
+    def _check_engine_ready(self, *, interactive: bool = True) -> bool:
         if self.cfg.ai_engine == "antigravity_bridge":
             return True
         if self.cfg.ai_engine == "antigravity_cli":
             ok, msg = AntigravityCLIAgent(self.cfg).is_available()
-            if not ok:
+            if not ok and interactive:
                 QMessageBox.warning(self, "未检测到 Antigravity CLI (agy)", msg)
             return ok
         # gemini_api
         if not self.cfg.resolve_api_key():
+            if not interactive:
+                return False
             ans = QMessageBox.question(
                 self, "缺少 Gemini API Key",
                 "当前引擎为【Gemini API Key】但尚未填写 Key。\n点击【Yes】打开设置（也可直接在顶部切换到【Antigravity 桥接】复用订阅额度）。",
@@ -1871,6 +2246,8 @@ class MainWindow(QMainWindow):
         if not self._check_engine_ready():
             return
 
+        row_by_id = {t.task_id: r for r, t in enumerate(self.tasks)}
+
         # Mode 1: Antigravity Subscription File-Bridge (Parallel Subagents + Live Reload)
         if self.cfg.ai_engine == "antigravity_bridge":
             batch_path, prompt = AntigravityBridgeManager.export_pending_analyze_batch(
@@ -1878,7 +2255,14 @@ class MainWindow(QMainWindow):
             )
             for t in valid:
                 t.analyze_status = "等待AGY并发..."
-                self._refresh_task_row(t.task_id)
+                r = row_by_id.get(t.task_id)
+                if r is not None:
+                    self._populate_row(r, t, keep_checked=True)
+            if self.current_task_id and self.current_task_id in self.task_map:
+                self._show_task_details(self.task_map[self.current_task_id])
+            self._update_stats()
+            self._refresh_stop_button_state()
+            self._save_state()
             QApplication.clipboard().setText(prompt)
             self.log(f"已导出 {len(valid)} 项待识图批次到 {batch_path}，并自动复制 Antigravity 并发指令到剪贴板！")
             dlg = AntigravityBridgeDialog(
@@ -1900,10 +2284,12 @@ class MainWindow(QMainWindow):
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
         for t in valid:
             t.analyze_status = "排队中"
-            self._refresh_task_row(t.task_id)
+            r = row_by_id.get(t.task_id)
+            if r is not None:
+                self._populate_row(r, t, keep_checked=True)
             bom_hint = self.bom_data.get(normalize_drawing_no(t.drawing_number))
             runnable = GeminiAnalyzeRunnable(
-                self.cfg,
+                dataclasses.replace(self.cfg),
                 t.model_copy(deep=True),
                 bom_hint=bom_hint,
                 cancel_event=batch_cancel,
@@ -1921,6 +2307,11 @@ class MainWindow(QMainWindow):
             runnable.setAutoDelete(False)
             self._active_runnables.append(runnable)
             self.thread_pool.start(runnable)
+        if self.current_task_id and self.current_task_id in self.task_map:
+            self._show_task_details(self.task_map[self.current_task_id])
+        self._update_stats()
+        self._refresh_stop_button_state()
+        self._save_state()
         self.log(f"已派发 {len(valid)} 项并发识图任务（引擎={AI_ENGINES.get(self.cfg.ai_engine)}，并发={self.cfg.max_gemini_workers}）。")
 
     def _run_batch_analyze(self):
@@ -1982,6 +2373,8 @@ class MainWindow(QMainWindow):
         self._on_ai_failed(tid, err)
 
     def _on_ai_started(self, tid: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         if tid in self.task_map:
             t = self.task_map[tid]
             t.analyze_status = "识图中..."
@@ -1990,6 +2383,8 @@ class MainWindow(QMainWindow):
             self.log(f"[{t.drawing_number}] 开始识图（单张约 20–40s，异形件自动追加脚本生成）...")
 
     def _on_ai_progress(self, tid: str, stage: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         if tid in self.task_map:
             t = self.task_map[tid]
             self._set_job_running("ai", tid, stage, reset_start=False)
@@ -2030,6 +2425,8 @@ class MainWindow(QMainWindow):
 
     def _on_ai_spec_ready(self, tid: str, spec_json: str, applied_rot: int, val: ValidationResult):
         """Immediately populate recognized dimensions when Step 1 finishes before custom_script Step 2."""
+        if self._closing or not shiboken6.isValid(self):
+            return
         t = self.task_map.get(tid)
         if not t:
             return
@@ -2051,6 +2448,8 @@ class MainWindow(QMainWindow):
         self.log(f"[{t.drawing_number}] 蓝图尺寸识别完成 ({t.part_name}, {t.material})，正在自动生成异形件 SW 建模脚本...")
 
     def _on_ai_finished(self, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         t = self.task_map.get(tid)
         if not t:
             return
@@ -2077,6 +2476,8 @@ class MainWindow(QMainWindow):
             self._dispatch_sw([t])
 
     def _on_ai_failed(self, tid: str, err: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         t = self.task_map.get(tid)
         if not t:
             return
@@ -2103,14 +2504,17 @@ class MainWindow(QMainWindow):
         self.log(f"[识图失败] {t.drawing_number}: {err}")
 
     # ---- Visual QA ----
-    def _dispatch_qa(self, task_list: List[TaskRecord]):
+    def _dispatch_qa(self, task_list: List[TaskRecord], *, interactive: bool = True):
         self._quota_breaker_tripped = False
         ready = [t for t in task_list if t.preview_drw_path and os.path.exists(t.preview_drw_path) and t.image_path and os.path.exists(t.image_path)]
         if not ready:
-            QMessageBox.information(self, "提示", "请先完成 SolidWorks 出图后再执行视觉 QA。")
+            if interactive:
+                QMessageBox.information(self, "提示", "请先完成 SolidWorks 出图后再执行视觉 QA。")
             return
-        if not self._check_engine_ready():
+        if not self._check_engine_ready(interactive=interactive):
             return
+
+        row_by_id = {t.task_id: r for r, t in enumerate(self.tasks)}
 
         if self.cfg.ai_engine == "antigravity_bridge":
             batch_path, prompt = AntigravityBridgeManager.export_pending_qa_batch(
@@ -2118,19 +2522,27 @@ class MainWindow(QMainWindow):
             )
             for t in ready:
                 t.qa_status = "等待AGY质检..."
-                self._refresh_task_row(t.task_id)
+                r = row_by_id.get(t.task_id)
+                if r is not None:
+                    self._populate_row(r, t, keep_checked=True)
+            if self.current_task_id and self.current_task_id in self.task_map:
+                self._show_task_details(self.task_map[self.current_task_id])
+            self._update_stats()
+            self._refresh_stop_button_state()
+            self._save_state()
             QApplication.clipboard().setText(prompt)
             self.log(f"已导出 {len(ready)} 项视觉 QA 到 {batch_path}，并自动复制指令到剪贴板！")
-            dlg = AntigravityBridgeDialog(
-                "Antigravity 订阅并发视觉 QA（实时监听已开启）",
-                batch_path,
-                prompt,
-                len(ready),
-                self.cfg,
-                self,
-                palette=self._theme_palette,
-            )
-            dlg.exec()
+            if interactive:
+                dlg = AntigravityBridgeDialog(
+                    "Antigravity 订阅并发视觉 QA（实时监听已开启）",
+                    batch_path,
+                    prompt,
+                    len(ready),
+                    self.cfg,
+                    self,
+                    palette=self._theme_palette,
+                )
+                dlg.exec()
             return
 
         AntigravityCLIAgent.reset_cancel()
@@ -2138,10 +2550,12 @@ class MainWindow(QMainWindow):
         self._batch_cancel_events.append(batch_cancel)
         for t in ready:
             t.qa_status = "质检中..."
-            self._refresh_task_row(t.task_id)
+            r = row_by_id.get(t.task_id)
+            if r is not None:
+                self._populate_row(r, t, keep_checked=True)
             self._set_job_running("qa", t.task_id, "AI视觉对比质检中...", reset_start=True)
             runnable = GeminiQARunnable(
-                self.cfg,
+                dataclasses.replace(self.cfg),
                 t.model_copy(deep=True),
                 cancel_event=batch_cancel,
             )
@@ -2152,6 +2566,11 @@ class MainWindow(QMainWindow):
             runnable.setAutoDelete(False)
             self._active_runnables.append(runnable)
             self.thread_pool.start(runnable)
+        if self.current_task_id and self.current_task_id in self.task_map:
+            self._show_task_details(self.task_map[self.current_task_id])
+        self._update_stats()
+        self._refresh_stop_button_state()
+        self._save_state()
         self.log(f"已派发 {len(ready)} 项并发视觉质检 QA 任务。")
 
     def _handle_qa_finished(self, runnable, tid: str, report: QAReport):
@@ -2172,6 +2591,8 @@ class MainWindow(QMainWindow):
             self._dispatch_qa([self.task_map[self.current_task_id]])
 
     def _on_qa_finished(self, tid: str, report: QAReport):
+        if self._closing or not shiboken6.isValid(self):
+            return
         t = self.task_map.get(tid)
         if not t:
             return
@@ -2185,6 +2606,8 @@ class MainWindow(QMainWindow):
         self.log(f"[视觉QA] {t.drawing_number}: {t.qa_status} | {report.summary}")
 
     def _on_qa_failed(self, tid: str, err: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         t = self.task_map.get(tid)
         if not t:
             return
@@ -2228,6 +2651,8 @@ class MainWindow(QMainWindow):
         rejected_count = 0
         first_queued: Optional[bool] = None
         first_was_pending = False
+        row_by_id = {t.task_id: r for r, t in enumerate(self.tasks)}
+        any_row_updated = False
         for t in to_queue:
             was_pending = t.sw_status == "排队中"
             if high_priority:
@@ -2246,7 +2671,17 @@ class MainWindow(QMainWindow):
             added_count += 1
             if t.sw_status != "建模中...":
                 t.sw_status = "排队中"
-                self._refresh_task_row(t.task_id)
+                r = row_by_id.get(t.task_id)
+                if r is not None:
+                    self._populate_row(r, t, keep_checked=True)
+                any_row_updated = True
+
+        if any_row_updated:
+            if self.current_task_id and self.current_task_id in self.task_map:
+                self._show_task_details(self.task_map[self.current_task_id])
+            self._update_stats()
+            self._refresh_stop_button_state()
+            self._save_state()
 
         if high_priority:
             t0 = to_queue[0]
@@ -2334,6 +2769,8 @@ class MainWindow(QMainWindow):
             self.btn_sw_status.setToolTip("点击重新检测并连接 SolidWorks")
 
     def _on_sw_connection_changed(self, ok: bool, msg: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._sw_state = ok
         display_msg = f"{msg} [无头]" if (self.cfg.sw_headless_mode and "无头" not in msg) else msg
         self.btn_sw_status.setText(display_msg)
@@ -2346,18 +2783,24 @@ class MainWindow(QMainWindow):
         self.log(display_msg)
 
     def _on_sw_started(self, tid: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         if tid in self.task_map:
             self.task_map[tid].sw_status = "建模中..."
             self._refresh_task_row(tid)
             self._set_job_running("sw", tid, "SW建模与出图中...", reset_start=True)
 
     def _on_sw_log(self, tid: str, msg: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         prefix = f"[{self.task_map[tid].drawing_number}] " if tid in self.task_map else ""
         self.log(prefix + msg)
         if tid and ("sw", tid) in self._running_jobs:
             self._set_job_running("sw", tid, msg[:18])
 
     def _on_sw_finished(self, tid: str, out: BuildOutput, final_script: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._clear_job_running("sw", tid)
         t = self.task_map.get(tid)
         if not t:
@@ -2398,10 +2841,12 @@ class MainWindow(QMainWindow):
         if self.cfg.auto_qa_after_sw and self.cfg.ai_engine != "antigravity_bridge" and t.image_path:
             if not (t.preview_drw_path and os.path.exists(t.preview_drw_path)):
                 self.log(f"[视觉QA跳过] {t.drawing_number}: 未生成工程图预览 PNG，已跳过自动视觉 QA。")
-            elif self._check_engine_ready():
-                self._dispatch_qa([t])
+            elif self._check_engine_ready(interactive=False):
+                self._dispatch_qa([t], interactive=False)
 
     def _on_sw_failed(self, tid: str, err: str):
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._clear_job_running("sw", tid)
         t = self.task_map.get(tid)
         if not t:
@@ -2412,6 +2857,9 @@ class MainWindow(QMainWindow):
         self.log(f"[SW失败] {t.drawing_number}: {err}")
 
     def _stop_queues(self, reason: Optional[str] = None):
+        self._pending_import_batches.clear()
+        if self._import_worker is not None:
+            self._import_worker.cancel()
         self.sw_worker.clear_pending_builds()
         for ev in self._batch_cancel_events:
             ev.set()
@@ -2483,7 +2931,7 @@ class MainWindow(QMainWindow):
         self._open_path_external(str(Path(src).parent), "源文件目录")
 
     def _open_current_sw_file(self, kind: str):
-        if not self.current_task_id:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
             return
         t = self.task_map[self.current_task_id]
         path = t.part_path if kind == "part" else t.drawing_path
@@ -2511,7 +2959,7 @@ class MainWindow(QMainWindow):
             self.log(f"正在 SolidWorks 中打开: {path}")
 
     def _open_current_pdf(self):
-        if not self.current_task_id:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
             return
         t = self.task_map[self.current_task_id]
         if not t.pdf_path or not os.path.exists(t.pdf_path):
@@ -2533,23 +2981,26 @@ class MainWindow(QMainWindow):
             return
         try:
             export_progress_excel(self.tasks, save_path)
-            self.log(f"已导出进度表 Excel: {save_path}")
-            ans = QMessageBox.question(self, "导出成功", f"进度表已保存至：\n{save_path}\n\n是否立即打开查看？")
-            if ans == QMessageBox.StandardButton.Yes:
-                os.startfile(save_path)
         except Exception as e:
             QMessageBox.warning(self, "导出失败", str(e))
+            return
+        self.log(f"已导出进度表 Excel: {save_path}")
+        ans = QMessageBox.question(self, "导出成功", f"进度表已保存至：\n{save_path}\n\n是否立即打开查看？")
+        if ans == QMessageBox.StandardButton.Yes:
+            self._open_path_external(save_path, "进度表 Excel")
 
     def _open_settings(self, tab_index: int = 0):
         old_theme = self.cfg.theme
         old_sw_headless = self.cfg.sw_headless_mode
         old_sw_policy = self.cfg.sw_launch_policy
-        dlg = SettingsDialog(self.cfg, self, palette=self._theme_palette)
+        cfg_copy = dataclasses.replace(self.cfg)
+        dlg = SettingsDialog(cfg_copy, self, palette=self._theme_palette)
         if 0 <= tab_index < dlg.tabs.count():
             dlg.tabs.setCurrentIndex(tab_index)
         if dlg.exec():
+            self.cfg = cfg_copy
             self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
-            self.sw_worker.update_config(self.cfg)
+            self.sw_worker.update_config(dataclasses.replace(self.cfg))
             self.cb_engine_bar.blockSignals(True)
             idx = self._engine_keys.index(self.cfg.ai_engine) if self.cfg.ai_engine in self._engine_keys else 0
             self.cb_engine_bar.setCurrentIndex(idx)
@@ -2557,6 +3008,7 @@ class MainWindow(QMainWindow):
             self.chk_auto_chain.blockSignals(True)
             self.chk_auto_chain.setChecked(self.cfg.auto_build_sw_after_analyze)
             self.chk_auto_chain.blockSignals(False)
+            self._sync_bridge_timer()
             self._refresh_engine_label()
             self._update_sw_status_tooltip()
             if self.cfg.theme != old_theme:
@@ -2588,6 +3040,8 @@ class MainWindow(QMainWindow):
         self._update_thread.start()
 
     def _on_update_check_done(self, has_upd: bool, info: Optional[UpdateInfo], msg: str, silent: bool):
+        if self._closing or not shiboken6.isValid(self):
+            return
         if has_upd and info is not None:
             self._latest_update_info = info
             self.btn_version.setText(f"新版本 {info.tag_name}")
@@ -2618,8 +3072,21 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def closeEvent(self, event):
+        self._closing = True
         self.bridge_timer.stop()
         self.activity_timer.stop()
+        self._pending_import_batches.clear()
+        if self._import_worker is not None:
+            worker = self._import_worker
+            self._import_worker = None
+            if not worker.shutdown(3000):
+                _retire_qthread(worker)
+        if self._update_thread is not None:
+            upd_thread = self._update_thread
+            self._update_thread = None
+            if upd_thread.isRunning():
+                if not upd_thread.wait(1500):
+                    _retire_qthread(upd_thread)
         for ev in self._batch_cancel_events:
             ev.set()
         self._batch_cancel_events.clear()
@@ -2628,5 +3095,11 @@ class MainWindow(QMainWindow):
         if self.thread_pool.waitForDone(3000):
             self._active_runnables.clear()
         self._save_state()
-        self.sw_worker.shutdown()
+        sw_shutdown = self.sw_worker.shutdown
+        if len(inspect.signature(sw_shutdown).parameters) >= 1:
+            sw_stopped = sw_shutdown(4000)
+        else:
+            sw_stopped = sw_shutdown()
+        if sw_stopped is False:
+            _retire_qthread(self.sw_worker)
         super().closeEvent(event)

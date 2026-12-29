@@ -6,9 +6,31 @@ import fnmatch
 import json
 import os
 import re
+import threading
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text to `path` via a unique same-dir temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding=encoding, newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
 
 CONFIG_PATH = Path.home() / ".bp2sw_gui_config.json"
 
@@ -44,6 +66,7 @@ AVAILABLE_AGY_MODELS: List[str] = [
 
 AVAILABLE_AGY_AGENTS: List[str] = ["blueprint-reader", ""]
 AVAILABLE_AGY_QA_AGENTS: List[str] = ["drawing-qa-critic", ""]
+AVAILABLE_AGY_SCRIPT_AGENTS: List[str] = ["sw-script-generator", ""]
 
 AVAILABLE_RESOLUTIONS: List[str] = ["high", "ultra_high", "medium", "low"]
 AVAILABLE_THINKING_LEVELS: List[str] = ["medium", "high", "low", "minimal"]
@@ -181,6 +204,7 @@ class AppConfig:
     agy_effort: str = "high"
     agy_agent: str = "blueprint-reader"
     agy_qa_agent: str = "drawing-qa-critic"
+    agy_script_agent: str = "sw-script-generator"
 
     gemini_api_key: str = ""
     gemini_base_url: str = ""
@@ -313,7 +337,8 @@ class AppConfig:
         return cfg
 
     def save(self) -> None:
-        CONFIG_PATH.write_text(
+        atomic_write_text(
+            CONFIG_PATH,
             json.dumps(asdict(self), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )

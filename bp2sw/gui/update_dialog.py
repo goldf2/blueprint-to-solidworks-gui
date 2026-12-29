@@ -173,9 +173,24 @@ class UpdateDialog(QDialog):
 
     def _on_ready(self, _mode: str, bat_path: str):
         self.lbl_status.setText("更新包校验完成，正在关闭当前窗口并自动启动新版本...")
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            self._dl_thread.wait(2000)
         launch_updater_script(bat_path)
         self.restart_requested.emit()
         self.accept()
+
+    def reject(self):
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            QMessageBox.information(self, "正在下载更新", "更新包仍在下载校验中，请等待完成后再关闭窗口。")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            QMessageBox.information(self, "正在下载更新", "更新包仍在下载校验中，请等待完成后再关闭窗口。")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _on_failed(self, err: str):
         self.btn_update.setEnabled(True)

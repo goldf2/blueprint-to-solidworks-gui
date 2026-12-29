@@ -680,7 +680,7 @@ QPlainTextEdit#logBox {{
     border: 1px solid {p.border};
 }}
 
-QTableWidget {{
+QTableWidget, QTreeWidget {{
     background-color: {p.surface_bg};
     alternate-background-color: {p.surface_alt_bg};
     gridline-color: {p.divider};
@@ -691,7 +691,7 @@ QTableWidget {{
     selection-color: {p.selection_fg};
 }}
 
-QTableWidget::item:selected {{
+QTableWidget::item:selected, QTreeWidget::item:selected {{
     background-color: {p.selection_bg};
     color: {p.selection_fg};
 }}

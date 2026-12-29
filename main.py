@@ -44,17 +44,44 @@ def main() -> int:
         try:
             # Verify core bundled runtime imports inside frozen PyInstaller builds without requiring GUI/SolidWorks
             import ezdxf  # noqa: F401
+            import ezdxf.addons.drawing.matplotlib  # noqa: F401
+            import ezdxf.recover  # noqa: F401
             import matplotlib  # noqa: F401
+            import matplotlib.backends.backend_agg  # noqa: F401
             import openpyxl  # noqa: F401
             import pydantic  # noqa: F401
             import pymupdf  # noqa: F401
+            import pythoncom  # noqa: F401
+            import shiboken6  # noqa: F401
+            import win32com.client  # noqa: F401
             from google import genai  # noqa: F401
             from PIL import Image  # noqa: F401
-            from PySide6.QtSvg import QSvgRenderer  # noqa: F401
+            import PySide6.QtSvg  # noqa: F401
+            from PySide6.QtCore import QByteArray
+            from PySide6.QtSvg import QSvgRenderer
             from PySide6.QtWidgets import QApplication  # noqa: F401
             from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
+            from bp2sw.folder_scanner import scan_folders  # noqa: F401
+            from bp2sw.gui.folder_import_dialog import MultiFolderImportDialog  # noqa: F401
+            from bp2sw.gui.icons import ICONS  # noqa: F401
+            from bp2sw.gui.main_window import MainWindow  # noqa: F401
             from bp2sw.headless_runner import HeadlessCADRunner, run_headless_cli  # noqa: F401
+            from bp2sw.sw_engine import SolidWorksEngine  # noqa: F401
             from bp2sw.updater import check_for_updates  # noqa: F401
+
+            ico = _resource_path("assets/app_icon.ico")
+            if not ico.exists():
+                raise FileNotFoundError(f"Missing required icon resource: {ico}")
+
+            svg_body = ICONS["cube"].format(color="#3b82f6")
+            svg_xml = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+                'fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+                f"{svg_body}</svg>"
+            )
+            renderer = QSvgRenderer(QByteArray(svg_xml.encode("utf-8")))
+            if not renderer.isValid():
+                raise RuntimeError("QSvgRenderer failed to parse built-in SVG icon.")
 
             msg = f"SMOKE_OK v{APP_VERSION} exts={len(ALL_SUPPORTED_EXTS)}"
             if out_file:
@@ -72,12 +99,37 @@ def main() -> int:
         _safe_print(f"Blueprint2SolidWorksStudio v{APP_VERSION}")
         return 0
 
+    import tempfile
+    import traceback
+
     from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
     from bp2sw.config import AppConfig
     from bp2sw.gui.main_window import MainWindow
     from bp2sw.gui.styles import get_theme_qss
+
+    def _global_excepthook(exc_type, exc_value, exc_tb):
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log_path = Path(tempfile.gettempdir()) / "bp2sw_crash.log"
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"\n=== Unhandled Exception ({APP_VERSION}) ===\n{tb_text}\n")
+        except OSError:
+            pass
+        if QApplication.instance() is not None:
+            try:
+                QMessageBox.critical(
+                    None,
+                    "程序发生未捕获异常",
+                    f"{exc_type.__name__}: {exc_value}\n\n详细信息已写入：\n{log_path}",
+                )
+            except Exception:
+                pass
+        else:
+            _safe_print(tb_text)
+
+    sys.excepthook = _global_excepthook
 
     cfg = AppConfig.load()
     app = QApplication(sys.argv)

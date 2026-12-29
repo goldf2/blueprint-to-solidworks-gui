@@ -43,7 +43,7 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin3
 - `doc`: 当前空白零件 IModelDoc2（已设置 `sm.AddToDB = True` 禁用草图自动捕捉！）
 - `sm`: `doc.SketchManager`
 - `fm`: `doc.FeatureManager`
-- `empty`: `win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)`
+- `empty`: `VARIANT(VT_DISPATCH, None)`（已提供 `VARIANT`、`make_variant(vt, val)` 及 `VT_ARRAY`/`VT_DISPATCH`/`VT_R8`/`VT_I4`/`VT_BSTR`/`VT_BYREF` 常量，禁止引用 `win32com`/`pythoncom`）
 - `math`: Python 标准库 `math`
 - `unwrap(v)`: 安全读取 SW 2025/2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
 - `select_plane(doc, ["前视基准面", "Front Plane"])`: 选中基准面（支持 `前视基准面`/`上视基准面`/`右视基准面`）
@@ -87,11 +87,10 @@ class GeminiBlueprintAgent:
         if not api_key:
             raise ValueError("未配置 Gemini API Key，请先点击顶部【设置】填写 API Key 或配置环境变量 GEMINI_API_KEY。")
 
-        if self.cfg.http_proxy.strip():
-            os.environ["HTTP_PROXY"] = self.cfg.http_proxy.strip()
-            os.environ["HTTPS_PROXY"] = self.cfg.http_proxy.strip()
-
-        http_options = {"timeout": max(30000, int(self.cfg.timeout_ms))}
+        http_options: dict = {"timeout": max(30000, int(self.cfg.timeout_ms))}
+        proxy = self.cfg.http_proxy.strip()
+        if proxy:
+            http_options["client_args"] = {"proxy": proxy}
         if self.cfg.gemini_base_url.strip():
             http_options["base_url"] = self.cfg.gemini_base_url.strip()
 
@@ -171,6 +170,7 @@ class GeminiBlueprintAgent:
         previous_error: str = "",
         previous_code: str = "",
         source_dxf_path: str = "",
+        vector_summary: str = "",
         progress_cb=None,
     ) -> CustomScriptResponse:
         """Generate (or self-repair) a SolidWorks Python build script for custom/complex geometry."""
@@ -180,6 +180,8 @@ class GeminiBlueprintAgent:
         text_parts = [
             "以下是零件的结构化规格 JSON：\n" + spec.model_dump_json(indent=2),
         ]
+        if vector_summary.strip():
+            text_parts.append(f"\nCAD 矢量解析摘要：{vector_summary}")
         if source_dxf_path:
             text_parts.append(
                 f"\n提示：运行环境已提供 source_dxf_path=`{source_dxf_path}` 及函数 "
