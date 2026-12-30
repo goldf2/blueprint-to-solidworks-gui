@@ -5,8 +5,43 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from bp2sw.version import APP_NAME, APP_VERSION
+
+if TYPE_CHECKING:
+    from PySide6.QtCore import QLockFile
+
+
+def acquire_single_instance_lock(
+    lock_path: Optional[Path] = None,
+) -> Tuple[Optional[QLockFile], Optional[int]]:
+    """Acquire an OS-backed single-instance lock file for the GUI process.
+
+    Returns `(lock, None)` on success, or `(None, holder_pid)` if another live
+    instance already holds the lock.
+    """
+    from PySide6.QtCore import QLockFile
+
+    target = Path(lock_path) if lock_path is not None else (Path.home() / ".bp2sw_gui.lock")
+    lock = QLockFile(str(target))
+    lock.setStaleLockTime(0)
+    if lock.tryLock(100):
+        return lock, None
+
+    holder_pid: Optional[int] = None
+    try:
+        info = lock.getLockInfo()
+        if isinstance(info, tuple) and info:
+            if isinstance(info[0], bool):
+                raw_pid = info[1] if (info[0] and len(info) >= 2) else None
+            else:
+                raw_pid = info[0]
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                holder_pid = raw_pid
+    except (RuntimeError, TypeError, ValueError, AttributeError):
+        holder_pid = None
+    return None, holder_pid
 
 
 def _resource_path(rel: str) -> Path:
@@ -140,9 +175,24 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(ico)))
     app.setStyleSheet(get_theme_qss(cfg.theme))
 
-    win = MainWindow()
-    win.show()
-    return app.exec()
+    instance_lock, holder_pid = acquire_single_instance_lock()
+    if instance_lock is None:
+        pid_hint = f"（当前实例 PID={holder_pid}）" if holder_pid is not None else ""
+        QMessageBox.warning(
+            None,
+            APP_NAME,
+            f"检测到「蓝图转 SolidWorks 智能工作台」已在运行{pid_hint}。\n\n"
+            "同时开启两个工作台窗口会争用同一 SolidWorks 会话，导致 RPC 异常或文件锁冲突。\n"
+            "请先关闭已有窗口后再重新启动。",
+        )
+        return 0
+
+    try:
+        win = MainWindow()
+        win.show()
+        return app.exec()
+    finally:
+        instance_lock.unlock()
 
 
 if __name__ == "__main__":

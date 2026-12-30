@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import dataclasses
 import heapq
 import inspect
+import logging
 import os
 import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
 
+logger = logging.getLogger(__name__)
+
 from .antigravity_agent import AntigravityCLIAgent
 from .cad_ingest import extract_bom_fallback_from_title_attrs, ingest_source_file
 from .config import AppConfig
-from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
+from .excel_tracker import (
+    guess_drawing_no_from_filename,
+    is_placeholder_drawing_no,
+    normalize_drawing_no,
+    resolve_best_drawing_no,
+)
 from .gemini_agent import GeminiBlueprintAgent
 from .physics_validator import (
     is_better_or_equal_spec_candidate,
@@ -26,14 +36,109 @@ from .physics_validator import (
     validate_blueprint_spec,
 )
 from .project_store import compute_file_md5
-from .schemas import BlueprintSpec, QAReport, TaskRecord
+from .schemas import (
+    BlueprintSpec,
+    QAReport,
+    TaskRecord,
+    TokenUsageStats,
+    format_non_part_skip_reason,
+    is_non_part_spec,
+)
 from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine
+
+_FATAL_COM_ERROR_MARKERS = (
+    "-2147417851",
+    "-2147023174",
+    "-2147220995",
+    "-2147418111",
+    "RPC_E_SERVERFAULT",
+    "独立并发 SolidWorks 实例已断开",
+)
 
 
 def _make_agent(cfg: AppConfig, *, ignore_global_cancel: bool = False):
     if cfg.ai_engine == "antigravity_cli":
         return AntigravityCLIAgent(cfg, ignore_global_cancel=ignore_global_cancel)
     return GeminiBlueprintAgent(cfg)
+
+
+def _drain_usage(agent: object) -> TokenUsageStats:
+    consume = getattr(agent, "consume_usage", None)
+    if not callable(consume):
+        return TokenUsageStats()
+    try:
+        snap = consume()
+    except Exception:
+        return TokenUsageStats()
+    return snap if isinstance(snap, TokenUsageStats) else TokenUsageStats()
+
+
+def _can_use_ai_script(cfg: AppConfig) -> bool:
+    return (
+        (cfg.ai_engine == "gemini_api" and bool(cfg.resolve_api_key()))
+        or (
+            cfg.ai_engine == "antigravity_cli"
+            and AntigravityCLIAgent(cfg, ignore_global_cancel=True).is_available()[0]
+        )
+    )
+
+
+def _prefetch_window_size(cfg: AppConfig) -> int:
+    max_ai = max(1, int(cfg.max_gemini_workers))
+    sw_n = max(1, int(cfg.sw_parallel_workers))
+    return max(2, min(max_ai, sw_n * 2))
+
+
+def _valid_pid(val: object) -> Optional[int]:
+    return val if (isinstance(val, int) and not isinstance(val, bool) and val > 0) else None
+
+
+def _instantiate_sw_engine(cfg: AppConfig, *, manage_com: bool = False):
+    engine_params = inspect.signature(SolidWorksEngine.__init__).parameters
+    if "manage_com" in engine_params:
+        return SolidWorksEngine(cfg, manage_com=manage_com)
+    return SolidWorksEngine(cfg)
+
+
+def _call_engine_connect(
+    engine,
+    *,
+    avoid_pids: Optional[Set[int]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    keep_minimized_visible: Optional[bool] = None,
+) -> Tuple[bool, str]:
+    """Call engine.connect passing optional isolation kwargs only when accepted."""
+    params = inspect.signature(engine.connect).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: Dict[str, object] = {}
+    if (has_var_kw or "avoid_pids" in params) and avoid_pids is not None:
+        kwargs["avoid_pids"] = avoid_pids
+    if (has_var_kw or "cancel_event" in params) and cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
+    if (has_var_kw or "keep_minimized_visible" in params) and keep_minimized_visible is not None:
+        kwargs["keep_minimized_visible"] = keep_minimized_visible
+    return engine.connect(**kwargs)
+
+
+def _safe_engine_shutdown(engine, close_owned_sw: Optional[bool] = None) -> None:
+    if engine is None:
+        return
+    shutdown_fn = getattr(engine, "shutdown", None)
+    if callable(shutdown_fn):
+        if close_owned_sw is not None:
+            try:
+                params = inspect.signature(shutdown_fn).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or "close_owned_sw" in params:
+                    shutdown_fn(close_owned_sw=close_owned_sw)
+                else:
+                    shutdown_fn()
+            except (TypeError, ValueError):
+                shutdown_fn()
+        else:
+            shutdown_fn()
+    engine.sw = None
+    engine._empty = None
 
 
 def _call_build_part_and_drawing(
@@ -167,6 +272,7 @@ class GeminiAnalyzeRunnable(QRunnable):
         self.previous_script = str(previous_script or "")
         self.force_auto_build = bool(force_auto_build)
         self.signals = GeminiAnalyzeSignals()
+        self.last_usage: TokenUsageStats = TokenUsageStats()
 
     def _is_cancelled(self) -> bool:
         return (self._cancel_event is not None and self._cancel_event.is_set()) or (
@@ -188,13 +294,16 @@ class GeminiAnalyzeRunnable(QRunnable):
             agent = _make_agent(self.cfg)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
             merged_hint = dict(self.bom_hint or {})
-            fallback_dno = (
-                (self.task.drawing_number or "").strip()
-                or (merged_hint.get("drawing_number") or "").strip()
-                or guess_drawing_no_from_filename(self.task.source_path or self.task.image_path)
+            best_hint_dno = resolve_best_drawing_no(
+                merged_hint.get("drawing_number", ""),
+                self.task.drawing_number,
+                self.task.source_path,
+                self.task.image_path,
             )
-            if fallback_dno and not (merged_hint.get("drawing_number") or "").strip():
-                merged_hint["drawing_number"] = fallback_dno
+            if best_hint_dno and not is_placeholder_drawing_no(best_hint_dno):
+                merged_hint["drawing_number"] = best_hint_dno
+            else:
+                merged_hint.pop("drawing_number", None)
             if self.task.vector_summary:
                 merged_hint["vector_summary"] = self.task.vector_summary
             if self.task.dxf_path:
@@ -203,23 +312,34 @@ class GeminiAnalyzeRunnable(QRunnable):
                 merged_hint["part_crop_path"] = self.task.part_crop_path
 
             is_qa_repair_pass = bool(self.repair_feedback.strip())
-            spec, applied_rot = _call_analyze_blueprint(
-                agent,
+            try:
+                spec, applied_rot = _call_analyze_blueprint(
+                    agent,
+                    self.task.image_path,
+                    current_rotation_deg=self.task.rotation_deg,
+                    bom_hint=merged_hint or None,
+                    auto_retry_upright=not is_qa_repair_pass,
+                    progress_cb=_emit_progress,
+                    repair_feedback=self.repair_feedback,
+                    previous_spec=self.previous_spec,
+                    **cancel_kw,
+                )
+            finally:
+                step1_usage = _drain_usage(agent)
+                if step1_usage.has_usage():
+                    self.last_usage = step1_usage
+            best_spec_dno = resolve_best_drawing_no(
+                spec.drawing_number,
+                best_hint_dno,
+                self.task.source_path,
                 self.task.image_path,
-                current_rotation_deg=self.task.rotation_deg,
-                bom_hint=merged_hint or None,
-                auto_retry_upright=not is_qa_repair_pass,
-                progress_cb=_emit_progress,
-                repair_feedback=self.repair_feedback,
-                previous_spec=self.previous_spec,
-                **cancel_kw,
             )
-            if not (spec.drawing_number or "").strip() and fallback_dno:
-                spec.drawing_number = fallback_dno
+            if best_spec_dno and best_spec_dno != spec.drawing_number:
+                spec = spec.model_copy(update={"drawing_number": best_spec_dno})
             val = validate_blueprint_spec(spec)
 
-            # Stage-1 physics self-check retry loop (initial analyze pass only)
-            if not is_qa_repair_pass:
+            # Stage-1 physics self-check retry loop (initial analyze pass only; skip non-part drawings)
+            if not is_qa_repair_pass and not is_non_part_spec(spec):
                 max_sc = max(0, int(self.cfg.auto_spec_self_check_retries))
                 for sc_round in range(1, max_sc + 1):
                     if self._is_cancelled():
@@ -248,21 +368,36 @@ class GeminiAnalyzeRunnable(QRunnable):
                             return
                         _emit_progress(f"阶段1自检第 {sc_round} 轮重读跳过（保留初识规格）: {sc_exc}")
                         break
+                    finally:
+                        sc_usage = _drain_usage(agent)
+                        if sc_usage.has_usage():
+                            self.last_usage = self.last_usage.merged(sc_usage)
                     if self._is_cancelled():
                         return
-                    if not (cand_spec.drawing_number or "").strip() and fallback_dno:
-                        cand_spec.drawing_number = fallback_dno
+                    cand_best_dno = resolve_best_drawing_no(
+                        cand_spec.drawing_number,
+                        best_hint_dno,
+                        self.task.source_path,
+                        self.task.image_path,
+                    )
+                    if cand_best_dno and cand_best_dno != cand_spec.drawing_number:
+                        cand_spec = cand_spec.model_copy(update={"drawing_number": cand_best_dno})
                     cand_val = validate_blueprint_spec(cand_spec)
                     if is_better_or_equal_spec_candidate(cand_spec, cand_val, spec, val):
                         spec = cand_spec
                         val = cand_val
+                        if is_non_part_spec(spec):
+                            break
 
             if self._is_cancelled():
                 return
             spec_json = spec.model_dump_json(indent=2)
 
             custom_code = ""
-            if spec.category == "custom_script":
+            if (
+                spec.category == "custom_script"
+                and (self.cfg.pregenerate_custom_script_on_analyze or is_qa_repair_pass)
+            ):
                 if self._is_cancelled():
                     return
                 # Emit intermediate spec immediately so user sees recognized dimensions right away!
@@ -271,18 +406,23 @@ class GeminiAnalyzeRunnable(QRunnable):
                 if is_qa_repair_pass:
                     script_extra["previous_error"] = self.repair_feedback
                     script_extra["previous_code"] = self.previous_script
-                script_resp = _call_generate_custom_sw_script(
-                    agent,
-                    spec,
-                    image_path=self.task.image_path,
-                    rotation_deg=applied_rot,
-                    source_dxf_path=self.task.dxf_path,
-                    vector_summary=self.task.vector_summary,
-                    part_crop_path=self.task.part_crop_path,
-                    progress_cb=_emit_progress,
-                    **script_extra,
-                    **cancel_kw,
-                )
+                try:
+                    script_resp = _call_generate_custom_sw_script(
+                        agent,
+                        spec,
+                        image_path=self.task.image_path,
+                        rotation_deg=applied_rot,
+                        source_dxf_path=self.task.dxf_path,
+                        vector_summary=self.task.vector_summary,
+                        part_crop_path=self.task.part_crop_path,
+                        progress_cb=_emit_progress,
+                        **script_extra,
+                        **cancel_kw,
+                    )
+                finally:
+                    step2_usage = _drain_usage(agent)
+                    if step2_usage.has_usage():
+                        self.last_usage = self.last_usage.merged(step2_usage)
                 custom_code = script_resp.python_code
 
             if self._is_cancelled():
@@ -318,6 +458,7 @@ class GeminiQARunnable(QRunnable):
         self.task = task
         self._cancel_event = cancel_event
         self.signals = GeminiQASignals()
+        self.last_usage: TokenUsageStats = TokenUsageStats()
 
     def _is_cancelled(self) -> bool:
         return (self._cancel_event is not None and self._cancel_event.is_set()) or (
@@ -338,17 +479,22 @@ class GeminiQARunnable(QRunnable):
 
             agent = _make_agent(self.cfg)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
-            report = _call_qa_compare_drawing(
-                agent,
-                orig_image_path=self.task.image_path,
-                orig_rotation_deg=self.task.rotation_deg,
-                generated_drw_png_path=self.task.preview_drw_path,
-                spec=self.task.get_spec(),
-                progress_cb=_emit_progress,
-                generated_3d_png_path=self.task.preview_3d_path,
-                part_crop_path=self.task.part_crop_path,
-                **cancel_kw,
-            )
+            try:
+                report = _call_qa_compare_drawing(
+                    agent,
+                    orig_image_path=self.task.image_path,
+                    orig_rotation_deg=self.task.rotation_deg,
+                    generated_drw_png_path=self.task.preview_drw_path,
+                    spec=self.task.get_spec(),
+                    progress_cb=_emit_progress,
+                    generated_3d_png_path=self.task.preview_3d_path,
+                    part_crop_path=self.task.part_crop_path,
+                    **cancel_kw,
+                )
+            finally:
+                qa_usage = _drain_usage(agent)
+                if qa_usage.has_usage():
+                    self.last_usage = qa_usage
             if self._is_cancelled():
                 return
             _safe_emit(self.signals, self.signals.finished, tid, report)
@@ -362,9 +508,11 @@ class GeminiQARunnable(QRunnable):
 
 class SolidWorksQueueWorker(QThread):
     """
-    Dedicated single-threaded STA COM queue for SolidWorks 2025/2026.
-    Ensures zero COM thread/ActiveDoc collisions while prioritizing interactive
-    requests ("open", "check") and single-part rebuilds ahead of batch builds.
+    STA SolidWorks 2025/2026 queue worker with optional two-stage concurrency:
+    - Stage 1: bounded look-ahead AI custom-script prefetch pool
+    - Stage 2: optional isolated headless auxiliary SolidWorks instances (1..4)
+      with automatic PID collision guard; interactive ("open", "check") commands
+      always execute exclusively on Primary Worker 0.
     """
 
     PRIORITY_QUIT: int = 0
@@ -373,9 +521,12 @@ class SolidWorksQueueWorker(QThread):
     PRIORITY_BATCH_BUILD: int = 30
 
     sw_connection_changed = Signal(bool, str)
+    sw_pool_status_changed = Signal(int, int, bool)  # ready_count, target_count, fallback_active
     task_started = Signal(str)
     task_log = Signal(str, str)
+    task_usage = Signal(str, object)  # task_id, TokenUsageStats
     task_finished = Signal(str, object, str)  # task_id, BuildOutput, final_custom_script
+    task_skipped = Signal(str, str)  # task_id, reason
     task_failed = Signal(str, str)
 
     def __init__(self, cfg: AppConfig):
@@ -385,11 +536,22 @@ class SolidWorksQueueWorker(QThread):
         self._pending: List[Tuple[int, int, str, object]] = []
         self._seq: int = 0
         self._stop_flag: bool = False
+        self._stop_event = threading.Event()
+        self._aux_launch_lock = threading.Lock()
+        self._pool_status_seq: int = 0
+        self._last_emitted_pool_seq: int = 0
+        self._pool_emit_lock = threading.Lock()
         self._build_generation: int = 0
-        self._active_cmd: Optional[str] = None
-        self._active_build_task_id: Optional[str] = None
-        self._active_build_gen: Optional[int] = None
-        self._active_script_cancel: Optional[threading.Event] = None
+        self._primary_active_cmd: Optional[str] = None
+        self._active_builds: Dict[str, Tuple[int, threading.Event]] = {}
+        self._primary_connected: bool = False
+        self._claimed_sw_pids: Dict[int, int] = {}
+        self._aux_threads: Dict[int, threading.Thread] = {}
+        self._tripped_aux_workers: Set[int] = set()
+        self._aux_disabled_until_config_change: bool = False
+        self._prefetch_executor: Optional[ThreadPoolExecutor] = None
+        self._prefetch_inflight: Dict[str, Tuple[int, threading.Event, Future]] = {}
+        self._prefetch_ready: Dict[str, Tuple[int, str]] = {}
 
     def _next_seq(self) -> int:
         seq = self._seq
@@ -400,9 +562,197 @@ class SolidWorksQueueWorker(QThread):
     def _normalize_path_key(filepath: str) -> str:
         return os.path.normcase(os.path.abspath(filepath))
 
+    def _invalidate_prefetch_locked(self, tid: str) -> None:
+        self._prefetch_ready.pop(tid, None)
+        inf = self._prefetch_inflight.pop(tid, None)
+        if inf is not None:
+            _gen, cancel_ev, fut = inf
+            cancel_ev.set()
+            fut.cancel()
+
+    def _run_prefetch(
+        self,
+        tid: str,
+        gen: int,
+        task_copy: TaskRecord,
+        spec: BlueprintSpec,
+        cfg_snap: AppConfig,
+        cancel_ev: threading.Event,
+    ) -> str:
+        script_code = ""
+        try:
+            if self._is_build_cancelled(cancel_ev, gen):
+                return ""
+            agent = _make_agent(cfg_snap, ignore_global_cancel=True)
+            cancel_kw = {"cancel_event": cancel_ev} if isinstance(agent, AntigravityCLIAgent) else {}
+            try:
+                gen_resp = _call_generate_custom_sw_script(
+                    agent,
+                    spec,
+                    image_path=task_copy.image_path,
+                    rotation_deg=task_copy.rotation_deg,
+                    source_dxf_path=task_copy.dxf_path,
+                    vector_summary=task_copy.vector_summary,
+                    part_crop_path=task_copy.part_crop_path,
+                    **cancel_kw,
+                )
+                script_code = getattr(gen_resp, "python_code", "") or ""
+            finally:
+                u = _drain_usage(agent)
+                if u.has_usage():
+                    _safe_emit(self, self.task_usage, tid, u)
+            if script_code.strip() and not self._is_build_cancelled(cancel_ev, gen):
+                with self._cond:
+                    if gen == self._build_generation and not self._stop_flag and not cancel_ev.is_set():
+                        self._prefetch_ready[tid] = (gen, script_code)
+                return script_code
+            return ""
+        except Exception as exc:
+            logger.debug("Script prefetch failed for %s: %s", tid, exc)
+            if not self._is_build_cancelled(cancel_ev, gen):
+                _safe_emit(
+                    self,
+                    self.task_log,
+                    tid,
+                    f"[预生成] 后台脚本预生成失败（将在建模时重试）: {exc}",
+                )
+            return ""
+        finally:
+            with self._cond:
+                cur = self._prefetch_inflight.get(tid)
+                if cur is not None and cur[1] is cancel_ev:
+                    self._prefetch_inflight.pop(tid, None)
+
+    def _schedule_prefetches_locked(self) -> None:
+        if self._stop_flag or not self.cfg.sw_prefetch_custom_scripts:
+            return
+        cur_gen = self._build_generation
+        stale_ready = [k for k, (g, _s) in self._prefetch_ready.items() if g != cur_gen]
+        for k in stale_ready:
+            self._prefetch_ready.pop(k, None)
+
+        pending_builds: List[Tuple[int, int, int, TaskRecord]] = []
+        for prio, seq, cmd, payload in self._pending:
+            if cmd == "build" and isinstance(payload, tuple) and len(payload) == 2:
+                gen, task = payload
+                pending_builds.append((prio, seq, gen, task))
+
+        if len(self._active_builds) + len(pending_builds) < 2:
+            return
+
+        pending_builds.sort(key=lambda x: (x[0], x[1]))
+        window = _prefetch_window_size(self.cfg)
+        if len(self._prefetch_inflight) + len(self._prefetch_ready) >= window:
+            return
+
+        candidates: List[Tuple[int, TaskRecord, BlueprintSpec]] = []
+        for _prio, _seq, gen, task in pending_builds:
+            if gen != cur_gen:
+                continue
+            tid = task.task_id
+            if tid in self._active_builds:
+                continue
+            inf_entry = self._prefetch_inflight.get(tid)
+            if inf_entry is not None and inf_entry[0] == cur_gen:
+                continue
+            ready_entry = self._prefetch_ready.get(tid)
+            if ready_entry is not None and ready_entry[0] == cur_gen:
+                continue
+            if task.rework_pending:
+                continue
+            if (task.custom_script or "").strip():
+                continue
+            spec = task.get_spec()
+            if spec is None or is_non_part_spec(spec) or spec.category != "custom_script":
+                continue
+            candidates.append((gen, task, spec))
+
+        if not candidates:
+            return
+        if not _can_use_ai_script(self.cfg):
+            return
+
+        if self._prefetch_executor is None:
+            self._prefetch_executor = ThreadPoolExecutor(
+                max_workers=8,
+                thread_name_prefix="SW-Prefetch",
+            )
+
+        for gen, task, spec in candidates:
+            if len(self._prefetch_inflight) + len(self._prefetch_ready) >= window:
+                break
+            tid = task.task_id
+            cancel_ev = threading.Event()
+            cfg_snap = dataclasses.replace(self.cfg)
+            task_copy = task.model_copy(deep=True)
+            fut = self._prefetch_executor.submit(
+                self._run_prefetch,
+                tid,
+                gen,
+                task_copy,
+                spec,
+                cfg_snap,
+                cancel_ev,
+            )
+            self._prefetch_inflight[tid] = (gen, cancel_ev, fut)
+
+    def _ensure_aux_workers_locked(self) -> None:
+        if self._stop_flag or self._aux_disabled_until_config_change or not self._primary_connected:
+            return
+        target_workers = max(1, min(4, int(self.cfg.sw_parallel_workers)))
+        if target_workers <= 1:
+            return
+        pending_builds = sum(1 for item in self._pending if item[2] == "build")
+        if pending_builds == 0 or (not self._active_builds and pending_builds < 2):
+            return
+        for worker_idx in range(1, target_workers):
+            if worker_idx in self._tripped_aux_workers:
+                continue
+            existing = self._aux_threads.get(worker_idx)
+            if existing is not None and existing.is_alive():
+                continue
+            th = threading.Thread(
+                target=self._run_aux_worker,
+                args=(worker_idx,),
+                name=f"SW-Aux-{worker_idx}",
+                daemon=False,
+            )
+            self._aux_threads[worker_idx] = th
+            th.start()
+
+    def _pool_counts_locked(self) -> Tuple[int, int, bool]:
+        target = max(1, min(4, int(self.cfg.sw_parallel_workers)))
+        aux_ready = sum(1 for k in self._claimed_sw_pids if k != 0)
+        ready = (1 if self._primary_connected else 0) + aux_ready
+        fallback = bool(self._aux_disabled_until_config_change and target > 1 and aux_ready == 0)
+        return (ready, target, fallback)
+
+    def _pool_status_snapshot_locked(self) -> Tuple[int, Tuple[int, int, bool]]:
+        self._pool_status_seq += 1
+        return (self._pool_status_seq, self._pool_counts_locked())
+
+    def _emit_pool_status(self, seq_snap: Tuple[int, Tuple[int, int, bool]]) -> None:
+        seq, snap = seq_snap
+        with self._pool_emit_lock:
+            if seq < self._last_emitted_pool_seq:
+                return
+            self._last_emitted_pool_seq = seq
+        _safe_emit(self, self.sw_pool_status_changed, *snap)
+
     def update_config(self, cfg: AppConfig) -> None:
+        pool_snap: Optional[Tuple[int, Tuple[int, int, bool]]] = None
         with self._cond:
+            old_parallel = self.cfg.sw_parallel_workers
             self.cfg = dataclasses.replace(cfg)
+            if self.cfg.sw_parallel_workers != old_parallel:
+                self._aux_disabled_until_config_change = False
+                self._tripped_aux_workers.clear()
+                pool_snap = self._pool_status_snapshot_locked()
+            self._ensure_aux_workers_locked()
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
+        if pool_snap is not None:
+            self._emit_pool_status(pool_snap)
 
     def enqueue_check_connection(self) -> bool:
         with self._cond:
@@ -414,7 +764,7 @@ class SolidWorksQueueWorker(QThread):
                 self._pending,
                 (self.PRIORITY_INTERACTIVE, self._next_seq(), "check", None),
             )
-            self._cond.notify()
+            self._cond.notify_all()
             return True
 
     def enqueue_open_file(self, filepath: str) -> bool:
@@ -429,7 +779,7 @@ class SolidWorksQueueWorker(QThread):
                 self._pending,
                 (self.PRIORITY_INTERACTIVE, self._next_seq(), "open", filepath),
             )
-            self._cond.notify()
+            self._cond.notify_all()
             return True
 
     def enqueue_build(self, task: TaskRecord, *, high_priority: bool = False) -> bool:
@@ -451,34 +801,49 @@ class SolidWorksQueueWorker(QThread):
                             (self._build_generation, task_copy),
                         )
                         heapq.heapify(self._pending)
-                        self._cond.notify()
+                        self._invalidate_prefetch_locked(task_copy.task_id)
+                        self._ensure_aux_workers_locked()
+                        self._schedule_prefetches_locked()
+                        self._cond.notify_all()
                         return False
             heapq.heappush(
                 self._pending,
                 (prio, self._next_seq(), "build", (self._build_generation, task_copy)),
             )
-            self._cond.notify()
+            self._ensure_aux_workers_locked()
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
             return True
 
     def clear_pending_builds(self) -> int:
         with self._cond:
             self._build_generation += 1
-            if self._active_script_cancel is not None:
-                self._active_script_cancel.set()
+            for _gen, cancel_ev in self._active_builds.values():
+                cancel_ev.set()
+            for _gen, cancel_ev, fut in self._prefetch_inflight.values():
+                cancel_ev.set()
+                fut.cancel()
+            self._prefetch_inflight.clear()
+            self._prefetch_ready.clear()
             before = len(self._pending)
             self._pending = [item for item in self._pending if item[2] != "build"]
             removed = before - len(self._pending)
             if removed:
                 heapq.heapify(self._pending)
+            self._cond.notify_all()
             return removed
 
     def is_building(self) -> bool:
         with self._cond:
-            return self._active_cmd == "build"
+            return bool(self._active_builds)
 
     def active_build_task_id(self) -> Optional[str]:
         with self._cond:
-            return self._active_build_task_id
+            return next(iter(self._active_builds), None)
+
+    def active_build_task_ids(self) -> Set[str]:
+        with self._cond:
+            return set(self._active_builds.keys())
 
     def pending_build_count(self) -> int:
         with self._cond:
@@ -486,22 +851,52 @@ class SolidWorksQueueWorker(QThread):
 
     def is_busy_with_builds(self) -> bool:
         with self._cond:
-            return self._active_cmd == "build" or any(item[2] == "build" for item in self._pending)
+            return bool(self._active_builds) or any(item[2] == "build" for item in self._pending)
+
+    def active_worker_count(self) -> int:
+        with self._cond:
+            alive_aux = sum(1 for th in self._aux_threads.values() if th.is_alive())
+            return (1 if self._primary_connected else 0) + alive_aux
+
+    def ready_worker_count(self) -> int:
+        with self._cond:
+            return self._pool_counts_locked()[0]
 
     def is_stopping(self) -> bool:
         with self._cond:
             return self._stop_flag
 
-    def shutdown(self, timeout_ms: int = 4000) -> bool:
+    def shutdown(self, timeout_ms: int = 6000) -> bool:
         with self._cond:
             self._stop_flag = True
+            self._stop_event.set()
             self._build_generation += 1
-            if self._active_script_cancel is not None:
-                self._active_script_cancel.set()
+            for _gen, cancel_ev in self._active_builds.values():
+                cancel_ev.set()
+            for _gen, cancel_ev, fut in self._prefetch_inflight.values():
+                cancel_ev.set()
+                fut.cancel()
+            self._prefetch_inflight.clear()
+            self._prefetch_ready.clear()
             self._pending.clear()
             heapq.heappush(self._pending, (self.PRIORITY_QUIT, self._next_seq(), "quit", None))
+            aux_list = list(self._aux_threads.values())
+            executor = self._prefetch_executor
+            self._prefetch_executor = None
             self._cond.notify_all()
-        return bool(self.wait(timeout_ms))
+
+        deadline = time.monotonic() + max(0.1, timeout_ms / 1000.0)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        primary_wait_ms = max(100, int((deadline - time.monotonic()) * 1000))
+        primary_ok = bool(self.wait(primary_wait_ms))
+        aux_ok = True
+        for th in aux_list:
+            remaining = max(0.05, deadline - time.monotonic())
+            th.join(timeout=remaining)
+            if th.is_alive():
+                aux_ok = False
+        return primary_ok and aux_ok
 
     def _is_build_cancelled(self, cancel_ev: threading.Event, build_gen: int) -> bool:
         if cancel_ev.is_set():
@@ -509,33 +904,525 @@ class SolidWorksQueueWorker(QThread):
         with self._cond:
             return build_gen != self._build_generation or self._stop_flag
 
-    def _pop_next_command(self, timeout: float = 0.3) -> Optional[Tuple[str, object, AppConfig]]:
+    def _should_aux_exit(self, worker_idx: int) -> bool:
+        with self._cond:
+            return self._stop_flag or worker_idx >= self.cfg.sw_parallel_workers
+
+    def _pop_next_command(
+        self, timeout: float = 0.3
+    ) -> Optional[Tuple[str, object, AppConfig, Optional[int], Optional[threading.Event]]]:
         with self._cond:
             if not self._pending and not self._stop_flag:
                 self._cond.wait(timeout=timeout)
             if self._stop_flag:
-                return ("quit", None, self.cfg)
-            while self._pending:
-                _prio, _seq, cmd, payload = heapq.heappop(self._pending)
-                if cmd == "quit":
-                    return ("quit", None, self.cfg)
-                if cmd == "build":
-                    if not isinstance(payload, tuple) or len(payload) != 2:
-                        continue
-                    gen, task = payload
-                    if gen != self._build_generation:
-                        continue
-                    self._active_cmd = "build"
-                    self._active_build_task_id = task.task_id
-                    self._active_build_gen = gen
-                    self._active_script_cancel = threading.Event()
-                    return ("build", task, self.cfg)
-                self._active_cmd = cmd
-                self._active_build_task_id = None
-                self._active_build_gen = None
-                self._active_script_cancel = None
-                return (cmd, payload, self.cfg)
+                return ("quit", None, dataclasses.replace(self.cfg), None, None)
+            deferred: List[Tuple[int, int, str, object]] = []
+            try:
+                while self._pending:
+                    prio, seq, cmd, payload = heapq.heappop(self._pending)
+                    if cmd == "quit":
+                        return ("quit", None, dataclasses.replace(self.cfg), None, None)
+                    if cmd == "build":
+                        if not isinstance(payload, tuple) or len(payload) != 2:
+                            continue
+                        gen, task = payload
+                        if gen != self._build_generation:
+                            continue
+                        if task.task_id in self._active_builds:
+                            deferred.append((prio, seq, cmd, payload))
+                            continue
+                        cancel_ev = threading.Event()
+                        self._primary_active_cmd = "build"
+                        self._active_builds[task.task_id] = (gen, cancel_ev)
+                        self._ensure_aux_workers_locked()
+                        self._schedule_prefetches_locked()
+                        return ("build", task, dataclasses.replace(self.cfg), gen, cancel_ev)
+                    self._primary_active_cmd = cmd
+                    return (cmd, payload, dataclasses.replace(self.cfg), None, None)
+                return None
+            finally:
+                if deferred:
+                    for item in deferred:
+                        heapq.heappush(self._pending, item)
+
+    def _pop_next_build_only(
+        self, worker_idx: int, timeout: float = 0.3
+    ) -> Optional[Tuple[TaskRecord, AppConfig, int, threading.Event]]:
+        with self._cond:
+            if self._stop_flag or worker_idx >= self.cfg.sw_parallel_workers:
+                return None
+            has_eligible = any(
+                item[2] == "build"
+                and isinstance(item[3], tuple)
+                and len(item[3]) == 2
+                and item[3][1].task_id not in self._active_builds
+                for item in self._pending
+            )
+            if not has_eligible:
+                self._cond.wait(timeout=timeout)
+            if self._stop_flag or worker_idx >= self.cfg.sw_parallel_workers:
+                return None
+            best_idx = -1
+            best_key: Optional[Tuple[int, int]] = None
+            for idx, (prio, seq, cmd, payload) in enumerate(self._pending):
+                if cmd != "build" or not isinstance(payload, tuple) or len(payload) != 2:
+                    continue
+                _gen, task = payload
+                if task.task_id in self._active_builds:
+                    continue
+                key = (prio, seq)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_idx = idx
+            if best_idx < 0:
+                return None
+            _prio, _seq, _cmd, payload = self._pending.pop(best_idx)
+            heapq.heapify(self._pending)
+            gen, task = payload
+            if gen != self._build_generation:
+                return None
+            cancel_ev = threading.Event()
+            self._active_builds[task.task_id] = (gen, cancel_ev)
+            self._schedule_prefetches_locked()
+            return (task, dataclasses.replace(self.cfg), gen, cancel_ev)
+
+    def _execute_build_task(
+        self,
+        engine,
+        task: TaskRecord,
+        cmd_cfg: AppConfig,
+        cmd_gen: int,
+        cmd_cancel: threading.Event,
+        *,
+        worker_idx: int,
+    ) -> Optional[str]:
+        tid = task.task_id
+        log_prefix = f"[SW#{worker_idx}] " if cmd_cfg.sw_parallel_workers > 1 else ""
+        _safe_emit(self, self.task_started, tid)
+        try:
+            spec = task.get_spec()
+            if spec is None:
+                raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
+            if is_non_part_spec(spec):
+                _safe_emit(self, self.task_skipped, tid, format_non_part_skip_reason(spec))
+                return None
+
+            script = task.custom_script or ""
+            retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
+            out: Optional[BuildOutput] = None
+            can_repair = _can_use_ai_script(cmd_cfg)
+
+            rework_feedback = (task.qa_last_issues or "").strip()
+            if spec.category == "custom_script" and task.rework_pending and rework_feedback and can_repair:
+                _safe_emit(
+                    self,
+                    self.task_log,
+                    tid,
+                    f"{log_prefix}正在根据视觉质检意见生成/修正 SolidWorks 建模脚本...",
+                )
+                agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
+                try:
+                    gen_resp = _call_generate_custom_sw_script(
+                        agent,
+                        spec,
+                        image_path=task.image_path,
+                        rotation_deg=task.rotation_deg,
+                        previous_error=f"视觉质检未通过，请按以下问题修复 3D 模型和脚本：\n{rework_feedback}",
+                        previous_code=script,
+                        source_dxf_path=task.dxf_path,
+                        vector_summary=task.vector_summary,
+                        part_crop_path=task.part_crop_path,
+                        **cancel_kw,
+                    )
+                finally:
+                    u = _drain_usage(agent)
+                    if u.has_usage():
+                        _safe_emit(self, self.task_usage, tid, u)
+                if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                    raise RuntimeError("建模任务已被用户取消。")
+                script = gen_resp.python_code
+
+            if spec.category == "custom_script" and not script.strip() and can_repair:
+                inflight_fut: Optional[Future] = None
+                if not rework_feedback:
+                    with self._cond:
+                        ready_entry = self._prefetch_ready.pop(tid, None)
+                        if ready_entry is not None and ready_entry[0] == cmd_gen and ready_entry[1].strip():
+                            script = ready_entry[1]
+                        else:
+                            inf_entry = self._prefetch_inflight.get(tid)
+                            if inf_entry is not None and inf_entry[0] == cmd_gen:
+                                inflight_fut = inf_entry[2]
+
+                if not script.strip() and inflight_fut is not None:
+                    _safe_emit(
+                        self,
+                        self.task_log,
+                        tid,
+                        f"{log_prefix}正在等待后台预生成的 SolidWorks 建模脚本...",
+                    )
+                    while not inflight_fut.done():
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+                        try:
+                            inflight_fut.result(timeout=0.1)
+                            break
+                        except FutureTimeoutError:
+                            continue
+                        except Exception:
+                            break
+                    if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                        raise RuntimeError("建模任务已被用户取消。")
+                    with self._cond:
+                        ready_entry = self._prefetch_ready.pop(tid, None)
+                        if ready_entry is not None and ready_entry[0] == cmd_gen and ready_entry[1].strip():
+                            script = ready_entry[1]
+                    if not script.strip():
+                        try:
+                            fut_val = inflight_fut.result(timeout=0)
+                            if isinstance(fut_val, str) and fut_val.strip():
+                                script = fut_val
+                        except Exception:
+                            pass
+
+                if not script.strip():
+                    _safe_emit(
+                        self,
+                        self.task_log,
+                        tid,
+                        f"{log_prefix}当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
+                    )
+                    agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                    cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
+                    extra_kw = (
+                        {"previous_error": f"上次建模结果未通过视觉质检，请按以下意见精确修正：\n{rework_feedback}"}
+                        if rework_feedback
+                        else {}
+                    )
+                    try:
+                        gen_resp = _call_generate_custom_sw_script(
+                            agent,
+                            spec,
+                            image_path=task.image_path,
+                            rotation_deg=task.rotation_deg,
+                            source_dxf_path=task.dxf_path,
+                            vector_summary=task.vector_summary,
+                            part_crop_path=task.part_crop_path,
+                            **extra_kw,
+                            **cancel_kw,
+                        )
+                    finally:
+                        u = _drain_usage(agent)
+                        if u.has_usage():
+                            _safe_emit(self, self.task_usage, tid, u)
+                    if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                        raise RuntimeError("建模任务已被用户取消。")
+                    script = gen_resp.python_code
+
+            for attempt in range(retries + 1):
+                if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                    raise RuntimeError("建模任务已被用户取消。")
+                try:
+                    out = _call_build_part_and_drawing(
+                        engine,
+                        spec,
+                        custom_script=script,
+                        source_dxf_path=task.dxf_path,
+                        log_cb=lambda m, _t=tid, _p=log_prefix: _safe_emit(
+                            self, self.task_log, _t, f"{_p}{m}"
+                        ),
+                        output_subdir=task.source_group,
+                        preview_tag=task.task_id,
+                    )
+                    break
+                except Exception as e:
+                    last_err = f"{e}\n{traceback.format_exc(limit=4)}"
+                    if (
+                        spec.category == "custom_script"
+                        and isinstance(e, CustomScriptExecutionError)
+                        and attempt < retries
+                        and can_repair
+                    ):
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+                        _safe_emit(
+                            self,
+                            self.task_log,
+                            tid,
+                            f"{log_prefix}自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
+                        )
+                        agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                        cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
+                        try:
+                            fixed = _call_generate_custom_sw_script(
+                                agent,
+                                spec,
+                                image_path=task.image_path,
+                                rotation_deg=task.rotation_deg,
+                                previous_error=last_err,
+                                previous_code=script,
+                                source_dxf_path=task.dxf_path,
+                                vector_summary=task.vector_summary,
+                                part_crop_path=task.part_crop_path,
+                                **cancel_kw,
+                            )
+                        finally:
+                            u = _drain_usage(agent)
+                            if u.has_usage():
+                                _safe_emit(self, self.task_usage, tid, u)
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+                        script = fixed.python_code
+                    else:
+                        raise
+
+            assert out is not None
+            _safe_emit(self, self.task_finished, tid, out, script)
             return None
+        except Exception as e:
+            err_str = f"{e}"
+            _safe_emit(self, self.task_failed, tid, err_str)
+            return err_str
+
+    def _run_aux_worker(self, worker_idx: int) -> None:
+        try:
+            import pythoncom as _pythoncom
+        except ImportError:
+            _pythoncom = None
+
+        com_initialized = False
+        if _pythoncom is not None:
+            _pythoncom.CoInitialize()
+            com_initialized = True
+
+        try:
+            while True:
+                engine = None
+                close_owned_sw = True
+                had_claimed = False
+                consecutive_fatal_com = 0
+                builds_since_recycle = 0
+                should_recycle = False
+                try:
+                    with self._aux_launch_lock:
+                        primary_missing_snap: Optional[Tuple[int, Tuple[int, int, bool]]] = None
+                        primary_missing_msg = ""
+                        with self._cond:
+                            if (
+                                self._stop_flag
+                                or worker_idx >= self.cfg.sw_parallel_workers
+                                or self._aux_disabled_until_config_change
+                                or worker_idx in self._tripped_aux_workers
+                            ):
+                                return
+                            if 0 not in self._claimed_sw_pids:
+                                self._aux_disabled_until_config_change = True
+                                primary_missing_msg = (
+                                    f"[并发保护] 主 SolidWorks 实例 PID 未知，无法确认辅助实例 #{worker_idx} 进程隔离，"
+                                    "已自动退回安全单队列模式。"
+                                )
+                                primary_missing_snap = self._pool_status_snapshot_locked()
+                            else:
+                                base_cfg = dataclasses.replace(self.cfg)
+                                avoid_pids = set(self._claimed_sw_pids.values())
+                        if primary_missing_snap is not None:
+                            _safe_emit(self, self.task_log, "", primary_missing_msg)
+                            self._emit_pool_status(primary_missing_snap)
+                            return
+                        # SolidWorks 2026 requires minimized-visible + DocumentVisible(True) for FeatureRevolve2 and GB drawing PDF export.
+                        aux_cfg = dataclasses.replace(
+                            base_cfg,
+                            sw_headless_mode=True,
+                            sw_launch_policy="spawn_dedicated",
+                            sw_close_on_exit=True,
+                            sw_hide_documents=False,
+                        )
+                        engine = _instantiate_sw_engine(aux_cfg, manage_com=False)
+                        _safe_emit(
+                            self,
+                            self.task_log,
+                            "",
+                            f"[并发建模] 正在后台拉起独立最小化 SolidWorks 实例 #{worker_idx}（首次启动约需 10-30 秒）...",
+                        )
+                        try:
+                            ok, msg = _call_engine_connect(
+                                engine,
+                                avoid_pids=avoid_pids,
+                                cancel_event=self._stop_event,
+                                keep_minimized_visible=True,
+                            )
+                        except Exception as exc:
+                            with self._cond:
+                                self._aux_disabled_until_config_change = True
+                                pool_snap = self._pool_status_snapshot_locked()
+                            _safe_emit(
+                                self,
+                                self.task_log,
+                                "",
+                                f"[并发建模] 辅助实例 #{worker_idx} 连接异常: {exc}",
+                            )
+                            self._emit_pool_status(pool_snap)
+                            return
+                        if not ok:
+                            with self._cond:
+                                self._aux_disabled_until_config_change = True
+                                pool_snap = self._pool_status_snapshot_locked()
+                            _safe_emit(
+                                self,
+                                self.task_log,
+                                "",
+                                f"[并发建模] 辅助实例 #{worker_idx} 启动失败: {msg}",
+                            )
+                            self._emit_pool_status(pool_snap)
+                            return
+
+                        pid = _valid_pid(getattr(engine, "connected_pid", None))
+                        collision = False
+                        collision_msg = ""
+                        with self._cond:
+                            if pid is None or 0 not in self._claimed_sw_pids:
+                                collision = True
+                                self._aux_disabled_until_config_change = True
+                                collision_msg = (
+                                    f"[并发保护] 辅助建模实例 #{worker_idx} 无法确认进程 PID 隔离 "
+                                    f"(aux_pid={pid}, primary_pid={self._claimed_sw_pids.get(0)})，"
+                                    "已自动退回安全单队列模式。"
+                                )
+                            elif pid in self._claimed_sw_pids.values():
+                                collision = True
+                                self._aux_disabled_until_config_change = True
+                                collision_msg = (
+                                    f"[并发保护] 辅助建模实例 #{worker_idx} 复用到了已有 SolidWorks 进程 (PID={pid})，"
+                                    "为防 COM 冲突已自动退回安全单队列模式。"
+                                )
+                            else:
+                                self._claimed_sw_pids[worker_idx] = pid
+                                had_claimed = True
+                            pool_snap = self._pool_status_snapshot_locked()
+
+                        if collision:
+                            close_owned_sw = False
+                            _safe_emit(self, self.task_log, "", collision_msg)
+                            self._emit_pool_status(pool_snap)
+                            return
+
+                        _safe_emit(
+                            self,
+                            self.task_log,
+                            "",
+                            f"[并发建模] 辅助并发 SolidWorks 实例 #{worker_idx} 已就绪 ({msg})",
+                        )
+                        self._emit_pool_status(pool_snap)
+
+                    while True:
+                        if self._should_aux_exit(worker_idx):
+                            break
+                        item = self._pop_next_build_only(worker_idx, timeout=0.3)
+                        if item is None:
+                            continue
+                        task, cmd_cfg, cmd_gen, cmd_cancel = item
+                        engine.cfg = dataclasses.replace(
+                            cmd_cfg,
+                            sw_headless_mode=True,
+                            sw_launch_policy="spawn_dedicated",
+                            sw_close_on_exit=True,
+                            sw_hide_documents=False,
+                        )
+                        err_msg: Optional[str] = None
+                        try:
+                            err_msg = self._execute_build_task(
+                                engine,
+                                task,
+                                cmd_cfg,
+                                cmd_gen,
+                                cmd_cancel,
+                                worker_idx=worker_idx,
+                            )
+                        finally:
+                            with self._cond:
+                                cur = self._active_builds.get(task.task_id)
+                                if cur is not None and cur[1] is cmd_cancel:
+                                    self._active_builds.pop(task.task_id, None)
+                                self._cond.notify_all()
+                        if err_msg is None:
+                            consecutive_fatal_com = 0
+                        elif any(m in err_msg for m in _FATAL_COM_ERROR_MARKERS):
+                            consecutive_fatal_com += 1
+                            is_alive_fn = getattr(engine, "_is_sw_alive", None)
+                            sw_alive = (
+                                True
+                                if not callable(is_alive_fn)
+                                else bool(is_alive_fn(getattr(engine, "sw", None)))
+                            )
+                            if not sw_alive or consecutive_fatal_com >= 2:
+                                with self._cond:
+                                    self._tripped_aux_workers.add(worker_idx)
+                                _safe_emit(
+                                    self,
+                                    self.task_log,
+                                    "",
+                                    f"[并发保护] 辅助并发实例 #{worker_idx} 出现致命 COM 异常或已断开，已自动停用该实例以防后续任务连环失败（其余正常实例继续工作）。",
+                                )
+                                break
+                        else:
+                            consecutive_fatal_com = 0
+
+                        builds_since_recycle += 1
+                        recycle_every = max(0, int(getattr(cmd_cfg, "sw_aux_recycle_every", 0) or 0))
+                        if (
+                            recycle_every > 0
+                            and builds_since_recycle >= recycle_every
+                            and self.pending_build_count() > 0
+                            and not self._should_aux_exit(worker_idx)
+                        ):
+                            _safe_emit(
+                                self,
+                                self.task_log,
+                                "",
+                                f"[内存回收] 辅助并发实例 #{worker_idx} 已连续完成 {builds_since_recycle} 个零件，正在优雅重启以释放 SolidWorks 虚拟内存与 GDI 句柄...",
+                            )
+                            should_recycle = True
+                            break
+                finally:
+                    try:
+                        _safe_engine_shutdown(engine, close_owned_sw=close_owned_sw)
+                        engine = None
+                    finally:
+                        pool_snap = None
+                        with self._cond:
+                            popped = self._claimed_sw_pids.pop(worker_idx, None)
+                            if popped is not None or had_claimed:
+                                pool_snap = self._pool_status_snapshot_locked()
+                            if (
+                                not should_recycle
+                                and self._aux_threads.get(worker_idx) is threading.current_thread()
+                            ):
+                                self._aux_threads.pop(worker_idx, None)
+                            self._cond.notify_all()
+                        if pool_snap is not None:
+                            self._emit_pool_status(pool_snap)
+
+                with self._cond:
+                    stop_recycle = (
+                        not should_recycle
+                        or self._stop_flag
+                        or worker_idx >= self.cfg.sw_parallel_workers
+                        or self._aux_disabled_until_config_change
+                        or worker_idx in self._tripped_aux_workers
+                    )
+                if stop_recycle:
+                    break
+        finally:
+            with self._cond:
+                if self._aux_threads.get(worker_idx) is threading.current_thread():
+                    self._aux_threads.pop(worker_idx, None)
+                self._cond.notify_all()
+            if com_initialized and _pythoncom is not None:
+                try:
+                    _pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
     def run(self):
         try:
@@ -552,27 +1439,63 @@ class SolidWorksQueueWorker(QThread):
         try:
             with self._cond:
                 init_cfg = dataclasses.replace(self.cfg)
-            engine_params = inspect.signature(SolidWorksEngine.__init__).parameters
-            if "manage_com" in engine_params:
-                engine = SolidWorksEngine(init_cfg, manage_com=False)
-            else:
-                engine = SolidWorksEngine(init_cfg)
-            ok, msg = engine.connect()
+            engine = _instantiate_sw_engine(init_cfg, manage_com=False)
+            primary_avoid: Optional[Set[int]] = (
+                set()
+                if (init_cfg.sw_headless_mode and init_cfg.sw_launch_policy == "spawn_dedicated")
+                else None
+            )
+            ok, msg = _call_engine_connect(
+                engine,
+                avoid_pids=primary_avoid,
+                cancel_event=self._stop_event,
+            )
+            with self._cond:
+                self._primary_connected = bool(ok)
+                pid = _valid_pid(getattr(engine, "connected_pid", None))
+                if ok and pid is not None:
+                    self._claimed_sw_pids[0] = pid
+                else:
+                    self._claimed_sw_pids.pop(0, None)
+                if ok:
+                    self._ensure_aux_workers_locked()
+                pool_snap = self._pool_status_snapshot_locked()
             _safe_emit(self, self.sw_connection_changed, ok, msg)
+            self._emit_pool_status(pool_snap)
 
             while True:
                 item = self._pop_next_command(timeout=0.3)
                 if item is None:
                     continue
-                cmd, payload, cmd_cfg = item
+                cmd, payload, cmd_cfg, cmd_gen, cmd_cancel = item
                 engine.cfg = cmd_cfg
                 if cmd == "quit":
                     break
 
                 try:
                     if cmd == "check":
-                        ok, msg = engine.connect()
+                        check_avoid: Optional[Set[int]] = (
+                            set()
+                            if (cmd_cfg.sw_headless_mode and cmd_cfg.sw_launch_policy == "spawn_dedicated")
+                            else None
+                        )
+                        ok, msg = _call_engine_connect(
+                            engine,
+                            avoid_pids=check_avoid,
+                            cancel_event=self._stop_event,
+                        )
+                        with self._cond:
+                            self._primary_connected = bool(ok)
+                            pid = _valid_pid(getattr(engine, "connected_pid", None))
+                            if ok and pid is not None:
+                                self._claimed_sw_pids[0] = pid
+                            else:
+                                self._claimed_sw_pids.pop(0, None)
+                            if ok:
+                                self._ensure_aux_workers_locked()
+                            pool_snap = self._pool_status_snapshot_locked()
                         _safe_emit(self, self.sw_connection_changed, ok, msg)
+                        self._emit_pool_status(pool_snap)
                         continue
 
                     if cmd == "open":
@@ -585,121 +1508,35 @@ class SolidWorksQueueWorker(QThread):
 
                     if cmd == "build":
                         task: TaskRecord = payload
-                        tid = task.task_id
-                        with self._cond:
-                            cmd_cancel = self._active_script_cancel
-                            cmd_gen = self._active_build_gen
                         if cmd_cancel is None:
                             cmd_cancel = threading.Event()
                         if cmd_gen is None:
                             with self._cond:
                                 cmd_gen = self._build_generation
-                        _safe_emit(self, self.task_started, tid)
-                        try:
-                            spec = task.get_spec()
-                            if spec is None:
-                                raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
-
-                            script = task.custom_script or ""
-                            retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
-                            out: Optional[BuildOutput] = None
-
-                            can_repair = (
-                                (cmd_cfg.ai_engine == "gemini_api" and bool(cmd_cfg.resolve_api_key()))
-                                or (cmd_cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent(cmd_cfg, ignore_global_cancel=True).is_available()[0])
-                            )
-
-                            if spec.category == "custom_script" and not script.strip() and can_repair:
-                                _safe_emit(
-                                    self,
-                                    self.task_log,
-                                    tid,
-                                    "当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
-                                )
-                                agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
-                                cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
-                                gen = _call_generate_custom_sw_script(
-                                    agent,
-                                    spec,
-                                    image_path=task.image_path,
-                                    rotation_deg=task.rotation_deg,
-                                    source_dxf_path=task.dxf_path,
-                                    vector_summary=task.vector_summary,
-                                    part_crop_path=task.part_crop_path,
-                                    **cancel_kw,
-                                )
-                                if self._is_build_cancelled(cmd_cancel, cmd_gen):
-                                    raise RuntimeError("建模任务已被用户取消。")
-                                script = gen.python_code
-
-                            for attempt in range(retries + 1):
-                                if self._is_build_cancelled(cmd_cancel, cmd_gen):
-                                    raise RuntimeError("建模任务已被用户取消。")
-                                try:
-                                    out = _call_build_part_and_drawing(
-                                        engine,
-                                        spec,
-                                        custom_script=script,
-                                        source_dxf_path=task.dxf_path,
-                                        log_cb=lambda m, _t=tid: _safe_emit(self, self.task_log, _t, m),
-                                        output_subdir=task.source_group,
-                                        preview_tag=task.task_id,
-                                    )
-                                    break
-                                except Exception as e:
-                                    last_err = f"{e}\n{traceback.format_exc(limit=4)}"
-                                    if (
-                                        spec.category == "custom_script"
-                                        and isinstance(e, CustomScriptExecutionError)
-                                        and attempt < retries
-                                        and can_repair
-                                    ):
-                                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
-                                            raise RuntimeError("建模任务已被用户取消。")
-                                        _safe_emit(
-                                            self,
-                                            self.task_log,
-                                            tid,
-                                            f"自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
-                                        )
-                                        agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
-                                        cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
-                                        fixed = _call_generate_custom_sw_script(
-                                            agent,
-                                            spec,
-                                            image_path=task.image_path,
-                                            rotation_deg=task.rotation_deg,
-                                            previous_error=last_err,
-                                            previous_code=script,
-                                            source_dxf_path=task.dxf_path,
-                                            vector_summary=task.vector_summary,
-                                            part_crop_path=task.part_crop_path,
-                                            **cancel_kw,
-                                        )
-                                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
-                                            raise RuntimeError("建模任务已被用户取消。")
-                                        script = fixed.python_code
-                                    else:
-                                        raise
-
-                            assert out is not None
-                            _safe_emit(self, self.task_finished, tid, out, script)
-                        except Exception as e:
-                            _safe_emit(self, self.task_failed, tid, f"{e}")
+                        self._execute_build_task(
+                            engine,
+                            task,
+                            cmd_cfg,
+                            cmd_gen,
+                            cmd_cancel,
+                            worker_idx=0,
+                        )
                 finally:
                     with self._cond:
-                        self._active_cmd = None
-                        self._active_build_task_id = None
-                        self._active_build_gen = None
-                        self._active_script_cancel = None
+                        self._primary_active_cmd = None
+                        if cmd == "build" and isinstance(payload, TaskRecord):
+                            cur = self._active_builds.get(payload.task_id)
+                            if cur is not None and cur[1] is cmd_cancel:
+                                self._active_builds.pop(payload.task_id, None)
+                        self._cond.notify_all()
         finally:
             try:
-                if engine is not None:
-                    shutdown_fn = getattr(engine, "shutdown", None)
-                    if callable(shutdown_fn):
-                        shutdown_fn()
-                    engine.sw = None
-                    engine._empty = None
+                with self._cond:
+                    self._primary_connected = False
+                    self._claimed_sw_pids.pop(0, None)
+                    pool_snap = self._pool_status_snapshot_locked()
+                self._emit_pool_status(pool_snap)
+                _safe_engine_shutdown(engine, close_owned_sw=None)
             finally:
                 if com_initialized and _pythoncom is not None:
                     try:

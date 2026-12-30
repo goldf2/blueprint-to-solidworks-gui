@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -12,7 +14,14 @@ from google import genai
 
 from .config import AppConfig
 from .image_utils import image_to_base64_png, save_part_region_crop
-from .schemas import BlueprintSpec, CustomScriptResponse, QAReport
+from .schemas import (
+    BlueprintSpec,
+    CustomScriptResponse,
+    QAReport,
+    TokenUsageStats,
+    coerce_non_neg_float,
+    coerce_non_neg_int,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +51,7 @@ BLUEPRINT_SYSTEM_PROMPT = """你是一位精通中国机械制图国家标准（
    - `bushing_or_flange`：圆垫片、轴套、定位套、带螺孔法兰盘（支持 `chamfer_mm` 端面倒角、`bore_fillet_mm` 内孔圆角、`step_fillet_mm` 台阶根部圆角）。
    - `profile_tube`：方钢管、矩形钢管、圆管、槽钢定尺切割件（如 50×50×6 方管）。
    - `custom_script`：无法归入以上 5 类的异形机加件、带多方向特征的轴承座/支架/齿轮/焊接件。若选此项，必须在 `custom_geometry_summary` 中详尽列出每个视图的所有关键坐标、孔位、槽位和特征步骤。
+   - `non_part_drawing`：多零件装配图、布置图、电气原理图、气动/液压回路图、示意图等非单一加工零件图（无单件制造尺寸）。若选此项，请在 `non_part_reason` 中简明说明图纸类型与跳过原因，勿强行套用零件建模模板。
 6. **只填图纸上真实可见或可严格推算出的尺寸**，看不清的尺寸必须在 `warnings` 中明确指出，绝不编造。
 7. **繁体中文转写**：若原图零件名称、材料或技术要求使用繁体中文，请统一转写为简体中文输出。
 """
@@ -85,11 +95,81 @@ QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
 """
 
 
+def _pick_usage_int(obj: object, *keys: str) -> int:
+    for key in keys:
+        raw = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+        coerced = coerce_non_neg_int(raw)
+        if coerced > 0:
+            return coerced
+    return 0
+
+
+def _extract_usage_from_interaction(
+    interaction: object,
+    *,
+    elapsed_sec: float,
+    model_name: str,
+) -> TokenUsageStats:
+    safe_elapsed = round(coerce_non_neg_float(elapsed_sec), 3)
+    usage_obj = getattr(interaction, "usage", None)
+    if usage_obj is None:
+        usage_obj = getattr(interaction, "usage_metadata", None)
+    if usage_obj is None:
+        return TokenUsageStats(
+            call_count=1,
+            duration_sec=safe_elapsed,
+            model_used=model_name,
+        )
+    return TokenUsageStats(
+        input_tokens=_pick_usage_int(usage_obj, "total_input_tokens", "input_tokens", "prompt_token_count"),
+        output_tokens=_pick_usage_int(
+            usage_obj,
+            "total_output_tokens",
+            "output_tokens",
+            "candidates_token_count",
+            "response_token_count",
+        ),
+        thinking_tokens=_pick_usage_int(usage_obj, "total_thought_tokens", "thinking_tokens", "thoughts_token_count"),
+        cache_read_tokens=_pick_usage_int(
+            usage_obj,
+            "total_cached_tokens",
+            "cache_read_tokens",
+            "cached_content_token_count",
+        ),
+        total_tokens=_pick_usage_int(usage_obj, "total_tokens", "total_token_count"),
+        call_count=1,
+        duration_sec=safe_elapsed,
+        model_used=model_name,
+    )
+
+
 class GeminiBlueprintAgent:
     """Wrapper around the current official google-genai Interactions API."""
 
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
+        self._usage_lock = threading.Lock()
+        self._accumulated_usage = TokenUsageStats()
+
+    @property
+    def last_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            return self._accumulated_usage.model_copy()
+
+    def consume_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            snap = self._accumulated_usage.model_copy()
+            self._accumulated_usage = TokenUsageStats()
+            return snap
+
+    def _record_interaction_usage(self, interaction: object, elapsed_sec: float, model_name: str) -> None:
+        call_usage = _extract_usage_from_interaction(
+            interaction,
+            elapsed_sec=elapsed_sec,
+            model_name=model_name,
+        )
+        with self._usage_lock:
+            self._accumulated_usage = self._accumulated_usage.merged(call_usage)
 
     def _build_client(self) -> genai.Client:
         api_key = self.cfg.resolve_api_key()
@@ -219,6 +299,7 @@ class GeminiBlueprintAgent:
                         "resolution": self.cfg.media_resolution,
                     }
                 )
+            t0 = time.monotonic()
             interaction = client.interactions.create(
                 model=self.cfg.gemini_model,
                 system_instruction=BLUEPRINT_SYSTEM_PROMPT,
@@ -232,6 +313,7 @@ class GeminiBlueprintAgent:
                     "thinking_level": self.cfg.thinking_level,
                 },
             )
+            self._record_interaction_usage(interaction, time.monotonic() - t0, self.cfg.gemini_model)
             return BlueprintSpec.model_validate_json(interaction.output_text)
 
         first_stage = "Gemini根据自检/QA反馈重读修正蓝图尺寸中..." if cleaned_feedback else "Gemini读取蓝图尺寸中..."
@@ -325,6 +407,7 @@ class GeminiBlueprintAgent:
                 }
             )
 
+        t0 = time.monotonic()
         interaction = client.interactions.create(
             model=self.cfg.gemini_model,
             system_instruction=CUSTOM_SCRIPT_SYSTEM_PROMPT,
@@ -336,6 +419,7 @@ class GeminiBlueprintAgent:
             },
             generation_config={"thinking_level": self.cfg.thinking_level},
         )
+        self._record_interaction_usage(interaction, time.monotonic() - t0, self.cfg.gemini_model)
         return CustomScriptResponse.model_validate_json(interaction.output_text)
 
     def qa_compare_drawing(
@@ -400,8 +484,10 @@ class GeminiBlueprintAgent:
             + ctx
         )
 
+        qa_model = self.cfg.qa_model or self.cfg.gemini_model
+        t0 = time.monotonic()
         interaction = client.interactions.create(
-            model=self.cfg.qa_model or self.cfg.gemini_model,
+            model=qa_model,
             system_instruction=QA_SYSTEM_PROMPT,
             input=[{"type": "text", "text": prompt_text}, *img_blocks],
             response_format={
@@ -411,4 +497,5 @@ class GeminiBlueprintAgent:
             },
             generation_config={"thinking_level": "medium"},
         )
+        self._record_interaction_usage(interaction, time.monotonic() - t0, qa_model)
         return QAReport.model_validate_json(interaction.output_text)

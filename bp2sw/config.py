@@ -227,10 +227,12 @@ class AppConfig:
     ai_engine: str = "antigravity_cli"
     agy_cli_path: str = str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
     agy_model: str = ""
+    agy_script_model: str = ""
     agy_effort: str = "high"
     agy_agent: str = "blueprint-reader"
     agy_qa_agent: str = "drawing-qa-critic"
     agy_script_agent: str = "sw-script-generator"
+    pregenerate_custom_script_on_analyze: bool = False
 
     gemini_api_key: str = ""
     gemini_base_url: str = ""
@@ -268,6 +270,9 @@ class AppConfig:
     sw_suppress_dialogs: bool = True
     sw_export_previews_in_headless: bool = True
     sw_close_on_exit: bool = False
+    sw_parallel_workers: int = 1
+    sw_aux_recycle_every: int = 40
+    sw_prefetch_custom_scripts: bool = True
 
     part_template: str = field(
         default_factory=lambda: _default_template_path("part", DEFAULT_PART_TEMPLATE)
@@ -332,6 +337,18 @@ class AppConfig:
         self.auto_spec_self_check_retries = _clamp_int(self.auto_spec_self_check_retries, 0, 2, 1)
         self.auto_qa_repair_rounds = _clamp_int(self.auto_qa_repair_rounds, 0, 3, 2)
         self.qa_pass_score_threshold = _clamp_int(self.qa_pass_score_threshold, 50, 100, 85)
+
+        def _clamp_strict_int(val: object, lo: int, hi: int, default: int) -> int:
+            if isinstance(val, (bool, float)):
+                return default
+            try:
+                parsed = int(val)  # type: ignore[arg-type]
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return max(lo, min(hi, parsed))
+
+        self.sw_parallel_workers = _clamp_strict_int(self.sw_parallel_workers, 1, 4, 1)
+        self.sw_aux_recycle_every = _clamp_strict_int(self.sw_aux_recycle_every, 0, 500, 40)
 
     def record_recent_package(self, pkg_path: str | Path, max_items: int = 8) -> None:
         """Record a project package path at the top of recent_packages, deduplicated and capped."""

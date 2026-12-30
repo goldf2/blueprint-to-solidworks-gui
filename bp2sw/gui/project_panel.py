@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from ..config import canonicalize_path
 from ..project_store import EquipmentProjectPackage, ProjectStoreError, is_project_package_dir
-from ..schemas import TaskRecord
+from ..schemas import TaskRecord, is_non_part_spec, is_qa_failed
 from .icons import make_icon
 from .styles import ThemePalette, get_theme_palette
 
@@ -34,14 +34,24 @@ _UNGROUPED_KEY = "__ungrouped__"
 _MAX_FILE_COUNT_SCAN = 5000
 
 
-def task_has_recoverable_completed_spec(task: TaskRecord) -> bool:
-    """Return True when task holds a valid non-unreadable spec (and custom script when required)."""
+def task_has_recoverable_completed_spec(
+    task: TaskRecord,
+    *,
+    require_custom_script: bool = False,
+) -> bool:
+    """Return True when task holds a valid non-unreadable spec.
+
+    When `require_custom_script=True` (used for Step-2 quota/error recovery), a
+    `custom_script` spec without generated Python code is treated as incomplete.
+    When `require_custom_script=False` (default, deferred-script mode), a valid
+    `custom_script` spec is recoverable because the script is generated on demand.
+    """
     spec = task.get_spec()
     if spec is None:
         return False
     if (spec.drawing_number or "").strip().upper().startswith("UNREADABLE"):
         return False
-    if spec.category == "custom_script" and not (task.custom_script or "").strip():
+    if require_custom_script and spec.category == "custom_script" and not (task.custom_script or "").strip():
         return False
     return True
 
@@ -78,13 +88,12 @@ def task_is_md5_modified(task: TaskRecord) -> bool:
 
 
 def task_needs_review(task: TaskRecord) -> bool:
-    """Return True when a task has warnings, failures, or failed QA needing user review."""
+    """Return True when a task has warnings, failures, or failed inspection needing user review."""
     return (
         "待复核" in task.analyze_status
         or "失败" in task.analyze_status
         or "失败" in task.sw_status
-        or "未通过" in task.qa_status
-        or "QA失败" in task.qa_status
+        or is_qa_failed(task.qa_status)
     )
 
 
@@ -105,7 +114,11 @@ def task_matches_panel_filter(
             return not task_is_analyzed_complete(task)
         if val == "todo_sw":
             spec_ok = has_valid_spec(task) if has_valid_spec is not None else (task.get_spec() is not None)
-            return spec_ok and not task_is_sw_complete(task)
+            if not spec_ok:
+                return False
+            if is_non_part_spec(task.get_spec()) or "跳过" in (task.sw_status or ""):
+                return False
+            return not task_is_sw_complete(task)
         if val == "done_sw":
             return task_is_sw_complete(task)
         if val == "md5_modified":
@@ -393,7 +406,7 @@ class ProjectExplorerPanel(QWidget):
             sw_done = task_is_sw_complete(t)
             if sw_done:
                 done_sw_cnt += 1
-            elif spec_checker(t):
+            elif spec_checker(t) and not is_non_part_spec(t.get_spec()) and "跳过" not in (t.sw_status or ""):
                 todo_sw_cnt += 1
             if task_is_md5_modified(t):
                 md5_mod_cnt += 1
