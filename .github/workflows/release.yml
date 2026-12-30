@@ -102,11 +102,15 @@ jobs:
           2. 确保本机已安装 **SolidWorks 2025 / 2026**（或兼容版本），双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
           3. 本版本已内置 **GitHub Releases 自动检查更新与一键自更新**（状态栏右下角显示当前版本与更新提示）。
 
-          ### 核心特性
-          - **工作台 UI 重构与 4 套 CAD 主题**：25 枚矢量 SVG 图标、拖拽导入、右键快捷菜单、可折叠日志抽屉，支持 `dark_cad / solidworks_light / graphite_pro / blueprint_slate` 实时切换
-          - **SolidWorks 2025 / 2026 多版本兼容与优先级建模队列**：自动探测本机模板、支持打开/单件建模优先插队与防重跑保护
-          - **无头 SolidWorks 模式与 SaaS Worker CLI**：支持后台隐藏文档静默建模（`DocumentVisible=False` / 屏蔽弹窗 / 独立实例隔离）及零 Qt 依赖的 `--headless` JSON 任务接口（`--health / --spec / --batch-specs / --job / --result-json`）
-          - 支持多格式蓝图与 CAD 导入（`JPG/PNG/WMF/EMF/DWG/DXF/DWF/DWFx/PDF`）、3 种智能体引擎与自定义导出格式（`SLDPRT / STEP / SLDDRW / PDF / DWG / XLSX`）
+          ### 核心特性（v1.2.0 全新升级）
+          - **工作区向导 + DEVONthink 风格左侧项目面板 + 双模式持久化**：
+            - 启动与工具栏内置「工作区与导入向导」（`Ctrl+N`），明确区分 **设备项目包模式（`*.bp2sw\`）**（新导入原图自动归档至包内 `00_原始图纸_Sources\`、SQLite 数据库、自动滚动备份、支持 ZIP 导出与合并，包内文件可直接用 SolidWorks 打开）与 **临时/现有目录模式**（原图保留原地不复制，仅写 `.bp2sw_folder.json` 缓存）
+            - 顶部常驻模式提示横幅、动态窗口标题、上下文感知导入提示与任务存储归属标识；支持拖入 `.bp2sw` 目录直接打开
+            - 可折叠左侧项目面板（`Ctrl+B`）：智能状态视图筛选、来源目录分组、项目包物理目录实时计数双击打开、最近项目包快速切换、基于 **MD5** 的 4 态追踪与缺失图纸比对
+          - **3 阶段全自动闭环纠错引擎**：Stage 1 物理自检重读 → Stage 2 异形件 3D 脚本报错自动修复 → Stage 3 高清 2×2 拼图视觉 QA 自动返工重建（支持自定义返工轮数与及格分）
+          - **跨格式蓝图预处理与台湾繁体 DWG 兼容**：支持 `JPG/PNG/WMF/EMF/DWG/DXF/DWF/DWFx/PDF`，自动映射中文字体、滤除实心 Logo 遮挡、解析 `INSERT` 标题栏属性、识别矢量化扫描假样条、自动剥离图框双图送审；内置 `HYSWLongFangSong.ttf` 真字形 `cmap` 校验 + 繁转简映射，彻底解决国标 PDF 导出缺字崩溃
+          - **SolidWorks 2025 / 2026 精准建模与国标工程图**：优化回转件自动标注与防误选倒角、动态避让防文字重叠、隐藏参考基准面、支持无头静默模式与零 Qt 依赖 `--headless` SaaS Worker CLI
+          - **4 套工业 CAD 主题与 3 种 AI 智能体引擎**：支持 `dark_cad / solidworks_light / graphite_pro / blueprint_slate` 实时切换，内置 Antigravity CLI 并发代理容错与代理自动探测
           "@
           $notesFile = "release_notes.md"
           $notes | Out-File -FilePath $notesFile -Encoding utf8

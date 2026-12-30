@@ -66,6 +66,7 @@ class MultiFolderImportDialog(QDialog):
         parent: Optional[QWidget] = None,
         palette: Optional[ThemePalette] = None,
         existing_task_keys: Optional[Sequence[str]] = None,
+        import_destination_hint: str = "",
     ):
         super().__init__(parent)
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
@@ -76,6 +77,7 @@ class MultiFolderImportDialog(QDialog):
         self._all_items: List[QTreeWidgetItem] = []
         self._item_meta: List[Tuple[QTreeWidgetItem, ScannedFolderNode, bool]] = []
         self._existing_task_keys: List[str] = list(existing_task_keys or [])
+        self._import_destination_hint: str = (import_destination_hint or "").strip()
 
         self.setWindowTitle("多文件夹扫描导入图纸")
         self.resize(820, 580)
@@ -91,6 +93,12 @@ class MultiFolderImportDialog(QDialog):
         pal = self._palette
         root_layout = QVBoxLayout(self)
         root_layout.setSpacing(10)
+
+        self.lbl_dest_hint = QLabel(self._import_destination_hint)
+        self.lbl_dest_hint.setObjectName("infoBanner")
+        self.lbl_dest_hint.setWordWrap(True)
+        self.lbl_dest_hint.setVisible(bool(self._import_destination_hint))
+        root_layout.addWidget(self.lbl_dest_hint)
 
         # Top action row
         top_row = QHBoxLayout()

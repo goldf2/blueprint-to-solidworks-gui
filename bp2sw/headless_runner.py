@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from datetime import datetime, timezone
+import inspect
 import json
 import os
 from pathlib import Path
@@ -16,16 +17,36 @@ import sys
 import time
 import traceback
 import uuid
-from typing import Callable, List, Literal, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, Field
 
-from .cad_ingest import RASTER_EXTS, ingest_source_file
+from .cad_ingest import RASTER_EXTS, extract_bom_fallback_from_title_attrs, ingest_source_file
 from .config import AppConfig, atomic_write_text
-from .physics_validator import validate_blueprint_spec
+from .excel_tracker import guess_drawing_no_from_filename
+from .physics_validator import (
+    is_better_or_equal_spec_candidate,
+    needs_qa_repair,
+    needs_spec_self_check_retry,
+    validate_blueprint_spec,
+)
 from .schemas import BlueprintSpec, QAReport
-from .sw_engine import BuildOutput, SolidWorksEngine, sanitize_filename
+from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine, sanitize_filename
 from .version import APP_VERSION
+
+
+def _filter_supported_kwargs(fn: object, optional_kwargs: Dict[str, object]) -> Dict[str, object]:
+    """Return only optional kwargs accepted by callable `fn` (preserves compatibility with fake/legacy agents)."""
+    if not optional_kwargs:
+        return {}
+    try:
+        sig_params = inspect.signature(fn).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return {}
+    has_vkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+    if has_vkw:
+        return dict(optional_kwargs)
+    return {k: v for k, v in optional_kwargs.items() if k in sig_params}
 
 
 # ----------------------------------------------------------------------
@@ -47,6 +68,9 @@ class HeadlessJobRequest(BaseModel):
     export_pdf: Optional[bool] = None
     export_dwg: Optional[bool] = None
     run_qa: bool = False
+    spec_self_check_retries: Optional[int] = None
+    qa_repair_rounds: Optional[int] = None
+    qa_pass_score_threshold: Optional[int] = None
     sw_headless_mode: bool = True
     sw_launch_policy: Optional[Literal["attach_or_spawn", "spawn_dedicated"]] = None
     sw_hide_documents: Optional[bool] = None
@@ -82,6 +106,8 @@ class HeadlessTaskResult(BaseModel):
     features: List[str] = Field(default_factory=list)
     qa_passed: Optional[bool] = None
     qa_score: Optional[int] = None
+    qa_repair_rounds_used: int = 0
+    qa_summary: str = ""
     error: str = ""
     logs: List[str] = Field(default_factory=list)
 
@@ -122,7 +148,8 @@ def _persist_spec_json(spec: BlueprintSpec, output_dir: str, task_id: str) -> st
         return ""
     spec_dir = Path(cleaned_dir) / "_specs"
     spec_dir.mkdir(parents=True, exist_ok=True)
-    stem = sanitize_filename(f"{spec.drawing_number}_{spec.part_name}") or task_id
+    raw_stem = "_".join(p for p in ((spec.drawing_number or "").strip(), (spec.part_name or "").strip()) if p)
+    stem = sanitize_filename(raw_stem) if raw_stem else task_id
     target = spec_dir / f"{stem}_spec.json"
     atomic_write_text(target, spec.model_dump_json(indent=2), encoding="utf-8")
     return str(target)
@@ -207,6 +234,13 @@ class HeadlessCADRunner:
             val = getattr(request, field_name)
             if val is not None:
                 updates[field_name] = val
+
+        if request.spec_self_check_retries is not None:
+            updates["auto_spec_self_check_retries"] = request.spec_self_check_retries
+        if request.qa_repair_rounds is not None:
+            updates["auto_qa_repair_rounds"] = request.qa_repair_rounds
+        if request.qa_pass_score_threshold is not None:
+            updates["qa_pass_score_threshold"] = request.qa_pass_score_threshold
         return replace(self.base_cfg, **updates)
 
     def run_job(
@@ -610,6 +644,8 @@ class HeadlessCADRunner:
                             raise FileNotFoundError(f"输入蓝图/CAD 文件不存在: {src_path}")
 
                         ext = Path(src_path).suffix.lower()
+                        part_crop_path = ""
+                        tb_fb = {}
                         if ext in RASTER_EXTS:
                             render_png = os.path.abspath(src_path)
                             dxf_path = request.source_dxf_path
@@ -620,12 +656,24 @@ class HeadlessCADRunner:
                             render_png = ing.render_png_path
                             dxf_path = ing.dxf_path or request.source_dxf_path
                             vector_summary = ing.vector_summary
+                            part_crop_path = getattr(ing, "part_crop_png_path", "") or ""
+                            tb_fb = extract_bom_fallback_from_title_attrs(
+                                getattr(ing, "title_block_attrs", {}) or {}
+                            )
 
-                        bom_hint = {}
+                        bom_hint = dict(tb_fb)
+                        fallback_dno = (
+                            (bom_hint.get("drawing_number") or "").strip()
+                            or guess_drawing_no_from_filename(src_path)
+                        )
+                        if fallback_dno and not (bom_hint.get("drawing_number") or "").strip():
+                            bom_hint["drawing_number"] = fallback_dno
                         if vector_summary:
                             bom_hint["vector_summary"] = vector_summary
                         if dxf_path:
                             bom_hint["dxf_path"] = dxf_path
+                        if part_crop_path:
+                            bom_hint["part_crop_path"] = part_crop_path
 
                         emit(f"[{Path(src_path).name}] 正在执行 AI 识图...")
                         spec, applied_rot = agent.analyze_blueprint(
@@ -635,9 +683,122 @@ class HeadlessCADRunner:
                             auto_retry_upright=True,
                             progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
                         )
+                        if not (spec.drawing_number or "").strip() and fallback_dno:
+                            spec.drawing_number = fallback_dno
                         val = validate_blueprint_spec(spec)
                         for warn in val.warnings:
                             item_logs.append(f"[物理校验警告] {warn}")
+
+                        # Stage 1: Physics / Completeness Spec Self-Check Loop
+                        max_self_checks = max(0, int(job_cfg.auto_spec_self_check_retries))
+                        for sc_round in range(1, max_self_checks + 1):
+                            need_sc, sc_reasons = needs_spec_self_check_retry(spec, val)
+                            if not need_sc:
+                                break
+                            reason_text = "\n".join(f"- {r}" for r in sc_reasons)
+                            msg_sc = (
+                                f"[{spec.drawing_number}] 阶段1识图自检触发第 {sc_round}/{max_self_checks} 轮重读："
+                                + "；".join(sc_reasons)
+                            )
+                            item_logs.append(msg_sc)
+                            emit(msg_sc)
+                            try:
+                                sc_kw = _filter_supported_kwargs(
+                                    agent.analyze_blueprint,
+                                    {"repair_feedback": reason_text, "previous_spec": spec},
+                                )
+                                cand_spec, _cand_rot = agent.analyze_blueprint(
+                                    render_png,
+                                    current_rotation_deg=applied_rot,
+                                    bom_hint=bom_hint or None,
+                                    auto_retry_upright=False,
+                                    progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
+                                    **sc_kw,
+                                )
+                                if not (cand_spec.drawing_number or "").strip() and fallback_dno:
+                                    cand_spec.drawing_number = fallback_dno
+                                cand_val = validate_blueprint_spec(cand_spec)
+                                if is_better_or_equal_spec_candidate(cand_spec, cand_val, spec, val):
+                                    spec = cand_spec
+                                    val = cand_val
+                                    msg_acc = (
+                                        f"[{spec.drawing_number}] 阶段1自检第 {sc_round} 轮已采纳修正规格"
+                                        f"（警告 {len(val.warnings)} 条，置信度 {spec.confidence:.2f}）。"
+                                    )
+                                    item_logs.append(msg_acc)
+                                    emit(msg_acc)
+                                else:
+                                    msg_rej = (
+                                        f"[{spec.drawing_number}] 阶段1自检第 {sc_round} 轮候选规格未优于原结果，保留原规格。"
+                                    )
+                                    item_logs.append(msg_rej)
+                                    emit(msg_rej)
+                            except Exception as sc_exc:
+                                msg_sc_err = (
+                                    f"[{spec.drawing_number}] 阶段1自检第 {sc_round} 轮重读失败（保留原规格）: {sc_exc}"
+                                )
+                                item_logs.append(msg_sc_err)
+                                emit(msg_sc_err)
+                                break
+
+                        def _gen_script_kw() -> dict:
+                            if not part_crop_path:
+                                return {}
+                            return _filter_supported_kwargs(
+                                agent.generate_custom_sw_script,
+                                {"part_crop_path": part_crop_path},
+                            )
+
+                        # Stage 2: Build + CustomScriptExecutionError Self-Repair Helper
+                        def _build_with_stage2_repair(
+                            cur_spec: BlueprintSpec,
+                            cur_script: str,
+                        ) -> Tuple[BuildOutput, str]:
+                            retries = (
+                                max(0, int(job_cfg.auto_repair_script_retries))
+                                if cur_spec.category == "custom_script"
+                                else 0
+                            )
+                            built_out: Optional[BuildOutput] = None
+                            active_script = cur_script
+                            for attempt in range(retries + 1):
+                                try:
+                                    built_out = engine.build_part_and_drawing(
+                                        cur_spec,
+                                        custom_script=active_script,
+                                        source_dxf_path=dxf_path,
+                                        log_cb=lambda m, _l=item_logs, _d=cur_spec.drawing_number: (
+                                            _l.append(m),
+                                            emit(f"[{_d}] {m}"),
+                                        ),
+                                    )
+                                    break
+                                except Exception as build_exc:
+                                    if (
+                                        cur_spec.category == "custom_script"
+                                        and isinstance(build_exc, CustomScriptExecutionError)
+                                        and attempt < retries
+                                    ):
+                                        last_err = f"{build_exc}\n{traceback.format_exc(limit=4)}"
+                                        msg_rep = f"自定义脚本第 {attempt + 1} 次构建失败，正在自动修复: {build_exc}"
+                                        item_logs.append(msg_rep)
+                                        emit(f"[{cur_spec.drawing_number}] {msg_rep}")
+                                        fixed = agent.generate_custom_sw_script(
+                                            cur_spec,
+                                            image_path=render_png,
+                                            rotation_deg=applied_rot,
+                                            previous_error=last_err,
+                                            previous_code=active_script,
+                                            source_dxf_path=dxf_path,
+                                            vector_summary=vector_summary,
+                                            progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
+                                            **_gen_script_kw(),
+                                        )
+                                        active_script = fixed.python_code
+                                    else:
+                                        raise
+                            assert built_out is not None
+                            return built_out, active_script
 
                         script = request.custom_script or ""
                         if spec.category == "custom_script" and not script.strip():
@@ -649,69 +810,156 @@ class HeadlessCADRunner:
                                 source_dxf_path=dxf_path,
                                 vector_summary=vector_summary,
                                 progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
+                                **_gen_script_kw(),
                             )
                             script = gen.python_code
 
-                        retries = (
-                            max(0, int(job_cfg.auto_repair_script_retries))
-                            if spec.category == "custom_script"
-                            else 0
-                        )
-                        out: Optional[BuildOutput] = None
-                        for attempt in range(retries + 1):
-                            try:
-                                out = engine.build_part_and_drawing(
-                                    spec,
-                                    custom_script=script,
-                                    source_dxf_path=dxf_path,
-                                    log_cb=lambda m, _l=item_logs, _d=spec.drawing_number: (
-                                        _l.append(m),
-                                        emit(f"[{_d}] {m}"),
-                                    ),
-                                )
-                                break
-                            except Exception as build_exc:
-                                if spec.category == "custom_script" and attempt < retries:
-                                    last_err = f"{build_exc}\n{traceback.format_exc(limit=4)}"
-                                    msg_rep = f"自定义脚本第 {attempt + 1} 次构建失败，正在自动修复: {build_exc}"
-                                    item_logs.append(msg_rep)
-                                    emit(f"[{spec.drawing_number}] {msg_rep}")
-                                    fixed = agent.generate_custom_sw_script(
-                                        spec,
-                                        image_path=render_png,
-                                        rotation_deg=applied_rot,
-                                        previous_error=last_err,
-                                        previous_code=script,
-                                        source_dxf_path=dxf_path,
-                                        vector_summary=vector_summary,
-                                        progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
-                                    )
-                                    script = fixed.python_code
-                                else:
-                                    raise
-
-                        assert out is not None
+                        out, script = _build_with_stage2_repair(spec, script)
                         spec_json_path = _persist_spec_json(spec, job_cfg.output_dir, tid)
 
+                        # Stage 3: Visual QA + Closed-Loop Self-Correction
                         qa_passed: Optional[bool] = None
                         qa_score: Optional[int] = None
+                        qa_summary = ""
+                        qa_repair_rounds_used = 0
+
+                        def _has_qa_preview(build_out: BuildOutput) -> bool:
+                            return (
+                                (bool(build_out.preview_drw_path) and os.path.isfile(build_out.preview_drw_path))
+                                or (bool(build_out.preview_3d_path) and os.path.isfile(build_out.preview_3d_path))
+                            )
+
+                        def _run_qa(cur_spec: BlueprintSpec, build_out: BuildOutput) -> QAReport:
+                            qa_extra = _filter_supported_kwargs(
+                                agent.qa_compare_drawing,
+                                {
+                                    "generated_3d_png_path": build_out.preview_3d_path,
+                                    "part_crop_path": part_crop_path,
+                                },
+                            )
+                            return agent.qa_compare_drawing(
+                                orig_image_path=render_png,
+                                orig_rotation_deg=applied_rot,
+                                generated_drw_png_path=build_out.preview_drw_path,
+                                spec=cur_spec,
+                                progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
+                                **qa_extra,
+                            )
+
                         if request.run_qa:
-                            if out.preview_drw_path and os.path.isfile(out.preview_drw_path):
+                            if _has_qa_preview(out):
                                 emit(f"[{spec.drawing_number}] 正在执行视觉 QA 复核...")
-                                qa_report: QAReport = agent.qa_compare_drawing(
-                                    orig_image_path=render_png,
-                                    orig_rotation_deg=applied_rot,
-                                    generated_drw_png_path=out.preview_drw_path,
-                                    spec=spec,
-                                    progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
-                                )
+                                qa_report: QAReport = _run_qa(spec, out)
                                 qa_passed = bool(qa_report.passed)
                                 qa_score = int(qa_report.score)
+                                qa_summary = str(qa_report.summary or "")
                                 item_logs.append(
                                     f"视觉 QA 完成: passed={qa_passed}, score={qa_score} ({qa_report.summary})"
                                 )
+
+                                max_qa_rounds = max(0, int(job_cfg.auto_qa_repair_rounds))
+                                pass_threshold = int(job_cfg.qa_pass_score_threshold)
+                                for qa_round in range(1, max_qa_rounds + 1):
+                                    need_qa_fix, qa_feedback = needs_qa_repair(qa_report, pass_threshold)
+                                    if not need_qa_fix:
+                                        break
+                                    prev_score = int(qa_report.score)
+                                    msg_qa_start = (
+                                        f"[{spec.drawing_number}] 视觉 QA 第 {qa_round}/{max_qa_rounds} 轮闭环纠错"
+                                        f"（当前 {prev_score} 分）：{qa_feedback}"
+                                    )
+                                    item_logs.append(msg_qa_start)
+                                    emit(msg_qa_start)
+                                    # Phase 1: Repair spec/script & rebuild in SolidWorks
+                                    try:
+                                        an_extra = _filter_supported_kwargs(
+                                            agent.analyze_blueprint,
+                                            {"repair_feedback": qa_feedback, "previous_spec": spec},
+                                        )
+                                        cand_spec, _cand_rot = agent.analyze_blueprint(
+                                            render_png,
+                                            current_rotation_deg=applied_rot,
+                                            bom_hint=bom_hint or None,
+                                            auto_retry_upright=False,
+                                            progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
+                                            **an_extra,
+                                        )
+                                        if not (cand_spec.drawing_number or "").strip() and fallback_dno:
+                                            cand_spec.drawing_number = fallback_dno
+                                        if cand_spec.category == "custom_script":
+                                            emit(f"[{cand_spec.drawing_number}] 正在根据视觉 QA 反馈重新生成异形件 SW 脚本...")
+                                            cand_gen = agent.generate_custom_sw_script(
+                                                cand_spec,
+                                                image_path=render_png,
+                                                rotation_deg=applied_rot,
+                                                previous_error=qa_feedback,
+                                                previous_code=script,
+                                                source_dxf_path=dxf_path,
+                                                vector_summary=vector_summary,
+                                                progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
+                                                **_gen_script_kw(),
+                                            )
+                                            cand_script = cand_gen.python_code
+                                        else:
+                                            cand_script = ""
+
+                                        cand_out, cand_script = _build_with_stage2_repair(cand_spec, cand_script)
+                                    except Exception as qa_rep_exc:
+                                        msg_err = (
+                                            f"[{spec.drawing_number}] 视觉 QA 第 {qa_round} 轮自动纠错失败"
+                                            f"（保留上一轮有效构建产物与 QA 报告）: {qa_rep_exc}"
+                                        )
+                                        item_logs.append(msg_err)
+                                        emit(msg_err)
+                                        break
+
+                                    # Phase 2: Commit rebuilt artifacts & run post-rebuild verification QA
+                                    spec = cand_spec
+                                    script = cand_script
+                                    out = cand_out
+                                    spec_json_path = _persist_spec_json(spec, job_cfg.output_dir, tid)
+                                    qa_repair_rounds_used += 1
+
+                                    if not _has_qa_preview(out):
+                                        qa_passed = None
+                                        qa_score = None
+                                        qa_summary = f"第 {qa_round} 轮重建成功但复核 QA 未完成: 缺少工程图与 3D 预览图"
+                                        msg_no_prev = (
+                                            f"[{spec.drawing_number}] 视觉 QA 第 {qa_round} 轮重建成功（已保留新构建产物），"
+                                            "但缺少预览图导致复核 QA 跳过（已清除上一轮旧 QA 评分）。"
+                                        )
+                                        item_logs.append(msg_no_prev)
+                                        emit(msg_no_prev)
+                                        break
+
+                                    try:
+                                        qa_report = _run_qa(spec, out)
+                                    except Exception as re_qa_exc:
+                                        qa_passed = None
+                                        qa_score = None
+                                        qa_summary = f"第 {qa_round} 轮重建成功但复核 QA 未完成: {re_qa_exc}"
+                                        msg_re_qa_err = (
+                                            f"[{spec.drawing_number}] 视觉 QA 第 {qa_round} 轮重建成功（已保留新构建产物），"
+                                            f"但复核 QA 执行失败（已清除上一轮旧 QA 评分）: {re_qa_exc}"
+                                        )
+                                        item_logs.append(msg_re_qa_err)
+                                        emit(msg_re_qa_err)
+                                        break
+
+                                    qa_passed = bool(qa_report.passed)
+                                    qa_score = int(qa_report.score)
+                                    qa_summary = str(qa_report.summary or "")
+                                    msg_prog = (
+                                        f"[{spec.drawing_number}] 视觉 QA 闭环进展："
+                                        f"第{qa_round}轮QA={prev_score}分 -> 纠错后第{qa_round + 1}轮QA={qa_score}分"
+                                        f"（passed={qa_passed}）"
+                                    )
+                                    item_logs.append(msg_prog)
+                                    emit(msg_prog)
+                                    if not needs_qa_repair(qa_report, pass_threshold)[0]:
+                                        break
                             else:
-                                item_logs.append("[警告] 已请求视觉 QA，但缺少工程图预览 PNG，已跳过 QA。")
+                                item_logs.append("[警告] 已请求视觉 QA，但缺少工程图与 3D 预览 PNG，已跳过 QA。")
 
                         merged_logs = item_logs + [m for m in out.log_lines if m not in item_logs]
                         results.append(
@@ -736,6 +984,8 @@ class HeadlessCADRunner:
                                 features=list(out.features),
                                 qa_passed=qa_passed,
                                 qa_score=qa_score,
+                                qa_repair_rounds_used=qa_repair_rounds_used,
+                                qa_summary=qa_summary,
                                 logs=merged_logs,
                             )
                         )

@@ -11,17 +11,22 @@ from __future__ import annotations
 import ctypes
 import glob
 import hashlib
+import logging
+import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 RASTER_EXTS: Set[str] = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 WMF_EXTS: Set[str] = {".wmf", ".emf"}
@@ -58,6 +63,400 @@ class IngestResult:
     has_splines: bool = False
     spline_count: int = 0
     vector_summary: str = ""
+    part_crop_png_path: str = ""
+    title_block_attrs: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _DxfParseDetail:
+    spline_count: int
+    vector_summary: str
+    is_vectorized_scan: bool = False
+    part_crop_png_path: str = ""
+    title_block_attrs: Dict[str, str] = field(default_factory=dict)
+
+
+_FRAME_BLOCK_RE = re.compile(
+    r"(?:圖框|图框|title|frame|border|^a[0-4](?:[-_ ]?(?:圖框|图框))?$)",
+    re.IGNORECASE,
+)
+_MTEXT_STACK_RE = re.compile(r"\\S([^\\;^/#]*)[\^/#]([^\\;]*);")
+_MTEXT_PARAM_CODE_RE = re.compile(r"\\[fFHcCWTQAp][^;]*;")
+_MTEXT_FONT_OVERRIDE_RE = re.compile(r"\\[fF][^;]*;")
+_MTEXT_TOGGLE_CODE_RE = re.compile(r"\\[LlOoKk]")
+_AUTOCAD_CTRL_MAP = {
+    "c": "Ø",
+    "d": "°",
+    "p": "±",
+    "%": "%",
+    "u": "",
+    "o": "",
+}
+_AUTOCAD_CTRL_RE = re.compile(r"%%([cCdDpPuUoO%])")
+
+_TITLE_ATTR_KEY_PRIORITY: Tuple[str, ...] = (
+    "件號",
+    "件号",
+    "圖號",
+    "图号",
+    "代號",
+    "代号",
+    "零件名稱",
+    "零件名称",
+    "名稱",
+    "名称",
+    "材料",
+    "材質",
+    "材质",
+    "毛胚尺寸",
+    "毛坯尺寸",
+    "比例",
+    "車型",
+    "车型",
+    "機型",
+    "机型",
+    "件數",
+    "件数",
+    "數量",
+    "数量",
+    "機構",
+    "机构",
+    "備註",
+    "备注",
+)
+
+
+def decode_autocad_text(raw: str) -> str:
+    """Decode AutoCAD control codes (%%c/%%d/%%p), stacked tolerances (\\S..^..;), and MTEXT style codes."""
+    if not raw:
+        return ""
+    s = str(raw)
+    # Protect literal escaped braces/backslashes before stripping MTEXT braces
+    s = s.replace("\\\\", "\x00BS\x00").replace("\\{", "\x00LB\x00").replace("\\}", "\x00RB\x00")
+    s = s.replace("\\P", " ").replace("\\~", " ")
+    s = _AUTOCAD_CTRL_RE.sub(lambda m: _AUTOCAD_CTRL_MAP.get(m.group(1).lower(), ""), s)
+
+    def _fmt_stack(match: re.Match) -> str:
+        top = match.group(1).strip()
+        bot = match.group(2).strip()
+        if top and bot:
+            return f"{top}/{bot}"
+        return top or bot
+
+    s = _MTEXT_STACK_RE.sub(_fmt_stack, s)
+    s = _MTEXT_PARAM_CODE_RE.sub("", s)
+    s = _MTEXT_TOGGLE_CODE_RE.sub("", s)
+    s = s.replace("{", "").replace("}", "")
+    s = s.replace("\x00LB\x00", "{").replace("\x00RB\x00", "}").replace("\x00BS\x00", "\\")
+    s = re.sub(r"[ \t\r\n]+", " ", s).strip()
+    return s
+
+
+def extract_bom_fallback_from_title_attrs(attrs: Dict[str, str]) -> Dict[str, str]:
+    """Map decoded DXF INSERT title-block attributes to standard BOM fallback keys."""
+    if not attrs:
+        return {}
+    lowered = {k.strip().lower(): v.strip() for k, v in attrs.items() if k and v and str(v).strip()}
+
+    def _pick(*keys: str) -> str:
+        for k in keys:
+            val = lowered.get(k.lower(), "")
+            if val:
+                return val
+        return ""
+
+    out: Dict[str, str] = {}
+    dno = _pick("件號", "件号", "圖號", "图号", "代號", "代号", "drawing_number", "drawing_no", "dwg_no", "part_no")
+    pname = _pick("零件名稱", "零件名称", "名稱", "名称", "part_name", "name")
+    mat = _pick("材料", "材質", "材质", "material")
+    qty = _pick("件數", "件数", "數量", "数量", "qty", "quantity")
+    if dno:
+        out["drawing_number"] = dno
+    if pname:
+        out["part_name"] = pname
+    if mat:
+        out["material"] = mat
+    if qty:
+        out["qty"] = qty
+    return out
+
+
+def _detect_vectorized_scan_dxf(counts: Dict[str, int], msp, total_ext) -> bool:
+    """Return True when a DXF is a PDF/scan-vectorized drawing whose text & borders became splines."""
+    _ = (msp, total_ext)
+    n_splines = int(counts.get("SPLINE", 0))
+    n_text_dim = (
+        int(counts.get("TEXT", 0))
+        + int(counts.get("MTEXT", 0))
+        + int(counts.get("DIMENSION", 0))
+    )
+    n_geom = (
+        int(counts.get("LINE", 0))
+        + int(counts.get("ARC", 0))
+        + int(counts.get("CIRCLE", 0))
+    )
+    return n_splines >= 120 and n_text_dim == 0 and n_geom < n_splines * 0.05
+
+
+def _is_degenerate_insert(ent) -> bool:
+    """Return True when a DXF INSERT has a zero or non-finite axis scale."""
+    if ent is None or ent.dxftype() != "INSERT":
+        return False
+    for attr in ("xscale", "yscale", "zscale"):
+        try:
+            raw = ent.dxf.get(attr, 1.0)
+            val = 1.0 if raw is None else float(raw)
+        except (TypeError, ValueError):
+            return True
+        if (not math.isfinite(val)) or abs(val) < 1e-9:
+            return True
+    return False
+
+
+def _sanitize_entity_extrusion(ent) -> None:
+    """Reset zero or non-finite OCS extrusion vectors to +Z (0.0, 0.0, 1.0) in memory."""
+    if ent is None or not ent.dxf.hasattr("extrusion"):
+        return
+    try:
+        ext = ent.dxf.extrusion
+        ex, ey, ez = float(ext[0]), float(ext[1]), float(ext[2])
+        norm_sq = ex * ex + ey * ey + ez * ez
+        if (not math.isfinite(norm_sq)) or norm_sq < 1e-12:
+            ent.dxf.extrusion = (0.0, 0.0, 1.0)
+    except Exception as exc:
+        logger.debug("Resetting unreadable DXF extrusion on %s: %s", ent.dxftype(), exc)
+        try:
+            ent.dxf.extrusion = (0.0, 0.0, 1.0)
+        except Exception as reset_exc:
+            logger.debug("Failed to reset DXF extrusion on %s: %s", ent.dxftype(), reset_exc)
+
+
+def _sanitize_entity_text_direction(ent) -> None:
+    """Reset zero, non-finite, or extrusion-collinear text_direction vectors (e.g. MTEXT) in memory."""
+    if ent is None or not ent.dxf.hasattr("text_direction"):
+        return
+    try:
+        ext_raw = ent.dxf.get("extrusion", (0.0, 0.0, 1.0))
+        ex, ey, ez = float(ext_raw[0]), float(ext_raw[1]), float(ext_raw[2])
+    except Exception:
+        ex, ey, ez = 0.0, 0.0, 1.0
+    ext_nsq = ex * ex + ey * ey + ez * ez
+    if (not math.isfinite(ext_nsq)) or ext_nsq < 1e-12:
+        ex, ey, ez = 0.0, 0.0, 1.0
+
+    needs_reset = False
+    try:
+        td = ent.dxf.text_direction
+        tx, ty, tz = float(td[0]), float(td[1]), float(td[2])
+        td_nsq = tx * tx + ty * ty + tz * tz
+        cx = ey * tz - ez * ty
+        cy = ez * tx - ex * tz
+        cz = ex * ty - ey * tx
+        cross_nsq = cx * cx + cy * cy + cz * cz
+        if (
+            (not math.isfinite(td_nsq))
+            or td_nsq < 1e-12
+            or (not math.isfinite(cross_nsq))
+            or cross_nsq < 1e-12
+        ):
+            needs_reset = True
+    except Exception as exc:
+        logger.debug("Resetting unreadable DXF text_direction on %s: %s", ent.dxftype(), exc)
+        needs_reset = True
+
+    if needs_reset:
+        try:
+            from ezdxf.math import OCS
+
+            safe_dir = OCS((ex, ey, ez)).to_wcs((1.0, 0.0, 0.0))
+            ent.dxf.text_direction = (float(safe_dir.x), float(safe_dir.y), float(safe_dir.z))
+        except Exception as reset_exc:
+            logger.debug("Falling back to +X text_direction on %s: %s", ent.dxftype(), reset_exc)
+            try:
+                ent.dxf.text_direction = (1.0, 0.0, 0.0)
+            except Exception as exc2:
+                logger.debug("Failed to reset DXF text_direction on %s: %s", ent.dxftype(), exc2)
+
+
+def _sanitize_dxf_degenerate_entities(doc) -> None:
+    """Sanitize zero/non-finite extrusion & text_direction vectors across modelspace and blocks,
+    and delete nested zero-scale INSERTs inside non-layout blocks in memory (safely idempotent)."""
+    def _walk(container, *, delete_degenerate_inserts: bool) -> None:
+        bad_inserts = []
+        for ent in container:
+            _sanitize_entity_extrusion(ent)
+            _sanitize_entity_text_direction(ent)
+            if ent.dxftype() == "INSERT":
+                try:
+                    for att in ent.attribs:
+                        _sanitize_entity_extrusion(att)
+                except Exception as exc:
+                    logger.debug("Skipping attrib extrusion check on INSERT: %s", exc)
+                if delete_degenerate_inserts and _is_degenerate_insert(ent):
+                    bad_inserts.append(ent)
+        for bad in bad_inserts:
+            try:
+                container.delete_entity(bad)
+            except Exception as exc:
+                logger.debug("Failed to delete nested degenerate INSERT in block: %s", exc)
+
+    _walk(doc.modelspace(), delete_degenerate_inserts=False)
+    for blk in doc.blocks:
+        _walk(blk, delete_degenerate_inserts=not bool(getattr(blk, "is_any_layout", False)))
+
+
+def _is_frame_insert(ent, total_ext=None) -> bool:
+    """Return True if a DXF INSERT entity is a drawing border / title-block frame."""
+    if ent is None or ent.dxftype() != "INSERT" or _is_degenerate_insert(ent):
+        return False
+    layer = str(getattr(ent.dxf, "layer", "") or "").strip().upper()
+    if layer == "AM_11":
+        return True
+    bname = str(getattr(ent.dxf, "name", "") or "").strip()
+    if bname and _FRAME_BLOCK_RE.search(bname):
+        return True
+    if total_ext is not None and getattr(total_ext, "has_data", False):
+        try:
+            from ezdxf import bbox as ezdxf_bbox
+
+            eb = ezdxf_bbox.extents([ent], fast=True)
+            if (
+                eb.has_data
+                and total_ext.size.x > 1e-6
+                and total_ext.size.y > 1e-6
+                and eb.size.x >= total_ext.size.x * 0.85
+                and eb.size.y >= total_ext.size.y * 0.85
+            ):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_skipped_render_entity(ent) -> bool:
+    """Return True for SOLID redaction hatches, WIPEOUT, IMAGE, OLE2FRAME (preserves ANSI hatches)."""
+    et = ent.dxftype()
+    if et in ("WIPEOUT", "IMAGE", "OLE2FRAME"):
+        return True
+    if et == "HATCH":
+        solid_fill = bool(getattr(ent.dxf, "solid_fill", 0))
+        pattern_name = str(getattr(ent.dxf, "pattern_name", "") or "").strip().upper()
+        if solid_fill and pattern_name == "SOLID":
+            return True
+    return False
+
+
+def _locate_windows_cjk_font() -> Optional[str]:
+    """Return best installed CJK font filename on Windows for ezdxf + matplotlib rendering."""
+    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    for fname in ("msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc"):
+        if (fonts_dir / fname).is_file():
+            return fname
+    return None
+
+
+def _patch_doc_cjk_fonts_and_strip_logo_hatches(
+    doc,
+    frame_block_names: Optional[Set[str]] = None,
+) -> None:
+    """Rewrite DXF text styles to an installed CJK font, strip MTEXT inline font overrides,
+    and remove SOLID logo redaction hatches inside frame blocks (in memory only)."""
+    cjk_font = _locate_windows_cjk_font()
+    if cjk_font:
+        for st in doc.styles:
+            try:
+                cur_font = str(getattr(st.dxf, "font", "") or "").lower()
+                if "gdt" in cur_font:
+                    continue
+                st.dxf.font = cjk_font
+                if hasattr(st.dxf, "bigfont"):
+                    st.dxf.bigfont = ""
+            except Exception:
+                continue
+
+    def _clean_mtext_in_layout(layout) -> None:
+        for ent in layout:
+            if ent.dxftype() == "MTEXT":
+                try:
+                    raw_t = ent.text or ""
+                    cleaned_t = _MTEXT_FONT_OVERRIDE_RE.sub("", raw_t)
+                    if cleaned_t != raw_t:
+                        ent.text = cleaned_t
+                except Exception:
+                    continue
+
+    extra_frame_blocks = {n.strip().lower() for n in (frame_block_names or ()) if n and n.strip()}
+    _clean_mtext_in_layout(doc.modelspace())
+    for blk in doc.blocks:
+        if blk.is_any_layout:
+            continue
+        _clean_mtext_in_layout(blk)
+        # Strip SOLID logo redaction hatches inside frame blocks while preserving ANSI hatches
+        blk_name = blk.name or ""
+        if _FRAME_BLOCK_RE.search(blk_name) or blk_name.strip().lower() in extra_frame_blocks:
+            solid_hatches = [be for be in blk if _is_skipped_render_entity(be)]
+            for sh in solid_hatches:
+                try:
+                    blk.delete_entity(sh)
+                except Exception:
+                    pass
+
+
+def _render_dxf_layout_to_png(
+    doc,
+    msp,
+    out_png: str,
+    target_ext,
+    filter_func=None,
+    target_max_px: int = 2600,
+    pad_frac: float = 0.03,
+) -> None:
+    """Render DXF modelspace to a crisp aspect-matched white-background PNG."""
+    import matplotlib
+    from ezdxf.addons.drawing import Frontend, RenderContext
+    from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration
+    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "SimSun", "DejaVu Sans"]
+    matplotlib.rcParams["axes.unicode_minus"] = False
+
+    dpi = 220
+    max_in = float(target_max_px) / float(dpi)
+    if target_ext is not None and getattr(target_ext, "has_data", False):
+        w = max(float(target_ext.size.x), 1e-3)
+        h = max(float(target_ext.size.y), 1e-3)
+        if w >= h:
+            fig_w = max_in
+            fig_h = min(max_in, max(3.5, max_in * (h / w)))
+        else:
+            fig_h = max_in
+            fig_w = min(max_in, max(3.5, max_in * (w / h)))
+    else:
+        fig_w, fig_h = 11.0, 8.0
+
+    fig = Figure(figsize=(fig_w, fig_h), dpi=dpi)
+    try:
+        FigureCanvasAgg(fig)
+        ax = fig.add_axes([0.015, 0.015, 0.97, 0.97])
+        ctx = RenderContext(doc)
+        backend = MatplotlibBackend(ax, adjust_figure=False)
+        cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
+        Frontend(ctx, backend, config=cfg).draw_layout(msp, finalize=True, filter_func=filter_func)
+        if target_ext is not None and getattr(target_ext, "has_data", False):
+            w = max(float(target_ext.size.x), 1e-3)
+            h = max(float(target_ext.size.y), 1e-3)
+            px = w * pad_frac
+            py = h * pad_frac
+            ax.set_xlim(float(target_ext.extmin.x) - px, float(target_ext.extmax.x) + px)
+            ax.set_ylim(float(target_ext.extmin.y) - py, float(target_ext.extmax.y) + py)
+        ax.set_aspect("equal")
+        ax.axis("off")
+        Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_png, dpi=dpi, facecolor="white")
+    finally:
+        fig.clear()
 
 
 def find_accoreconsole() -> Optional[str]:
@@ -302,26 +701,29 @@ def _convert_dwg_to_dxf(src_dwg: str, out_dxf: str, cache_dir: Path, key: str) -
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def _parse_and_render_dxf(dxf_path: str, out_png: str) -> Tuple[int, str]:
-    """Parse DXF (with SPLINE/ARC/CIRCLE/TEXT/DIMENSION extraction) and render crisp high-res PNG."""
+def _parse_and_render_dxf_detailed(
+    dxf_path: str,
+    out_png: str,
+    part_crop_png: Optional[str] = None,
+) -> _DxfParseDetail:
+    """Parse DXF (with title-block INSERT.attribs, fake-spline detection, CJK font fix,
+    solid logo-hatch stripping, and optional zoomed part-only crop render)."""
     import ezdxf
     from ezdxf import bbox as ezdxf_bbox
     from ezdxf import recover as ezdxf_recover
-    from ezdxf.addons.drawing import Frontend, RenderContext
-    from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration
-    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
 
     try:
         doc = ezdxf.readfile(dxf_path)
     except Exception:
         doc, _auditor = ezdxf_recover.readfile(dxf_path)
 
+    _sanitize_dxf_degenerate_entities(doc)
+
     msp = doc.modelspace()
-    counts = {}
+    counts: Dict[str, int] = {}
     texts: List[str] = []
     circle_dias: List[float] = []
+    title_block_attrs: Dict[str, str] = {}
     spline_count = 0
 
     for e in msp:
@@ -335,19 +737,20 @@ def _parse_and_render_dxf(dxf_path: str, out_png: str) -> Tuple[int, str]:
             except Exception:
                 pass
         elif t == "TEXT":
-            txt = (e.dxf.text or "").strip()
+            txt = decode_autocad_text(e.dxf.text or "")
             if txt:
                 texts.append(txt)
         elif t == "MTEXT":
             try:
-                txt = e.plain_text().replace("\n", " ").strip()
+                raw_m = e.plain_text()
             except Exception:
-                txt = (e.text or "").strip()
+                raw_m = e.text or ""
+            txt = decode_autocad_text(raw_m)
             if txt:
                 texts.append(txt)
         elif t == "DIMENSION":
             try:
-                ov = (e.dxf.text or "").strip()
+                ov = decode_autocad_text(e.dxf.text or "")
                 if ov and ov != "<>":
                     texts.append(ov)
                 else:
@@ -356,50 +759,239 @@ def _parse_and_render_dxf(dxf_path: str, out_png: str) -> Tuple[int, str]:
                         texts.append(f"{mval:.2f}")
             except Exception:
                 pass
+        elif t == "INSERT":
+            try:
+                for att in e.attribs:
+                    tag = str(getattr(att.dxf, "tag", "") or "").strip()
+                    val = decode_autocad_text(getattr(att.dxf, "text", "") or "")
+                    if tag and val and not title_block_attrs.get(tag):
+                        title_block_attrs[tag] = val
+            except Exception:
+                pass
 
-    bbox_str = ""
-    try:
-        ext = ezdxf_bbox.extents(msp, fast=True)
-        if ext.has_data:
-            sz = ext.size
-            bbox_str = f"外包框={sz.x:.1f}×{sz.y:.1f}mm (X:{ext.extmin.x:.1f}..{ext.extmax.x:.1f}, Y:{ext.extmin.y:.1f}..{ext.extmax.y:.1f})"
-    except Exception:
-        pass
+    valid_bbox_ents = [e for e in msp if not _is_degenerate_insert(e)]
+    total_ext = None
+    if valid_bbox_ents:
+        try:
+            total_ext = ezdxf_bbox.extents(valid_bbox_ents, fast=True)
+        except Exception:
+            total_ext = None
 
-    # Render crisp white-background black-ink PNG via ezdxf + OO matplotlib Figure (thread/cleanup safe)
-    fig = Figure(figsize=(11, 8), dpi=220)
-    try:
-        FigureCanvasAgg(fig)
-        ax = fig.add_axes([0.02, 0.02, 0.96, 0.96])
-        ctx = RenderContext(doc)
-        backend = MatplotlibBackend(ax)
-        cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
-        Frontend(ctx, backend, config=cfg).draw_layout(msp, finalize=True)
-        ax.set_aspect("equal")
-        ax.axis("off")
-        fig.savefig(out_png, dpi=220, facecolor="white")
-    finally:
-        fig.clear()
+    is_vectorized_scan = _detect_vectorized_scan_dxf(counts, msp, total_ext)
+    effective_spline_count = 0 if is_vectorized_scan else spline_count
 
-    parts = []
-    if spline_count > 0:
-        parts.append(f"含样条曲线 SPLINE={spline_count} 条（支持 SolidWorks 原生 1:1 样条草图导入）")
-    ent_brief = ", ".join(f"{k}:{v}" for k, v in sorted(counts.items()) if k in ("SPLINE", "LINE", "ARC", "CIRCLE", "LWPOLYLINE", "POLYLINE", "ELLIPSE", "DIMENSION"))
+    # Identify frame/title-block INSERT entities & compute part-only vector bbox
+    frame_ent_ids: Set[int] = set()
+    frame_block_names: Set[str] = set()
+    stray_zone_ent_ids: Set[int] = set()
+    for e in msp:
+        if _is_frame_insert(e, total_ext):
+            frame_ent_ids.add(id(e))
+            bname = str(getattr(e.dxf, "name", "") or "").strip()
+            if bname:
+                frame_block_names.add(bname)
+
+    has_frames = bool(frame_ent_ids)
+    # Collect bboxes of skipped SOLID redaction hatches so their empty boundary rectangles
+    # are also excluded from part-only bbox & crop when frame inserts exist.
+    solid_hatch_boxes: List[Tuple[float, float, float, float]] = []
+    if has_frames:
+        for e in msp:
+            if e.dxftype() == "HATCH" and _is_skipped_render_entity(e):
+                try:
+                    hb = ezdxf_bbox.extents([e], fast=True)
+                    if hb.has_data:
+                        solid_hatch_boxes.append(
+                            (float(hb.extmin.x), float(hb.extmin.y), float(hb.extmax.x), float(hb.extmax.y))
+                        )
+                except Exception:
+                    pass
+
+    part_ents = []
+    if total_ext is not None and total_ext.has_data:
+        bot_zone_y = float(total_ext.extmin.y) + float(total_ext.size.y) * 0.20
+        tl_zone_y = float(total_ext.extmin.y) + float(total_ext.size.y) * 0.72
+        tl_zone_x = float(total_ext.extmin.x) + float(total_ext.size.x) * 0.45
+    else:
+        bot_zone_y = tl_zone_y = tl_zone_x = 0.0
+
+    for e in msp:
+        if _is_degenerate_insert(e):
+            continue
+        if id(e) in frame_ent_ids:
+            continue
+        layer_u = str(getattr(e.dxf, "layer", "") or "").strip().upper()
+        if layer_u == "AM_11":
+            continue
+        if _is_skipped_render_entity(e):
+            continue
+        if has_frames and solid_hatch_boxes and e.dxftype() in ("LWPOLYLINE", "POLYLINE"):
+            try:
+                eb_pl = ezdxf_bbox.extents([e], fast=True)
+                if eb_pl.has_data:
+                    if any(
+                        abs(float(eb_pl.extmin.x) - hx0) <= 2.0
+                        and abs(float(eb_pl.extmin.y) - hy0) <= 2.0
+                        and abs(float(eb_pl.extmax.x) - hx1) <= 2.0
+                        and abs(float(eb_pl.extmax.y) - hy1) <= 2.0
+                        for hx0, hy0, hx1, hy1 in solid_hatch_boxes
+                    ):
+                        stray_zone_ent_ids.add(id(e))
+                        continue
+            except Exception:
+                pass
+        if has_frames and total_ext is not None and total_ext.has_data:
+            et = e.dxftype()
+            is_stray_candidate = et in ("TEXT", "MTEXT")
+            if et == "INSERT":
+                try:
+                    eb_ins = ezdxf_bbox.extents([e], fast=True)
+                    if (
+                        eb_ins.has_data
+                        and eb_ins.size.x <= total_ext.size.x * 0.03
+                        and eb_ins.size.y <= total_ext.size.y * 0.03
+                    ):
+                        is_stray_candidate = True
+                except Exception:
+                    pass
+            if is_stray_candidate:
+                try:
+                    eb = ezdxf_bbox.extents([e], fast=True)
+                    if eb.has_data:
+                        in_bottom_tb = float(eb.extmax.y) <= bot_zone_y
+                        in_top_left_proc = float(eb.extmin.y) >= tl_zone_y and float(eb.extmax.x) <= tl_zone_x
+                        if in_bottom_tb or in_top_left_proc:
+                            stray_zone_ent_ids.add(id(e))
+                            continue
+                except Exception:
+                    pass
+        part_ents.append(e)
+
+    part_ext = None
+    if has_frames and part_ents:
+        try:
+            part_ext = ezdxf_bbox.extents(part_ents, fast=True)
+        except Exception:
+            part_ext = None
+
+    # Patch CJK fonts & strip SOLID logo redaction hatches inside frame blocks before rendering
+    _patch_doc_cjk_fonts_and_strip_logo_hatches(doc, frame_block_names=frame_block_names)
+
+    # Full-sheet render (skips degenerate INSERTs, SOLID redaction hatches, WIPEOUT, IMAGE, OLE2FRAME)
+    def _full_filter(ent) -> bool:
+        return (not _is_degenerate_insert(ent)) and (not _is_skipped_render_entity(ent))
+
+    _render_dxf_layout_to_png(
+        doc,
+        msp,
+        out_png,
+        total_ext,
+        filter_func=_full_filter,
+        target_max_px=2600,
+        pad_frac=0.025,
+    )
+
+    # Optional zoomed part-only render when frame inserts exist and part bbox is meaningfully tighter
+    actual_part_crop_png = ""
+    if (
+        part_crop_png
+        and has_frames
+        and total_ext is not None
+        and total_ext.has_data
+        and part_ext is not None
+        and part_ext.has_data
+    ):
+        total_area = max(float(total_ext.size.x) * float(total_ext.size.y), 1e-6)
+        part_area = float(part_ext.size.x) * float(part_ext.size.y)
+        area_ratio = part_area / total_area
+        if 0.05 <= area_ratio <= 0.85:
+            def _part_only_filter(ent) -> bool:
+                if _is_degenerate_insert(ent):
+                    return False
+                if id(ent) in frame_ent_ids or id(ent) in stray_zone_ent_ids:
+                    return False
+                if str(getattr(ent.dxf, "layer", "") or "").strip().upper() == "AM_11":
+                    return False
+                return not _is_skipped_render_entity(ent)
+
+            _render_dxf_layout_to_png(
+                doc,
+                msp,
+                part_crop_png,
+                part_ext,
+                filter_func=_part_only_filter,
+                target_max_px=2600,
+                pad_frac=0.05,
+            )
+            actual_part_crop_png = part_crop_png
+
+    # Compose structured vector summary (title-block attrs FIRST for instant AI grounding!)
+    parts: List[str] = []
+    if title_block_attrs:
+        ordered_pairs: List[str] = []
+        seen_keys: Set[str] = set()
+        for k in _TITLE_ATTR_KEY_PRIORITY:
+            if k in title_block_attrs and title_block_attrs[k]:
+                ordered_pairs.append(f"{k}={title_block_attrs[k]}")
+                seen_keys.add(k)
+        for k, v in title_block_attrs.items():
+            if k not in seen_keys and v:
+                ordered_pairs.append(f"{k}={v}")
+        if ordered_pairs:
+            parts.append("标题栏属性[" + ", ".join(ordered_pairs[:12]) + "]")
+
+    if is_vectorized_scan:
+        parts.append("矢量化转曲DWG（文字与图框已转为样条，非3D轮廓样条，请按常规蓝图识别）")
+    elif effective_spline_count > 0:
+        parts.append(f"含样条曲线 SPLINE={effective_spline_count} 条（支持 SolidWorks 原生 1:1 样条草图导入）")
+
+    ent_brief = ", ".join(
+        f"{k}:{v}"
+        for k, v in sorted(counts.items())
+        if k in ("SPLINE", "LINE", "ARC", "CIRCLE", "LWPOLYLINE", "POLYLINE", "ELLIPSE", "DIMENSION")
+    )
     if ent_brief:
         parts.append(f"图元[{ent_brief}]")
-    if bbox_str:
-        parts.append(bbox_str)
+
+    if part_ext is not None and part_ext.has_data:
+        psz = part_ext.size
+        parts.append(
+            f"零件图元外包框={psz.x:.1f}×{psz.y:.1f}mm "
+            f"(X:{part_ext.extmin.x:.1f}..{part_ext.extmax.x:.1f}, Y:{part_ext.extmin.y:.1f}..{part_ext.extmax.y:.1f})"
+        )
+        if total_ext is not None and total_ext.has_data:
+            tsz = total_ext.size
+            parts.append(f"图框外包框={tsz.x:.1f}×{tsz.y:.1f}mm")
+    elif total_ext is not None and total_ext.has_data:
+        sz = total_ext.size
+        parts.append(
+            f"外包框={sz.x:.1f}×{sz.y:.1f}mm "
+            f"(X:{total_ext.extmin.x:.1f}..{total_ext.extmax.x:.1f}, Y:{total_ext.extmin.y:.1f}..{total_ext.extmax.y:.1f})"
+        )
+
     if circle_dias:
         uniq_d = sorted(set(circle_dias))[:10]
         parts.append("圆直径=" + "/".join(f"Ø{d:g}" for d in uniq_d))
     if texts:
-        uniq_t = []
+        uniq_t: List[str] = []
         for s in texts:
             if s not in uniq_t:
                 uniq_t.append(s)
         parts.append("图面文字=" + " | ".join(uniq_t[:20])[:320])
 
-    return spline_count, "；".join(parts)
+    return _DxfParseDetail(
+        spline_count=effective_spline_count,
+        vector_summary="；".join(parts),
+        is_vectorized_scan=is_vectorized_scan,
+        part_crop_png_path=actual_part_crop_png,
+        title_block_attrs=title_block_attrs,
+    )
+
+
+def _parse_and_render_dxf(dxf_path: str, out_png: str) -> Tuple[int, str]:
+    """Parse DXF (with SPLINE/ARC/CIRCLE/TEXT/DIMENSION extraction) and render crisp high-res PNG."""
+    detail = _parse_and_render_dxf_detailed(dxf_path, out_png, part_crop_png=None)
+    return detail.spline_count, detail.vector_summary
 
 
 def ingest_source_file(source_path: str, output_dir: str) -> IngestResult:
@@ -452,15 +1044,18 @@ def ingest_source_file(source_path: str, output_dir: str) -> IngestResult:
             if not os.path.exists(cached_dxf):
                 _convert_dwg_to_dxf(ap, cached_dxf, cache_dir, key)
             dxf_path = cached_dxf
-        spline_count, summary = _parse_and_render_dxf(dxf_path, render_png)
+        part_crop_png = str(cache_dir / f"part_{key}.png")
+        detail = _parse_and_render_dxf_detailed(dxf_path, render_png, part_crop_png=part_crop_png)
         return IngestResult(
             source_path=ap,
             render_png_path=render_png,
             source_kind=ext.lstrip("."),
-            dxf_path=dxf_path,
-            has_splines=spline_count > 0,
-            spline_count=spline_count,
-            vector_summary=summary,
+            dxf_path="" if detail.is_vectorized_scan else dxf_path,
+            has_splines=(not detail.is_vectorized_scan) and detail.spline_count > 0,
+            spline_count=0 if detail.is_vectorized_scan else detail.spline_count,
+            vector_summary=detail.vector_summary,
+            part_crop_png_path=detail.part_crop_png_path,
+            title_block_attrs=detail.title_block_attrs,
         )
 
     raise ValueError(f"不支持的文件格式: {ext}")

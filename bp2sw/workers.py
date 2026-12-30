@@ -16,13 +16,18 @@ import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
 
 from .antigravity_agent import AntigravityCLIAgent
-from .cad_ingest import ingest_source_file
+from .cad_ingest import extract_bom_fallback_from_title_attrs, ingest_source_file
 from .config import AppConfig
 from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
 from .gemini_agent import GeminiBlueprintAgent
-from .physics_validator import validate_blueprint_spec
+from .physics_validator import (
+    is_better_or_equal_spec_candidate,
+    needs_spec_self_check_retry,
+    validate_blueprint_spec,
+)
+from .project_store import compute_file_md5
 from .schemas import BlueprintSpec, QAReport, TaskRecord
-from .sw_engine import BuildOutput, SolidWorksEngine
+from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine
 
 
 def _make_agent(cfg: AppConfig, *, ignore_global_cancel: bool = False):
@@ -55,6 +60,69 @@ def _call_build_part_and_drawing(
     return engine.build_part_and_drawing(spec, **kwargs)
 
 
+def _filter_supported_kwargs(fn, optional_kwargs: Dict[str, object]) -> Dict[str, object]:
+    """Return subset of optional_kwargs accepted by callable `fn`."""
+    if not optional_kwargs:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw:
+        return dict(optional_kwargs)
+    return {k: v for k, v in optional_kwargs.items() if k in params}
+
+
+def _call_generate_custom_sw_script(agent, spec: BlueprintSpec, *, part_crop_path: str = "", **kwargs):
+    """Call agent.generate_custom_sw_script forwarding optional part_crop_path only when supported."""
+    if part_crop_path:
+        kwargs.update(_filter_supported_kwargs(agent.generate_custom_sw_script, {"part_crop_path": part_crop_path}))
+    return agent.generate_custom_sw_script(spec, **kwargs)
+
+
+def _call_analyze_blueprint(
+    agent,
+    image_path: str,
+    *,
+    repair_feedback: str = "",
+    previous_spec: Optional[BlueprintSpec] = None,
+    **kwargs,
+):
+    """Call agent.analyze_blueprint forwarding optional repair kwargs only when non-empty and supported."""
+    if repair_feedback.strip():
+        kwargs.update(
+            _filter_supported_kwargs(
+                agent.analyze_blueprint,
+                {
+                    "repair_feedback": repair_feedback,
+                    "previous_spec": previous_spec,
+                },
+            )
+        )
+    return agent.analyze_blueprint(image_path, **kwargs)
+
+
+def _call_qa_compare_drawing(
+    agent,
+    *,
+    generated_3d_png_path: str = "",
+    part_crop_path: str = "",
+    **kwargs,
+):
+    """Call agent.qa_compare_drawing forwarding optional 3D/crop preview kwargs only when supported."""
+    kwargs.update(
+        _filter_supported_kwargs(
+            agent.qa_compare_drawing,
+            {
+                "generated_3d_png_path": generated_3d_png_path,
+                "part_crop_path": part_crop_path,
+            },
+        )
+    )
+    return agent.qa_compare_drawing(**kwargs)
+
+
 def _safe_emit(signals_obj: QObject, sig, *args) -> bool:
     """Emit a Qt signal only if its owning QObject C++ wrapper is still alive."""
     if not shiboken6.isValid(signals_obj):
@@ -84,12 +152,20 @@ class GeminiAnalyzeRunnable(QRunnable):
         task: TaskRecord,
         bom_hint: Optional[Dict] = None,
         cancel_event: Optional[threading.Event] = None,
+        repair_feedback: str = "",
+        previous_spec: Optional[BlueprintSpec] = None,
+        previous_script: str = "",
+        force_auto_build: bool = False,
     ):
         super().__init__()
         self.cfg = dataclasses.replace(cfg)
         self.task = task
         self.bom_hint = bom_hint
         self._cancel_event = cancel_event
+        self.repair_feedback = str(repair_feedback or "")
+        self.previous_spec = previous_spec
+        self.previous_script = str(previous_script or "")
+        self.force_auto_build = bool(force_auto_build)
         self.signals = GeminiAnalyzeSignals()
 
     def _is_cancelled(self) -> bool:
@@ -112,19 +188,77 @@ class GeminiAnalyzeRunnable(QRunnable):
             agent = _make_agent(self.cfg)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
             merged_hint = dict(self.bom_hint or {})
+            fallback_dno = (
+                (self.task.drawing_number or "").strip()
+                or (merged_hint.get("drawing_number") or "").strip()
+                or guess_drawing_no_from_filename(self.task.source_path or self.task.image_path)
+            )
+            if fallback_dno and not (merged_hint.get("drawing_number") or "").strip():
+                merged_hint["drawing_number"] = fallback_dno
             if self.task.vector_summary:
                 merged_hint["vector_summary"] = self.task.vector_summary
             if self.task.dxf_path:
                 merged_hint["dxf_path"] = self.task.dxf_path
-            spec, applied_rot = agent.analyze_blueprint(
+            if self.task.part_crop_path:
+                merged_hint["part_crop_path"] = self.task.part_crop_path
+
+            is_qa_repair_pass = bool(self.repair_feedback.strip())
+            spec, applied_rot = _call_analyze_blueprint(
+                agent,
                 self.task.image_path,
                 current_rotation_deg=self.task.rotation_deg,
                 bom_hint=merged_hint or None,
-                auto_retry_upright=True,
+                auto_retry_upright=not is_qa_repair_pass,
                 progress_cb=_emit_progress,
+                repair_feedback=self.repair_feedback,
+                previous_spec=self.previous_spec,
                 **cancel_kw,
             )
+            if not (spec.drawing_number or "").strip() and fallback_dno:
+                spec.drawing_number = fallback_dno
             val = validate_blueprint_spec(spec)
+
+            # Stage-1 physics self-check retry loop (initial analyze pass only)
+            if not is_qa_repair_pass:
+                max_sc = max(0, int(self.cfg.auto_spec_self_check_retries))
+                for sc_round in range(1, max_sc + 1):
+                    if self._is_cancelled():
+                        return
+                    need_retry, reasons = needs_spec_self_check_retry(spec, val)
+                    if not need_retry:
+                        break
+                    _emit_progress(
+                        f"阶段1物理自检第 {sc_round}/{max_sc} 轮重读修正（{'；'.join(reasons[:2])}）..."
+                    )
+                    reason_text = "\n".join(f"- {r}" for r in reasons)
+                    try:
+                        cand_spec, _cand_rot = _call_analyze_blueprint(
+                            agent,
+                            self.task.image_path,
+                            current_rotation_deg=applied_rot,
+                            bom_hint=merged_hint or None,
+                            auto_retry_upright=False,
+                            progress_cb=_emit_progress,
+                            repair_feedback=reason_text,
+                            previous_spec=spec,
+                            **cancel_kw,
+                        )
+                    except Exception as sc_exc:
+                        if self._is_cancelled():
+                            return
+                        _emit_progress(f"阶段1自检第 {sc_round} 轮重读跳过（保留初识规格）: {sc_exc}")
+                        break
+                    if self._is_cancelled():
+                        return
+                    if not (cand_spec.drawing_number or "").strip() and fallback_dno:
+                        cand_spec.drawing_number = fallback_dno
+                    cand_val = validate_blueprint_spec(cand_spec)
+                    if is_better_or_equal_spec_candidate(cand_spec, cand_val, spec, val):
+                        spec = cand_spec
+                        val = cand_val
+
+            if self._is_cancelled():
+                return
             spec_json = spec.model_dump_json(indent=2)
 
             custom_code = ""
@@ -133,13 +267,20 @@ class GeminiAnalyzeRunnable(QRunnable):
                     return
                 # Emit intermediate spec immediately so user sees recognized dimensions right away!
                 _safe_emit(self.signals, self.signals.spec_ready, tid, spec_json, applied_rot, val)
-                script_resp = agent.generate_custom_sw_script(
+                script_extra: Dict[str, object] = {}
+                if is_qa_repair_pass:
+                    script_extra["previous_error"] = self.repair_feedback
+                    script_extra["previous_code"] = self.previous_script
+                script_resp = _call_generate_custom_sw_script(
+                    agent,
                     spec,
                     image_path=self.task.image_path,
                     rotation_deg=applied_rot,
                     source_dxf_path=self.task.dxf_path,
                     vector_summary=self.task.vector_summary,
+                    part_crop_path=self.task.part_crop_path,
                     progress_cb=_emit_progress,
+                    **script_extra,
                     **cancel_kw,
                 )
                 custom_code = script_resp.python_code
@@ -197,12 +338,15 @@ class GeminiQARunnable(QRunnable):
 
             agent = _make_agent(self.cfg)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
-            report = agent.qa_compare_drawing(
+            report = _call_qa_compare_drawing(
+                agent,
                 orig_image_path=self.task.image_path,
                 orig_rotation_deg=self.task.rotation_deg,
                 generated_drw_png_path=self.task.preview_drw_path,
                 spec=self.task.get_spec(),
                 progress_cb=_emit_progress,
+                generated_3d_png_path=self.task.preview_3d_path,
+                part_crop_path=self.task.part_crop_path,
                 **cancel_kw,
             )
             if self._is_cancelled():
@@ -474,12 +618,14 @@ class SolidWorksQueueWorker(QThread):
                                 )
                                 agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
                                 cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
-                                gen = agent.generate_custom_sw_script(
+                                gen = _call_generate_custom_sw_script(
+                                    agent,
                                     spec,
                                     image_path=task.image_path,
                                     rotation_deg=task.rotation_deg,
                                     source_dxf_path=task.dxf_path,
                                     vector_summary=task.vector_summary,
+                                    part_crop_path=task.part_crop_path,
                                     **cancel_kw,
                                 )
                                 if self._is_build_cancelled(cmd_cancel, cmd_gen):
@@ -502,7 +648,12 @@ class SolidWorksQueueWorker(QThread):
                                     break
                                 except Exception as e:
                                     last_err = f"{e}\n{traceback.format_exc(limit=4)}"
-                                    if spec.category == "custom_script" and attempt < retries and can_repair:
+                                    if (
+                                        spec.category == "custom_script"
+                                        and isinstance(e, CustomScriptExecutionError)
+                                        and attempt < retries
+                                        and can_repair
+                                    ):
                                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
                                             raise RuntimeError("建模任务已被用户取消。")
                                         _safe_emit(
@@ -513,7 +664,8 @@ class SolidWorksQueueWorker(QThread):
                                         )
                                         agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
                                         cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
-                                        fixed = agent.generate_custom_sw_script(
+                                        fixed = _call_generate_custom_sw_script(
+                                            agent,
                                             spec,
                                             image_path=task.image_path,
                                             rotation_deg=task.rotation_deg,
@@ -521,6 +673,7 @@ class SolidWorksQueueWorker(QThread):
                                             previous_code=script,
                                             source_dxf_path=task.dxf_path,
                                             vector_summary=task.vector_summary,
+                                            part_crop_path=task.part_crop_path,
                                             **cancel_kw,
                                         )
                                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
@@ -615,23 +768,37 @@ class ImportIngestWorker(QThread):
                     break
 
                 dno = guess_drawing_no_from_filename(ap)
+                tb_fb = extract_bom_fallback_from_title_attrs(getattr(ing, "title_block_attrs", {}) or {})
                 norm = normalize_drawing_no(dno)
                 bom_hit = self.bom_data.get(norm, {})
+                if not bom_hit and tb_fb.get("drawing_number"):
+                    bom_hit = self.bom_data.get(normalize_drawing_no(tb_fb["drawing_number"]), {})
                 note_init = ing.vector_summary[:180] if ing.vector_summary else ""
+                file_md5 = ""
+                file_size = 0
+                file_mtime_ns = 0
+                try:
+                    file_md5, file_size, file_mtime_ns = compute_file_md5(ap)
+                except OSError:
+                    pass
                 task = TaskRecord(
                     task_id=str(uuid.uuid4())[:8],
-                    drawing_number=bom_hit.get("drawing_number") or dno,
-                    part_name=bom_hit.get("part_name", ""),
-                    material=bom_hit.get("material", ""),
-                    bom_qty=bom_hit.get("qty", ""),
+                    drawing_number=bom_hit.get("drawing_number") or tb_fb.get("drawing_number") or dno,
+                    part_name=bom_hit.get("part_name") or tb_fb.get("part_name", ""),
+                    material=bom_hit.get("material") or tb_fb.get("material", ""),
+                    bom_qty=bom_hit.get("qty") or tb_fb.get("qty", ""),
                     bom_weight_kg=bom_hit.get("weight_kg"),
                     image_path=ing.render_png_path,
                     source_path=ing.source_path,
                     source_kind=ing.source_kind,
                     source_group=group,
                     dxf_path=ing.dxf_path,
+                    part_crop_path=getattr(ing, "part_crop_png_path", "") or "",
                     vector_summary=ing.vector_summary,
                     notes=note_init,
+                    file_md5=file_md5,
+                    file_size=file_size,
+                    file_mtime_ns=file_mtime_ns,
                 )
                 added += 1
                 _safe_emit(self, self.item_ready, task)

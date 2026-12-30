@@ -460,6 +460,19 @@ QToolBar {{
     spacing: 6px;
 }}
 
+QToolBar#mainToolBar {{
+    padding: 4px 6px;
+    spacing: 4px;
+}}
+
+QToolBar#mainToolBar QToolButton, QToolBar#mainToolBar QPushButton {{
+    padding: 4px 7px;
+}}
+
+QToolBar#mainToolBar QToolButton[popupMode="1"] {{
+    padding-right: 22px;
+}}
+
 QToolBar::separator {{
     background-color: {p.border};
     width: 1px;
@@ -498,6 +511,12 @@ QToolButton:hover, QPushButton:hover {{
 
 QToolButton:pressed, QPushButton:pressed {{
     background-color: {p.btn_pressed};
+}}
+
+QToolButton:checked, QPushButton:checked {{
+    background-color: {p.hover_subtle};
+    border-color: {p.primary_border};
+    color: {p.text};
 }}
 
 QPushButton:disabled, QToolButton:disabled {{
@@ -888,6 +907,183 @@ QLabel#updateTitle {{
     color: {p.info_text};
     font-size: 15px;
     font-weight: 700;
+}}
+
+QFrame#workspaceBanner[mode="package"] {{
+    background-color: {p.badge_ok_bg};
+    border: 1px solid {p.border};
+    border-left: 4px solid {p.success_border};
+    border-radius: 6px;
+}}
+
+QFrame#workspaceBanner[mode="package"] QLabel#bannerTitle {{
+    color: {p.badge_ok_fg};
+    font-size: 13px;
+    font-weight: 700;
+    background-color: transparent;
+}}
+
+QFrame#workspaceBanner[mode="package"] QLabel#bannerDesc {{
+    color: {p.badge_ok_fg};
+    font-size: 12px;
+    background-color: transparent;
+}}
+
+QFrame#workspaceBanner[mode="folder"] {{
+    background-color: {p.surface_alt_bg};
+    border: 1px solid {p.border};
+    border-left: 4px solid {p.primary_border};
+    border-radius: 6px;
+}}
+
+QFrame#workspaceBanner[mode="folder"] QLabel#bannerTitle {{
+    color: {p.text};
+    font-size: 13px;
+    font-weight: 700;
+    background-color: transparent;
+}}
+
+QFrame#workspaceBanner[mode="folder"] QLabel#bannerDesc {{
+    color: {p.text_secondary};
+    font-size: 12px;
+    background-color: transparent;
+}}
+
+QLabel#modePill[mode="package"], QFrame#workspaceBanner QLabel#modePill[mode="package"] {{
+    background-color: {p.success};
+    color: #ffffff;
+    border: 1px solid {p.success_border};
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+QLabel#modePill[mode="folder"], QFrame#workspaceBanner QLabel#modePill[mode="folder"] {{
+    background-color: {p.badge_warn_bg};
+    color: {p.badge_warn_fg};
+    border: 1px solid {p.border_strong};
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+QFrame#projectCard {{
+    background-color: {p.surface_bg};
+    border: 1px solid {p.border};
+    border-radius: 6px;
+}}
+
+QLabel#projectCardTitle {{
+    color: {p.text};
+    font-size: 13px;
+    font-weight: 700;
+    background-color: transparent;
+}}
+
+QTreeWidget#projectTree {{
+    background-color: {p.surface_bg};
+    border: 1px solid {p.border};
+    border-radius: 6px;
+    color: {p.text};
+    outline: 0;
+    padding: 3px;
+}}
+
+QTreeWidget#projectTree::item {{
+    padding: 4px 6px;
+    border-radius: 4px;
+}}
+
+QTreeWidget#projectTree::item:hover {{
+    background-color: {p.hover_subtle};
+    color: {p.text};
+}}
+
+QTreeWidget#projectTree::item:selected {{
+    background-color: {p.selection_bg};
+    color: {p.selection_fg};
+}}
+
+QTreeWidget#projectTree::branch {{
+    background-color: transparent;
+}}
+
+QTreeWidget#projectTree::branch:selected {{
+    background-color: transparent;
+}}
+
+QFrame#wizardCard {{
+    background-color: {p.surface_bg};
+    border: 1px solid {p.border_strong};
+    border-radius: 8px;
+}}
+
+QFrame#wizardCardPrimary {{
+    background-color: {p.surface_alt_bg};
+    border: 2px solid {p.primary_border};
+    border-radius: 8px;
+}}
+
+QFrame#wizardSessionStrip {{
+    background-color: {p.banner_bg};
+    border: 1px solid {p.banner_border};
+    border-radius: 6px;
+}}
+
+QFrame#wizardSessionStrip QLabel {{
+    color: {p.banner_fg};
+    background-color: transparent;
+}}
+
+QLabel#wizardTitle {{
+    color: {p.text};
+    font-size: 16px;
+    font-weight: 700;
+    background-color: transparent;
+}}
+
+QLabel#wizardCardTitle {{
+    color: {p.text};
+    font-size: 14px;
+    font-weight: 700;
+    background-color: transparent;
+}}
+
+QLabel#wizardCardBody {{
+    color: {p.text_secondary};
+    font-size: 12px;
+    background-color: transparent;
+}}
+
+QLabel#storageHintLabel {{
+    color: {p.text_muted};
+    font-size: 11px;
+    background-color: transparent;
+}}
+
+QListWidget#recentPackageList {{
+    background-color: {p.editor_bg};
+    color: {p.text};
+    border: 1px solid {p.border};
+    border-radius: 5px;
+    outline: 0;
+    padding: 2px;
+}}
+
+QListWidget#recentPackageList::item {{
+    padding: 5px 8px;
+    border-radius: 4px;
+}}
+
+QListWidget#recentPackageList::item:hover {{
+    background-color: {p.hover_subtle};
+}}
+
+QListWidget#recentPackageList::item:selected {{
+    background-color: {p.selection_bg};
+    color: {p.selection_fg};
 }}
 """
 

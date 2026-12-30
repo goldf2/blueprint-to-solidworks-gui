@@ -16,22 +16,26 @@ Antigravity subscription-powered concurrent blueprint recognition backends:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .config import AppConfig, atomic_write_text
-from .image_utils import save_oriented_copy
+from .config import AVAILABLE_AGY_MODELS, AppConfig, atomic_write_text
+from .image_utils import compose_qa_comparison_sheet, save_oriented_copy, save_part_region_crop
 from .schemas import BlueprintSpec, CustomScriptResponse, QAReport, TaskRecord
 
 
+logger = logging.getLogger(__name__)
 _schema_lock = threading.Lock()
 
 
@@ -73,8 +77,14 @@ _TRANSIENT_ERROR_MARKERS: Tuple[str, ...] = (
     "bad gateway",
     "service unavailable",
     "gateway timeout",
+    "plan model not specified",
     "返回空结构化响应",
     "agy cli 调用超时",
+)
+
+_KNOWN_MODEL_PREFIX_RE = re.compile(
+    r"\b(?:gemini|claude)-[a-z0-9][a-z0-9._-]*\b",
+    re.IGNORECASE,
 )
 
 _TRANSIENT_ERROR_RE = re.compile(
@@ -91,13 +101,29 @@ def is_quota_exhausted_error(err_text: str) -> bool:
     return any(marker in low for marker in _QUOTA_ERROR_MARKERS) or bool(_QUOTA_429_RE.search(low))
 
 
-def is_transient_cli_error(err_text: str) -> bool:
-    """Return True for retryable transient network, timeout, or empty-envelope CLI errors."""
+def is_transient_cli_error(err_text: str, configured_model: str = "") -> bool:
+    """Return True for retryable transient network, timeout, cold-start model-cache, or empty-envelope CLI errors."""
     raw = err_text or ""
     if is_quota_exhausted_error(raw) or "任务已被用户取消" in raw:
         return False
     low = raw.lower()
-    return any(marker in low for marker in _TRANSIENT_ERROR_MARKERS) or bool(_TRANSIENT_ERROR_RE.search(low))
+    if any(marker in low for marker in _TRANSIENT_ERROR_MARKERS) or bool(_TRANSIENT_ERROR_RE.search(low)):
+        return True
+    if "not recognized as a known model" in low:
+        cfg_model = (configured_model or "").strip().lower()
+        known_models = {
+            m.strip().lower()
+            for m in AVAILABLE_AGY_MODELS
+            if isinstance(m, str) and m.strip()
+        }
+        if cfg_model:
+            if cfg_model in known_models:
+                return True
+            return bool(_KNOWN_MODEL_PREFIX_RE.fullmatch(cfg_model)) and bool(
+                _KNOWN_MODEL_PREFIX_RE.search(low)
+            )
+        return bool(_KNOWN_MODEL_PREFIX_RE.search(low))
+    return False
 
 
 def inline_json_schema(schema: dict) -> dict:
@@ -408,6 +434,94 @@ class AntigravityBridgeManager:
         return spec_results, qa_results, errors
 
 
+_PROXY_ENV_KEYS: Tuple[str, ...] = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_ALL_PROXY_ENV_KEYS: Tuple[str, ...] = ("ALL_PROXY", "all_proxy")
+_LOOPBACK_NO_PROXY_HOSTS: Tuple[str, ...] = ("localhost", "127.0.0.1")
+_LOOPBACK_PROXY_HOSTS: Tuple[str, ...] = ("127.0.0.1", "localhost")
+
+
+def _first_nonempty_env(env: Dict[str, str], *keys: str) -> str:
+    """Return the first stripped non-empty value for keys in env, or empty string."""
+    for key in keys:
+        val = (env.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _is_socks5_proxy_url(url: str) -> bool:
+    """Return True when url starts with socks5:// or socks5h:// (case-insensitive)."""
+    low = (url or "").strip().lower()
+    return low.startswith("socks5://") or low.startswith("socks5h://")
+
+
+def _swap_loopback_http_to_socks5(url: str) -> Optional[str]:
+    """Rewrite http://127.0.0.1:<port> or http://localhost:<port> to socks5://..., else None."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK_PROXY_HOSTS or port is None or port <= 0:
+        return None
+    return urllib.parse.urlunsplit(("socks5", parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _normalize_proxy_url(raw: object) -> str:
+    """Return a stripped proxy URL with http:// prepended when no scheme is present."""
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    if "://" not in val:
+        return f"http://{val}"
+    return val
+
+
+def _extract_http_proxies(raw_proxies: object) -> Tuple[str, str]:
+    """Extract normalized (http_proxy, https_proxy) URLs from a proxy mapping."""
+    if not isinstance(raw_proxies, dict):
+        return "", ""
+    lowered = {k.lower(): v for k, v in raw_proxies.items() if isinstance(k, str)}
+    return (
+        _normalize_proxy_url(lowered.get("http")),
+        _normalize_proxy_url(lowered.get("https")),
+    )
+
+
+def _detect_system_proxies(env: Dict[str, str]) -> Tuple[str, str]:
+    """Resolve (http_proxy, https_proxy) via urllib, falling back past *_proxy short-circuit."""
+    try:
+        system_proxies = urllib.request.getproxies()
+    except Exception:
+        system_proxies = {}
+    http_proxy, https_proxy = _extract_http_proxies(system_proxies)
+    if (
+        not http_proxy
+        and not https_proxy
+        and isinstance(system_proxies, dict)
+        and bool(system_proxies)
+        and any(
+            len(k) > 5 and k[-6] == "_" and k[-5:].lower() == "proxy" and bool(v)
+            for k, v in env.items()
+        )
+    ):
+        os_getter = getattr(urllib.request, "getproxies_registry", None) or getattr(
+            urllib.request, "getproxies_macosx_sysconf", None
+        )
+        if callable(os_getter):
+            try:
+                os_proxies = os_getter()
+            except Exception:
+                os_proxies = {}
+            http_proxy, https_proxy = _extract_http_proxies(os_proxies)
+    return http_proxy, https_proxy
+
+
 class AntigravityCLIAgent:
     """Official Antigravity CLI (`agy -p --json-schema --output-format json`) headless runner."""
 
@@ -418,6 +532,9 @@ class AntigravityCLIAgent:
     _proc_lock = threading.Lock()
     _active_procs: Set[subprocess.Popen] = set()
     _cancel_event = threading.Event()
+    _spawn_gate_lock = threading.Lock()
+    _last_spawn_monotonic: float = 0.0
+    _spawn_stagger_s: float = 2.5
 
     def __init__(self, cfg: AppConfig, ignore_global_cancel: bool = False):
         self.cfg = cfg
@@ -443,30 +560,90 @@ class AntigravityCLIAgent:
                     pass
             cls._active_procs.clear()
 
+    def _build_agy_env(self, *, prefer_socks5_loopback: bool = False) -> Dict[str, str]:
+        """Build subprocess env for agy.exe with resolved proxy vars and loopback NO_PROXY."""
+        env = os.environ.copy()
+        cfg_proxy = _normalize_proxy_url(self.cfg.http_proxy)
+        if cfg_proxy:
+            for key in _PROXY_ENV_KEYS:
+                env[key] = cfg_proxy
+        elif not any((env.get(key) or "").strip() for key in _PROXY_ENV_KEYS):
+            http_proxy, https_proxy = _detect_system_proxies(env)
+            if http_proxy:
+                env["HTTP_PROXY"] = http_proxy
+                env["http_proxy"] = http_proxy
+            if https_proxy:
+                env["HTTPS_PROXY"] = https_proxy
+                env["https_proxy"] = https_proxy
+
+        if prefer_socks5_loopback:
+            https_val = _first_nonempty_env(env, "HTTPS_PROXY", "https_proxy")
+            http_val = _first_nonempty_env(env, "HTTP_PROXY", "http_proxy")
+            swapped_https = _swap_loopback_http_to_socks5(https_val)
+            swapped_http = _swap_loopback_http_to_socks5(http_val)
+
+            if swapped_https and (swapped_http or not http_val):
+                if swapped_http and swapped_http != swapped_https:
+                    env["HTTPS_PROXY"] = swapped_https
+                    env["https_proxy"] = swapped_https
+                    env["HTTP_PROXY"] = swapped_http
+                    env["http_proxy"] = swapped_http
+                else:
+                    for key in _PROXY_ENV_KEYS:
+                        env[key] = swapped_https
+            elif swapped_http and not https_val:
+                for key in _PROXY_ENV_KEYS:
+                    env[key] = swapped_http
+            else:
+                if swapped_https:
+                    env["HTTPS_PROXY"] = swapped_https
+                    env["https_proxy"] = swapped_https
+                if swapped_http:
+                    env["HTTP_PROXY"] = swapped_http
+                    env["http_proxy"] = swapped_http
+
+        socks_proxy = next(
+            (
+                (env.get(key) or "").strip()
+                for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+                if _is_socks5_proxy_url(env.get(key) or "")
+            ),
+            "",
+        )
+        if socks_proxy:
+            for key in _ALL_PROXY_ENV_KEYS:
+                env[key] = socks_proxy
+
+        if any((env.get(key) or "").strip() for key in _PROXY_ENV_KEYS):
+            entries: List[str] = []
+            seen: Set[str] = set()
+            for raw_no_proxy in (env.get("NO_PROXY") or "", env.get("no_proxy") or ""):
+                for part in raw_no_proxy.split(","):
+                    cleaned = part.strip()
+                    if not cleaned:
+                        continue
+                    folded = cleaned.lower()
+                    if folded not in seen:
+                        seen.add(folded)
+                        entries.append(cleaned)
+            for host in _LOOPBACK_NO_PROXY_HOSTS:
+                if host not in seen:
+                    seen.add(host)
+                    entries.append(host)
+            merged_no_proxy = ",".join(entries)
+            env["NO_PROXY"] = merged_no_proxy
+            env["no_proxy"] = merged_no_proxy
+
+        return env
+
     def ensure_server_started(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
-        """Warm up the shared local agy server once so concurrent workers never race."""
+        """No-op warmup hook retained for compatibility; `agy -p` runs standalone without `agy server`."""
+        _ = progress_cb
         if AntigravityCLIAgent._server_warmed:
             return
         with AntigravityCLIAgent._server_lock:
             if AntigravityCLIAgent._server_warmed:
                 return
-            exe = self.resolve_cli()
-            if not exe:
-                return
-            if progress_cb:
-                progress_cb("启动本地 Antigravity 服务...")
-            try:
-                subprocess.run(
-                    [exe, "server", "start"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=20,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except Exception:
-                pass
             AntigravityCLIAgent._server_warmed = True
 
     def resolve_cli(self) -> Optional[str]:
@@ -499,6 +676,7 @@ class AntigravityCLIAgent:
         try:
             res = subprocess.run(
                 [exe, "agent"],
+                env=self._build_agy_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -594,6 +772,30 @@ class AntigravityCLIAgent:
             remaining -= step
         return not self._is_cancelled(cancel_event)
 
+    def _wait_for_spawn_slot(self, cancel_event: Optional[threading.Event] = None) -> None:
+        """Pace concurrent agy.exe launches so parallel workers do not burst-saturate local proxies."""
+        if self._is_cancelled(cancel_event):
+            raise RuntimeError("任务已被用户取消。")
+        stagger = max(0.0, float(self._spawn_stagger_s))
+        if stagger <= 0.0:
+            return
+        with AntigravityCLIAgent._spawn_gate_lock:
+            if self._is_cancelled(cancel_event):
+                raise RuntimeError("任务已被用户取消。")
+            now = time.monotonic()
+            prev_slot = AntigravityCLIAgent._last_spawn_monotonic
+            if prev_slot > 0.0:
+                reserved_slot = max(now, prev_slot + stagger)
+            else:
+                reserved_slot = now
+            wait_s = max(0.0, reserved_slot - now)
+            AntigravityCLIAgent._last_spawn_monotonic = reserved_slot
+        if wait_s > 0.0 and not self._sleep_interruptible(wait_s, cancel_event=cancel_event):
+            with AntigravityCLIAgent._spawn_gate_lock:
+                if AntigravityCLIAgent._last_spawn_monotonic == reserved_slot:
+                    AntigravityCLIAgent._last_spawn_monotonic = prev_slot
+            raise RuntimeError("任务已被用户取消。")
+
     def _run_agy(
         self,
         prompt: str,
@@ -651,15 +853,18 @@ class AntigravityCLIAgent:
             if d and os.path.isdir(d):
                 cmd.extend(["--add-dir", d])
 
-        timeout_s = max(180, int(self.cfg.timeout_ms / 1000))
+        timeout_s = max(240, int(self.cfg.timeout_ms / 1000))
         cwd = add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None
         max_retries = 2
         backoff_delays: Tuple[float, ...] = (1.5, 3.5)
         timeout_retries = 0
         attempt = 0
 
+        initial_agy_env = self._build_agy_env()
+        agy_env = initial_agy_env
         while True:
             try:
+                self._wait_for_spawn_slot(cancel_event=cancel_event)
                 cancelled_after_spawn = False
                 with self._proc_lock:
                     if self._is_cancelled(cancel_event):
@@ -667,6 +872,7 @@ class AntigravityCLIAgent:
                     proc = subprocess.Popen(
                         cmd,
                         cwd=cwd,
+                        env=agy_env,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -708,7 +914,9 @@ class AntigravityCLIAgent:
                 return self._extract_json_from_cli_stdout(stdout_s)
             except RuntimeError as exc:
                 err_text = str(exc)
-                if self._is_cancelled(cancel_event) or not is_transient_cli_error(err_text):
+                if self._is_cancelled(cancel_event) or not is_transient_cli_error(
+                    err_text, configured_model=self.cfg.agy_model
+                ):
                     raise
                 if "agy cli 调用超时" in err_text.lower():
                     if timeout_retries >= 1:
@@ -718,10 +926,47 @@ class AntigravityCLIAgent:
                     raise
                 attempt += 1
                 delay = backoff_delays[min(attempt - 1, len(backoff_delays) - 1)]
+                retry_env = self._build_agy_env(prefer_socks5_loopback=True)
+                switched_to_socks5 = any(
+                    _swap_loopback_http_to_socks5(initial_agy_env.get(k) or "") is not None
+                    and _is_socks5_proxy_url(retry_env.get(k) or "")
+                    for k in _PROXY_ENV_KEYS
+                )
+                agy_env = retry_env
                 if progress_cb:
-                    progress_cb(f"网络/响应异常，自动重试 ({attempt}/{max_retries})...")
+                    if switched_to_socks5:
+                        progress_cb(
+                            f"网络/响应异常，切换本地 SOCKS5 代理自动重试 ({attempt}/{max_retries})..."
+                        )
+                    else:
+                        progress_cb(f"网络/响应异常，自动重试 ({attempt}/{max_retries})...")
                 if not self._sleep_interruptible(delay, cancel_event=cancel_event):
                     raise RuntimeError("任务已被用户取消。")
+
+    @staticmethod
+    def _prepare_tmp_part_crop(
+        image_path: Optional[str],
+        tmp_crop_path: str,
+        rot: int,
+        precomputed_crop_path: str = "",
+        max_side: int = 2800,
+    ) -> Optional[str]:
+        """Create a temporary zoomed part-entity crop PNG inside dirs['tmp'], returning path or None."""
+        if precomputed_crop_path and os.path.isfile(precomputed_crop_path):
+            try:
+                save_oriented_copy(precomputed_crop_path, tmp_crop_path, rotation_cw_deg=rot, max_side=max_side)
+                if os.path.isfile(tmp_crop_path):
+                    return tmp_crop_path
+            except Exception as exc:
+                logger.debug("Precomputed part crop copy skipped (%s): %s", precomputed_crop_path, exc)
+        if image_path and os.path.isfile(image_path):
+            try:
+                saved = save_part_region_crop(image_path, tmp_crop_path, rotation_cw_deg=rot, max_side=max_side)
+                if saved and os.path.isfile(saved):
+                    return saved
+            except Exception as exc:
+                logger.debug("Auto part-region crop skipped (%s): %s", image_path, exc)
+        return None
 
     def analyze_blueprint(
         self,
@@ -731,17 +976,36 @@ class AntigravityCLIAgent:
         auto_retry_upright: bool = True,
         progress_cb: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        repair_feedback: str = "",
+        previous_spec: Optional[BlueprintSpec] = None,
     ) -> Tuple[BlueprintSpec, int]:
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
         spec_schema, _ = AntigravityBridgeManager.write_schemas(self.cfg.output_dir)
         applied_rot = current_rotation_deg % 360
+        precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
+        cleaned_feedback = (repair_feedback or "").strip()
 
         def _once(rot: int, stage_label: str) -> BlueprintSpec:
             if progress_cb:
                 progress_cb(stage_label)
-            tmp_png = str(dirs["tmp"] / f"cli_{uuid.uuid4().hex[:8]}.png")
-            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rot, max_side=3200)
+            uid = uuid.uuid4().hex[:8]
+            tmp_png = str(dirs["tmp"] / f"cli_{uid}.png")
+            tmp_crop_cand = str(dirs["tmp"] / f"cli_{uid}_partcrop.png")
+            tmp_crop: Optional[str] = None
             try:
+                tmp_crop = self._prepare_tmp_part_crop(
+                    image_path,
+                    tmp_crop_cand,
+                    rot=rot,
+                    precomputed_crop_path=precomputed_crop,
+                    max_side=2400,
+                )
+                save_oriented_copy(
+                    image_path,
+                    tmp_png,
+                    rotation_cw_deg=rot,
+                    max_side=1600 if tmp_crop else 3200,
+                )
                 hint = ""
                 if bom_hint:
                     hint = (
@@ -752,11 +1016,43 @@ class AntigravityCLIAgent:
                         hint += f"\nCAD矢量解析摘要（来自原始 DWG/DXF/PDF/DWF）：{bom_hint['vector_summary']}"
                     if bom_hint.get("dxf_path"):
                         hint += "\n注意：本图纸来自含矢量轮廓/样条曲线的 DWG/DXF 文件，如含复杂样条轮廓请选 category='custom_script'，后续建模脚本可直接调用 import_dxf_sketch 1:1 导入真实样条草图！"
+                if tmp_crop:
+                    img_desc = (
+                        f"请同时读取当前目录中的两张机械蓝图图片：\n"
+                        f"1) 完整图纸 `{os.path.basename(tmp_png)}`（完整路径 `{tmp_png}`）：用于读取标题栏、通用公差、工艺/技术要求及图纸方向；\n"
+                        f"2) 去图框放大零件主体图 `{os.path.basename(tmp_crop)}`（完整路径 `{tmp_crop}`）：已自动裁去图框与标题栏，请高分辨率精准核对每个尺寸、公差、孔槽细节。\n"
+                        f"请在第一轮并行调用 read_file 同时读取上述两张图片，切勿分多轮串行读取，读完后立即调用 finish 提交结果。"
+                    )
+                else:
+                    img_desc = f"请读取当前目录中的机械蓝图图片 `{os.path.basename(tmp_png)}`（完整路径 `{tmp_png}`，请用高分辨率仔细读取每个数字和公差）。"
+
+                repair_block = ""
+                if cleaned_feedback:
+                    prev_json_block = (
+                        f"\n【上一次识图规格 JSON】：\n{previous_spec.model_dump_json(indent=2)}\n"
+                        if previous_spec is not None
+                        else ""
+                    )
+                    repair_block = (
+                        "\n\n【自检/视觉QA缺陷回灌 — 请逐像素重读修正】"
+                        f"{prev_json_block}"
+                        f"\n【物理自检/视觉QA偏差清单】：\n{cleaned_feedback}\n"
+                        "请重新逐像素核对去图框放大零件主体图上的每一个尺寸、公差、孔位/孔数、沟槽、台阶与轮廓特征，"
+                        "输出修正后的完整 BlueprintSpec JSON。"
+                        "若视觉 QA 指出的关键几何特征无法由 5 种参数化模板准确表达，请将 `category` 切换为 `custom_script`，"
+                        "并在 `custom_geometry_summary` 中详尽列出全部几何坐标与特征步骤。"
+                    )
+
                 prompt = (
-                    f"请读取当前目录中的机械蓝图图片 `{os.path.basename(tmp_png)}`（完整路径 `{tmp_png}`，请用高分辨率仔细读取每个数字和公差）。{hint}\n"
-                    f"严格识别标题栏、是否需要顺时针旋转扶正（rotation_needed_deg: 0/90/180/270，标题栏应在右下角）、"
+                    f"{img_desc}{hint}\n"
+                    f"严格识别标题栏、是否需要顺时针旋转扶正（rotation_needed_deg: 0/90/180/270；横版图纸标题栏应在右下角；注意：竖版 A4 若文字已正向可读且底边为通栏标题栏，则已正向填 0，切勿误旋转 90°！）、"
                     f"以及全部精确几何尺寸/公差/粗糙度/技术要求（注意区分折断画法与折弯，V带轮注意区分基准直径dd上的基准宽度bd与槽距e）。\n"
+                    f"粗糙度规范：旧版 JIS/台湾三角粗糙度 `▽`/`▽▽`/`▽▽▽`/`▽▽▽▽` 必须换算为 GB/T `Ra12.5`/`Ra6.3`/`Ra1.6`/`Ra0.8` 写入 `default_roughness` 与 `technical_notes`，严禁输出原始 `▽` 或 `△` 字符。\n"
+                    f"文字规范：若原图零件名称、材料或技术要求含繁体中文，请统一转写为简体中文输出。\n"
+                    f"参数化模板优先：含扳手扁方(`wrench_flats`)、端面孔/PCD螺孔(`end_bolt_holes`)、径向孔(`radial_holes`)的轴请优先选 `shaft_or_bolt`；"
+                    f"套筒/法兰请使用 `bushing_or_flange` 并按图填写 `chamfer_mm`、`bore_fillet_mm`、`step_fillet_mm`，避免不必要地回退到 `custom_script`。\n"
                     f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
+                    f"{repair_block}"
                 )
                 data = self._run_agy(
                     prompt,
@@ -768,12 +1064,14 @@ class AntigravityCLIAgent:
                 )
                 return BlueprintSpec.model_validate(data)
             finally:
-                try:
-                    os.remove(tmp_png)
-                except OSError:
-                    pass
+                for tmp_f in dict.fromkeys(p for p in (tmp_png, tmp_crop, tmp_crop_cand) if p):
+                    try:
+                        os.remove(tmp_f)
+                    except OSError:
+                        pass
 
-        spec = _once(applied_rot, "AI读取蓝图尺寸中...")
+        first_stage = "AI根据自检/QA反馈重读修正蓝图尺寸中..." if cleaned_feedback else "AI读取蓝图尺寸中..."
+        spec = _once(applied_rot, first_stage)
         if auto_retry_upright and spec.rotation_needed_deg in (90, 180, 270):
             if self._is_cancelled(cancel_event):
                 raise RuntimeError("任务已被用户取消。")
@@ -792,6 +1090,7 @@ class AntigravityCLIAgent:
         previous_code: str = "",
         source_dxf_path: str = "",
         vector_summary: str = "",
+        part_crop_path: str = "",
         progress_cb: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> CustomScriptResponse:
@@ -802,13 +1101,38 @@ class AntigravityCLIAgent:
         _write_schema_if_changed(script_schema, inline_json_schema(CustomScriptResponse.model_json_schema()))
         add_dirs = [str(dirs["tmp"])]
         img_note = ""
-        tmp_png = None
-        if image_path and os.path.exists(image_path):
-            tmp_png = str(dirs["tmp"] / f"cli_scr_{uuid.uuid4().hex[:8]}.png")
-            save_oriented_copy(image_path, tmp_png, rotation_cw_deg=rotation_deg, max_side=2400)
-            img_note = f"\n参考原蓝图图片：`{tmp_png}`。"
+        tmp_png: Optional[str] = None
+        tmp_crop: Optional[str] = None
+        uid = uuid.uuid4().hex[:8]
+        tmp_crop_cand = str(dirs["tmp"] / f"cli_scr_{uid}_partcrop.png")
         try:
-            err_block = f"\n上次报错需修复：{previous_error}\n上次代码：\n{previous_code}" if previous_error else ""
+            tmp_crop = self._prepare_tmp_part_crop(
+                image_path,
+                tmp_crop_cand,
+                rot=rotation_deg,
+                precomputed_crop_path=part_crop_path,
+                max_side=2400,
+            )
+            if image_path and os.path.exists(image_path):
+                tmp_png = str(dirs["tmp"] / f"cli_scr_{uid}.png")
+                save_oriented_copy(
+                    image_path,
+                    tmp_png,
+                    rotation_cw_deg=rotation_deg,
+                    max_side=1600 if tmp_crop else 2400,
+                )
+                img_note = f"\n参考原蓝图图片：`{tmp_png}`。"
+            if tmp_crop:
+                img_note += f"\n参考去图框放大零件主体图：`{tmp_crop}`（更清晰地显示几何与尺寸细节）。"
+            if tmp_png and tmp_crop:
+                img_note += "\n请在第一轮并行调用 read_file 同时读取上述两张图片，切勿分多轮串行读取，读完后立即调用 finish 提交结果。"
+            if previous_error:
+                if (previous_code or "").strip():
+                    err_block = f"\n上次报错需修复：{previous_error}\n上次代码：\n{previous_code}"
+                else:
+                    err_block = f"\n视觉QA复核修正要求：{previous_error}"
+            else:
+                err_block = ""
             dxf_block = (
                 f"\n- source_dxf_path (当前已提取原始 DXF 路径: `{source_dxf_path}`)\n"
                 "- import_dxf_sketch(doc, source_dxf_path, plane='front', offset_xy_mm=(0,0), bbox_filter_mm=None, layer_include=None, spline_tol_mm=0.12) -> 直接将 DXF/DWG 中的真实样条曲线(SPLINE)/圆弧/圆/多段线 1:1 绘入 SolidWorks 草图并返回草图名！含样条曲线轮廓的零件请务必优先调用 import_dxf_sketch 再 extrude_boss/revolve_boss！"
@@ -833,7 +1157,7 @@ class AntigravityCLIAgent:
                 "3. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
                 "4. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
                 "5. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
-                "6. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可调用 read_file 读取上述 PNG 一次，随后立即调用 finish 工具提交 explanation 与 python_code（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
+                "6. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation 与 python_code（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
                 f"{img_note}{vec_block}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
             data = self._run_agy(
@@ -846,9 +1170,9 @@ class AntigravityCLIAgent:
             )
             return CustomScriptResponse.model_validate(data)
         finally:
-            if tmp_png:
+            for tmp_f in dict.fromkeys(p for p in (tmp_png, tmp_crop, tmp_crop_cand) if p):
                 try:
-                    os.remove(tmp_png)
+                    os.remove(tmp_f)
                 except OSError:
                     pass
 
@@ -860,30 +1184,147 @@ class AntigravityCLIAgent:
         spec: Optional[BlueprintSpec] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        generated_3d_png_path: str = "",
+        part_crop_path: str = "",
     ) -> QAReport:
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
+        has_drw = bool(generated_drw_png_path and os.path.isfile(generated_drw_png_path))
+        has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
+        if has_drw and has_3d:
+            if os.path.normcase(os.path.abspath(generated_3d_png_path)) == os.path.normcase(
+                os.path.abspath(generated_drw_png_path)
+            ):
+                has_3d = False
+        if not has_drw and not has_3d:
+            raise FileNotFoundError("视觉 QA 缺少可用的 SolidWorks 生成预览图（工程图与 3D 预览均不存在）。")
+
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
         _, qa_schema = AntigravityBridgeManager.write_schemas(self.cfg.output_dir)
-        tmp_orig = str(dirs["tmp"] / f"qa_orig_{uuid.uuid4().hex[:8]}.png")
-        save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg, max_side=2400)
+        uid = uuid.uuid4().hex[:8]
+        tmp_sheet = str(dirs["tmp"] / f"qa_sheet_{uid}.png")
+        tmp_orig = str(dirs["tmp"] / f"qa_orig_{uid}.png")
+        tmp_crop_cand = str(dirs["tmp"] / f"qa_orig_{uid}_partcrop.png")
+        tmp_crop_created: Optional[str] = None
+        crop_ref: Optional[str] = None
+        ctx = f"\n参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
         try:
-            ctx = f"参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
-            prompt = (
-                f"请对比原蓝图 `{tmp_orig}` 与 SolidWorks 生成工程图 `{generated_drw_png_path}`。{ctx}\n"
-                f"逐项核对几何形状、孔数/孔位、带槽/键槽、关键尺寸公差、标题栏与文字遮挡，请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
-            )
+            sheet_ready = False
+            try:
+                compose_qa_comparison_sheet(
+                    orig_image_path=orig_image_path,
+                    orig_rotation_deg=orig_rotation_deg,
+                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
+                    dst_path=tmp_sheet,
+                    part_crop_path=part_crop_path,
+                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
+                )
+                sheet_ready = os.path.isfile(tmp_sheet) and os.path.getsize(tmp_sheet) > 0
+            except Exception as exc:
+                logger.debug(
+                    "QA composite sheet generation failed, falling back to multi-path prompt: %s",
+                    exc,
+                )
+                try:
+                    os.remove(tmp_sheet)
+                except OSError:
+                    pass
+                sheet_ready = False
+
+            if sheet_ready:
+                panel_descs: List[str] = [
+                    "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
+                    "- `2. Original Part-Entity Zoom`（如有）：原始去图框放大零件主体图（高分辨率核对原图几何细节、孔槽与尺寸公差）",
+                ]
+                if has_drw:
+                    panel_descs.append("- `3. SolidWorks Generated GB Drawing`：SolidWorks 生成的新国标 2D 工程图")
+                if has_3d:
+                    panel_descs.append("- `4. SolidWorks 3D Model Preview`：SolidWorks 生成的 3D 实体等轴测预览图")
+
+                prompt = (
+                    f"请仅调用一次 `read_file` 读取单张多宫格视觉对比拼图 `{os.path.basename(tmp_sheet)}`（完整路径 `{tmp_sheet}`），"
+                    "各面板顶部深色标题栏说明如下：\n"
+                    + "\n".join(panel_descs)
+                    + f"{ctx}\n"
+                    "逐项核对 3D 实体几何造型与 2D 国标工程图的几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
+                    "若存在偏差请逐条写入 `issues`（注明 severity 与可执行 suggested_fix），"
+                    "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
+                )
+                add_dirs = [str(dirs["tmp"])]
+            else:
+                save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg, max_side=2400)
+                if part_crop_path and os.path.isfile(part_crop_path):
+                    if (orig_rotation_deg % 360) == 0:
+                        crop_ref = part_crop_path
+                    else:
+                        tmp_crop_created = self._prepare_tmp_part_crop(
+                            orig_image_path,
+                            tmp_crop_cand,
+                            rot=orig_rotation_deg,
+                            precomputed_crop_path=part_crop_path,
+                            max_side=2400,
+                        )
+                        crop_ref = tmp_crop_created
+                else:
+                    tmp_crop_created = self._prepare_tmp_part_crop(
+                        orig_image_path,
+                        tmp_crop_cand,
+                        rot=orig_rotation_deg,
+                        precomputed_crop_path="",
+                        max_side=2400,
+                    )
+                    crop_ref = tmp_crop_created
+
+                img_items: List[str] = [f"1) 原始完整蓝图：`{tmp_orig}`（用于核对总貌、标题栏与技术要求）"]
+                idx = 2
+                if crop_ref:
+                    img_items.append(
+                        f"{idx}) 原始去图框放大零件主体图：`{crop_ref}`（用于高分辨率核对原图几何细节、孔槽与尺寸公差）"
+                    )
+                    idx += 1
+                if has_drw:
+                    img_items.append(f"{idx}) SolidWorks 生成的新国标 2D 工程图：`{generated_drw_png_path}`")
+                    idx += 1
+                if has_3d:
+                    img_items.append(
+                        f"{idx}) SolidWorks 生成的 3D 实体等轴测预览图：`{generated_3d_png_path}`（用于核对 3D 立体造型、台阶、孔槽穿透方向与实体特征）"
+                    )
+
+                prompt = (
+                    "请仔细对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
+                    + "\n".join(img_items)
+                    + f"{ctx}\n"
+                    "逐项核对几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
+                    "若存在偏差请逐条写入 `issues`（注明 severity 与可执行 suggested_fix），"
+                    "请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
+                )
+
+                add_dirs = []
+                seen_dirs: Set[str] = set()
+                for cand_dir in (
+                    str(dirs["tmp"]),
+                    str(Path(crop_ref).parent) if crop_ref else "",
+                    str(Path(generated_drw_png_path).parent) if has_drw else "",
+                    str(Path(generated_3d_png_path).parent) if has_3d else "",
+                ):
+                    if cand_dir and os.path.isdir(cand_dir):
+                        norm_d = os.path.normcase(os.path.abspath(cand_dir))
+                        if norm_d not in seen_dirs:
+                            seen_dirs.add(norm_d)
+                            add_dirs.append(cand_dir)
+
             data = self._run_agy(
                 prompt,
                 qa_schema,
-                [str(dirs["tmp"]), str(Path(generated_drw_png_path).parent)],
+                add_dirs,
                 progress_cb=progress_cb,
                 agent_name=self.cfg.agy_qa_agent,
                 cancel_event=cancel_event,
             )
             return QAReport.model_validate(data)
         finally:
-            try:
-                os.remove(tmp_orig)
-            except OSError:
-                pass
+            for tmp_f in dict.fromkeys(p for p in (tmp_sheet, tmp_orig, tmp_crop_created, tmp_crop_cand) if p):
+                try:
+                    os.remove(tmp_f)
+                except OSError:
+                    pass

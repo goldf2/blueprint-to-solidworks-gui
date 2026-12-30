@@ -23,6 +23,7 @@ IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
         "_previews",
         "_antigravity_bridge",
         "_backups",
+        ".bp2sw_backups",
     }
 )
 
@@ -72,14 +73,37 @@ def is_ignored_dir_name(name: str) -> bool:
     return False
 
 
+_IGNORED_EXACT_FILES: FrozenSet[str] = frozenset(
+    {
+        ".ds_store",
+        ".bp2sw_folder.json",
+        ".bp2sw_project.db",
+        ".bp2sw_project.db-wal",
+        ".bp2sw_project.db-shm",
+        ".bp2sw_project.db-journal",
+        ".bp2sw_icon.ico",
+        "desktop.ini",
+    }
+)
+
+_IGNORED_FILE_SUFFIXES: Tuple[str, ...] = (
+    ".bp2sw.db",
+    ".bp2sw.db-wal",
+    ".bp2sw.db-shm",
+    ".bp2sw.db-journal",
+)
+
+
 def is_ignored_file_name(filename: str) -> bool:
-    """Return True for AppleDouble, Office lock, OS thumbnail, or upscaled preview files."""
+    """Return True for AppleDouble, Office lock, OS thumbnail, project metadata, or upscaled preview files."""
     if not filename:
         return True
     if filename.startswith("._") or filename.startswith("~$"):
         return True
     low = filename.lower()
-    if low == ".ds_store" or low.startswith("thumbs") or "gigapixel" in low:
+    if low in _IGNORED_EXACT_FILES or low.endswith(_IGNORED_FILE_SUFFIXES):
+        return True
+    if low.startswith("thumbs") or "gigapixel" in low:
         return True
     return False
 

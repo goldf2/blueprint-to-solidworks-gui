@@ -12,20 +12,26 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ast
+import functools
 import logging
 import math
 import os
 import re
+import stat
+import struct
+import tempfile
 import traceback
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 import pythoncom
 import win32com.client
 
 logger = logging.getLogger(__name__)
 
+from .cad_ingest import _is_frame_insert
 from .config import (
     AppConfig,
     detect_solidworks_templates,
@@ -67,6 +73,401 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", (name or "Part").strip())
 
 
+class CustomScriptExecutionError(RuntimeError):
+    """Raised strictly when custom_script 3D execution or zero-mass verification fails
+    (distinct from drawing generation or file save/export errors)."""
+
+
+_ROUGHNESS_GRIND_RULES: Tuple[Tuple[re.Pattern, str], ...] = (
+    (re.compile(r"(?:▽{4,}\s*[Gg](?![A-Za-z])|(?<![A-Za-z])[Gg]\s*▽{4,})"), "磨削Ra0.8"),
+    (re.compile(r"(?:▽{3}\s*[Gg](?![A-Za-z])|(?<![A-Za-z])[Gg]\s*▽{3})"), "磨削Ra1.6"),
+    (re.compile(r"(?:▽{2}\s*[Gg](?![A-Za-z])|(?<![A-Za-z])[Gg]\s*▽{2})"), "磨削Ra6.3"),
+    (re.compile(r"(?:▽\s*[Gg](?![A-Za-z])|(?<![A-Za-z])[Gg]\s*▽)"), "磨削Ra12.5"),
+)
+
+_ROUGHNESS_PLAIN_RULES: Tuple[Tuple[re.Pattern, str], ...] = (
+    (re.compile(r"▽{4,}"), "Ra0.8"),
+    (re.compile(r"▽{3}"), "Ra1.6"),
+    (re.compile(r"▽{2}"), "Ra6.3"),
+    (re.compile(r"▽"), "Ra12.5"),
+)
+
+_SW_FONT_UNSAFE_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
+    ("\u00b3", "^3"),   # ³
+    ("\u00b2", "^2"),   # ²
+    ("\u2248", "约"),   # ≈
+    ("\u2013", "-"),    # –
+    ("\u2014", "-"),    # —
+    ("\u00d8", "Φ"),    # Ø (missing in HYSWLongFangSong.ttf)
+    ("\u2205", "Φ"),    # ∅
+    ("\u2300", "Φ"),    # ⌀
+    ("\u2022", "."),    # •
+)
+
+_TRAD_TO_SIMP_MAP: Dict[str, str] = {
+    "側": "侧", "軸": "轴", "線": "线", "擋": "挡", "連": "连", "鉆": "钻", "鑽": "钻", "調": "调", "質": "质", "滲": "渗",
+    "強": "强", "絲": "丝", "標": "标", "為": "为", "週": "周", "後": "后", "頭": "头", "齒": "齿", "輪": "轮", "盤": "盘",
+    "塊": "块", "壓": "压", "夾": "夹", "桿": "杆", "撐": "撑", "彈": "弹", "鎖": "锁", "緊": "紧", "銷": "销", "襯": "衬",
+    "導": "导", "墊": "垫", "圓": "圆", "徑": "径", "寬": "宽", "長": "长", "數": "数", "圖": "图", "號": "号", "備": "备",
+    "註": "注", "機": "机", "構": "构", "車": "车", "鐵": "铁", "鋼": "钢", "銅": "铜", "鋁": "铝", "鑄": "铸", "鍛": "锻",
+    "熱": "热", "處": "处", "銑": "铣", "鏜": "镗", "鉸": "铰", "衝": "冲", "沖": "冲", "擊": "击", "離": "离", "煞": "刹",
+    "搖": "摇", "雙": "双", "單": "单", "對": "对", "邊": "边", "進": "进", "過": "过", "與": "与", "無": "无", "應": "应",
+    "須": "须", "計": "计", "設": "设", "審": "审", "製": "制", "廠": "厂", "業": "业", "實": "实", "體": "体", "點": "点",
+    "區": "区", "組": "组", "裝": "装", "運": "运", "轉": "转", "動": "动", "傳": "传", "開": "开", "關": "关", "門": "门",
+    "蓋": "盖", "條": "条", "準": "准", "規": "规", "範": "范", "驗": "验", "檢": "检", "試": "试", "產": "产", "當": "当",
+    "從": "从", "變": "变", "換": "换", "減": "减", "總": "总", "結": "结", "級": "级", "細": "细", "縫": "缝", "紋": "纹",
+    "維": "维", "護": "护", "補": "补", "電": "电", "氣": "气", "溝": "沟", "彎": "弯", "斷": "断", "節": "节", "輕": "轻",
+    "載": "载", "較": "较", "軟": "软", "韌": "韧", "餘": "余", "個": "个", "這": "这", "時": "时", "間": "间", "內": "内",
+    "兩": "两", "幾": "几", "專": "专", "簽": "签", "頁": "页", "張": "张", "紙": "纸", "顏": "颜", "題": "题", "類": "类",
+    "顯": "显", "飛": "飞", "馬": "马", "驅": "驱", "齊": "齐", "黃": "黄", "歸": "归", "確": "确", "認": "认", "說": "说",
+    "請": "请", "讀": "读", "讓": "让", "許": "许", "訂": "订", "詳": "详", "語": "语", "證": "证", "識": "识", "議": "议",
+    "負": "负", "責": "责", "貨": "货", "資": "资", "約": "约", "紀": "纪", "純": "纯", "紛": "纷", "紡": "纺", "終": "终",
+    "絕": "绝", "絞": "绞", "統": "统", "綁": "绑", "經": "经", "綜": "综", "綠": "绿", "綱": "纲", "網": "网", "練": "练",
+    "編": "编", "緩": "缓", "緣": "缘", "縮": "缩", "縱": "纵", "績": "绩", "織": "织", "繞": "绕", "繪": "绘", "繼": "继",
+    "續": "续", "纏": "缠", "擺": "摆", "擴": "扩", "掃": "扫", "掛": "挂", "損": "损", "搶": "抢", "擇": "择", "據": "据",
+    "擠": "挤", "擰": "拧", "儲": "储", "傷": "伤", "傾": "倾", "僅": "仅", "價": "价", "儀": "仪", "優": "优", "嚴": "严",
+    "圍": "围", "團": "团", "堅": "坚", "墜": "坠", "壞": "坏", "夠": "够", "奪": "夺", "獎": "奖", "奮": "奋", "學": "学",
+    "寧": "宁", "寫": "写", "寶": "宝", "尋": "寻", "層": "层", "屬": "属", "師": "师", "帶": "带", "幫": "帮", "廣": "广",
+    "庫": "库", "廢": "废", "廳": "厅", "異": "异", "棄": "弃", "錄": "录", "徹": "彻", "復": "复", "徵": "征", "憶": "忆",
+    "懸": "悬", "懷": "怀", "態": "态", "慣": "惯", "戰": "战", "揚": "扬", "舊": "旧", "暫": "暂", "曆": "历", "書": "书",
+    "會": "会", "東": "东", "極": "极", "樣": "样", "橫": "横", "橋": "桥", "檔": "档", "欄": "栏", "權": "权", "溫": "温",
+    "測": "测", "滿": "满", "濾": "滤", "滾": "滚", "漢": "汉", "潤": "润", "漲": "涨", "潔": "洁", "潛": "潜", "濃": "浓",
+    "濕": "湿", "燒": "烧", "煉": "炼", "煙": "烟", "爐": "炉", "獨": "独", "現": "现", "環": "环", "畢": "毕", "畫": "画",
+    "發": "发", "皺": "皱", "盡": "尽", "監": "监", "眾": "众", "碼": "码", "礦": "矿", "磚": "砖", "礎": "础", "礙": "碍",
+    "稱": "称", "種": "种", "積": "积", "穩": "稳", "窮": "穷", "競": "竞", "筆": "笔", "簡": "简", "築": "筑", "篩": "筛",
+    "籌": "筹", "籃": "篮", "糧": "粮", "聯": "联", "聲": "声", "職": "职", "聽": "听", "脫": "脱", "脹": "胀", "腦": "脑",
+    "腫": "肿", "腳": "脚", "膠": "胶", "臨": "临", "舉": "举", "艙": "舱", "萬": "万", "葉": "叶", "著": "着", "藍": "蓝",
+    "藥": "药", "虧": "亏", "蝕": "蚀", "術": "术", "衛": "卫", "裡": "里", "裏": "里", "複": "复", "見": "见", "視": "视",
+    "覽": "览", "覺": "觉", "觀": "观", "觸": "触", "討": "讨", "訓": "训", "訊": "讯", "記": "记", "講": "讲", "論": "论",
+    "訪": "访", "評": "评", "話": "话", "該": "该", "誤": "误", "諸": "诸", "課": "课", "誰": "谁", "談": "谈", "謀": "谋",
+    "謝": "谢", "譜": "谱", "譯": "译", "豐": "丰", "豎": "竖", "財": "财", "貢": "贡", "貧": "贫", "販": "贩", "貫": "贯",
+    "費": "费", "貼": "贴", "貴": "贵", "買": "买", "貸": "贷", "貿": "贸", "賀": "贺", "賦": "赋", "賞": "赏", "賠": "赔",
+    "賴": "赖", "賺": "赚", "賽": "赛", "贈": "赠", "贊": "赞", "贏": "赢", "趨": "趋", "躍": "跃", "軌": "轨", "軍": "军",
+    "軒": "轩", "輔": "辅", "輛": "辆", "輝": "辉", "輥": "辊", "輩": "辈", "輯": "辑", "輸": "输", "輻": "辐", "轍": "辙",
+    "辦": "办", "辭": "辞", "辯": "辩", "達": "达", "遷": "迁", "選": "选", "遺": "遗", "邁": "迈", "還": "还", "遠": "远",
+    "違": "违", "遲": "迟", "適": "适", "遙": "遥", "遞": "递", "邏": "逻", "郵": "邮", "鄰": "邻", "採": "采", "釋": "释",
+    "針": "针", "釘": "钉", "鈣": "钙", "鈦": "钛", "鈍": "钝", "鈉": "钠", "鈑": "钣", "鈞": "钧", "鉛": "铅", "鉤": "钩",
+    "鈕": "钮", "鈴": "铃", "鈾": "铀", "銘": "铭", "鉻": "铬", "銀": "银", "鋪": "铺", "鏈": "链", "鋤": "锄", "鍋": "锅",
+    "鋅": "锌", "銳": "锐", "錯": "错", "錨": "锚", "錫": "锡", "錐": "锥", "錦": "锦", "錠": "锭", "鍵": "键", "鋸": "锯",
+    "錳": "锰", "鍍": "镀", "鎂": "镁", "鎮": "镇", "鎳": "镍", "鎢": "钨", "鏡": "镜", "鐘": "钟", "鑑": "鉴", "鑒": "鉴",
+    "閃": "闪", "閉": "闭", "問": "问", "閒": "闲", "悶": "闷", "閘": "闸", "鬧": "闹", "聞": "闻", "閥": "阀", "閣": "阁",
+    "閱": "阅", "闊": "阔", "闡": "阐", "陣": "阵", "陰": "阴", "陳": "陈", "陸": "陆", "陽": "阳", "階": "阶", "際": "际",
+    "隨": "随", "險": "险", "隱": "隐", "難": "难", "雜": "杂", "霧": "雾", "靜": "静", "韋": "韦", "韓": "韩", "響": "响",
+    "頂": "顶", "項": "项", "順": "顺", "預": "预", "頑": "顽", "頒": "颁", "頓": "顿", "頗": "颇", "領": "领", "頻": "频",
+    "顆": "颗", "額": "额", "願": "愿", "顧": "顾", "飄": "飘", "飾": "饰", "飽": "饱", "養": "养", "館": "馆", "馳": "驰",
+    "駁": "驳", "駐": "驻", "駕": "驾", "駛": "驶", "駝": "驼", "驚": "惊", "驟": "骤", "鬆": "松", "魚": "鱼", "魯": "鲁",
+    "鮮": "鲜", "鳥": "鸟", "鳴": "鸣", "鹽": "盐", "麥": "麦", "麵": "面", "黨": "党", "齡": "龄", "龍": "龙", "龐": "庞",
+    "龜": "龟", "託": "托", "佈": "布", "檯": "台", "臺": "台", "並": "并", "於": "于", "劃": "划", "儘": "尽", "摺": "折",
+    "疊": "叠", "攔": "拦", "櫃": "柜", "燙": "烫", "牆": "墙", "牽": "牵", "糾": "纠", "紅": "红", "納": "纳", "紳": "绅",
+    "紹": "绍", "絡": "络", "給": "给", "綴": "缀", "締": "缔", "緬": "缅", "緯": "纬", "緻": "致", "縛": "缚", "繩": "绳",
+    "纖": "纤", "纜": "缆", "羅": "罗", "罷": "罢", "風": "风",
+}
+_TRAD_TO_SIMP_TABLE = str.maketrans(_TRAD_TO_SIMP_MAP)
+
+
+def _parse_ttf_cmap_codepoints(ttf_path: str) -> Optional[FrozenSet[int]]:
+    """Pure-Python TrueType/OpenType cmap parser returning mapped Unicode codepoints, or None on error."""
+    try:
+        with open(ttf_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if len(data) < 12:
+        return None
+    try:
+        sfnt_ver, num_tables = struct.unpack_from(">IH", data, 0)
+        if sfnt_ver not in (0x00010000, 0x4F54544F, 0x74727565):
+            return None
+        cmap_off: Optional[int] = None
+        for i in range(num_tables):
+            rec_pos = 12 + i * 16
+            if rec_pos + 16 > len(data):
+                return None
+            tag, _cksum, off, _length = struct.unpack_from(">4sIII", data, rec_pos)
+            if tag == b"cmap":
+                cmap_off = off
+                break
+        if cmap_off is None or cmap_off + 4 > len(data):
+            return None
+        _ver, num_subtables = struct.unpack_from(">HH", data, cmap_off)
+        candidates: List[Tuple[int, int, int]] = []
+        for i in range(num_subtables):
+            sub_rec = cmap_off + 4 + i * 8
+            if sub_rec + 8 > len(data):
+                break
+            pid, eid, rel_off = struct.unpack_from(">HHI", data, sub_rec)
+            abs_off = cmap_off + rel_off
+            if abs_off + 2 > len(data):
+                continue
+            fmt = struct.unpack_from(">H", data, abs_off)[0]
+            if (pid, eid, fmt) == (3, 10, 12):
+                rank = 0
+            elif (pid, eid, fmt) == (3, 1, 4):
+                rank = 1
+            elif pid == 0 and fmt == 12:
+                rank = 2
+            elif pid == 0 and fmt == 4:
+                rank = 3
+            else:
+                continue
+            candidates.append((rank, fmt, abs_off))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        _rank, fmt, abs_off = candidates[0]
+
+        codepoints: set[int] = set()
+        if fmt == 12:
+            if abs_off + 16 > len(data):
+                return None
+            _f, _res, sub_len, _lang, num_groups = struct.unpack_from(">HHIII", data, abs_off)
+            sub_end = min(len(data), abs_off + sub_len) if sub_len >= 16 else len(data)
+            for i in range(num_groups):
+                g_pos = abs_off + 16 + i * 12
+                if g_pos + 12 > sub_end:
+                    break
+                start_c, end_c, start_gid = struct.unpack_from(">III", data, g_pos)
+                clamped_end = min(end_c, 0x10FFFF)
+                if start_c > clamped_end:
+                    continue
+                for cp in range(start_c, clamped_end + 1):
+                    if start_gid + (cp - start_c) != 0:
+                        codepoints.add(cp)
+        elif fmt == 4:
+            if abs_off + 14 > len(data):
+                return None
+            _f, sub_len, _lang, seg_count_x2 = struct.unpack_from(">HHHH", data, abs_off)
+            if seg_count_x2 < 2 or seg_count_x2 % 2 != 0:
+                return None
+            seg_count = seg_count_x2 // 2
+            end_codes_off = abs_off + 14
+            start_codes_off = end_codes_off + seg_count * 2 + 2
+            id_delta_off = start_codes_off + seg_count * 2
+            id_range_off = id_delta_off + seg_count * 2
+            min_sub_len = (id_range_off + seg_count * 2) - abs_off
+            if abs_off + min_sub_len > len(data):
+                return None
+            sub_end = min(len(data), abs_off + sub_len) if sub_len >= min_sub_len else len(data)
+            for i in range(seg_count):
+                end_c = struct.unpack_from(">H", data, end_codes_off + i * 2)[0]
+                start_c = struct.unpack_from(">H", data, start_codes_off + i * 2)[0]
+                id_delta = struct.unpack_from(">h", data, id_delta_off + i * 2)[0]
+                ro_pos = id_range_off + i * 2
+                id_ro = struct.unpack_from(">H", data, ro_pos)[0]
+                if (start_c == 0xFFFF and end_c == 0xFFFF) or start_c > end_c:
+                    continue
+                for cp in range(start_c, end_c + 1):
+                    if id_ro == 0:
+                        gid = (cp + id_delta) & 0xFFFF
+                    else:
+                        g_pos = ro_pos + id_ro + (cp - start_c) * 2
+                        if g_pos + 2 > sub_end:
+                            continue
+                        gid = struct.unpack_from(">H", data, g_pos)[0]
+                        if gid != 0:
+                            gid = (gid + id_delta) & 0xFFFF
+                    if gid != 0:
+                        codepoints.add(cp)
+        return frozenset(codepoints) if codepoints else None
+    except (struct.error, ValueError, TypeError):
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_sw_drawing_font_codepoints() -> Optional[FrozenSet[int]]:
+    """Load mapped codepoints from Windows HYSWLongFangSong.ttf, or None when absent/unreadable."""
+    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    target_path: Optional[str] = None
+    try:
+        for entry in os.listdir(fonts_dir):
+            if entry.lower() == "hyswlongfangsong.ttf":
+                target_path = os.path.join(fonts_dir, entry)
+                break
+    except OSError:
+        target_path = None
+    if target_path is None:
+        fallback = r"C:\Windows\Fonts\hyswlongfangsong.ttf"
+        if os.path.isfile(fallback):
+            target_path = fallback
+    if target_path is None:
+        return None
+    return _parse_ttf_cmap_codepoints(target_path)
+
+
+def _filter_sw_font_safe_chars(text: str) -> str:
+    """Filter characters to glyphs supported by HYSWLongFangSong.ttf (or ASCII+GB2312 fallback)."""
+    font_cps = _load_sw_drawing_font_codepoints()
+    out: List[str] = []
+    if font_cps is not None:
+        for ch in text:
+            if ch in ("\n", "\r", "\t", " "):
+                out.append(ch)
+                continue
+            cp = ord(ch)
+            if cp in font_cps:
+                out.append(ch)
+            elif 0xFF01 <= cp <= 0xFF5E and (cp - 0xFEE0) in font_cps:
+                out.append(chr(cp - 0xFEE0))
+    else:
+        for ch in text:
+            if ch in ("\n", "\r", "\t", " "):
+                out.append(ch)
+                continue
+            cp = ord(ch)
+            if 0x20 <= cp <= 0x7E:
+                out.append(ch)
+                continue
+            try:
+                ch.encode("gb2312")
+                out.append(ch)
+                continue
+            except UnicodeEncodeError:
+                pass
+            if 0xFF01 <= cp <= 0xFF5E:
+                out.append(chr(cp - 0xFEE0))
+    return "".join(out)
+
+_SW_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CHAMFER_OR_DEBURR_RE = re.compile(r"去锐角|倒角|(?<![A-Za-z0-9])C\d+(?:\.\d+)?", re.IGNORECASE)
+_TOL_BAND_PATTERNS: Tuple[re.Pattern, ...] = (
+    re.compile(r"(?<!\d)0\s*[~～\-]\s*6(?!\d)"),
+    re.compile(r"(?<!\d)6\s*[~～\-]\s*30(?!\d)"),
+    re.compile(r"(?<!\d)30\s*[~～\-]\s*(?:100|120)(?!\d)"),
+    re.compile(r"(?<!\d)(?:100|120)\s*[~～\-]\s*(?:300|400)(?!\d)"),
+)
+_TOL_CENTER_DIST_RE = re.compile(
+    r"(?:孔中心距|中心距|孔距)[^，。；;\n]{0,16}?((?:±|\+/-)\s*\d+(?:\.\d+)?)"
+)
+
+
+def _condense_tolerance_table_line(text: str) -> str:
+    """Condense verbose >95-char multi-band general tolerance table dumps into a single crisp GB note."""
+    if len(text) <= 95:
+        return text
+    band_hits = sum(1 for pat in _TOL_BAND_PATTERNS if pat.search(text))
+    if band_hits < 2:
+        return text
+    m_num = re.match(r"^(\s*\d+\s*[\.、]\s*)", text)
+    prefix = m_num.group(1) if m_num else ""
+    m_cd = _TOL_CENTER_DIST_RE.search(text)
+    if m_cd:
+        cd_val = re.sub(r"\s+", "", m_cd.group(1)).replace("+/-", "±")
+        return f"{prefix}未注线性/外径/孔加工一般公差按原图公差表(GB/T 1804-m)，孔中心距{cd_val}"
+    if "中心距" in text or "孔距" in text or "0.25" in text:
+        return f"{prefix}未注线性/外径/孔加工一般公差按原图公差表(GB/T 1804-m)，孔中心距±0.25"
+    return f"{prefix}未注线性/外径/孔加工一般公差按原图公差表(GB/T 1804-m)"
+
+
+def _replace_triangle_roughness(text: str) -> str:
+    """Convert JIS/Taiwan triangle roughness tokens (▽..▽▽▽▽, with optional G grind) to GB/T Ra notation."""
+    s = str(text or "")
+    for pat, repl in _ROUGHNESS_GRIND_RULES:
+        s = pat.sub(repl, s)
+    for pat, repl in _ROUGHNESS_PLAIN_RULES:
+        s = pat.sub(repl, s)
+    s = s.replace("\u25b3", "").replace("\u25bd", "")  # strip stray △ / ▽
+    return s
+
+
+def normalize_roughness_to_gb(text: str) -> str:
+    """Normalize surface roughness text to GB/T Ra notation safe for SolidWorks HYSWLongFangSong font."""
+    s = sanitize_sw_note_text(text)
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"[ \t\r\n]+", " ", s).strip()
+    if not s or not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", s):
+        return "Ra12.5"
+    return s
+
+
+def sanitize_sw_note_text(text: str) -> str:
+    """Sanitize any SolidWorks drawing note or custom-property text against HYSWLongFangSong-unsafe symbols."""
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = _replace_triangle_roughness(s)
+    for bad, good in _SW_FONT_UNSAFE_REPLACEMENTS:
+        s = s.replace(bad, good)
+    s = _SW_CTRL_CHARS_RE.sub("", s)
+    s = s.translate(_TRAD_TO_SIMP_TABLE)
+    s = _filter_sw_font_safe_chars(s)
+    return s
+
+
+def _visual_char_cols(ch: str) -> float:
+    """Return approximate CJK column width (wide/CJK=1.0, ASCII/narrow=0.55)."""
+    eaw = unicodedata.east_asian_width(ch)
+    return 1.0 if eaw in ("W", "F") else 0.55
+
+
+def _visual_str_cols(text: str) -> float:
+    return sum(_visual_char_cols(ch) for ch in text)
+
+
+def wrap_tech_notes_lines(
+    lines: List[str],
+    max_cjk_cols: int = 26,
+    max_total_lines: int = 12,
+) -> List[str]:
+    """Wrap numbered technical-note lines by visual CJK column width with hanging indent
+    and cap total height so notes never overflow into the GB title block or sheet border."""
+    budget = max(8.0, float(max_cjk_cols))
+    indent = "   "
+    indent_cols = _visual_str_cols(indent)
+    cont_budget = max(4.0, budget - indent_cols)
+
+    wrapped: List[str] = []
+    for raw_line in lines:
+        for sub_line in str(raw_line or "").replace("\r\n", "\n").split("\n"):
+            text = _condense_tolerance_table_line(sub_line.rstrip())
+            if not text.strip():
+                continue
+            if _visual_str_cols(text) <= budget:
+                wrapped.append(text)
+                continue
+
+            remaining = text
+            first_seg = True
+            while remaining:
+                cur_budget = budget if first_seg else cont_budget
+                if _visual_str_cols(remaining) <= cur_budget:
+                    wrapped.append(remaining if first_seg else f"{indent}{remaining}")
+                    break
+
+                # Advance index until visual width exceeds cur_budget
+                cols = 0.0
+                cut = 0
+                for idx, ch in enumerate(remaining):
+                    cw = _visual_char_cols(ch)
+                    if cols + cw > cur_budget and idx > 0:
+                        break
+                    cols += cw
+                    cut = idx + 1
+                if cut <= 0:
+                    cut = 1
+
+                # Prefer breaking at a clean boundary (CJK char, space, or punctuation) if nearby
+                best_cut = cut
+                if cut < len(remaining) and remaining[cut - 1].isascii() and remaining[cut - 1].isalnum() and remaining[cut].isascii() and remaining[cut].isalnum():
+                    scan_start = max(1, cut - 10)
+                    for probe in range(cut - 1, scan_start - 1, -1):
+                        prev_ch = remaining[probe - 1]
+                        if (not prev_ch.isascii()) or prev_ch in " ,.;:/，。；：、)-]":
+                            best_cut = probe
+                            break
+
+                piece = remaining[:best_cut].rstrip()
+                if not piece:
+                    piece = remaining[:cut]
+                    best_cut = cut
+                wrapped.append(piece if first_seg else f"{indent}{piece}")
+                remaining = remaining[best_cut:].lstrip()
+                first_seg = False
+
+    if max_total_lines > 0 and len(wrapped) > max_total_lines:
+        if max_total_lines == 1:
+            return wrapped[:1]
+        return wrapped[: max_total_lines - 1] + [f"{indent}...(其余详见原图)"]
+    return wrapped
+
+
 def parse_scale(scale_str: str) -> Tuple[float, float]:
     m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$", str(scale_str or "1:1"))
     if m:
@@ -74,6 +475,124 @@ def parse_scale(scale_str: str) -> Tuple[float, float]:
         if num > 0 and den > 0:
             return num, den
     return 1.0, 1.0
+
+
+def _snapshot_file_state(path: str) -> Tuple[bool, int, int]:
+    """Return (exists_regular_file, mtime_ns, size) for path, or (False, 0, 0)."""
+    if not path:
+        return False, 0, 0
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False, 0, 0
+    if not stat.S_ISREG(st.st_mode):
+        return False, 0, 0
+    return True, int(st.st_mtime_ns), int(st.st_size)
+
+
+def _is_fresh_valid_saved_file(path: str, prev_state: Tuple[bool, int, int]) -> bool:
+    """Return True if path is a freshly written non-empty regular file (with %PDF- header and
+    PyMuPDF non-truncated content validation for PDFs > 4096 bytes)."""
+    exists, new_mtime_ns, new_size = _snapshot_file_state(path)
+    if not exists or new_size <= 0:
+        return False
+    prev_exists, prev_mtime_ns, prev_size = prev_state
+    if prev_exists and new_mtime_ns == prev_mtime_ns and new_size == prev_size:
+        return False
+    if str(path).lower().endswith(".pdf"):
+        try:
+            with open(path, "rb") as fh:
+                header = fh.read(5)
+        except OSError:
+            return False
+        if header != b"%PDF-":
+            return False
+        if new_size > 4096:
+            pymupdf_mod = None
+            try:
+                import pymupdf as pymupdf_mod
+            except ImportError:
+                try:
+                    import fitz as pymupdf_mod
+                except ImportError:
+                    pymupdf_mod = None
+            if pymupdf_mod is not None:
+                pdf_doc = None
+                try:
+                    pdf_doc = pymupdf_mod.open(path)
+                    if len(pdf_doc) < 1:
+                        return False
+                    page = pdf_doc[0]
+                    n_drawings = len(page.get_drawings())
+                    n_text_lines = len(page.get_text("text").splitlines())
+                    if n_drawings < 10 and n_text_lines < 25:
+                        return False
+                except Exception:
+                    return False
+                finally:
+                    if pdf_doc is not None:
+                        try:
+                            pdf_doc.close()
+                        except Exception:
+                            pass
+    return True
+
+
+def _render_pdf_preview_png(pdf_path: str, dst_png_path: str, max_side: int = 2200) -> bool:
+    """Render page 0 of a vector PDF to a crisp PNG atomically via PyMuPDF.
+
+    Returns True iff `dst_png_path` exists and is non-empty; returns False cleanly on any failure.
+    """
+    if not pdf_path or not dst_png_path or not os.path.isfile(pdf_path):
+        return False
+    try:
+        import pymupdf
+    except ImportError as exc:
+        logger.debug("pymupdf unavailable for PDF preview rendering (%s): %s", pdf_path, exc)
+        return False
+
+    doc = None
+    tmp_path: Optional[str] = None
+    try:
+        doc = pymupdf.open(pdf_path)
+        if len(doc) == 0:
+            logger.debug("PDF has no pages for preview rendering: %s", pdf_path)
+            return False
+        page = doc[0]
+        rect = page.rect
+        scale = min(4.0, max(1.5, float(max_side) / max(float(rect.width), float(rect.height), 1.0)))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+
+        dst_p = Path(dst_png_path)
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=str(dst_p.parent),
+            prefix=f".{dst_p.stem}_",
+            suffix=".tmp.png",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+        pix.save(tmp_path)
+        if not (os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0):
+            logger.debug("PDF preview render produced empty temp PNG for %s", pdf_path)
+            return False
+        os.replace(tmp_path, dst_png_path)
+        tmp_path = None
+        return os.path.isfile(dst_png_path) and os.path.getsize(dst_png_path) > 0
+    except Exception as exc:
+        logger.debug("PDF preview rendering failed for %s: %s", pdf_path, exc)
+        return False
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception as close_exc:
+                logger.debug("Failed to close PDF document %s: %s", pdf_path, close_exc)
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 _FORBIDDEN_CALL_NAMES = frozenset(
@@ -396,6 +915,7 @@ class SolidWorksEngine:
     ) -> bool:
         """Save doc silently via Extension.SaveAs3 when headless dialog suppression is active, else doc.SaveAs."""
         err_prefix = f"SolidWorks 保存 {label} 失败" if label else "SolidWorks 保存文件失败"
+        prev_state = _snapshot_file_state(path)
         if self.cfg.sw_headless_mode and self.cfg.sw_suppress_dialogs:
             ext = getattr(doc, "Extension", None)
             save_as3 = getattr(ext, "SaveAs3", None) if ext is not None else None
@@ -424,11 +944,21 @@ class SolidWorksEngine:
             save_ok = res == 0
         else:
             save_ok = True
+        if not save_ok and isinstance(res, int) and not isinstance(res, bool):
+            if _is_fresh_valid_saved_file(path, prev_state):
+                exists_now, _mtime_ns, new_size = _snapshot_file_state(path)
+                if exists_now and new_size > 0:
+                    if logs is not None:
+                        logs.append(
+                            f"[警告] SolidWorks SaveAs 返回非零状态码 ({res})，但文件已成功写入 ({new_size} 字节): {Path(path).name}"
+                        )
+                    return True
         if not save_ok:
+            code_suffix = f" (code={res})" if isinstance(res, int) else ""
             if logs is not None:
-                logs.append(f"[错误] {err_prefix}: {path}")
+                logs.append(f"[错误] {err_prefix}{code_suffix}: {path}")
             if required:
-                raise RuntimeError(f"{err_prefix}: {path}")
+                raise RuntimeError(f"{err_prefix}{code_suffix}: {path}")
             return False
         if required and not (os.path.isfile(path) and os.path.getsize(path) > 0):
             if logs is not None:
@@ -565,6 +1095,29 @@ class SolidWorksEngine:
                 last = f.Name
             f = unwrap(f.GetNextFeature)
         return last
+
+    def _insert_offset_ref_plane(self, doc, base_plane: str, offset_mm: float):
+        """Create and select a reference plane offset by `offset_mm` from `base_plane`."""
+        doc.ClearSelection2(True)
+        assert self._select_plane(doc, base_plane), f"无法选中基准面: {base_plane}"
+        ref_plane = doc.FeatureManager.InsertRefPlane(8, offset_mm / 1000.0, 0, 0, 0, 0)
+        assert ref_plane is not None, f"无法从 {base_plane} 偏移 {offset_mm:g}mm 创建基准面"
+        doc.ClearSelection2(True)
+        selected = False
+        try:
+            selected = bool(ref_plane.Select2(False, 0))
+        except Exception:
+            selected = False
+        if not selected:
+            last_ref = None
+            f = unwrap(doc.FirstFeature)
+            while f is not None:
+                if unwrap(f.GetTypeName2) == "RefPlane":
+                    last_ref = f
+                f = unwrap(f.GetNextFeature)
+            if last_ref is not None:
+                last_ref.Select2(False, 0)
+        return ref_plane
 
     def _extrude_boss(self, doc, sk_name: str, depth_mm: float, mid_plane: bool = False):
         doc.ClearSelection2(True)
@@ -803,6 +1356,114 @@ class SolidWorksEngine:
                             logs.append(f"添加装饰螺纹线: {tspec} (小径 Ø{tminor:g})")
                     except Exception as e:
                         logs.append(f"装饰螺纹线提示: {e}")
+
+            # Optional symmetric wrench flats
+            max_r = max((st.diameter_mm / 2.0 for st in spec.steps), default=50.0)
+            for idx_wf, wf in enumerate(spec.wrench_flats, start=1):
+                if wf.x_end_mm <= wf.x_start_mm or wf.across_flats_mm <= 0.0:
+                    continue
+                plane = "top" if int(round(wf.angle_deg)) % 180 == 90 else "front"
+                assert self._select_plane(doc, plane), f"无法选中基准面: {plane}"
+                sm.InsertSketch(True)
+                half_af = wf.across_flats_mm / 2.0
+                outer_y = max(max_r + 10.0, half_af + 10.0)
+                sm.CreateCornerRectangle(
+                    wf.x_start_mm / 1000.0, half_af / 1000.0, 0.0,
+                    wf.x_end_mm / 1000.0, outer_y / 1000.0, 0.0,
+                )
+                sm.CreateCornerRectangle(
+                    wf.x_start_mm / 1000.0, -outer_y / 1000.0, 0.0,
+                    wf.x_end_mm / 1000.0, -half_af / 1000.0, 0.0,
+                )
+                sm.InsertSketch(True)
+                sk_wf = self._find_last_sketch(doc)
+                cut_wf = self._extrude_cut_through_all(doc, sk_wf)
+                if cut_wf:
+                    cut_wf.Name = f"扳手扁方_{idx_wf}_S{wf.across_flats_mm:g}"
+                logs.append(f"切除扳手扁方: S{wf.across_flats_mm:g} (X={wf.x_start_mm:g}..{wf.x_end_mm:g} mm)")
+
+            # Optional axial end-face holes / bolt-circle patterns
+            for idx_eh, eh in enumerate(spec.end_bolt_holes, start=1):
+                if eh.count < 1 or eh.diameter_mm <= 0.0 or eh.depth_mm <= 0.0:
+                    continue
+                if eh.end == "right":
+                    self._insert_offset_ref_plane(doc, "right", cur_x)
+                    flip_dir = True
+                else:
+                    doc.ClearSelection2(True)
+                    assert self._select_plane(doc, "right"), "无法选中右视基准面"
+                    flip_dir = False
+                sm.InsertSketch(True)
+                pcd_r = max(0.0, eh.pcd_mm / 2.0)
+                hr = eh.diameter_mm / 2.0
+                if eh.count == 1 or pcd_r <= 0.05:
+                    ang = math.radians(eh.start_angle_deg)
+                    sm.CreateCircleByRadius(
+                        (pcd_r * math.cos(ang)) / 1000.0,
+                        (pcd_r * math.sin(ang)) / 1000.0,
+                        0.0,
+                        hr / 1000.0,
+                    )
+                else:
+                    for k in range(eh.count):
+                        ang = math.radians(eh.start_angle_deg) + 2.0 * math.pi * k / eh.count
+                        sm.CreateCircleByRadius(
+                            (pcd_r * math.cos(ang)) / 1000.0,
+                            (pcd_r * math.sin(ang)) / 1000.0,
+                            0.0,
+                            hr / 1000.0,
+                        )
+                sm.InsertSketch(True)
+                sk_eh = self._find_last_sketch(doc)
+                cut_eh = self._extrude_cut_blind(doc, sk_eh, eh.depth_mm, flip_dir=flip_dir)
+                if cut_eh is None:
+                    cut_eh = self._extrude_cut_blind(doc, sk_eh, eh.depth_mm, flip_dir=not flip_dir)
+                if cut_eh:
+                    end_cn = "右端" if eh.end == "right" else "左端"
+                    cut_eh.Name = f"{end_cn}孔_{idx_eh}_{eh.count}xØ{eh.diameter_mm:g}"
+                logs.append(
+                    f"切除{('右端' if eh.end == 'right' else '左端')}轴向孔: "
+                    f"{eh.count}×Ø{eh.diameter_mm:g} 深{eh.depth_mm:g}mm"
+                    + (f" (PCD Ø{eh.pcd_mm:g})" if eh.pcd_mm > 0.1 else "")
+                )
+
+            # Optional radial cross-holes / oil holes
+            step_spans: List[Tuple[float, float, float]] = []
+            sx_acc = 0.0
+            for st in spec.steps:
+                step_spans.append((sx_acc, sx_acc + st.length_mm, st.diameter_mm / 2.0))
+                sx_acc += st.length_mm
+
+            for idx_rh, rh in enumerate(spec.radial_holes, start=1):
+                if rh.diameter_mm <= 0.0:
+                    continue
+                plane = "top" if int(round(rh.angle_deg)) % 180 == 90 else "front"
+                is_blind_radial = (not rh.through_all) and bool(rh.depth_mm and rh.depth_mm > 0.0)
+                if is_blind_radial:
+                    r_local = max_r
+                    for sx0, sx1, sr in step_spans:
+                        if sx0 - 1e-6 <= rh.x_mm <= sx1 + 1e-6:
+                            r_local = sr
+                            break
+                    self._insert_offset_ref_plane(doc, plane, r_local)
+                else:
+                    assert self._select_plane(doc, plane), f"无法选中基准面: {plane}"
+                sm.InsertSketch(True)
+                sm.CreateCircleByRadius(rh.x_mm / 1000.0, 0.0, 0.0, (rh.diameter_mm / 2.0) / 1000.0)
+                sm.InsertSketch(True)
+                sk_rh = self._find_last_sketch(doc)
+                if not is_blind_radial:
+                    cut_rh = self._extrude_cut_through_all(doc, sk_rh)
+                else:
+                    cut_rh = self._extrude_cut_blind(doc, sk_rh, rh.depth_mm, flip_dir=True)
+                    if cut_rh is None:
+                        cut_rh = self._extrude_cut_blind(doc, sk_rh, rh.depth_mm, flip_dir=False)
+                if cut_rh:
+                    cut_rh.Name = f"径向孔_{idx_rh}_Ø{rh.diameter_mm:g}"
+                logs.append(
+                    f"切除径向孔: Ø{rh.diameter_mm:g} @ X={rh.x_mm:g}mm "
+                    + ("贯穿" if not is_blind_radial else f"深{rh.depth_mm:g}mm")
+                )
         finally:
             sm.AddToDB = False
 
@@ -898,27 +1559,161 @@ class SolidWorksEngine:
             r_out = spec.outer_diameter_mm / 2.0
             r_bore = max(0.0, spec.bore_diameter_mm / 2.0)
             L = spec.total_length_mm
-            if spec.hub_diameter_mm > 0.1 and 0 < spec.hub_length_mm < L:
-                r_hub = spec.hub_diameter_mm / 2.0
-                flange_l = L - spec.hub_length_mm
-                pts = [
-                    (0.0, r_bore), (0.0, r_out), (flange_l, r_out),
-                    (flange_l, r_hub), (L, r_hub), (L, r_bore),
-                ]
-            else:
-                pts = [(0.0, r_bore), (0.0, r_out), (L, r_out), (L, r_bore)]
+            has_hub = (
+                spec.hub_diameter_mm > 0.1
+                and 0.0 < spec.hub_length_mm < L
+                and abs(spec.hub_diameter_mm - spec.outer_diameter_mm) > 0.1
+            )
+            r_hub = (spec.hub_diameter_mm / 2.0) if has_hub else r_out
+            flange_l = (L - spec.hub_length_mm) if has_hub else L
 
-            for i in range(len(pts)):
-                x1, y1 = pts[i]
-                x2, y2 = pts[(i + 1) % len(pts)]
-                sm.CreateLine(x1 / 1000.0, y1 / 1000.0, 0.0, x2 / 1000.0, y2 / 1000.0, 0.0)
+            radial_wall = min(r_out - r_bore, r_hub - r_bore) if has_hub else (r_out - r_bore)
+            min_axial = min(flange_l, spec.hub_length_mm) if has_hub else L
+            max_corner = max(0.0, min(radial_wall / 3.0, min_axial / 3.0) - 1e-4)
+
+            ch = max(0.0, min(float(spec.chamfer_mm or 0.0), max_corner)) if max_corner > 0.01 else 0.0
+            bf_r = (
+                max(0.0, min(float(spec.bore_fillet_mm or 0.0), max_corner))
+                if (spec.bore_diameter_mm > 0.1 and max_corner > 0.01)
+                else 0.0
+            )
+            bc = ch if (spec.bore_diameter_mm > 0.1 and bf_r <= 0.01) else 0.0
+
+            sf_r = 0.0
+            ch_step = ch
+            if has_hub:
+                step_drop = abs(r_out - r_hub)
+                if float(spec.step_fillet_mm or 0.0) > 0.01:
+                    sf_limit = max(0.0, min(step_drop / 2.5, flange_l / 3.0, spec.hub_length_mm / 3.0) - 1e-4)
+                    sf_r = max(0.0, min(float(spec.step_fillet_mm), sf_limit))
+                ch_step = min(ch, max(0.0, step_drop * 0.85 - sf_r))
+
+            k45 = 1.0 - math.sqrt(0.5)  # 1 - cos(45°) ≈ 0.29289
+
+            def _line(p1: Tuple[float, float], p2: Tuple[float, float]) -> None:
+                if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-4:
+                    sm.CreateLine(p1[0] / 1000.0, p1[1] / 1000.0, 0.0, p2[0] / 1000.0, p2[1] / 1000.0, 0.0)
+
+            def _arc3(p1: Tuple[float, float], p2: Tuple[float, float], pm: Tuple[float, float]) -> None:
+                sm.Create3PointArc(
+                    p1[0] / 1000.0, p1[1] / 1000.0, 0.0,
+                    p2[0] / 1000.0, p2[1] / 1000.0, 0.0,
+                    pm[0] / 1000.0, pm[1] / 1000.0, 0.0,
+                )
+
+            # Build closed non-self-intersecting revolved profile (lines + 3-point arcs)
+            # 1) Left bore corner
+            if bf_r > 0.01:
+                p_start = (bf_r, r_bore)
+                cur = (0.0, r_bore + bf_r)
+                _arc3(p_start, cur, (bf_r * k45, r_bore + bf_r * k45))
+            elif bc > 0.01:
+                p_start = (bc, r_bore)
+                cur = (0.0, r_bore + bc)
+                _line(p_start, cur)
+            else:
+                p_start = (0.0, r_bore)
+                cur = p_start
+
+            # 2) Left vertical face & top-left outer corner
+            if ch > 0.01:
+                nxt = (0.0, r_out - ch)
+                _line(cur, nxt)
+                cur = (ch, r_out)
+                _line(nxt, cur)
+            else:
+                nxt = (0.0, r_out)
+                _line(cur, nxt)
+                cur = nxt
+
+            # 3) Outer cylindrical profile (single or stepped hub)
+            if has_hub:
+                if r_out > r_hub:
+                    if ch_step > 0.01:
+                        nxt = (flange_l - ch_step, r_out)
+                        _line(cur, nxt)
+                        cur = (flange_l, r_out - ch_step)
+                        _line(nxt, cur)
+                    else:
+                        nxt = (flange_l, r_out)
+                        _line(cur, nxt)
+                        cur = nxt
+
+                    if sf_r > 0.01:
+                        nxt = (flange_l, r_hub + sf_r)
+                        _line(cur, nxt)
+                        cur = (flange_l + sf_r, r_hub)
+                        _arc3(nxt, cur, (flange_l + sf_r * k45, r_hub + sf_r * k45))
+                    else:
+                        nxt = (flange_l, r_hub)
+                        _line(cur, nxt)
+                        cur = nxt
+                else:
+                    if sf_r > 0.01:
+                        nxt = (flange_l - sf_r, r_out)
+                        _line(cur, nxt)
+                        cur = (flange_l, r_out + sf_r)
+                        _arc3(nxt, cur, (flange_l - sf_r * k45, r_out + sf_r * k45))
+                    else:
+                        nxt = (flange_l, r_out)
+                        _line(cur, nxt)
+                        cur = nxt
+
+                    if ch_step > 0.01:
+                        nxt = (flange_l, r_hub - ch_step)
+                        _line(cur, nxt)
+                        cur = (flange_l + ch_step, r_hub)
+                        _line(nxt, cur)
+                    else:
+                        nxt = (flange_l, r_hub)
+                        _line(cur, nxt)
+                        cur = nxt
+
+            # 4) Right outer corner
+            r_end_outer = r_hub if has_hub else r_out
+            if ch > 0.01:
+                nxt = (L - ch, r_end_outer)
+                _line(cur, nxt)
+                cur = (L, r_end_outer - ch)
+                _line(nxt, cur)
+            else:
+                nxt = (L, r_end_outer)
+                _line(cur, nxt)
+                cur = nxt
+
+            # 5) Right vertical face & right bore corner
+            if bf_r > 0.01:
+                nxt = (L, r_bore + bf_r)
+                _line(cur, nxt)
+                cur = (L - bf_r, r_bore)
+                _arc3(nxt, cur, (L - bf_r * k45, r_bore + bf_r * k45))
+            elif bc > 0.01:
+                nxt = (L, r_bore + bc)
+                _line(cur, nxt)
+                cur = (L - bc, r_bore)
+                _line(nxt, cur)
+            else:
+                nxt = (L, r_bore)
+                _line(cur, nxt)
+                cur = nxt
+
+            # 6) Close bore/axis bottom segment
+            _line(cur, p_start)
             sm.CreateCenterLine(-0.01, 0.0, 0.0, (L + 10.0) / 1000.0, 0.0, 0.0)
             sm.InsertSketch(True)
             sk1 = self._find_last_sketch(doc)
             rev = self._revolve_boss(doc, sk1, 360.0)
             assert rev is not None, "套筒/法兰旋转建模失败"
             rev.Name = f"回转主体_Ø{spec.outer_diameter_mm:g}"
-            logs.append(f"创建套筒/法兰主体: 外径 Ø{spec.outer_diameter_mm:g}, 孔 Ø{spec.bore_diameter_mm:g}, 长 {L:g} mm")
+            detail_tags = []
+            if ch > 0.01:
+                detail_tags.append(f"C{ch:g}")
+            if bf_r > 0.01:
+                detail_tags.append(f"内孔R{bf_r:g}")
+            if sf_r > 0.01:
+                detail_tags.append(f"台阶R{sf_r:g}")
+            tag_str = f" [{', '.join(detail_tags)}]" if detail_tags else ""
+            logs.append(f"创建套筒/法兰主体: 外径 Ø{spec.outer_diameter_mm:g}, 孔 Ø{spec.bore_diameter_mm:g}, 长 {L:g} mm{tag_str}")
 
             if spec.bolt_hole_count > 0 and spec.bolt_circle_diameter_mm > 0 and spec.bolt_hole_diameter_mm > 0:
                 assert self._select_plane(doc, "right")
@@ -1000,6 +1795,7 @@ class SolidWorksEngine:
         layer_include: Optional[List[str]] = None,
         spline_tol_mm: float = 0.12,
         scale: float = 1.0,
+        exclude_frame_inserts: bool = True,
     ) -> str:
         """
         Import 2D vector entities (SPLINE / LINE / ARC / CIRCLE / LWPOLYLINE / ELLIPSE) from a DXF
@@ -1007,6 +1803,7 @@ class SolidWorksEngine:
         Preserves exact NURBS SPLINE curves via `sm.CreateSpline2` with zero popup dialogs!
         """
         import ezdxf
+        from ezdxf import bbox as ezdxf_bbox
         from ezdxf import recover as ezdxf_recover
 
         try:
@@ -1015,6 +1812,12 @@ class SolidWorksEngine:
             dxf_doc, _ = ezdxf_recover.readfile(dxf_path)
 
         msp = dxf_doc.modelspace()
+        total_ext = None
+        if exclude_frame_inserts:
+            try:
+                total_ext = ezdxf_bbox.extents(msp, fast=True)
+            except Exception:
+                total_ext = None
         ox, oy = offset_xy_mm
         inc_layers = {s.lower() for s in layer_include} if layer_include else None
 
@@ -1095,6 +1898,11 @@ class SolidWorksEngine:
             for e in msp:
                 if e.dxftype() in ("TEXT", "MTEXT", "DIMENSION", "HATCH", "LEADER", "MLEADER", "POINT"):
                     continue
+                if exclude_frame_inserts:
+                    if str(getattr(e.dxf, "layer", "") or "").strip().upper() == "AM_11":
+                        continue
+                    if e.dxftype() == "INSERT" and _is_frame_insert(e, total_ext):
+                        continue
                 if e.dxftype() == "INSERT":
                     try:
                         for sub in e.virtual_entities():
@@ -1214,7 +2022,8 @@ class SolidWorksEngine:
 
     def _add_note(self, drw, text: str, x_mm: float, y_mm: float, font_mm: float = 3.5):
         drw.ClearSelection2(True)
-        note = drw.InsertNote(text)
+        safe_text = sanitize_sw_note_text(text)
+        note = drw.InsertNote(safe_text)
         if note:
             ann = unwrap(note.GetAnnotation)
             if ann:
@@ -1224,6 +2033,114 @@ class SolidWorksEngine:
                     tf.CharHeight = font_mm / 1000.0
                     ann.SetTextFormat(0, False, tf)
         return note
+
+    @staticmethod
+    def _is_bogus_angular_display_dim(dd) -> bool:
+        """Return True if a SolidWorks IDisplayDimension resolved as an angular dimension."""
+        # 1. IDisplayDimension.Type2 (preferred) / obsolete GetType -> swDimensionType_e.swAngularDimension (3)
+        for attr_name in ("Type2", "GetType"):
+            try:
+                raw = getattr(dd, attr_name, None)
+                if raw is not None:
+                    dd_type = unwrap(raw)
+                    if isinstance(dd_type, int) and not isinstance(dd_type, bool) and dd_type == 3:
+                        return True
+            except Exception:
+                pass
+        # 2. IDimension.GetType -> swDimensionParamType_e.swDimensionParamTypeDoubleAngular (1)
+        try:
+            dim_obj = dd.GetDimension2(0)
+            if dim_obj is not None:
+                dim_type = unwrap(dim_obj.GetType)
+                if isinstance(dim_type, int) and not isinstance(dim_type, bool) and dim_type == 1:
+                    return True
+        except Exception:
+            pass
+        # 3. Valid IDisplayDimension.GetText parts (1=prefix, 2=suffix; 0 only as guarded fallback)
+        for part_id in (1, 2, 0):
+            try:
+                disp_txt = dd.GetText(part_id)
+                if isinstance(disp_txt, str) and "°" in disp_txt:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _hide_reference_planes(doc) -> None:
+        """Hide reference planes (toggle global visibility off + blank extra RefPlane features)."""
+        try:
+            doc.SetUserPreferenceToggle(199, False)
+        except Exception as exc:
+            logger.debug("SetUserPreferenceToggle(199, False) skipped: %s", exc)
+        try:
+            ref_count = 0
+            f = unwrap(doc.FirstFeature)
+            while f is not None:
+                try:
+                    if unwrap(f.GetTypeName2) == "RefPlane":
+                        ref_count += 1
+                        if ref_count > 3:
+                            try:
+                                if f.Select2(False, 0):
+                                    doc.BlankRefGeom()
+                            except Exception as exc:
+                                logger.debug("BlankRefGeom skipped for RefPlane #%d: %s", ref_count, exc)
+                except Exception:
+                    pass
+                f = unwrap(f.GetNextFeature)
+            doc.ClearSelection2(True)
+        except Exception as exc:
+            logger.debug("_hide_reference_planes feature walk skipped: %s", exc)
+
+    @staticmethod
+    def _delete_display_dim(drw, dd) -> None:
+        """Select a SolidWorks IDisplayDimension's annotation and delete it cleanly."""
+        try:
+            ann = unwrap(dd.GetAnnotation)
+            if ann is not None:
+                ann.Select3(False, None)
+            drw.EditDelete()
+        except Exception:
+            try:
+                drw.EditDelete()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _coerce_finite_float(val: object) -> Optional[float]:
+        """Safely unwrap a scalar or 1-element sequence into a finite float, ignoring mocks/bools."""
+        if isinstance(val, (tuple, list)):
+            if len(val) != 1:
+                return None
+            val = val[0]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+
+    @classmethod
+    def _extract_display_dim_mm(cls, dd) -> Optional[float]:
+        """Safely read a SolidWorks IDisplayDimension's linear value in mm, or None if unavailable."""
+        try:
+            dim = dd.GetDimension2(0)
+        except Exception:
+            return None
+        if dim is None:
+            return None
+        val_m: Optional[float] = None
+        try:
+            raw_sv3 = dim.GetSystemValue3(1, None)
+            val_m = cls._coerce_finite_float(raw_sv3)
+        except Exception:
+            val_m = None
+        if val_m is None:
+            try:
+                raw_sv = unwrap(getattr(dim, "SystemValue", None))
+                val_m = cls._coerce_finite_float(raw_sv)
+            except Exception:
+                val_m = None
+        return (val_m * 1000.0) if val_m is not None else None
 
     def _add_dim_model(
         self,
@@ -1237,6 +2154,9 @@ class SolidWorksEngine:
         prefix="",
         suffix="",
         override_text=None,
+        expected_mm: Optional[float] = None,
+        tol_mm: float = 0.35,
+        allow_angular: bool = False,
     ):
         drw.ActivateView(view.Name)
         drw.ClearSelection2(True)
@@ -1258,17 +2178,54 @@ class SolidWorksEngine:
             return None
         dd = drw.AddDimension2(txt_mm[0] / 1000.0, txt_mm[1] / 1000.0, 0.0)
         if dd:
+            is_intentional_angular = (
+                bool(allow_angular)
+                or ("°" in str(override_text or ""))
+                or any(tok in str(suffix or "") for tok in ("°", "'", "′"))
+            )
+            if (not is_intentional_angular) and self._is_bogus_angular_display_dim(dd):
+                self._delete_display_dim(drw, dd)
+                return None
+            if expected_mm is not None:
+                actual_mm = self._extract_display_dim_mm(dd)
+                if actual_mm is not None and abs(actual_mm - expected_mm) > tol_mm:
+                    self._delete_display_dim(drw, dd)
+                    return None
             try:
                 if override_text is not None:
-                    dd.SetText(0, override_text)
+                    dd.SetText(0, sanitize_sw_note_text(str(override_text)))
                 else:
                     if prefix:
-                        dd.SetText(1, prefix)
+                        dd.SetText(1, sanitize_sw_note_text(prefix))
                     if suffix:
-                        dd.SetText(2, suffix)
+                        dd.SetText(2, sanitize_sw_note_text(suffix))
             except Exception:
                 pass
         return dd
+
+    @staticmethod
+    def _get_view_outline_mm(view) -> Optional[Tuple[float, float, float, float]]:
+        """Safely query a SolidWorks IView.GetOutline bounding box in sheet mm: (xmin, ymin, xmax, ymax)."""
+        if view is None:
+            return None
+        try:
+            raw = unwrap(view.GetOutline)
+        except Exception:
+            return None
+        if not isinstance(raw, (tuple, list)) or len(raw) < 4:
+            return None
+        coords: List[float] = []
+        for item in raw[:4]:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return None
+            val = float(item)
+            if not math.isfinite(val):
+                return None
+            coords.append(val * 1000.0)
+        xmin, ymin, xmax, ymax = coords
+        if xmax <= xmin or ymax <= ymin:
+            return None
+        return (xmin, ymin, xmax, ymax)
 
     def _add_centermark(self, drw, view, p_mm):
         drw.ActivateView(view.Name)
@@ -1299,10 +2256,18 @@ class SolidWorksEngine:
         drw = self.sw.NewDocument(tpl, 0, 0, 0)
         assert drw is not None, f"无法打开工程图模板: {tpl}"
         try:
+            try:
+                # swDetailingDimensionTrailingZero = 28, swRemoveTrailingZeroes = 2
+                drw.Extension.SetUserPreferenceInteger(28, 0, 2)
+            except Exception as exc:
+                logger.debug("SetUserPreferenceInteger(28, 0, 2) skipped: %s", exc)
             sheet = unwrap(drw.GetCurrentSheet)
             sh_props = unwrap(sheet.GetProperties2)
             sh_w_mm = sh_props[5] * 1000.0
             sh_h_mm = sh_props[6] * 1000.0
+            is_landscape_a4 = (not use_a3) and (sh_w_mm >= 250.0)
+            bottom_left_occupied = False
+            custom_non_rev_outlines: Dict[str, Optional[Tuple[float, float, float, float]]] = {}
 
             num, den = parse_scale(spec.recommended_scale)
             scale_dec = num / den
@@ -1380,7 +2345,7 @@ class SolidWorksEngine:
                     hw_root = max(0.5, vp.datum_width_mm / 2.0 - (vp.pitch_diameter_mm - vp.root_diameter_mm) / 2.0 * math.tan(half_ang))
                     y_mid_flank = (vp.outer_diameter_mm + vp.root_diameter_mm) / 4.0
                     g_x_mid = self._m2s(v_sec, g_last, vp.outer_diameter_mm / 2.0, 0)[0] * 1000.0
-                    self._add_dim_model(drw, v_sec, (g_last - (hw_out + hw_root) / 2.0, y_mid_flank, 0), (g_last + (hw_out + hw_root) / 2.0, y_mid_flank, 0), (g_x_mid - 10, y_top + 22), suffix=vp.groove_angle_tol)
+                    self._add_dim_model(drw, v_sec, (g_last - (hw_out + hw_root) / 2.0, y_mid_flank, 0), (g_last + (hw_out + hw_root) / 2.0, y_mid_flank, 0), (g_x_mid - 10, y_top + 22), suffix=vp.groove_angle_tol, allow_angular=True)
                     if vp.groove_count >= 2:
                         g_prev = g_last - vp.groove_pitch_mm
                         gx_p = self._m2s(v_sec, (g_prev + g_last) / 2.0, vp.outer_diameter_mm / 2.0, 0)[0] * 1000.0
@@ -1398,6 +2363,7 @@ class SolidWorksEngine:
                     self._add_centermark(drw, v_end, (vp.total_width_mm, 0, vp.outer_diameter_mm / 2.0))
 
             elif spec.category == "plate_with_holes" and spec.plate:
+                bottom_left_occupied = True
                 p = spec.plate
                 # Auto choose clean scale if recommended doesn't fit nicely
                 max_draw_w = sh_w_mm * 0.66
@@ -1488,13 +2454,20 @@ class SolidWorksEngine:
                 sheet.SetScale(num, den, False, False)
                 if v_front:
                     v_front.UseSheetScale = 1
+                    if s.end_bolt_holes or s.radial_holes:
+                        try:
+                            v_front.SetDisplayMode4(False, 1, False, True, False)
+                        except Exception as exc:
+                            logger.debug("v_front hidden lines toggle skipped: %s", exc)
                 _ = unwrap(drw.EditRebuild3)
 
                 v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * 0.85) / 1000.0, (sh_h_mm * 0.74) / 1000.0, 0.0, False)
                 if v_right:
                     v_right.UseSheetScale = 1
 
-                v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.23) / 1000.0, (sh_h_mm * 0.42) / 1000.0, 0.0)
+                iso_x_frac = 0.78 if is_landscape_a4 else 0.23
+                iso_y_frac = 0.44 if is_landscape_a4 else 0.42
+                v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.55, scale_dec * 0.55)
                     v_iso.SetDisplayMode4(False, 3, False, True, False)
@@ -1507,66 +2480,245 @@ class SolidWorksEngine:
 
                 _ = unwrap(drw.EditRebuild3)
 
-                if v_front:
+                max_r_mm = max((st.diameter_mm / 2.0 for st in s.steps), default=10.0)
+                max_r_s = max_r_mm * scale_dec
+
+                if v_front and s.steps:
                     p_l = self._m2s(v_front, 0, 0, 0)
                     p_r = self._m2s(v_front, L, 0, 0)
                     x0, x1 = p_l[0] * 1000.0, p_r[0] * 1000.0
                     yc = p_l[1] * 1000.0
                     r0 = s.steps[0].diameter_mm / 2.0
                     r_end = s.steps[-1].diameter_mm / 2.0
-                    # Probe slightly outside the left/right chamfered end faces (-0.4 / L+0.4)
-                    # so SelectByID2 always snaps to the true x=0 and x=L end faces instead of chamfer shoulders!
-                    self._add_dim_model(drw, v_front, (-0.4, 0, 0), (L + 0.4, 0, 0), ((x0 + x1) / 2.0, yc - 25))
-                    # Multi-step axial lengths & step diameters (use top/bottom horizontal silhouette edges at step midpoint!)
+                    r_bore_sh = max(0.0, s.bore_diameter_mm / 2.0)
+
+                    def _face_probe_y(r_outer: float) -> float:
+                        if r_bore_sh > 0.05 and r_outer > r_bore_sh + 0.1:
+                            return (r_bore_sh + r_outer) / 2.0
+                        return r_outer * 0.35
+
+                    # Non-redundant GB step-length selection: for >=3 steps skip ONLY the widest interior step
+                    # so both end steps and all shorter steps are explicitly dimensioned; for 2 steps dim step 0.
+                    if len(s.steps) >= 3:
+                        skip_len_idx: Optional[int] = max(
+                            range(1, len(s.steps) - 1),
+                            key=lambda i: s.steps[i].length_mm,
+                        )
+                    elif len(s.steps) == 2:
+                        skip_len_idx = 1
+                    else:
+                        skip_len_idx = 0
+
+                    # Precompute stagger flags for narrow adjacent steps (< 18mm on sheet)
+                    step_stagger: dict[int, bool] = {}
+                    prev_dim_idx: Optional[int] = None
+                    prev_staggered = False
+                    any_staggered = False
+                    for idx_st, st in enumerate(s.steps):
+                        if idx_st == skip_len_idx:
+                            continue
+                        narrow_pair = (
+                            prev_dim_idx == idx_st - 1
+                            and (
+                                st.length_mm * scale_dec < 18.0
+                                or s.steps[idx_st - 1].length_mm * scale_dec < 18.0
+                            )
+                        )
+                        cur_stagger = (not prev_staggered) if narrow_pair else False
+                        step_stagger[idx_st] = cur_stagger
+                        if cur_stagger:
+                            any_staggered = True
+                        prev_dim_idx = idx_st
+                        prev_staggered = cur_stagger
+
+                    y_total_len = yc - max_r_s - (30.0 if any_staggered else 24.0)
+                    # Total axial length L: chamfer-safe end-face probes first, outer fallback if None
+                    if (
+                        self._add_dim_model(
+                            drw,
+                            v_front,
+                            (0.0, _face_probe_y(r0), 0),
+                            (L, _face_probe_y(r_end), 0),
+                            ((x0 + x1) / 2.0, y_total_len),
+                            expected_mm=L,
+                        )
+                        is None
+                    ):
+                        self._add_dim_model(
+                            drw,
+                            v_front,
+                            (-0.4, 0.0, 0),
+                            (L + 0.4, 0.0, 0),
+                            ((x0 + x1) / 2.0, y_total_len),
+                            expected_mm=L,
+                        )
+
+                    # Multi-step axial lengths & step diameters
                     cx_step = 0.0
                     for idx_st, st in enumerate(s.steps):
                         x_next = cx_step + st.length_mm
-                        x_mid = (cx_step + x_next) / 2.0
-                        mid_s = self._m2s(v_front, x_mid, 0, 0)[0] * 1000.0
                         r_st = st.diameter_mm / 2.0
-                        if len(s.steps) > 1 and idx_st < len(s.steps) - 1:
-                            p_left_x = -0.4 if idx_st == 0 else cx_step
-                            p_left_y = 0.0 if idx_st == 0 else r_st * 0.5
-                            self._add_dim_model(drw, v_front, (p_left_x, p_left_y, 0), (x_next, r_st * 0.5, 0), (mid_s, yc - 14))
-                        # Step diameter: pick this step's unique exposed vertical face (shoulder > neighbor radius)
-                        # so SelectByID2 selects ONLY this cylinder's exact diameter edge (zero overlap with adjacent steps!)
                         r_prev = s.steps[idx_st - 1].diameter_mm / 2.0 if idx_st > 0 else 0.0
                         r_next = s.steps[idx_st + 1].diameter_mm / 2.0 if idx_st < len(s.steps) - 1 else 0.0
-                        if idx_st == 0 and len(s.steps) > 1:
-                            txt_pos = (x0 - 18, yc)
-                        elif idx_st == len(s.steps) - 1:
-                            txt_pos = (x1 + 16, yc)
-                        else:
-                            txt_pos = (mid_s, yc + r_st * scale_dec + 14 + (idx_st % 2) * 8)
 
+                        lc = max(0.0, min(st.left_chamfer_mm, r_st - 0.1, st.length_mm / 3.0))
+                        rc = max(0.0, min(st.right_chamfer_mm, r_st - 0.1, st.length_mm / 3.0))
+                        x_mid = cx_step + lc + (st.length_mm - lc - rc) / 2.0
+                        mid_s = self._m2s(v_front, x_mid, 0, 0)[0] * 1000.0
+                        len_mid_s = self._m2s(v_front, (cx_step + x_next) / 2.0, 0, 0)[0] * 1000.0
+
+                        if idx_st != skip_len_idx:
+                            y_step_len = yc - max_r_s - (20.0 if step_stagger.get(idx_st) else 12.0)
+                            y_st_face = _face_probe_y(r_st)
+                            p_left = (0.0 if idx_st == 0 else cx_step, y_st_face, 0)
+                            p_right = (L if idx_st == len(s.steps) - 1 else x_next, y_st_face, 0)
+                            p_left_fb = (-0.4, 0.0, 0) if idx_st == 0 else (cx_step, (r_st + r_prev) / 2.0, 0)
+                            p_right_fb = (
+                                (L + 0.4, 0.0, 0)
+                                if idx_st == len(s.steps) - 1
+                                else (x_next, (r_st + r_next) / 2.0, 0)
+                            )
+                            if (
+                                self._add_dim_model(
+                                    drw,
+                                    v_front,
+                                    p_left,
+                                    p_right,
+                                    (len_mid_s, y_step_len),
+                                    expected_mm=st.length_mm,
+                                )
+                                is None
+                            ):
+                                self._add_dim_model(
+                                    drw,
+                                    v_front,
+                                    p_left_fb,
+                                    p_right_fb,
+                                    (len_mid_s, y_step_len),
+                                    expected_mm=st.length_mm,
+                                )
+
+                        # Place ALL step diameters strictly OUTSIDE the shaft envelope
+                        if idx_st == 0 and len(s.steps) > 1:
+                            txt_pos = (x0 - 20.0, yc)
+                        elif idx_st == len(s.steps) - 1:
+                            txt_pos = (x1 + 20.0, yc)
+                        else:
+                            txt_pos = (mid_s, yc + max_r_s + 12.0 + (idx_st % 2) * 9.0)
+
+                        # Exposed shoulder fallback coordinates if silhouette probe returns None
                         if r_st > r_prev + 0.05:
-                            px_d = cx_step + (st.left_chamfer_mm if st.left_chamfer_mm > 0.01 else 0.0)
+                            px_d = cx_step + (lc if lc > 0.01 else 0.0)
                             py_d = (r_st + r_prev) / 2.0
                         elif r_st > r_next + 0.05:
-                            px_d = x_next - (st.right_chamfer_mm if st.right_chamfer_mm > 0.01 else 0.0)
+                            px_d = x_next - (rc if rc > 0.01 else 0.0)
                             py_d = (r_st + r_next) / 2.0
                         else:
-                            px_d = x_next - (st.right_chamfer_mm if st.right_chamfer_mm > 0.01 else 0.0)
+                            px_d = x_next - (rc if rc > 0.01 else 0.0)
                             py_d = r_st * 0.5
 
+                        # Probe the two horizontal cylinder silhouette edges FIRST with expected_mm=st.diameter_mm
                         if st.is_threaded:
-                            self._add_dim_model(drw, v_front, (px_d, py_d, 0), None, txt_pos, override_text=st.thread_spec or f"M{st.diameter_mm:g}")
+                            t_txt = st.thread_spec or f"M{st.diameter_mm:g}"
+                            dd_st = self._add_dim_model(
+                                drw,
+                                v_front,
+                                (x_mid, r_st, 0),
+                                (x_mid, -r_st, 0),
+                                txt_pos,
+                                override_text=t_txt,
+                                expected_mm=st.diameter_mm,
+                            )
+                            if dd_st is None:
+                                self._add_dim_model(
+                                    drw,
+                                    v_front,
+                                    (px_d, py_d, 0),
+                                    None,
+                                    txt_pos,
+                                    override_text=t_txt,
+                                    expected_mm=st.diameter_mm,
+                                )
                         else:
-                            self._add_dim_model(drw, v_front, (px_d, py_d, 0), None, txt_pos, prefix="<MOD-DIAM>", suffix=st.tolerance or "")
+                            dd_st = self._add_dim_model(
+                                drw,
+                                v_front,
+                                (x_mid, r_st, 0),
+                                (x_mid, -r_st, 0),
+                                txt_pos,
+                                prefix="<MOD-DIAM>",
+                                suffix=st.tolerance or "",
+                                expected_mm=st.diameter_mm,
+                            )
+                            if dd_st is None:
+                                self._add_dim_model(
+                                    drw,
+                                    v_front,
+                                    (px_d, py_d, 0),
+                                    None,
+                                    txt_pos,
+                                    prefix="<MOD-DIAM>",
+                                    suffix=st.tolerance or "",
+                                    expected_mm=st.diameter_mm,
+                                )
                         cx_step = x_next
+
+                    # Crisp callout notes for wrench flats & radial holes clear of shaft body and dims
+                    front_feat_notes: List[str] = []
+                    for wf in s.wrench_flats:
+                        if wf.across_flats_mm > 0.0:
+                            front_feat_notes.append(f"双扁方对边 {wf.across_flats_mm:g}")
+                    for rh in s.radial_holes:
+                        if rh.diameter_mm > 0.0:
+                            if rh.through_all or not rh.depth_mm:
+                                front_feat_notes.append(f"径向孔 Φ{rh.diameter_mm:g} 贯穿")
+                            else:
+                                front_feat_notes.append(f"径向孔 Φ{rh.diameter_mm:g} 深{rh.depth_mm:g}")
+                    if front_feat_notes:
+                        feat_y = (
+                            yc + max_r_s + 26.0
+                            if (yc + max_r_s + 26.0) <= (sh_h_mm - 18.0)
+                            else max(y_total_len - 10.0, 20.0)
+                        )
+                        self._add_note(drw, "\n".join(front_feat_notes), max(x0, 26.0), feat_y, font_mm=3.0)
+
                     # Draw full-span horizontal centerline AFTER dimensioning so it never intercepts edge picks
                     drw.ActivateView(v_front.Name)
                     vp = unwrap(v_front.Position)
                     drw.SketchManager.CreateCenterLine(p_l[0] - vp[0] - 0.006, 0.0, 0.0, p_r[0] - vp[0] + 0.006, 0.0, 0.0)
 
-                if v_right:
+                if v_right and s.steps:
                     self._add_centermark(drw, v_right, (L, 0, s.steps[-1].diameter_mm / 2.0))
+                    if s.end_bolt_holes:
+                        ec = self._m2s(v_right, L, 0, 0)
+                        ecx, ecy = ec[0] * 1000.0, ec[1] * 1000.0
+                        eh_lines: List[str] = []
+                        for eh in s.end_bolt_holes:
+                            if eh.count < 1 or eh.diameter_mm <= 0.0 or eh.depth_mm <= 0.0:
+                                continue
+                            end_cn = "右端" if eh.end == "right" else "左端"
+                            hole_lbl = (
+                                sanitize_sw_note_text(eh.thread_spec.strip())
+                                if (eh.thread_spec and eh.thread_spec.strip())
+                                else f"Φ{eh.diameter_mm:g}"
+                            )
+                            pcd_part = f" (PCD Φ{eh.pcd_mm:g})" if eh.pcd_mm > 0.1 else ""
+                            eh_lines.append(f"{end_cn}: {eh.count}×{hole_lbl} 深{eh.depth_mm:g}{pcd_part}")
+                        if eh_lines:
+                            note_x = min(ecx - max_r_s - 6.0, sh_w_mm - 62.0)
+                            self._add_note(
+                                drw,
+                                "\n".join(eh_lines),
+                                max(note_x, 26.0),
+                                ecy - max_r_s - 12.0,
+                                font_mm=3.0,
+                            )
 
             elif spec.category == "bushing_or_flange" and spec.bushing_or_flange:
                 bf = spec.bushing_or_flange
-                max_dim = max(bf.outer_diameter_mm, bf.total_length_mm)
-                if max_dim * scale_dec > sh_h_mm * 0.45:
-                    den = math.ceil(max_dim / (sh_h_mm * 0.42))
+                max_dim = max(bf.outer_diameter_mm, bf.hub_diameter_mm, bf.total_length_mm)
+                if max_dim * scale_dec > sh_h_mm * 0.56:
+                    den = math.ceil(max_dim / (sh_h_mm * 0.52))
                     num, scale_dec = 1.0, 1.0 / den
 
                 v_end = drw.CreateDrawViewFromModelView3(part_path, view_names["left"], (sh_w_mm * 0.62) / 1000.0, (sh_h_mm * 0.64) / 1000.0, 0.0)
@@ -1590,24 +2742,33 @@ class SolidWorksEngine:
                     v_iso.SetDisplayMode4(False, 3, False, True, False)
                 _ = unwrap(drw.EditRebuild3)
 
+                L = bf.total_length_mm
+                r_out = bf.outer_diameter_mm / 2.0
+                r_bore = max(0.0, bf.bore_diameter_mm / 2.0)
+                has_hub = (
+                    bf.hub_diameter_mm > 0.1
+                    and 0.0 < bf.hub_length_mm < L
+                    and abs(bf.hub_diameter_mm - bf.outer_diameter_mm) > 0.1
+                )
+                r_right = (bf.hub_diameter_mm / 2.0) if has_hub else r_out
+                od_dim = None
+                bore_dim = None
+                hub_dim = None
+
                 if v_sec:
-                    p0 = self._m2s(v_sec, 0, bf.outer_diameter_mm / 2.0, 0)
-                    p1 = self._m2s(v_sec, bf.total_length_mm, bf.outer_diameter_mm / 2.0, 0)
+                    p0 = self._m2s(v_sec, 0, r_out, 0)
+                    p1 = self._m2s(v_sec, L, r_out, 0)
                     x_min, x_max = min(p0[0], p1[0]) * 1000.0, max(p0[0], p1[0]) * 1000.0
                     xc = (x_min + x_max) / 2.0
-                    yc = self._m2s(v_sec, bf.total_length_mm / 2.0, 0, 0)[1] * 1000.0
-                    r_s = (bf.outer_diameter_mm / 2.0) * scale_dec
-                    r_out = bf.outer_diameter_mm / 2.0
-                    r_bore = max(0.0, bf.bore_diameter_mm / 2.0)
-                    has_hub = bf.hub_diameter_mm > 0.1 and 0 < bf.hub_length_mm < bf.total_length_mm
-                    r_right = (bf.hub_diameter_mm / 2.0) if has_hub else r_out
+                    yc = self._m2s(v_sec, L / 2.0, 0, 0)[1] * 1000.0
+                    r_s = max(r_out, r_right) * scale_dec
                     y_probe_l = (r_bore + r_out) / 2.0
                     y_probe_r = (r_bore + r_right) / 2.0
                     # Bore centerline
                     if bf.bore_diameter_mm > 0.1:
                         drw.ActivateView(v_sec.Name)
-                        sc1 = self._m2s(v_sec, bf.total_length_mm / 2.0, r_bore, 0)
-                        sc2 = self._m2s(v_sec, bf.total_length_mm / 2.0, -r_bore, 0)
+                        sc1 = self._m2s(v_sec, L / 2.0, r_bore, 0)
+                        sc2 = self._m2s(v_sec, L / 2.0, -r_bore, 0)
                         drw.ClearSelection2(True)
                         drw.Extension.SelectByID2("", "EDGE", sc1[0], sc1[1], 0.0, False, 0, self._empty, 0)
                         drw.Extension.SelectByID2("", "EDGE", sc2[0], sc2[1], 0.0, True, 0, self._empty, 0)
@@ -1615,26 +2776,120 @@ class SolidWorksEngine:
                             drw.InsertCenterLine2()
                         except Exception:
                             pass
-                    # Total length + flange thickness (if stepped)
-                    self._add_dim_model(drw, v_sec, (0, y_probe_l, 0), (bf.total_length_mm, y_probe_r, 0), (xc, yc - r_s - 20))
+                    # Total length with chamfer-safe flat-face probes + bottom & outer fallbacks
+                    len_probes = [
+                        ((0.0, y_probe_l, 0.0), (L, y_probe_r, 0.0)),
+                        ((0.0, -y_probe_l, 0.0), (L, -y_probe_r, 0.0)),
+                        ((-0.2, y_probe_l, 0.0), (L + 0.2, y_probe_r, 0.0)),
+                    ]
+                    if bf.bore_diameter_mm <= 0.1:
+                        len_probes.append(((-0.2, 0.0, 0.0), (L + 0.2, 0.0, 0.0)))
+                    for lp1, lp2 in len_probes:
+                        if self._add_dim_model(drw, v_sec, lp1, lp2, (xc, yc - r_s - 20.0), expected_mm=L) is not None:
+                            break
                     if has_hub:
-                        flange_l = bf.total_length_mm - bf.hub_length_mm
+                        flange_l = L - bf.hub_length_mm
                         xf_mid = self._m2s(v_sec, flange_l / 2.0, 0, 0)[0] * 1000.0
-                        self._add_dim_model(drw, v_sec, (0, y_probe_l, 0), (flange_l, (r_right + r_out) / 2.0, 0), (xf_mid, yc - r_s - 10))
+                        y_step_mid = (r_right + r_out) / 2.0
+                        if (
+                            self._add_dim_model(
+                                drw, v_sec, (0.0, y_probe_l, 0.0), (flange_l, y_step_mid, 0.0), (xf_mid, yc - r_s - 10.0), expected_mm=flange_l
+                            )
+                            is None
+                        ):
+                            self._add_dim_model(
+                                drw, v_sec, (0.0, -y_probe_l, 0.0), (flange_l, -y_step_mid, 0.0), (xf_mid, yc - r_s - 10.0), expected_mm=flange_l
+                            )
                         # Hub OD
-                        self._add_dim_model(drw, v_sec, (flange_l + bf.hub_length_mm / 2.0, r_right, 0), (flange_l + bf.hub_length_mm / 2.0, -r_right, 0), (x_max + 14, yc), prefix="<MOD-DIAM>")
+                        hub_dim = self._add_dim_model(
+                            drw,
+                            v_sec,
+                            (flange_l + bf.hub_length_mm / 2.0, r_right, 0.0),
+                            (flange_l + bf.hub_length_mm / 2.0, -r_right, 0.0),
+                            (x_max + 14.0, yc),
+                            prefix="<MOD-DIAM>",
+                            expected_mm=bf.hub_diameter_mm,
+                        )
                     # Outer flange OD
-                    x_od_probe = (bf.total_length_mm - bf.hub_length_mm) / 2.0 if has_hub else bf.total_length_mm / 2.0
-                    self._add_dim_model(drw, v_sec, (x_od_probe, r_out, 0), (x_od_probe, -r_out, 0), (x_max + (26 if has_hub else 18), yc), prefix="<MOD-DIAM>")
+                    x_od_probe = (L - bf.hub_length_mm) / 2.0 if has_hub else L / 2.0
+                    od_dim = self._add_dim_model(
+                        drw,
+                        v_sec,
+                        (x_od_probe, r_out, 0.0),
+                        (x_od_probe, -r_out, 0.0),
+                        (x_max + (26.0 if has_hub else 18.0), yc),
+                        prefix="<MOD-DIAM>",
+                        expected_mm=bf.outer_diameter_mm,
+                    )
                     if bf.bore_diameter_mm > 0.1:
-                        self._add_dim_model(drw, v_sec, (bf.total_length_mm / 2.0, r_bore, 0), (bf.total_length_mm / 2.0, -r_bore, 0), (x_min - 18, yc), prefix="<MOD-DIAM>")
+                        bore_dim = self._add_dim_model(
+                            drw,
+                            v_sec,
+                            (L / 2.0, r_bore, 0.0),
+                            (L / 2.0, -r_bore, 0.0),
+                            (x_min - 18.0, yc),
+                            prefix="<MOD-DIAM>",
+                            expected_mm=bf.bore_diameter_mm,
+                        )
                 if v_end:
                     ec = self._m2s(v_end, 0, 0, 0)
                     ecx, ecy = ec[0] * 1000.0, ec[1] * 1000.0
-                    self._add_centermark(drw, v_end, (0, 0, bf.outer_diameter_mm / 2.0))
+                    r_end_s = max(r_out, r_right) * scale_dec
+                    self._add_centermark(drw, v_end, (0, 0, r_out))
+
+                    # Automatic fallback on v_end for any diameter that failed on v_sec
+                    if od_dim is None:
+                        od_txt = (ecx - r_end_s - 14.0, ecy + r_end_s + 8.0)
+                        for p_od in ((0.0, r_out, 0.0), (0.0, 0.0, r_out)):
+                            if self._add_dim_model(drw, v_end, p_od, None, od_txt, prefix="<MOD-DIAM>", expected_mm=bf.outer_diameter_mm) is not None:
+                                break
+                    if bf.bore_diameter_mm > 0.1 and bore_dim is None:
+                        bore_txt = (ecx - r_end_s - 14.0, ecy - r_end_s - 8.0)
+                        for p_br in ((0.0, r_bore, 0.0), (0.0, 0.0, r_bore)):
+                            if self._add_dim_model(drw, v_end, p_br, None, bore_txt, prefix="<MOD-DIAM>", expected_mm=bf.bore_diameter_mm) is not None:
+                                break
+                    if has_hub and hub_dim is None:
+                        hub_txt = (ecx + r_end_s + 16.0, ecy - 6.0)
+                        for p_hb in ((L, r_right, 0.0), (L, 0.0, r_right)):
+                            if self._add_dim_model(drw, v_end, p_hb, None, hub_txt, prefix="<MOD-DIAM>", expected_mm=bf.hub_diameter_mm) is not None:
+                                break
+
                     if bf.bolt_hole_count > 0 and bf.bolt_circle_diameter_mm > 0 and bf.bolt_hole_diameter_mm > 0:
-                        hr_x = bf.bolt_circle_diameter_mm / 2.0 + bf.bolt_hole_diameter_mm / 2.0
-                        self._add_dim_model(drw, v_end, (0, 0, hr_x), None, (ecx + 38, ecy + 36), prefix=f"{bf.bolt_hole_count}×<MOD-DIAM>")
+                        pcd_r = bf.bolt_circle_diameter_mm / 2.0
+                        hr = bf.bolt_hole_diameter_mm / 2.0
+                        try:
+                            drw.ActivateView(v_end.Name)
+                            seg = drw.SketchManager.CreateCircleByRadius(0.0, 0.0, 0.0, pcd_r / 1000.0)
+                            if seg:
+                                seg.ConstructionGeometry = True
+                        except Exception as exc:
+                            logger.debug("Bolt circle construction geometry skipped: %s", exc)
+                        bh_txt = (ecx + r_end_s + 14.0, ecy + r_end_s + 10.0)
+                        for p_bh in (
+                            (0.0, pcd_r + hr, 0.0),
+                            (0.0, 0.0, pcd_r + hr),
+                            (0.0, 0.0, -(pcd_r + hr)),
+                        ):
+                            if (
+                                self._add_dim_model(
+                                    drw,
+                                    v_end,
+                                    p_bh,
+                                    None,
+                                    bh_txt,
+                                    prefix=f"{bf.bolt_hole_count}×<MOD-DIAM>",
+                                    expected_mm=bf.bolt_hole_diameter_mm,
+                                )
+                                is not None
+                            ):
+                                break
+                        self._add_note(
+                            drw,
+                            f"PCD Φ{bf.bolt_circle_diameter_mm:g}",
+                            ecx + max(16.0, r_end_s * 0.45),
+                            ecy - r_end_s - 12.0,
+                            font_mm=3.2,
+                        )
 
             elif spec.category == "profile_tube" and spec.profile_tube:
                 pt = spec.profile_tube
@@ -1653,7 +2908,9 @@ class SolidWorksEngine:
                 if v_right:
                     v_right.UseSheetScale = 1
 
-                v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.28) / 1000.0, (sh_h_mm * 0.38) / 1000.0, 0.0)
+                iso_x_frac = 0.78 if is_landscape_a4 else 0.28
+                iso_y_frac = 0.44 if is_landscape_a4 else 0.38
+                v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.35, scale_dec * 0.75)
                     v_iso.SetDisplayMode4(False, 3, False, True, False)
@@ -1687,60 +2944,174 @@ class SolidWorksEngine:
                 if is_revolved and bbox:
                     dx, dy, dz = bbox
                     max_d = max(dy, dz)
-                    need_den = max(max_d / (sh_h_mm * 0.44), (dx + max_d) / (sh_w_mm * 0.62), 1.0)
-                    if need_den > 1.0:
-                        for std_den in (1.5, 2, 2.5, 4, 5, 10, 20):
-                            if std_den >= need_den:
-                                num, den = 1.0, float(std_den)
-                                scale_dec = num / den
-                                break
+                    if dx <= max_d * 1.25:
+                        # Disc / bushing / roller-shaped revolved part: Full Section View A-A + End View + Iso
+                        need_den = max(max_d / (sh_h_mm * 0.44), (dx + max_d) / (sh_w_mm * 0.62), 1.0)
+                        if need_den > 1.0:
+                            for std_den in (1.5, 2, 2.5, 4, 5, 10, 20):
+                                if std_den >= need_den:
+                                    num, den = 1.0, float(std_den)
+                                    scale_dec = num / den
+                                    break
 
-                    v_end = drw.CreateDrawViewFromModelView3(part_path, view_names["left"], (sh_w_mm * 0.60) / 1000.0, (sh_h_mm * 0.64) / 1000.0, 0.0)
-                    sheet.SetScale(num, den, False, False)
-                    if v_end:
-                        v_end.UseSheetScale = 1
-                    _ = unwrap(drw.EditRebuild3)
+                        v_end = drw.CreateDrawViewFromModelView3(part_path, view_names["left"], (sh_w_mm * 0.60) / 1000.0, (sh_h_mm * 0.64) / 1000.0, 0.0)
+                        sheet.SetScale(num, den, False, False)
+                        if v_end:
+                            v_end.UseSheetScale = 1
+                        _ = unwrap(drw.EditRebuild3)
 
-                    v_sec = None
-                    if v_end:
-                        drw.ActivateView(v_end.Name)
-                        rad_m = (max_d / 2.0 + 8.0) / 1000.0
-                        drw.SketchManager.CreateLine(0.0, -rad_m, 0.0, 0.0, rad_m, 0.0)
-                        v_sec = drw.CreateSectionViewAt5((sh_w_mm * 0.27) / 1000.0, (sh_h_mm * 0.64) / 1000.0, 0.0, "A", 0, None, 0.0)
-                        if v_sec:
-                            v_sec.UseSheetScale = 1
+                        v_sec = None
+                        if v_end:
+                            drw.ActivateView(v_end.Name)
+                            rad_m = (max_d / 2.0 + 8.0) / 1000.0
+                            drw.SketchManager.CreateLine(0.0, -rad_m, 0.0, 0.0, rad_m, 0.0)
+                            v_sec = drw.CreateSectionViewAt5((sh_w_mm * 0.27) / 1000.0, (sh_h_mm * 0.64) / 1000.0, 0.0, "A", 0, None, 0.0)
+                            if v_sec:
+                                v_sec.UseSheetScale = 1
 
-                    v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.85) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0)
-                    if v_iso:
-                        v_iso.ScaleDecimal = min(0.65, scale_dec * 0.65)
-                        v_iso.SetDisplayMode4(False, 3, False, True, False)
-                    _ = unwrap(drw.EditRebuild3)
+                        v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.85) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0)
+                        if v_iso:
+                            v_iso.ScaleDecimal = min(0.65, scale_dec * 0.65)
+                            v_iso.SetDisplayMode4(False, 3, False, True, False)
+                        _ = unwrap(drw.EditRebuild3)
 
-                    if v_sec and bbox_raw:
-                        xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
-                        p_l = self._m2s(v_sec, xmin_b, 0, 0)
-                        p_r = self._m2s(v_sec, xmax_b, 0, 0)
-                        sx_min, sx_max = min(p_l[0], p_r[0]) * 1000.0, max(p_l[0], p_r[0]) * 1000.0
-                        sxc = (sx_min + sx_max) / 2.0
-                        syc = p_l[1] * 1000.0
-                        r_s = (max_d / 2.0) * scale_dec
-                        # Overall axial width on section view
-                        self._add_dim_model(drw, v_sec, (xmin_b - 0.5, 0, 0), (xmax_b + 0.5, 0, 0), (sxc, syc - r_s - 16))
-                        # Keep A-A label cleanly below top-left border box
-                        try:
-                            for n in unwrap(v_sec.GetNotes) or []:
-                                if "A" in str(unwrap(n.GetText)):
-                                    unwrap(n.GetAnnotation).SetPosition2(sxc / 1000.0, min((syc + r_s + 14), sh_h_mm - 26.0) / 1000.0, 0.0)
-                        except Exception:
-                            pass
-                    if v_end and bbox_raw:
-                        ec = self._m2s(v_end, bbox_raw[0], 0, 0)
-                        ecx, ecy = ec[0] * 1000.0, ec[1] * 1000.0
-                        r_s = (max_d / 2.0) * scale_dec
-                        # Dimension exact outer circle diameter on End View top-left whitespace (clear of isometric!)
-                        self._add_dim_model(drw, v_end, (bbox_raw[0], 0, bbox_raw[5]), None, (ecx - r_s - 8, ecy + r_s + 8))
-                        self._add_centermark(drw, v_end, (bbox_raw[0], 0, bbox_raw[5]))
+                        disc_od_dim = None
+                        if v_sec and bbox_raw:
+                            xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
+                            x_mid_b = (xmin_b + xmax_b) / 2.0
+                            p_l = self._m2s(v_sec, xmin_b, 0, 0)
+                            p_r = self._m2s(v_sec, xmax_b, 0, 0)
+                            sx_min, sx_max = min(p_l[0], p_r[0]) * 1000.0, max(p_l[0], p_r[0]) * 1000.0
+                            sxc = (sx_min + sx_max) / 2.0
+                            syc = p_l[1] * 1000.0
+                            r_s = (max_d / 2.0) * scale_dec
+                            # Overall axial width on section view: centerline end faces first, outer fallback
+                            if (
+                                self._add_dim_model(
+                                    drw, v_sec, (xmin_b, 0, 0), (xmax_b, 0, 0), (sxc, syc - r_s - 16), expected_mm=dx
+                                )
+                                is None
+                            ):
+                                self._add_dim_model(
+                                    drw, v_sec, (xmin_b - 0.5, 0, 0), (xmax_b + 0.5, 0, 0), (sxc, syc - r_s - 16), expected_mm=dx
+                                )
+                            disc_od_dim = self._add_dim_model(
+                                drw,
+                                v_sec,
+                                (x_mid_b, ymax_b, 0),
+                                (x_mid_b, ymin_b, 0),
+                                (sx_max + 16, syc),
+                                prefix="<MOD-DIAM>",
+                                expected_mm=max_d,
+                            )
+                            # Keep A-A label cleanly below top-left border box
+                            try:
+                                for n in unwrap(v_sec.GetNotes) or []:
+                                    if "A" in str(unwrap(n.GetText)):
+                                        unwrap(n.GetAnnotation).SetPosition2(sxc / 1000.0, min((syc + r_s + 14), sh_h_mm - 26.0) / 1000.0, 0.0)
+                            except Exception:
+                                pass
+                        if v_end and bbox_raw:
+                            xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
+                            x_mid_b = (xmin_b + xmax_b) / 2.0
+                            ec = self._m2s(v_end, x_mid_b, 0, 0)
+                            ecx, ecy = ec[0] * 1000.0, ec[1] * 1000.0
+                            r_s = (max_d / 2.0) * scale_dec
+                            if disc_od_dim is None:
+                                for p_od in ((x_mid_b, 0, zmax_b), (x_mid_b, ymax_b, 0)):
+                                    if (
+                                        self._add_dim_model(
+                                            drw,
+                                            v_end,
+                                            p_od,
+                                            None,
+                                            (ecx - r_s - 8, ecy + r_s + 8),
+                                            prefix="<MOD-DIAM>",
+                                            expected_mm=max_d,
+                                        )
+                                        is not None
+                                    ):
+                                        break
+                            self._add_centermark(drw, v_end, (x_mid_b, 0, zmax_b))
+                    else:
+                        # Shaft-like revolved part (dx > max_d * 1.25): Front View + Right End View + Iso (no longitudinal section!)
+                        need_den = max(dx / (sh_w_mm * 0.58), max_d / (sh_h_mm * 0.42), 1.0)
+                        if need_den > 1.0:
+                            for std_den in (1.5, 2, 2.5, 4, 5, 10, 20):
+                                if std_den >= need_den:
+                                    num, den = 1.0, float(std_den)
+                                    scale_dec = num / den
+                                    break
+
+                        v_front = drw.CreateDrawViewFromModelView3(part_path, view_names["front"], (sh_w_mm * 0.40) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0)
+                        sheet.SetScale(num, den, False, False)
+                        if v_front:
+                            v_front.UseSheetScale = 1
+                        _ = unwrap(drw.EditRebuild3)
+
+                        v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * 0.84) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0, False)
+                        if v_right:
+                            v_right.UseSheetScale = 1
+
+                        iso_x_frac = 0.78 if is_landscape_a4 else 0.24
+                        iso_y_frac = 0.44 if is_landscape_a4 else 0.40
+                        v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
+                        if v_iso:
+                            v_iso.ScaleDecimal = min(0.55, scale_dec * 0.55)
+                            v_iso.SetDisplayMode4(False, 3, False, True, False)
+                        _ = unwrap(drw.EditRebuild3)
+
+                        shaft_od_dim = None
+                        if v_front and bbox_raw:
+                            xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
+                            x_mid_b = (xmin_b + xmax_b) / 2.0
+                            p_l = self._m2s(v_front, xmin_b, 0, 0)
+                            p_r = self._m2s(v_front, xmax_b, 0, 0)
+                            fxc = (p_l[0] + p_r[0]) * 500.0
+                            fyc = p_l[1] * 1000.0
+                            r_s = (max_d / 2.0) * scale_dec
+                            if (
+                                self._add_dim_model(
+                                    drw, v_front, (xmin_b, 0, 0), (xmax_b, 0, 0), (fxc, fyc - r_s - 18.0), expected_mm=dx
+                                )
+                                is None
+                            ):
+                                self._add_dim_model(
+                                    drw, v_front, (xmin_b - 0.5, 0, 0), (xmax_b + 0.5, 0, 0), (fxc, fyc - r_s - 18.0), expected_mm=dx
+                                )
+                            shaft_od_dim = self._add_dim_model(
+                                drw,
+                                v_front,
+                                (x_mid_b, ymax_b, 0),
+                                (x_mid_b, ymin_b, 0),
+                                (fxc, fyc + r_s + 14.0),
+                                prefix="<MOD-DIAM>",
+                                expected_mm=max_d,
+                            )
+                        if v_right and bbox_raw:
+                            xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
+                            x_mid_b = (xmin_b + xmax_b) / 2.0
+                            ec = self._m2s(v_right, x_mid_b, 0, 0)
+                            ecx, ecy = ec[0] * 1000.0, ec[1] * 1000.0
+                            r_s = (max_d / 2.0) * scale_dec
+                            if shaft_od_dim is None:
+                                for p_od in ((x_mid_b, 0, zmax_b), (x_mid_b, ymax_b, 0)):
+                                    if (
+                                        self._add_dim_model(
+                                            drw,
+                                            v_right,
+                                            p_od,
+                                            None,
+                                            (ecx + r_s + 8, ecy + r_s + 8),
+                                            prefix="<MOD-DIAM>",
+                                            expected_mm=max_d,
+                                        )
+                                        is not None
+                                    ):
+                                        break
+                            self._add_centermark(drw, v_right, (x_mid_b, 0, zmax_b))
                 else:
+                    bottom_left_occupied = True
                     if bbox:
                         dx, dy, dz = bbox
                         max_w_span = max(dx, dz, 10.0)
@@ -1753,46 +3124,177 @@ class SolidWorksEngine:
                                     scale_dec = num / den
                                     break
 
-                    v_front = drw.CreateDrawViewFromModelView3(part_path, view_names["front"], (sh_w_mm * 0.28) / 1000.0, (sh_h_mm * 0.68) / 1000.0, 0.0)
+                    front_x_frac, front_y_frac = (0.26, 0.75) if is_landscape_a4 else (0.28, 0.68)
+                    right_x_frac, right_y_frac = (0.60, 0.75) if is_landscape_a4 else (0.60, 0.68)
+                    top_x_frac, top_y_frac = (0.26, 0.44) if is_landscape_a4 else (0.28, 0.35)
+                    iso_x_frac, iso_y_frac = (0.84, 0.75) if is_landscape_a4 else (0.84, 0.72)
+
+                    v_front = drw.CreateDrawViewFromModelView3(part_path, view_names["front"], (sh_w_mm * front_x_frac) / 1000.0, (sh_h_mm * front_y_frac) / 1000.0, 0.0)
                     sheet.SetScale(num, den, False, False)
                     if v_front:
                         v_front.UseSheetScale = 1
                     _ = unwrap(drw.EditRebuild3)
-                    v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * 0.60) / 1000.0, (sh_h_mm * 0.68) / 1000.0, 0.0, False)
+                    v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * right_x_frac) / 1000.0, (sh_h_mm * right_y_frac) / 1000.0, 0.0, False)
                     if v_right:
                         v_right.UseSheetScale = 1
-                    v_top = drw.CreateUnfoldedViewAt3((sh_w_mm * 0.28) / 1000.0, (sh_h_mm * 0.35) / 1000.0, 0.0, False)
+                        try:
+                            v_right.SetDisplayMode4(False, 1, False, True, False)
+                        except Exception as exc:
+                            logger.debug("v_right hidden lines toggle skipped: %s", exc)
+                    v_top = drw.CreateUnfoldedViewAt3((sh_w_mm * top_x_frac) / 1000.0, (sh_h_mm * top_y_frac) / 1000.0, 0.0, False)
                     if v_top:
                         v_top.UseSheetScale = 1
-                    v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.84) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0)
+                    v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                     if v_iso:
                         v_iso.ScaleDecimal = min(0.55, scale_dec * 0.75)
                         v_iso.SetDisplayMode4(False, 3, False, True, False)
-                    try:
-                        drw.InsertModelAnnotations3(0, 32768 + 8 + 16, True, True, False, False)
-                    except Exception:
-                        pass
+                    _ = unwrap(drw.EditRebuild3)
+                    custom_non_rev_outlines["front"] = self._get_view_outline_mm(v_front)
+                    custom_non_rev_outlines["right"] = self._get_view_outline_mm(v_right)
+                    custom_non_rev_outlines["top"] = self._get_view_outline_mm(v_top)
 
-            # Technical requirements block & roughness corner note
+                    if bbox_raw and bbox:
+                        xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
+                        dx, dy, dz = bbox
+                        x_mid_b = (xmin_b + xmax_b) / 2.0
+                        y_mid_b = (ymin_b + ymax_b) / 2.0
+                        if v_front:
+                            p_bl = self._m2s(v_front, xmin_b, ymin_b, zmax_b)
+                            p_tr = self._m2s(v_front, xmax_b, ymax_b, zmax_b)
+                            fx0 = min(p_bl[0], p_tr[0]) * 1000.0
+                            fx1 = max(p_bl[0], p_tr[0]) * 1000.0
+                            fy0 = min(p_bl[1], p_tr[1]) * 1000.0
+                            fy1 = max(p_bl[1], p_tr[1]) * 1000.0
+                            fxc, fyc = (fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0
+                            for y_probe in (y_mid_b, ymin_b + dy * 0.18, ymax_b - dy * 0.18, ymin_b, ymax_b):
+                                if (
+                                    self._add_dim_model(
+                                        drw, v_front, (xmin_b, y_probe, zmax_b), (xmax_b, y_probe, zmax_b), (fxc, fy0 - 14.0), expected_mm=dx
+                                    )
+                                    is not None
+                                ):
+                                    break
+                            for x_probe in (x_mid_b, xmin_b + dx * 0.18, xmax_b - dx * 0.18, xmin_b, xmax_b):
+                                if (
+                                    self._add_dim_model(
+                                        drw, v_front, (x_probe, ymin_b, zmax_b), (x_probe, ymax_b, zmax_b), (fx1 + 14.0, fyc), expected_mm=dy
+                                    )
+                                    is not None
+                                ):
+                                    break
+                        if v_right:
+                            pr_bl = self._m2s(v_right, xmax_b, ymin_b, zmin_b)
+                            pr_tr = self._m2s(v_right, xmax_b, ymax_b, zmax_b)
+                            rxc = (pr_bl[0] + pr_tr[0]) * 500.0
+                            ry0 = min(pr_bl[1], pr_tr[1]) * 1000.0
+                            for y_probe in (y_mid_b, ymin_b + dy * 0.18, ymax_b - dy * 0.18, ymin_b, ymax_b):
+                                if (
+                                    self._add_dim_model(
+                                        drw, v_right, (xmax_b, y_probe, zmin_b), (xmax_b, y_probe, zmax_b), (rxc, ry0 - 14.0), expected_mm=dz
+                                    )
+                                    is not None
+                                ):
+                                    break
+                        try:
+                            drw.InsertModelAnnotations3(0, 16, True, True, False, False)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            drw.InsertModelAnnotations3(0, 32768 + 8 + 16, True, True, False, False)
+                        except Exception:
+                            pass
+
+            # Technical requirements block & roughness corner note (sanitized & wrapped cleanly)
+            safe_roughness = normalize_roughness_to_gb(spec.default_roughness)
+            sanitized_user_notes: List[str] = []
             tech_lines = ["技术要求："]
             if spec.technical_notes:
                 for idx, line in enumerate(spec.technical_notes, start=1):
-                    clean = re.sub(r"^\d+[\.、\s]+", "", line.strip())
-                    tech_lines.append(f"{idx}. {clean}")
+                    clean = sanitize_sw_note_text(re.sub(r"^\d+[\.、\s]+", "", str(line or "").strip()))
+                    if clean:
+                        sanitized_user_notes.append(clean)
+                        tech_lines.append(f"{idx}. {clean}")
             else:
-                tech_lines.append(f"1. 材料：{spec.material}；")
+                tech_lines.append(f"1. 材料：{sanitize_sw_note_text(spec.material)}；")
                 if spec.heat_treatment:
-                    tech_lines.append(f"2. {spec.heat_treatment}；")
-                tech_lines.append(f"3. 其余表面粗糙度 {spec.default_roughness}，锐边倒钝；未注公差按 GB/T 1804-m。")
+                    tech_lines.append(f"2. {sanitize_sw_note_text(spec.heat_treatment)}；")
+                tech_lines.append(f"3. 其余表面粗糙度 {safe_roughness}，锐边倒钝；未注公差按 GB/T 1804-m。")
+
+            font_mm = 3.5 if use_a3 else 3.1
+            line_pitch_mm = font_mm * 1.55
+
+            def _calc_block_h(lines_seq: List[str]) -> float:
+                return len(lines_seq) * line_pitch_mm + 4.0
 
             if use_a3:
-                tech_x, tech_y = 32.0, 68.0
-            elif spec.category == "bushing_or_flange" or view_names.get("_has_revolve"):
-                tech_x, tech_y = 32.0, 82.0
+                tech_x = 32.0
+                max_cols, max_lines = 28, 12
+                bottom_floor, y_min_top, y_max_top = 14.0, 56.0, 112.0
+                wrapped_tech_lines = wrap_tech_notes_lines(tech_lines, max_cjk_cols=max_cols, max_total_lines=max_lines)
+                tech_y = max(y_min_top, min(y_max_top, bottom_floor + _calc_block_h(wrapped_tech_lines)))
+            elif is_landscape_a4 and bottom_left_occupied:
+                # Dynamic zero-overlap placement using queried v_right & v_top outlines on Landscape A4 (GB title block X=110..292, Y=5..61)
+                v_right_out = custom_non_rev_outlines.get("right")
+                v_top_out = custom_non_rev_outlines.get("top")
+                v_right_ymin_mm = v_right_out[1] if v_right_out is not None else None
+                v_top_ymin_mm = v_top_out[1] if v_top_out is not None else None
+
+                wrapped_above = wrap_tech_notes_lines(tech_lines, max_cjk_cols=26, max_total_lines=10)
+                block_h_above = _calc_block_h(wrapped_above)
+
+                if v_right_ymin_mm is None and v_top_ymin_mm is None:
+                    tech_x = 126.0
+                    wrapped_tech_lines = wrap_tech_notes_lines(tech_lines, max_cjk_cols=26, max_total_lines=7)
+                    tech_y = max(80.0, min(104.0, 66.0 + _calc_block_h(wrapped_tech_lines)))
+                else:
+                    above_top_limit = min(v_right_ymin_mm - 16.0, 108.0) if v_right_ymin_mm is not None else 104.0
+                    above_tb_avail = above_top_limit - 66.0
+                    y_top_avail = min(v_top_ymin_mm - 10.0, 68.0) if v_top_ymin_mm is not None else 68.0
+                    bot_left_avail = y_top_avail - 12.0
+
+                    if v_right_ymin_mm is not None and above_top_limit >= 66.0 + block_h_above:
+                        tech_x = 126.0
+                        wrapped_tech_lines = wrapped_above
+                        tech_y = above_top_limit
+                    else:
+                        wrapped_bl = wrap_tech_notes_lines(tech_lines, max_cjk_cols=22, max_total_lines=10)
+                        block_h_bl = _calc_block_h(wrapped_bl)
+                        if bot_left_avail >= block_h_bl:
+                            tech_x = 30.0
+                            wrapped_tech_lines = wrapped_bl
+                            tech_y = min(y_top_avail, 12.0 + block_h_bl)
+                        elif above_tb_avail >= bot_left_avail:
+                            tech_x = 126.0
+                            fit_lines = max(1, min(10, int(max(0.0, above_tb_avail - 4.0) // line_pitch_mm)))
+                            wrapped_tech_lines = wrap_tech_notes_lines(tech_lines, max_cjk_cols=26, max_total_lines=fit_lines)
+                            actual_h = _calc_block_h(wrapped_tech_lines)
+                            tech_y = above_top_limit if above_top_limit >= 66.0 + actual_h else 66.0 + actual_h
+                        else:
+                            tech_x = 30.0
+                            fit_lines = max(1, min(10, int(max(0.0, bot_left_avail - 4.0) // line_pitch_mm)))
+                            wrapped_tech_lines = wrap_tech_notes_lines(tech_lines, max_cjk_cols=22, max_total_lines=fit_lines)
+                            actual_h = _calc_block_h(wrapped_tech_lines)
+                            tech_y = min(y_top_avail, 12.0 + actual_h) if y_top_avail >= 12.0 + actual_h else 12.0 + actual_h
+            elif is_landscape_a4:
+                # Landscape A4 (e.g. 297x210): bottom-left whitespace clear of GB title block (x >= sh_w - 185) and v_iso
+                tech_x = 30.0
+                max_cols, max_lines = 24, 12
+                bottom_floor, y_min_top, y_max_top = 14.0, 52.0, 96.0
+                wrapped_tech_lines = wrap_tech_notes_lines(tech_lines, max_cjk_cols=max_cols, max_total_lines=max_lines)
+                tech_y = max(y_min_top, min(y_max_top, bottom_floor + _calc_block_h(wrapped_tech_lines)))
             else:
-                tech_x, tech_y = 146.0, 104.0
-            self._add_note(drw, "\n".join(tech_lines), tech_x, tech_y, font_mm=3.5 if use_a3 else 3.1)
-            self._add_note(drw, f"其余 {spec.default_roughness}\n锐边倒钝", sh_w_mm - 56.0, sh_h_mm - 14.0, font_mm=3.5)
+                # Portrait A4 (e.g. 210x297): GB title block spans full bottom (y = 5..61)
+                tech_x = 30.0
+                max_cols, max_lines = 26, 10
+                bottom_floor, y_min_top, y_max_top = 66.0, 82.0, 138.0
+                wrapped_tech_lines = wrap_tech_notes_lines(tech_lines, max_cjk_cols=max_cols, max_total_lines=max_lines)
+                tech_y = max(y_min_top, min(y_max_top, bottom_floor + _calc_block_h(wrapped_tech_lines)))
+
+            self._add_note(drw, "\n".join(wrapped_tech_lines), tech_x, tech_y, font_mm=font_mm)
+            has_chamfer_or_deburr = any(_CHAMFER_OR_DEBURR_RE.search(n) for n in sanitized_user_notes)
+            corner_note = f"其余 {safe_roughness}" if has_chamfer_or_deburr else f"其余 {safe_roughness}\n锐边倒钝"
+            self._add_note(drw, corner_note, sh_w_mm - 56.0, sh_h_mm - 14.0, font_mm=3.5)
 
             _ = unwrap(drw.EditRebuild3)
             drw.ForceRebuild3(False)
@@ -1819,7 +3321,17 @@ class SolidWorksEngine:
             if self.cfg.export_dwg and dwg_path:
                 self._save_doc_silent(drw, dwg_path, logs)
                 saved_names.append(Path(dwg_path).name)
-            actual_drw_png = self._export_preview_png(drw, drw_png_path, "工程图", logs)
+            if (
+                drw_png_path
+                and self.cfg.export_pdf
+                and pdf_path
+                and os.path.isfile(pdf_path)
+                and (not self.cfg.sw_headless_mode or self.cfg.sw_export_previews_in_headless)
+                and _render_pdf_preview_png(pdf_path, drw_png_path)
+            ):
+                actual_drw_png = drw_png_path
+            else:
+                actual_drw_png = self._export_preview_png(drw, drw_png_path, "工程图", logs)
             if saved_names:
                 logs.append(f"已生成国标工程图: {' & '.join(saved_names)}")
             elif actual_drw_png:
@@ -1868,7 +3380,9 @@ class SolidWorksEngine:
         for d in (out_root, parts_dir, drws_dir, prev_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        base_name = sanitize_filename(f"{spec.drawing_number}_{spec.part_name}")
+        dn = sanitize_sw_note_text((spec.drawing_number or "").strip()).strip()
+        pn = sanitize_sw_note_text((spec.part_name or "").strip()).strip()
+        base_name = sanitize_filename("_".join(p for p in (dn, pn) if p) or "Part")
         prev_suffix = f"_{sanitize_filename(preview_tag)[:16]}" if (preview_tag and preview_tag.strip()) else ""
         need_keep_prt = bool(self.cfg.export_sldprt or self.cfg.export_slddrw)
         need_drw = bool(self.cfg.export_slddrw or self.cfg.export_pdf or self.cfg.export_dwg)
@@ -1901,7 +3415,12 @@ class SolidWorksEngine:
                 elif spec.category == "profile_tube" and spec.profile_tube:
                     self._build_profile_tube(doc, spec.profile_tube, logs)
                 elif custom_script.strip():
-                    self._run_custom_script(doc, custom_script, logs, source_dxf_path=source_dxf_path)
+                    try:
+                        self._run_custom_script(doc, custom_script, logs, source_dxf_path=source_dxf_path)
+                    except CustomScriptExecutionError:
+                        raise
+                    except Exception as exc:
+                        raise CustomScriptExecutionError(f"自定义 3D 建模脚本执行失败: {exc}") from exc
                 else:
                     raise ValueError(f"类别 '{spec.category}' 缺少对应参数或自定义 SolidWorks 脚本。")
 
@@ -1919,22 +3438,28 @@ class SolidWorksEngine:
                     logger.debug("CreateMassProperty2 failed: %s", exc)
 
                 if mass_kg <= 1e-6:
-                    raise RuntimeError("3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。")
+                    zero_msg = "3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。"
+                    if spec.category == "custom_script":
+                        raise CustomScriptExecutionError(zero_msg)
+                    raise RuntimeError(zero_msg)
 
                 # Populate GB title block custom properties ($PRPSHEET)
                 wt_display = f"{spec.blueprint_weight_kg:g} kg" if spec.blueprint_weight_kg else f"{mass_kg:.2f} kg"
+                dno_prop = dn or sanitize_sw_note_text((preview_tag or "").strip()).strip()
+                mat_prop = sanitize_sw_note_text((spec.material or "").strip()).strip()
+                model_prop = sanitize_sw_note_text((spec.machine_model or self.cfg.machine_model_default or "").strip()).strip()
                 cpm = doc.Extension.CustomPropertyManager("")
                 for k, v in {
-                    "代号": spec.drawing_number,
-                    "名称": spec.part_name,
-                    "材料": spec.material,
-                    "零件号": spec.machine_model or self.cfg.machine_model_default,
+                    "代号": dno_prop,
+                    "名称": pn,
+                    "材料": mat_prop,
+                    "零件号": model_prop,
                     "质量": wt_display,
                     "第X张": "1",
                     "共X张": "1",
                     "版本": "A",
                 }.items():
-                    cpm.Add3(k, 30, str(v), 1)
+                    cpm.Add3(k, 30, sanitize_sw_note_text(str(v)), 1)
 
                 view_names = self._resolve_model_view_names(doc)
 
@@ -1955,6 +3480,7 @@ class SolidWorksEngine:
                     doc.ShowNamedView2(view_names["iso"], 7)
                     _ = unwrap(doc.ViewZoomtofit2)
 
+                self._hide_reference_planes(doc)
                 self._save_doc_silent(doc, actual_part_path, logs)
                 prev_3d = self._export_preview_png(doc, prev_3d, "3D 模型", logs)
                 if step_path:

@@ -66,12 +66,46 @@ class ShaftStepSpec(BaseModel):
     tolerance: Optional[str] = Field(default=None, description="Diameter tolerance callout e.g. 'h7', '±0.05'.")
 
 
+class ShaftWrenchFlatSpec(BaseModel):
+    """Symmetric two-sided wrench flats machined onto a cylindrical shaft section."""
+
+    x_start_mm: float = Field(description="Start axial X position from left end in mm.")
+    x_end_mm: float = Field(description="End axial X position from left end in mm.")
+    across_flats_mm: float = Field(description="Distance across the two parallel flats in mm.")
+    angle_deg: float = Field(default=0.0, description="Orientation angle around shaft axis in degrees (0 or 90).")
+
+
+class ShaftEndHolePatternSpec(BaseModel):
+    """Axial end-face hole or bolt-circle hole pattern on a shaft end."""
+
+    end: Literal["left", "right"] = Field(default="right", description="Shaft end face ('left' at X=0 or 'right' at X=L).")
+    pcd_mm: float = Field(default=0.0, description="Bolt hole pitch circle diameter in mm (0 for centered axial hole).")
+    count: int = Field(default=1, description="Number of equally spaced holes.")
+    diameter_mm: float = Field(default=6.0, description="Hole diameter in mm.")
+    depth_mm: float = Field(default=15.0, description="Blind hole depth in mm.")
+    thread_spec: Optional[str] = Field(default=None, description="Optional thread designation such as 'M12x1.75'.")
+    start_angle_deg: float = Field(default=0.0, description="Starting angle in degrees for the first hole.")
+
+
+class ShaftRadialHoleSpec(BaseModel):
+    """Radial cross-hole or oil hole drilled perpendicular to the shaft axis."""
+
+    x_mm: float = Field(description="Axial X position from left end in mm.")
+    diameter_mm: float = Field(description="Hole diameter in mm.")
+    through_all: bool = Field(default=True, description="True if through-all cross hole, False if blind.")
+    depth_mm: Optional[float] = Field(default=None, description="Blind depth in mm if not through_all.")
+    angle_deg: float = Field(default=0.0, description="Orientation angle around shaft axis in degrees (0 or 90).")
+
+
 class ShaftOrBoltSpec(BaseModel):
     """Revolved shaft, stud, pin, screw, or stepped spindle."""
 
     total_length_mm: float = Field(description="Total axial length in mm.")
     steps: List[ShaftStepSpec] = Field(description="Ordered segments from left (X=0) to right.")
     bore_diameter_mm: float = Field(default=0.0, description="Optional axial through-bore diameter in mm (0 if solid).")
+    wrench_flats: List[ShaftWrenchFlatSpec] = Field(default_factory=list, description="Optional symmetric wrench flats machined on shaft sections.")
+    end_bolt_holes: List[ShaftEndHolePatternSpec] = Field(default_factory=list, description="Optional axial holes or bolt-circle patterns on shaft end faces.")
+    radial_holes: List[ShaftRadialHoleSpec] = Field(default_factory=list, description="Optional radial cross-holes or oil holes along the shaft.")
 
 
 class VPulleySpec(BaseModel):
@@ -118,6 +152,8 @@ class BushingOrFlangeSpec(BaseModel):
     bolt_hole_count: int = Field(default=0, description="Number of equally spaced bolt holes on PCD.")
     bolt_hole_diameter_mm: float = Field(default=0.0, description="Diameter of each bolt hole in mm.")
     chamfer_mm: float = Field(default=0.0, description="Optional outer/bore end chamfer in mm.")
+    bore_fillet_mm: float = Field(default=0.0, description="Optional bore end fillet radius in mm (0 if none).")
+    step_fillet_mm: float = Field(default=0.0, description="Optional fillet radius at flange-to-hub inner step corner in mm (0 if none).")
 
 
 class ProfileTubeSpec(BaseModel):
@@ -208,6 +244,7 @@ class TaskRecord(BaseModel):
     source_kind: str = "image"  # image | wmf | dwg | dxf | dwf | dwfx | pdf
     source_group: str = ""
     dxf_path: str = ""
+    part_crop_path: str = ""
     vector_summary: str = ""
     rotation_deg: int = 0  # User/auto clockwise rotation applied to original image
 
@@ -229,7 +266,16 @@ class TaskRecord(BaseModel):
     preview_drw_path: str = ""
     qa_score: Optional[int] = None
     qa_summary: str = ""
+    qa_repair_round: int = 0
     notes: str = ""
+
+    file_md5: str = ""
+    file_size: int = 0
+    file_mtime_ns: int = 0
+    md5_state: str = ""  # "" | "exact" | "modified" | "new"
+    previous_md5: str = ""
+    previous_spec_json: str = ""
+    previous_custom_script: str = ""
 
     def get_spec(self) -> Optional[BlueprintSpec]:
         if not self.spec_json.strip():

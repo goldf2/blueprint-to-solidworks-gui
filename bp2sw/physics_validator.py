@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from .schemas import BlueprintSpec
+from .schemas import BlueprintSpec, QAIssue, QAReport
+
+
+_PARAMETRIC_CATEGORY_ATTR: Dict[str, str] = {
+    "plate_with_holes": "plate",
+    "shaft_or_bolt": "shaft_or_bolt",
+    "v_pulley": "v_pulley",
+    "bushing_or_flange": "bushing_or_flange",
+    "profile_tube": "profile_tube",
+}
 
 
 DENSITY_G_CM3 = {
@@ -80,11 +90,50 @@ def validate_blueprint_spec(spec: BlueprintSpec) -> ValidationResult:
         if s.total_length_mm > 0 and abs(sum_len - s.total_length_mm) > 0.5:
             warnings.append(f"各轴段长度之和 ({sum_len:.2f}mm) 与总长 ({s.total_length_mm:.2f}mm) 不一致。")
         v = 0.0
+        step_spans = []
+        cur_x = 0.0
         for st in s.steps:
             r_out = st.diameter_mm / 2.0
             r_in = s.bore_diameter_mm / 2.0
             v += math.pi * max(r_out**2 - r_in**2, 0.0) * st.length_mm
-        vol_mm3 = v
+            step_spans.append((cur_x, cur_x + st.length_mm, st.diameter_mm))
+            cur_x += st.length_mm
+
+        for wf in s.wrench_flats:
+            if wf.x_end_mm <= wf.x_start_mm or wf.across_flats_mm <= 0:
+                continue
+            h_af = wf.across_flats_mm / 2.0
+            for sx0, sx1, sdia in step_spans:
+                ov0 = max(sx0, wf.x_start_mm)
+                ov1 = min(sx1, wf.x_end_mm)
+                ov_len = ov1 - ov0
+                r_step = sdia / 2.0
+                if ov_len > 0 and h_af < r_step:
+                    seg_area = (r_step ** 2) * math.acos(h_af / r_step) - h_af * math.sqrt(max(r_step ** 2 - h_af ** 2, 0.0))
+                    v -= 2.0 * seg_area * ov_len
+
+        for eh in s.end_bolt_holes:
+            if eh.count > 0 and eh.diameter_mm > 0 and eh.depth_mm > 0:
+                v -= eh.count * math.pi * (eh.diameter_mm / 2.0) ** 2 * eh.depth_mm
+
+        for rh in s.radial_holes:
+            if rh.diameter_mm <= 0:
+                continue
+            d_local = 0.0
+            for sx0, sx1, sdia in step_spans:
+                if sx0 - 1e-6 <= rh.x_mm <= sx1 + 1e-6:
+                    d_local = sdia
+                    break
+            if d_local <= 0.0 and step_spans:
+                d_local = step_spans[0][2]
+            eff_wall = max(d_local - max(s.bore_diameter_mm, 0.0), 0.0)
+            if rh.through_all or not rh.depth_mm:
+                eff_len = eff_wall
+            else:
+                eff_len = min(max(rh.depth_mm, 0.0), eff_wall)
+            v -= math.pi * (rh.diameter_mm / 2.0) ** 2 * eff_len
+
+        vol_mm3 = max(v, 0.0)
 
     elif spec.category == "v_pulley" and spec.v_pulley:
         vp = spec.v_pulley
@@ -153,3 +202,184 @@ def validate_blueprint_spec(spec: BlueprintSpec) -> ValidationResult:
         warnings=warnings,
         ok=len(warnings) == 0,
     )
+
+
+def _has_populated_subspec(spec: BlueprintSpec) -> bool:
+    """Return True if spec is non-parametric or its matching parametric sub-model is populated."""
+    sub_attr = _PARAMETRIC_CATEGORY_ATTR.get(spec.category)
+    if sub_attr is None:
+        return True
+    return getattr(spec, sub_attr, None) is not None
+
+
+def needs_spec_self_check_retry(
+    spec: BlueprintSpec,
+    val: ValidationResult,
+) -> Tuple[bool, List[str]]:
+    """Determine whether Stage-1 blueprint reading should trigger a physics self-check re-read."""
+    reasons: List[str] = []
+    if val.warnings:
+        reasons.extend(val.warnings)
+    if spec.confidence < 0.72:
+        reasons.append(
+            f"识图置信度偏低 ({spec.confidence:.2f} < 0.72)，请放大零件主体视图逐项核对关键尺寸与公差。"
+        )
+    sub_attr = _PARAMETRIC_CATEGORY_ATTR.get(spec.category)
+    if sub_attr is not None and getattr(spec, sub_attr, None) is None:
+        reasons.append(
+            f"类别为 {spec.category}，但对应参数化子结构 `{sub_attr}` 缺失（为 None），"
+            "请补全完整几何参数或改用 custom_script。"
+        )
+    return (len(reasons) > 0, reasons)
+
+
+def is_better_or_equal_spec_candidate(
+    cand_spec: BlueprintSpec,
+    cand_val: ValidationResult,
+    prev_spec: BlueprintSpec,
+    prev_val: ValidationResult,
+) -> bool:
+    """Compare Stage-1 self-check candidate against previous spec.
+
+    Never replaces a populated parametric spec with a missing-submodel spec;
+    prefers populated sub-spec, fewer physics warnings, and higher confidence.
+    """
+    cand_pop = _has_populated_subspec(cand_spec)
+    prev_pop = _has_populated_subspec(prev_spec)
+    if prev_pop and not cand_pop:
+        return False
+    if cand_pop and not prev_pop:
+        return True
+    cand_key = (-len(cand_val.warnings), float(cand_spec.confidence))
+    prev_key = (-len(prev_val.warnings), float(prev_spec.confidence))
+    return cand_key >= prev_key
+
+
+_PURE_2D_DRAWING_CTX_RE = re.compile(
+    r"2D|二维|工程图|剖视图|剖面图|主视图|左视图|右视图|俯视图|端视图|投影视图"
+    r"|标题栏|技术要求|中心线|中心符号|分度圆|剖切|虚线|drawing|title\s*block|centerline",
+    re.IGNORECASE,
+)
+
+_PURE_2D_ANNOTATION_OMISSION_RE = re.compile(
+    r"(?:未标[注出]?|漏标[注]?|缺标[注]?|少标[注]?|未注[明出]?|未绘制(?:中心线|分度圆|虚线|剖面线|符号)"
+    r"|遗漏[^，。；;\n]{0,20}(?:标注|尺寸|公差|粗糙度|注释|说明|中心线|中心符号|分度圆|符号|文字|技术要求|标题栏|剖面线|剖视|虚线|PCD)"
+    r"|缺[少失][^，。；;\n]{0,20}(?:标注|尺寸标注|公差标注|粗糙度标注|注释|说明|中心线|中心符号|分度圆|符号|技术要求|标题栏|剖面线|剖切|虚线|PCD|比例|图号|文字)"
+    r"|(?:missing|omitted|lacks?)\s+[^.,;\n]{0,24}(?:dimension|annotation|callout|centerline|section\s+label|title\s*block|tech\s*note|tolerance|pcd|hidden\s+line))",
+    re.IGNORECASE,
+)
+
+_THREE_D_OR_VALUE_DEFECT_RE = re.compile(
+    r"(?:(?:3D|三维|实体|模型|建模|造型|立体|几何|轮廓|外形)[^，。；;\n,!！?？]{0,14}"
+    r"(?:错|误|缺|漏|少|多|偏|不符|不一致|异常|问题|变形|失真|未建|未打出|未切除|未加工|未生成|未做出|未开|反了|不对|差异|需修|不匹配)"
+    r"|(?:错|误|缺|漏|少|未建|修改|修正|重建|重新建模|切换)[^，。；;\n,!！?？]{0,10}"
+    r"(?:3D|三维|实体|模型|建模|造型|几何|轮廓|特征|custom_script|BlueprintSpec|参数化|模板)"
+    r"|漏孔|少孔|多孔|孔数|孔位|槽数|缺键槽|缺倒角|缺圆角|漏特征|加强筋|折弯|穿透"
+    r"|未打出|未切除|未加工|未生成|未做出|未开|重新建模"
+    r"|没有(?!(?:标[注出]?|尺寸|公差|粗糙度|中心线|分度圆|虚线|剖面线|标题栏|技术要求|注释|说明|符号|PCD))"
+    r"|应为[^，。；;\n]{1,12}(?:而非|而不是)|改为"
+    r"|壁厚错|厚度错|直径错|长度错|角度错|尺寸错|数值错|标错|误标|读错|算错"
+    r"|偏差|不符|不一致|不对|错误|偏大|偏小|偏长|偏短|数量级|过长|过短|过大|过小|135°"
+    r"|(?:缺[少失]|遗漏)[^，。；;\n]{0,12}(?:孔|键槽|带槽|凹槽|长圆槽|台阶|阶梯|扁方|凸台|法兰|轮毂|倒角|圆角|螺纹|特征)"
+    r"(?!(?:的)?(?:标注|尺寸|公差|注释|说明|符号|文字|中心线|PCD))"
+    r"|(?:增加|补充|添加|补齐)[^，。；;\n]{0,8}(?:孔|键槽|带槽|凹槽|长圆槽|台阶|阶梯|扁方|凸台|法兰|轮毂|倒角|圆角|螺纹|槽|特征)"
+    r"(?!(?:的)?(?:标注|尺寸|公差|注释|说明|符号|文字|中心线|PCD))"
+    r"|(?:wrong|incorrect|mismatch|has\s+no"
+    r"|\bno\s+(?:\w+\s+){0,2}(?:hole|slot|keyway|groove|chamfer|fillet|step|boss|rib|feature)s?"
+    r"|\b(?:add|create|cut|drill|model|fix)\s+(?:\d+\s+)?(?:[\w-]+\s+){0,2}(?:hole|slot|keyway|groove|chamfer|fillet|step|boss|rib|feature|flange|hub|thread|wall)s?(?!\s+(?:dimension|annotation|callout|label|note|tolerance))"
+    r"|missing\s+(?:hole|keyway|groove|step|chamfer|fillet|feature|boss|slot|rib)"
+    r"|3d\s+(?:model|geometry|solid|shape)\s+(?:error|wrong|defect|mismatch|missing)))",
+    re.IGNORECASE,
+)
+
+_POSITIVE_NEGATION_RE = re.compile(
+    r"无明显(?:偏差|错误|问题|差异|异常|缺陷)|无(?:偏差|错误|问题|异常|差异|缺陷)|没有(?:明显)?(?:偏差|错误|问题|异常|差异|缺陷)"
+    r"|\bno\s+(?:obvious\s+|3d\s+)?(?:error|defect|mismatch|deviation|issue)s?\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[，。；;\n]+|\s*(?:并且|而且|且|同时|但是|但)\s*|\s+\b(?:and|while|but)\b\s+",
+    re.IGNORECASE,
+)
+
+_PURE_2D_DRAFTING_ONLY_FRAGMENT_RE = re.compile(
+    r"^\s*(?:the\s+|a\s+|an\s+|some\s+|its\s+)?"
+    r"(?:(?:2d|drawing|view|section|end\s+view|front\s+view|title\s*block|tech(?:nical)?\s*notes?|dimension|annotation|callout|centerline|center\s*mark|pcd|tolerance|roughness|hidden\s+line|hatch|symbol|label|text|note)s?"
+    r"|(?:2D|二维|工程图|视图|剖视图|端视图|主视图|标题栏|技术要求|标注|尺寸标注|公差标注|粗糙度标注|中心线|中心符号|分度圆|剖面线|虚线|注释|说明|PCD|符号|文字))"
+    r"(?:\s+(?:of|for|on|in)\s+[\wØ×./+-]+)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_3d_or_value_defect_signal(text: str, *, strip_positive_negations: bool = False) -> bool:
+    """Return True if text indicates a 3D geometry, missing physical feature, or wrong dimension value defect."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if strip_positive_negations:
+        cleaned = _POSITIVE_NEGATION_RE.sub("", cleaned)
+    return bool(_THREE_D_OR_VALUE_DEFECT_RE.search(cleaned))
+
+
+def _is_pure_2d_drawing_annotation_omission(issue: QAIssue) -> bool:
+    """Return True iff every clause of issue explicitly describes only a 2D drawing annotation/drafting
+    omission with zero 3D/geometry/physical-feature/dimension-value defect signals (fail-closed)."""
+    desc = (issue.description or "").strip()
+    fix = (issue.suggested_fix or "").strip()
+    combined = f"{desc} {fix}".strip()
+    if not desc:
+        return False
+    if _has_3d_or_value_defect_signal(combined):
+        return False
+    if not _PURE_2D_DRAWING_CTX_RE.search(combined):
+        return False
+    if not _PURE_2D_ANNOTATION_OMISSION_RE.search(desc):
+        return False
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(desc) if c and c.strip()]
+    if not clauses:
+        return False
+    return all(
+        bool(_PURE_2D_ANNOTATION_OMISSION_RE.search(cl))
+        or bool(_PURE_2D_DRAFTING_ONLY_FRAGMENT_RE.match(cl))
+        for cl in clauses
+    )
+
+
+def needs_qa_repair(
+    report: QAReport,
+    pass_threshold: int = 85,
+) -> Tuple[bool, str]:
+    """Determine whether Stage-3 visual QA should trigger an automatic closed-loop repair round."""
+    has_critical = any(issue.severity == "critical" for issue in report.issues)
+    if report.passed and report.score >= pass_threshold and not has_critical:
+        return False, ""
+
+    summary = (report.summary or "").strip()
+    actionable = [i for i in report.issues if i.severity in ("critical", "warning")]
+    if (
+        actionable
+        and all(_is_pure_2d_drawing_annotation_omission(i) for i in actionable)
+        and not _has_3d_or_value_defect_signal(summary, strip_positive_negations=True)
+    ):
+        return False, ""
+
+    lines: List[str] = [
+        f"视觉质检未达标（评分：{report.score}/100，及格线：{pass_threshold}，结论：{'通过' if report.passed else '未通过'}）。"
+    ]
+    if summary:
+        lines.append(f"质检摘要：{summary}")
+
+    if actionable:
+        lines.append("主要缺陷与修复建议：")
+        for idx, issue in enumerate(actionable, start=1):
+            sev_label = "严重" if issue.severity == "critical" else "警告"
+            desc = (issue.description or "").strip()
+            fix = (issue.suggested_fix or "").strip()
+            fix_part = f"；建议修复：{fix}" if fix else ""
+            lines.append(f"{idx}. [{sev_label}] {desc}{fix_part}")
+
+    lines.append(
+        "修复重点：请聚焦修正 3D 实体几何造型与 BlueprintSpec 参数（尺寸/孔位/特征/类别），无需尝试修改 2D 工程图自动标注逻辑。"
+    )
+    return True, "\n".join(lines)

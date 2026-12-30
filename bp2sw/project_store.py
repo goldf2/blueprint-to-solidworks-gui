@@ -1,0 +1,2393 @@
+"""Two-mode project storage (Decorated .bp2sw Folder Package & .bp2sw_folder.json) and MD5 4-state reconciliation.
+
+Headless core module with zero GUI toolkit dependencies.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import datetime
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+
+from pydantic import ValidationError
+
+from .cad_ingest import ingest_source_file
+from .config import atomic_write_text
+from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
+from .schemas import BlueprintSpec, TaskRecord
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION: int = 1
+PACKAGE_EXT: str = ".bp2sw"
+PROJECT_DB_NAME: str = ".bp2sw_project.db"
+PROJECT_ICON_NAME: str = ".bp2sw_icon.ico"
+DESKTOP_INI_NAME: str = "desktop.ini"
+BACKUP_DIR_NAME: str = ".bp2sw_backups"
+
+SOURCES_DIR_NAME: str = "00_原始图纸_Sources"
+SPECS_DIR_NAME: str = "00_图纸解析规格_Specs"
+BOM_DIR_NAME: str = "00_BOM"
+PARTS_DIR_NAME: str = "01_零件_Parts"
+DRAWINGS_DIR_NAME: str = "03_工程图_Drawings"
+COST_DIR_NAME: str = "04_工艺与报价_Cost"
+
+STANDARD_PACKAGE_SUBDIRS: Tuple[str, ...] = (
+    SOURCES_DIR_NAME,
+    SPECS_DIR_NAME,
+    BOM_DIR_NAME,
+    PARTS_DIR_NAME,
+    DRAWINGS_DIR_NAME,
+    COST_DIR_NAME,
+)
+
+FOLDER_MANIFEST_NAME: str = ".bp2sw_folder.json"
+FOLDER_MANIFEST_SCHEMA_VERSION: str = "1.0"
+
+REQUIRED_TABLES: FrozenSet[str] = frozenset(
+    {
+        "project_meta",
+        "drawings",
+        "folder_snapshots",
+    }
+)
+
+REQUIRED_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "project_meta": frozenset({"key", "value"}),
+    "drawings": frozenset(
+        {
+            "task_id",
+            "position",
+            "drawing_number",
+            "part_name",
+            "material",
+            "source_group",
+            "original_filename",
+            "source_rel_path",
+            "image_rel_path",
+            "dxf_rel_path",
+            "spec_rel_path",
+            "part_rel_path",
+            "step_rel_path",
+            "drawing_rel_path",
+            "pdf_rel_path",
+            "dwg_rel_path",
+            "preview_3d_rel_path",
+            "preview_drw_rel_path",
+            "file_md5",
+            "file_size",
+            "mtime_ns",
+            "md5_state",
+            "previous_md5",
+            "previous_spec_json",
+            "previous_custom_script",
+            "record_json",
+            "updated_at",
+        }
+    ),
+    "folder_snapshots": frozenset(
+        {
+            "folder_key",
+            "folder_path",
+            "bom_path",
+            "files_json",
+            "updated_at",
+        }
+    ),
+}
+
+_REL_COL_ALLOWED_SUBDIRS: Dict[str, Tuple[str, ...]] = {
+    "source_rel_path": (SOURCES_DIR_NAME,),
+    "image_rel_path": (SOURCES_DIR_NAME, "_cad_cache"),
+    "dxf_rel_path": (SOURCES_DIR_NAME, "_cad_cache"),
+    "spec_rel_path": (SPECS_DIR_NAME,),
+    "bom_rel_path": (BOM_DIR_NAME,),
+    "part_rel_path": (PARTS_DIR_NAME,),
+    "step_rel_path": (PARTS_DIR_NAME,),
+    "drawing_rel_path": (DRAWINGS_DIR_NAME,),
+    "pdf_rel_path": (DRAWINGS_DIR_NAME,),
+    "dwg_rel_path": (DRAWINGS_DIR_NAME,),
+    "preview_3d_rel_path": ("_previews",),
+    "preview_drw_rel_path": ("_previews",),
+}
+
+_FORBIDDEN_INTERNAL_FILENAMES: FrozenSet[str] = frozenset(
+    {
+        DESKTOP_INI_NAME.lower(),
+        PROJECT_ICON_NAME.lower(),
+        PROJECT_DB_NAME.lower(),
+        f"{PROJECT_DB_NAME}-wal".lower(),
+        f"{PROJECT_DB_NAME}-shm".lower(),
+        f"{PROJECT_DB_NAME}-journal".lower(),
+        FOLDER_MANIFEST_NAME.lower(),
+    }
+)
+
+INTERNAL_CACHE_DIR_NAMES: FrozenSet[str] = frozenset(
+    {
+        "_db_cache",
+        "_cad_cache",
+        "_previews",
+        "_antigravity_bridge",
+        ".bp2sw_backups",
+    }
+)
+
+MD5_CHUNK_SIZE: int = 1024 * 1024  # 1 MiB streaming buffer
+SQLITE_MAGIC_HEADER: bytes = b"SQLite format 3\x00"
+
+_FILE_ATTRIBUTE_READONLY: int = 0x1
+_FILE_ATTRIBUTE_HIDDEN: int = 0x2
+_FILE_ATTRIBUTE_SYSTEM: int = 0x4
+_FILE_ATTRIBUTE_NORMAL: int = 0x80
+_INVALID_FILE_ATTRIBUTES: int = 0xFFFFFFFF
+
+_WINDOWS_RESERVED_NAMES: FrozenSet[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+class ProjectStoreError(RuntimeError):
+    """Raised when project package validation, backup, restore, or merge fails closed."""
+
+
+@dataclass
+class BackupInfo:
+    path: Path
+    filename: str
+    size_bytes: int
+    created_at: str
+
+
+@dataclass
+class MergeReport:
+    added: int = 0
+    updated: int = 0
+    skipped: int = 0
+    files_copied: int = 0
+    backup_path: Optional[Path] = None
+
+
+@dataclass
+class ReconcileExactHit:
+    task_id: str
+    drawing_number: str
+    filename: str
+    file_md5: str
+    source_origin: str
+
+
+@dataclass
+class ReconcileModifiedItem:
+    task_id: str
+    drawing_number: str
+    filename: str
+    old_md5: str
+    new_md5: str
+    match_reason: str
+
+
+@dataclass
+class ReconcileMissingItem:
+    folder: str
+    filename: str
+    drawing_number: str = ""
+    part_name: str = ""
+    file_md5: str = ""
+
+
+@dataclass
+class ReconcileMovedItem:
+    old_folder: str
+    old_filename: str
+    new_path: str
+    drawing_number: str = ""
+    file_md5: str = ""
+
+
+@dataclass
+class ReconcileNewItem:
+    task_id: str
+    drawing_number: str
+    filename: str
+    file_md5: str
+
+
+@dataclass
+class ReconciliationReport:
+    exact_hits: List[ReconcileExactHit] = field(default_factory=list)
+    modified_files: List[ReconcileModifiedItem] = field(default_factory=list)
+    missing_files: List[ReconcileMissingItem] = field(default_factory=list)
+    moved_files: List[ReconcileMovedItem] = field(default_factory=list)
+    new_files: List[ReconcileNewItem] = field(default_factory=list)
+
+    def summary_line(self) -> str:
+        missing_or_moved = len(self.missing_files) + len(self.moved_files)
+        return (
+            f"命中MD5缓存 {len(self.exact_hits)} 张 | "
+            f"图纸变动 {len(self.modified_files)} 张 | "
+            f"新增 {len(self.new_files)} 张 | "
+            f"缺失/迁移 {missing_or_moved} 张"
+        )
+
+    def has_findings(self) -> bool:
+        return bool(
+            self.exact_hits
+            or self.modified_files
+            or self.missing_files
+            or self.moved_files
+            or self.new_files
+        )
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def _norm_path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def compute_file_md5(path: Path | str) -> Tuple[str, int, int]:
+    """Compute lowercase 32-hex MD5 using 1 MiB streaming reads; return (md5, size, mtime_ns)."""
+    p = Path(path)
+    hasher = hashlib.md5()
+    with open(p, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        while True:
+            chunk = fh.read(MD5_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower(), int(st.st_size), int(st.st_mtime_ns)
+
+
+def sanitize_filename(name: str, fallback: str = "file", fallback_ext: str = "") -> str:
+    """Sanitize a filename safely for Windows/POSIX filesystems without path traversal."""
+    raw = str(name or "").replace("\\", "/")
+    raw = raw.rsplit("/", 1)[-1]
+    raw = _DRIVE_PREFIX_RE.sub("", raw)
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", raw).strip().strip(".")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = fallback
+
+    stem, ext = os.path.splitext(cleaned)
+    stem = stem.strip().rstrip(". ")
+    if not stem or stem in (".", ".."):
+        stem = fallback
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        stem = f"_{stem}"
+
+    if not ext and fallback_ext:
+        ext = fallback_ext if fallback_ext.startswith(".") else f".{fallback_ext}"
+    ext = _UNSAFE_FILENAME_RE.sub("", ext)
+
+    max_stem_len = max(16, 120 - len(ext))
+    if len(stem) > max_stem_len:
+        stem = stem[:max_stem_len].rstrip(". ") or fallback
+    return f"{stem}{ext}"
+
+
+def sanitize_spec_stem(label: str, fallback: str = "spec") -> str:
+    """Sanitize a drawing number or label into a safe filename stem (preserving '/' as '_')."""
+    raw = _DRIVE_PREFIX_RE.sub("", str(label or "").strip())
+    raw = raw.replace("\\", "_").replace("/", "_")
+    while ".." in raw:
+        raw = raw.replace("..", "_")
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", raw)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" ._")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = fallback
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    if len(cleaned) > 100:
+        cleaned = cleaned[:100].rstrip(" ._") or fallback
+    return cleaned
+
+
+def sanitize_rel_subpath(subpath: str) -> Path:
+    """Convert an arbitrary group/subpath into a safe relative Path that cannot escape root."""
+    if not subpath:
+        return Path()
+    raw = _DRIVE_PREFIX_RE.sub("", str(subpath).replace("\\", "/"))
+    parts: List[str] = []
+    for seg in raw.split("/"):
+        s = seg.strip()
+        if not s or s in (".", ".."):
+            continue
+        safe_seg = sanitize_filename(s, fallback="group")
+        if safe_seg and safe_seg not in (".", ".."):
+            parts.append(safe_seg)
+    return Path(*parts) if parts else Path()
+
+
+def ensure_package_dir_name(name: str) -> str:
+    """Sanitize an equipment package name and ensure it ends with `.bp2sw`."""
+    raw = str(name or "").strip()
+    if raw.lower().endswith(PACKAGE_EXT):
+        raw = raw[: -len(PACKAGE_EXT)]
+    safe = sanitize_filename(raw, fallback="EquipmentProject")
+    if safe.lower().endswith(PACKAGE_EXT):
+        return safe
+    return f"{safe}{PACKAGE_EXT}"
+
+
+def _package_stem(pkg_root: Path) -> str:
+    name = pkg_root.name
+    if name.lower().endswith(PACKAGE_EXT):
+        stem = name[: -len(PACKAGE_EXT)]
+    else:
+        stem = pkg_root.stem
+    return sanitize_filename(stem, fallback="project")
+
+
+def _safe_target_in_dir(base_dir: Path, rel_path: Path | str) -> Path:
+    """Resolve `base_dir / rel_path` and verify strict containment inside `base_dir`."""
+    base = base_dir.resolve()
+    rel = Path(rel_path)
+    if rel.is_absolute() or bool(rel.drive):
+        raise ProjectStoreError(f"拒绝使用绝对路径写出到项目目录之外：{rel_path}")
+    target = (base / rel).resolve()
+    if not target.is_relative_to(base) or target == base:
+        raise ProjectStoreError(f"非法相对路径，拒绝越界访问：{rel_path}")
+    return target
+
+
+def _validate_rel_path_for_column(base_root: Path, rel_path: str, col_name: str) -> Tuple[Path, str]:
+    """Validate that `rel_path` resolves strictly inside an allowed package subdirectory for `col_name`."""
+    raw = str(rel_path or "").strip()
+    if not raw:
+        raise ProjectStoreError(f"相对路径为空 ({col_name})")
+    normalized = raw.replace("\\", "/")
+    if _DRIVE_PREFIX_RE.match(normalized):
+        raise ProjectStoreError(f"拒绝含盘符的非法相对路径 ({col_name})：{raw}")
+    rel_obj = Path(normalized)
+    if rel_obj.is_absolute() or bool(rel_obj.drive) or ".." in rel_obj.parts:
+        raise ProjectStoreError(f"拒绝绝对路径或目录穿越 ({col_name})：{raw}")
+
+    allowed_dirs = _REL_COL_ALLOWED_SUBDIRS.get(col_name)
+    if not allowed_dirs:
+        raise ProjectStoreError(f"未知的相对路径列：{col_name}")
+
+    base = base_root.resolve()
+    resolved = (base / rel_obj).resolve()
+    if not resolved.is_relative_to(base) or resolved == base:
+        raise ProjectStoreError(f"路径越界拒绝访问 ({col_name})：{raw}")
+
+    rel_parts = resolved.relative_to(base).parts
+    if len(rel_parts) < 2:
+        raise ProjectStoreError(f"拒绝访问项目包根目录文件 ({col_name})：{raw}")
+
+    allowed_lower = {d.lower() for d in allowed_dirs}
+    if rel_parts[0].lower() not in allowed_lower:
+        raise ProjectStoreError(
+            f"路径 {raw} 不在列 {col_name} 允许的子目录范围内 ({', '.join(allowed_dirs)})"
+        )
+
+    if any(part.lower() in _FORBIDDEN_INTERNAL_FILENAMES for part in rel_parts):
+        raise ProjectStoreError(f"拒绝读写项目包内部受保护文件 ({col_name})：{raw}")
+    if any(part.lower() == BACKUP_DIR_NAME.lower() for part in rel_parts):
+        raise ProjectStoreError(f"拒绝通过资源列访问备份目录 ({col_name})：{raw}")
+
+    return resolved, resolved.relative_to(base).as_posix()
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy `src` to `dst` via a same-directory temp file + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        with open(src, "rb") as rfh, open(tmp_path, "wb") as wfh:
+            shutil.copyfileobj(rfh, wfh, length=MD5_CHUNK_SIZE)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        os.replace(tmp_path, dst)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _clear_win_hidden_system_ro(path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), _FILE_ATTRIBUTE_NORMAL)
+    except Exception:
+        pass
+
+
+def _set_win_attributes(path: Path, attrs: int) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs)
+    except Exception:
+        pass
+
+
+def _add_win_dir_readonly(path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        cur = int(k32.GetFileAttributesW(str(path)))
+        if cur == _INVALID_FILE_ATTRIBUTES:
+            k32.SetFileAttributesW(str(path), _FILE_ATTRIBUTE_READONLY)
+        else:
+            k32.SetFileAttributesW(str(path), cur | _FILE_ATTRIBUTE_READONLY)
+    except Exception:
+        pass
+
+
+def find_default_icon_path() -> Optional[Path]:
+    """Locate bundled `assets/app_icon.ico` across source tree and PyInstaller frozen builds."""
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "app_icon.ico")
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / "app_icon.ico")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def decorate_project_folder(
+    pkg_root: Path | str,
+    icon_source_path: Optional[Path | str] = None,
+) -> bool:
+    """Decorate a `.bp2sw` folder with `.bp2sw_icon.ico` + `desktop.ini` + Explorer attributes."""
+    root = Path(pkg_root).resolve()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        icon_src: Optional[Path] = None
+        if icon_source_path:
+            cand = Path(icon_source_path)
+            if cand.is_file():
+                icon_src = cand
+        if icon_src is None:
+            icon_src = find_default_icon_path()
+
+        dst_icon = root / PROJECT_ICON_NAME
+        if icon_src is not None:
+            if dst_icon.exists():
+                _clear_win_hidden_system_ro(dst_icon)
+            if icon_src.resolve() != dst_icon.resolve():
+                shutil.copy2(icon_src, dst_icon)
+            _set_win_attributes(dst_icon, _FILE_ATTRIBUTE_HIDDEN | _FILE_ATTRIBUTE_SYSTEM)
+
+        ini_path = root / DESKTOP_INI_NAME
+        if ini_path.exists():
+            _clear_win_hidden_system_ro(ini_path)
+        ini_text = (
+            "[.ShellClassInfo]\r\n"
+            f"IconResource={PROJECT_ICON_NAME},0\r\n"
+            "InfoTip=Blueprint-to-SolidWorks Project Package\r\n"
+        )
+        ini_path.write_bytes(ini_text.encode("utf-16"))
+        _set_win_attributes(ini_path, _FILE_ATTRIBUTE_HIDDEN | _FILE_ATTRIBUTE_SYSTEM)
+        _add_win_dir_readonly(root)
+        return True
+    except OSError as exc:
+        logger.warning("项目包图标装饰失败 (%s): %s", root, exc)
+        return False
+
+
+def validate_project_db_file(db_path: Path | str) -> Dict[str, str]:
+    """Validate SQLite header, PRAGMA integrity_check, required tables, and schema_version."""
+    p = Path(db_path)
+    if not p.is_file():
+        raise ProjectStoreError(f"项目数据库文件不存在：{p}")
+    try:
+        size = p.stat().st_size
+    except OSError as exc:
+        raise ProjectStoreError(f"无法访问项目数据库文件 ({p.name})：{exc}") from exc
+    if size < len(SQLITE_MAGIC_HEADER):
+        raise ProjectStoreError(f"项目数据库文件已损坏或为空：{p.name}")
+    try:
+        with open(p, "rb") as fh:
+            header = fh.read(len(SQLITE_MAGIC_HEADER))
+    except OSError as exc:
+        raise ProjectStoreError(f"无法读取项目数据库文件 ({p.name})：{exc}") from exc
+    if header != SQLITE_MAGIC_HEADER:
+        raise ProjectStoreError(f"文件不是有效的 SQLite 项目数据库：{p.name}")
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(str(p), timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        check_rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if len(check_rows) != 1 or str(check_rows[0][0]).strip().lower() != "ok":
+            detail = "; ".join(str(r[0]) for r in check_rows[:3])
+            raise ProjectStoreError(f"项目数据库完整性校验失败 ({p.name})：{detail}")
+
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        missing = REQUIRED_TABLES - tables
+        if missing:
+            raise ProjectStoreError(
+                f"项目数据库缺少必要表结构 ({p.name})：{', '.join(sorted(missing))}"
+            )
+
+        for tbl_name, required_cols in REQUIRED_TABLE_COLUMNS.items():
+            actual_cols = {
+                str(r[1])
+                for r in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()
+            }
+            missing_cols = required_cols - actual_cols
+            if missing_cols:
+                raise ProjectStoreError(
+                    f"项目数据库表 {tbl_name} 缺少必要字段 ({p.name})：{', '.join(sorted(missing_cols))}"
+                )
+
+        meta: Dict[str, str] = {
+            str(k): str(v)
+            for k, v in conn.execute("SELECT key, value FROM project_meta").fetchall()
+        }
+        raw_ver = meta.get("schema_version", "").strip()
+        try:
+            ver = int(raw_ver)
+        except ValueError as exc:
+            raise ProjectStoreError(
+                f"项目数据库缺少或包含无效的 schema_version ({raw_ver!r})：{p.name}"
+            ) from exc
+        if ver < 1 or ver > SCHEMA_VERSION:
+            raise ProjectStoreError(
+                f"不支持的项目数据库版本 v{ver}（当前支持 v1..v{SCHEMA_VERSION}）：{p.name}"
+            )
+        return meta
+    except ProjectStoreError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise ProjectStoreError(f"项目数据库校验失败 ({p.name})：{exc}") from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def is_project_package_dir(path: Path | str) -> bool:
+    """Return True if `path` is a directory containing `.bp2sw_project.db`."""
+    p = Path(path)
+    return p.is_dir() and (p / PROJECT_DB_NAME).is_file()
+
+
+_TASK_REL_PATH_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("source_path", "source_rel_path"),
+    ("image_path", "image_rel_path"),
+    ("dxf_path", "dxf_rel_path"),
+    ("part_path", "part_rel_path"),
+    ("step_path", "step_rel_path"),
+    ("drawing_path", "drawing_rel_path"),
+    ("pdf_path", "pdf_rel_path"),
+    ("dwg_path", "dwg_rel_path"),
+    ("preview_3d_path", "preview_3d_rel_path"),
+    ("preview_drw_path", "preview_drw_rel_path"),
+)
+
+
+class EquipmentProjectPackage:
+    """Mode 1: Decorated Windows Folder Package (`<EquipmentName>.bp2sw\\`) with lightweight SQLite index."""
+
+    def __init__(
+        self,
+        pkg_root: Path | str,
+        *,
+        create_if_missing: bool = True,
+        auto_backup_on_open: bool = True,
+        max_backups: int = 10,
+        project_name: str = "",
+        decorate: bool = True,
+        icon_source_path: Optional[Path | str] = None,
+    ) -> None:
+        self.root: Path = Path(pkg_root).resolve()
+        self.max_backups: int = max(1, int(max_backups))
+        self._lock = threading.RLock()
+        self._closed: bool = False
+        self.last_auto_backup_path: Optional[Path] = None
+
+        db_exists = self.db_path.exists()
+        if not create_if_missing:
+            if not self.root.is_dir():
+                raise ProjectStoreError(f"项目包目录不存在：{self.root}")
+            if not db_exists:
+                raise ProjectStoreError(f"目录不是有效的设备项目包（缺少 {PROJECT_DB_NAME}）：{self.root}")
+            validate_project_db_file(self.db_path)
+        elif db_exists:
+            validate_project_db_file(self.db_path)
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        for sub in STANDARD_PACKAGE_SUBDIRS:
+            (self.root / sub).mkdir(parents=True, exist_ok=True)
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._apply_pragmas()
+            self._init_schema(project_name=project_name or self.package_name)
+        except ProjectStoreError:
+            if getattr(self, "_conn", None) is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+            self._closed = True
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            if getattr(self, "_conn", None) is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+            self._closed = True
+            raise ProjectStoreError(f"无法打开或初始化项目数据库 ({self.db_path.name})：{exc}") from exc
+
+        if decorate:
+            decorate_project_folder(self.root, icon_source_path=icon_source_path)
+
+        if db_exists and auto_backup_on_open:
+            self.last_auto_backup_path = self.create_backup(max_backups=self.max_backups)
+
+    def __enter__(self) -> "EquipmentProjectPackage":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    @property
+    def db_path(self) -> Path:
+        return self.root / PROJECT_DB_NAME
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.root / BACKUP_DIR_NAME
+
+    @property
+    def sources_dir(self) -> Path:
+        return self.root / SOURCES_DIR_NAME
+
+    @property
+    def specs_dir(self) -> Path:
+        return self.root / SPECS_DIR_NAME
+
+    @property
+    def bom_dir(self) -> Path:
+        return self.root / BOM_DIR_NAME
+
+    @property
+    def parts_dir(self) -> Path:
+        return self.root / PARTS_DIR_NAME
+
+    @property
+    def drawings_dir(self) -> Path:
+        return self.root / DRAWINGS_DIR_NAME
+
+    @property
+    def cost_dir(self) -> Path:
+        return self.root / COST_DIR_NAME
+
+    @property
+    def package_name(self) -> str:
+        return _package_stem(self.root)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ProjectStoreError("项目包数据库连接已关闭。")
+
+    def _apply_pragmas(self) -> None:
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+
+    def _init_schema(self, *, project_name: str) -> None:
+        now = _now_iso()
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS project_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS drawings (
+                    task_id TEXT PRIMARY KEY,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    drawing_number TEXT DEFAULT '',
+                    part_name TEXT DEFAULT '',
+                    material TEXT DEFAULT '',
+                    source_group TEXT DEFAULT '',
+                    original_filename TEXT DEFAULT '',
+                    source_rel_path TEXT DEFAULT '',
+                    image_rel_path TEXT DEFAULT '',
+                    dxf_rel_path TEXT DEFAULT '',
+                    spec_rel_path TEXT DEFAULT '',
+                    part_rel_path TEXT DEFAULT '',
+                    step_rel_path TEXT DEFAULT '',
+                    drawing_rel_path TEXT DEFAULT '',
+                    pdf_rel_path TEXT DEFAULT '',
+                    dwg_rel_path TEXT DEFAULT '',
+                    preview_3d_rel_path TEXT DEFAULT '',
+                    preview_drw_rel_path TEXT DEFAULT '',
+                    file_md5 TEXT DEFAULT '',
+                    file_size INTEGER DEFAULT 0,
+                    mtime_ns INTEGER DEFAULT 0,
+                    md5_state TEXT DEFAULT '',
+                    previous_md5 TEXT DEFAULT '',
+                    previous_spec_json TEXT DEFAULT '',
+                    previous_custom_script TEXT DEFAULT '',
+                    record_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_drawings_file_md5 ON drawings(file_md5);
+                CREATE INDEX IF NOT EXISTS idx_drawings_position ON drawings(position);
+                CREATE TABLE IF NOT EXISTS folder_snapshots (
+                    folder_key TEXT PRIMARY KEY,
+                    folder_path TEXT NOT NULL,
+                    bom_path TEXT DEFAULT '',
+                    files_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            defaults = {
+                "schema_version": str(SCHEMA_VERSION),
+                "project_name": project_name,
+                "machine_model": "",
+                "bom_rel_path": "",
+                "bom_md5": "",
+                "created_at": now,
+                "updated_at": now,
+            }
+            for k, v in defaults.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO project_meta(key, value) VALUES (?, ?)",
+                    (k, v),
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._conn.commit()
+            except sqlite3.Error:
+                pass
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            try:
+                self._conn.close()
+            finally:
+                self._closed = True
+
+    # ------------------------------------------------------------------
+    # Metadata & Relative Path Helpers
+    # ------------------------------------------------------------------
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self._lock:
+            self._ensure_open()
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM project_meta WHERE key = ?",
+                    (key,),
+                ).fetchone()
+                return str(row["value"]) if row is not None else default
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"读取项目元数据失败 ({key})：{exc}") from exc
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._ensure_open()
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO project_meta(key, value) VALUES (?, ?)",
+                        (key, str(value)),
+                    )
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('updated_at', ?)",
+                        (_now_iso(),),
+                    )
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"写入项目元数据失败 ({key})：{exc}") from exc
+
+    def get_all_meta(self) -> Dict[str, str]:
+        with self._lock:
+            self._ensure_open()
+            try:
+                return {
+                    str(r["key"]): str(r["value"])
+                    for r in self._conn.execute("SELECT key, value FROM project_meta").fetchall()
+                }
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"读取项目元数据失败：{exc}") from exc
+
+    def to_rel_path(self, path_str: str) -> str:
+        """Convert a path inside `self.root` into a POSIX relative path, else return ''."""
+        raw = str(path_str or "").strip()
+        if not raw:
+            return ""
+        try:
+            p = Path(raw).resolve()
+            if p.is_relative_to(self.root):
+                return p.relative_to(self.root).as_posix()
+        except OSError:
+            pass
+        return ""
+
+    def resolve_rel_path(self, rel_path: str) -> str:
+        """Resolve a POSIX relative path inside `self.root`; fail closed on path traversal."""
+        raw = str(rel_path or "").strip()
+        if not raw:
+            return ""
+        rel = Path(raw)
+        if rel.is_absolute():
+            raise ProjectStoreError(f"数据库包含非法的绝对相对路径记录：{raw}")
+        resolved = (self.root / rel).resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ProjectStoreError(f"数据库包含越界相对路径记录：{raw}")
+        return str(resolved)
+
+    # ------------------------------------------------------------------
+    # Source, BOM, Artifact & Spec File Management
+    # ------------------------------------------------------------------
+    def import_source_file(
+        self,
+        src_path: Path | str,
+        *,
+        source_group: str = "",
+        file_md5: str = "",
+    ) -> Tuple[Path, str, int, int, bool]:
+        """Copy source drawing into `00_原始图纸_Sources/` (deduplicating by path/MD5)."""
+        src = Path(src_path).resolve()
+        if not src.is_file():
+            raise ProjectStoreError(f"源图纸文件不存在：{src}")
+        md5_hex, file_size, mtime_ns = compute_file_md5(src)
+        sources_resolved = self.sources_dir.resolve()
+        if src.is_relative_to(sources_resolved):
+            return src, md5_hex, file_size, mtime_ns, False
+
+        sub_rel = sanitize_rel_subpath(source_group)
+        safe_name = sanitize_filename(src.name, fallback="drawing", fallback_ext=src.suffix.lower())
+        target_rel = sub_rel / safe_name if str(sub_rel) not in ("", ".") else Path(safe_name)
+        target = _safe_target_in_dir(self.sources_dir, target_rel)
+
+        if target.is_file():
+            existing_md5, _, _ = compute_file_md5(target)
+            if existing_md5 == md5_hex:
+                return target, md5_hex, file_size, mtime_ns, False
+            stem, ext = os.path.splitext(safe_name)
+            disamb_name = sanitize_filename(f"{stem}_{md5_hex[:8]}{ext}", fallback=f"drawing_{md5_hex[:8]}", fallback_ext=ext)
+            disamb_rel = sub_rel / disamb_name if str(sub_rel) not in ("", ".") else Path(disamb_name)
+            target = _safe_target_in_dir(self.sources_dir, disamb_rel)
+            if target.is_file():
+                existing_md5, _, _ = compute_file_md5(target)
+                if existing_md5 == md5_hex:
+                    return target, md5_hex, file_size, mtime_ns, False
+
+        _atomic_copy_file(src, target)
+        return target, md5_hex, file_size, mtime_ns, True
+
+    def import_bom_file(self, bom_path: Path | str) -> Tuple[Path, str, int]:
+        """Copy BOM Excel file into `00_BOM/` and record relative path & MD5 in metadata."""
+        src = Path(bom_path).resolve()
+        if not src.is_file():
+            raise ProjectStoreError(f"BOM 文件不存在：{src}")
+        md5_hex, file_size, _mtime = compute_file_md5(src)
+        safe_name = sanitize_filename(src.name, fallback="bom.xlsx", fallback_ext=".xlsx")
+        dst = _safe_target_in_dir(self.bom_dir, safe_name)
+        if src != dst:
+            _atomic_copy_file(src, dst)
+        rel = self.to_rel_path(str(dst))
+        with self._lock:
+            self._ensure_open()
+            now = _now_iso()
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('bom_rel_path', ?)",
+                    (rel,),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('bom_md5', ?)",
+                    (md5_hex,),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('updated_at', ?)",
+                    (now,),
+                )
+        return dst, md5_hex, file_size
+
+    def resolve_bom_path(self) -> Optional[Path]:
+        """Resolve stored `bom_rel_path` strictly inside `00_BOM/` if present on disk."""
+        rel = self.get_meta("bom_rel_path", "")
+        if not rel:
+            return None
+        try:
+            resolved, _clean_rel = _validate_rel_path_for_column(self.root, rel, "bom_rel_path")
+        except ProjectStoreError as exc:
+            logger.warning("忽略非法 BOM 相对路径 (%s): %s", rel, exc)
+            return None
+        return resolved if resolved.is_file() else None
+
+    def copy_artifact_into_package(
+        self,
+        src_path: Path | str,
+        target_subdir: Path,
+        *,
+        source_group: str = "",
+    ) -> Optional[Path]:
+        """Copy an existing artifact file into `target_subdir` inside the package root (disambiguating collisions)."""
+        if not src_path:
+            return None
+        src = Path(src_path).resolve()
+        if not src.is_file():
+            return None
+        target_base = target_subdir.resolve()
+        if not target_base.is_relative_to(self.root) or target_base == self.root:
+            raise ProjectStoreError(f"非法目标子目录：{target_subdir}")
+        if src.is_relative_to(self.root):
+            return src
+        sub_rel = sanitize_rel_subpath(source_group)
+        safe_name = sanitize_filename(src.name, fallback="artifact", fallback_ext=src.suffix.lower())
+        rel = sub_rel / safe_name if str(sub_rel) not in ("", ".") else Path(safe_name)
+        dst = _safe_target_in_dir(target_base, rel)
+        src_md5 = compute_file_md5(src)[0]
+        if dst.is_file():
+            if compute_file_md5(dst)[0] == src_md5:
+                return dst
+            stem, ext = os.path.splitext(safe_name)
+            disamb_name = sanitize_filename(
+                f"{stem}_{src_md5[:8]}{ext}",
+                fallback=f"artifact_{src_md5[:8]}",
+                fallback_ext=ext,
+            )
+            disamb_rel = sub_rel / disamb_name if str(sub_rel) not in ("", ".") else Path(disamb_name)
+            dst = _safe_target_in_dir(target_base, disamb_rel)
+            if dst.is_file() and compute_file_md5(dst)[0] == src_md5:
+                return dst
+        _atomic_copy_file(src, dst)
+        return dst
+
+    def sync_spec_files(self, tasks: Sequence[TaskRecord]) -> Dict[str, str]:
+        """Write/update `00_图纸解析规格_Specs/<safe_dno>.json` atomically for all tasks with valid spec_json."""
+        self.specs_dir.mkdir(parents=True, exist_ok=True)
+        valid_entries: List[Tuple[TaskRecord, str]] = []
+        stem_counts: Dict[str, int] = {}
+
+        for task in tasks:
+            raw_spec = (task.spec_json or "").strip()
+            if not raw_spec:
+                continue
+            try:
+                BlueprintSpec.model_validate_json(raw_spec)
+            except Exception:
+                continue
+            base_label = (
+                (task.drawing_number or "").strip()
+                or (Path(task.source_path or task.image_path).stem if (task.source_path or task.image_path) else "")
+                or task.task_id
+            )
+            if base_label.lower().endswith(".json"):
+                base_label = base_label[:-5]
+            base_stem = sanitize_spec_stem(base_label, fallback=sanitize_spec_stem(task.task_id, fallback="spec"))
+            if base_stem.lower().endswith(".json"):
+                base_stem = base_stem[:-5]
+            key = base_stem.lower()
+            stem_counts[key] = stem_counts.get(key, 0) + 1
+            valid_entries.append((task, base_stem))
+
+        spec_rel_map: Dict[str, str] = {}
+        for task, base_stem in valid_entries:
+            if stem_counts.get(base_stem.lower(), 0) > 1:
+                tid_safe = sanitize_filename(task.task_id, fallback="item")
+                fname = sanitize_filename(f"{base_stem}_{tid_safe}.json", fallback=f"spec_{tid_safe}.json", fallback_ext=".json")
+            else:
+                fname = sanitize_filename(f"{base_stem}.json", fallback="spec.json", fallback_ext=".json")
+            target = _safe_target_in_dir(self.specs_dir, fname)
+            content = task.spec_json
+            need_write = True
+            if target.is_file():
+                try:
+                    if target.read_text(encoding="utf-8") == content:
+                        need_write = False
+                except OSError:
+                    need_write = True
+            if need_write:
+                atomic_write_text(target, content, encoding="utf-8")
+            spec_rel_map[task.task_id] = self.to_rel_path(str(target))
+
+        return spec_rel_map
+
+    # ------------------------------------------------------------------
+    # Tasks & Snapshots Persistence
+    # ------------------------------------------------------------------
+    def save_tasks(self, tasks: Sequence[TaskRecord]) -> Dict[str, str]:
+        """Persist task queue to `.bp2sw_project.db` with relative POSIX paths and live-sync spec JSONs."""
+        spec_rel_map = self.sync_spec_files(tasks)
+        now = _now_iso()
+        with self._lock:
+            self._ensure_open()
+            try:
+                existing_rows: Dict[str, Tuple[str, str, str, str]] = {}
+                old_spec_rels: Set[str] = set()
+                for row in self._conn.execute(
+                    "SELECT task_id, record_json, updated_at, original_filename, spec_rel_path FROM drawings"
+                ).fetchall():
+                    existing_rows[str(row["task_id"])] = (
+                        str(row["record_json"]),
+                        str(row["updated_at"]),
+                        str(row["original_filename"] or ""),
+                        str(row["spec_rel_path"] or ""),
+                    )
+                    if row["spec_rel_path"]:
+                        old_spec_rels.add(str(row["spec_rel_path"]))
+
+                keep_ids = {t.task_id for t in tasks}
+                with self._conn:
+                    for old_tid in list(existing_rows.keys()):
+                        if old_tid not in keep_ids:
+                            self._conn.execute("DELETE FROM drawings WHERE task_id = ?", (old_tid,))
+
+                    for pos, task in enumerate(tasks):
+                        rec_json = task.model_dump_json()
+                        prev = existing_rows.get(task.task_id)
+                        spec_rel = spec_rel_map.get(task.task_id, "")
+                        updated_at = (
+                            prev[1]
+                            if (prev is not None and prev[0] == rec_json and prev[3] == spec_rel)
+                            else now
+                        )
+                        src_for_name = task.source_path or task.image_path
+                        orig_fname = Path(src_for_name).name if src_for_name else (prev[2] if prev else "")
+                        rel_vals = {
+                            col: self.to_rel_path(getattr(task, attr, ""))
+                            for attr, col in _TASK_REL_PATH_COLUMNS
+                        }
+                        self._conn.execute(
+                            """
+                            INSERT OR REPLACE INTO drawings (
+                                task_id, position, drawing_number, part_name, material, source_group,
+                                original_filename,
+                                source_rel_path, image_rel_path, dxf_rel_path, spec_rel_path,
+                                part_rel_path, step_rel_path, drawing_rel_path, pdf_rel_path,
+                                dwg_rel_path, preview_3d_rel_path, preview_drw_rel_path,
+                                file_md5, file_size, mtime_ns, md5_state,
+                                previous_md5, previous_spec_json, previous_custom_script,
+                                record_json, updated_at
+                            ) VALUES (
+                                ?, ?, ?, ?, ?, ?,
+                                ?,
+                                ?, ?, ?, ?,
+                                ?, ?, ?, ?,
+                                ?, ?, ?,
+                                ?, ?, ?, ?,
+                                ?, ?, ?,
+                                ?, ?
+                            )
+                            """,
+                            (
+                                task.task_id,
+                                pos,
+                                task.drawing_number,
+                                task.part_name,
+                                task.material,
+                                task.source_group,
+                                orig_fname,
+                                rel_vals["source_rel_path"],
+                                rel_vals["image_rel_path"],
+                                rel_vals["dxf_rel_path"],
+                                spec_rel,
+                                rel_vals["part_rel_path"],
+                                rel_vals["step_rel_path"],
+                                rel_vals["drawing_rel_path"],
+                                rel_vals["pdf_rel_path"],
+                                rel_vals["dwg_rel_path"],
+                                rel_vals["preview_3d_rel_path"],
+                                rel_vals["preview_drw_rel_path"],
+                                task.file_md5,
+                                int(task.file_size or 0),
+                                int(task.file_mtime_ns or 0),
+                                task.md5_state,
+                                task.previous_md5,
+                                task.previous_spec_json,
+                                task.previous_custom_script,
+                                rec_json,
+                                updated_at,
+                            ),
+                        )
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('updated_at', ?)",
+                        (now,),
+                    )
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"保存任务到项目数据库失败：{exc}") from exc
+
+            # Remove stale previously-managed spec JSONs that are no longer referenced
+            self._prune_stale_spec_files(old_spec_rels, set(spec_rel_map.values()))
+
+        return spec_rel_map
+
+    def _prune_stale_spec_files(self, old_spec_rels: Set[str], active_spec_rels: Set[str]) -> None:
+        for stale_rel in old_spec_rels - active_spec_rels:
+            try:
+                stale_path, _clean = _validate_rel_path_for_column(self.root, stale_rel, "spec_rel_path")
+                if stale_path.is_file() and stale_path.parent.resolve() == self.specs_dir.resolve():
+                    stale_path.unlink()
+            except (ProjectStoreError, OSError):
+                pass
+
+    def _hydrate_task_from_row(
+        self,
+        row: sqlite3.Row,
+        *,
+        reingest_missing_previews: bool = True,
+    ) -> TaskRecord:
+        try:
+            task = TaskRecord.model_validate_json(row["record_json"])
+        except (ValidationError, ValueError, TypeError) as exc:
+            tid = str(row["task_id"]) if "task_id" in row.keys() else "?"
+            raise ProjectStoreError(f"项目数据库中的图纸记录 JSON 已损坏 (task_id={tid})：{exc}") from exc
+
+        for attr, col in _TASK_REL_PATH_COLUMNS:
+            rel_val = str(row[col] or "").strip()
+            if rel_val:
+                try:
+                    resolved, _clean = _validate_rel_path_for_column(self.root, rel_val, col)
+                    setattr(task, attr, str(resolved))
+                except ProjectStoreError as exc:
+                    logger.warning("忽略并清空非法相对路径 (%s=%r): %s", col, rel_val, exc)
+                    setattr(task, attr, "")
+
+        if task.source_path and os.path.isfile(task.source_path):
+            if task.source_kind == "image" and (not task.image_path or not os.path.isfile(task.image_path)):
+                task.image_path = task.source_path
+            elif reingest_missing_previews and (not task.image_path or not os.path.isfile(task.image_path)):
+                try:
+                    ing = ingest_source_file(task.source_path, str(self.root))
+                    task.image_path = ing.render_png_path
+                    task.source_kind = ing.source_kind
+                    if ing.dxf_path:
+                        task.dxf_path = ing.dxf_path
+                    if getattr(ing, "part_crop_png_path", ""):
+                        task.part_crop_path = ing.part_crop_png_path
+                    if ing.vector_summary and not task.vector_summary:
+                        task.vector_summary = ing.vector_summary
+                except Exception as exc:
+                    logger.warning("重渲染项目包图纸预览失败 (%s): %s", task.source_path, exc)
+        return task
+
+    def load_tasks(self, *, reingest_missing_previews: bool = True) -> List[TaskRecord]:
+        """Load tasks from `.bp2sw_project.db`, resolving all relative paths against current root."""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM drawings ORDER BY position ASC, rowid ASC"
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"读取项目数据库图纸列表失败：{exc}") from exc
+            return [
+                self._hydrate_task_from_row(row, reingest_missing_previews=reingest_missing_previews)
+                for row in rows
+            ]
+
+    def list_drawing_entries(self) -> List[Dict[str, Any]]:
+        """Return lightweight drawing metadata + TaskRecord for reconciliation."""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM drawings ORDER BY position ASC, rowid ASC"
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"读取项目数据库图纸条目失败：{exc}") from exc
+            out: List[Dict[str, Any]] = []
+            for row in rows:
+                task = self._hydrate_task_from_row(row, reingest_missing_previews=False)
+                out.append(
+                    {
+                        "task": task,
+                        "original_filename": str(row["original_filename"] or ""),
+                        "source_rel_path": str(row["source_rel_path"] or ""),
+                        "spec_rel_path": str(row["spec_rel_path"] or ""),
+                        "updated_at": str(row["updated_at"] or ""),
+                    }
+                )
+            return out
+
+    def save_folder_snapshot(
+        self,
+        folder_path: Path | str,
+        files_map: Dict[str, Dict[str, Any]],
+        *,
+        bom_path: str = "",
+        merge_existing: bool = True,
+    ) -> None:
+        folder_abs = os.path.abspath(str(folder_path))
+        fkey = _norm_path_key(folder_abs)
+        now = _now_iso()
+        with self._lock:
+            self._ensure_open()
+            try:
+                merged_files: Dict[str, Dict[str, Any]] = {}
+                eff_bom = bom_path
+                if merge_existing:
+                    row = self._conn.execute(
+                        "SELECT bom_path, files_json FROM folder_snapshots WHERE folder_key = ?",
+                        (fkey,),
+                    ).fetchone()
+                    if row is not None:
+                        if not eff_bom:
+                            eff_bom = str(row["bom_path"] or "")
+                        try:
+                            prev = json.loads(row["files_json"])
+                            if isinstance(prev, dict):
+                                merged_files.update(prev)
+                        except json.JSONDecodeError:
+                            pass
+                lower_to_key = {k.lower(): k for k in merged_files}
+                for fname, entry in files_map.items():
+                    old_k = lower_to_key.get(fname.lower())
+                    if old_k is not None and old_k != fname:
+                        merged_files.pop(old_k, None)
+                    merged_files[fname] = dict(entry)
+                    lower_to_key[fname.lower()] = fname
+
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO folder_snapshots(folder_key, folder_path, bom_path, files_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            fkey,
+                            folder_abs,
+                            eff_bom,
+                            json.dumps(merged_files, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"保存目录快照失败：{exc}") from exc
+
+    def load_folder_snapshots(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute("SELECT * FROM folder_snapshots").fetchall()
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"读取目录快照失败：{exc}") from exc
+            out: Dict[str, Dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    files = json.loads(row["files_json"])
+                    if not isinstance(files, dict):
+                        files = {}
+                except json.JSONDecodeError:
+                    files = {}
+                out[str(row["folder_key"])] = {
+                    "folder_path": str(row["folder_path"]),
+                    "bom_path": str(row["bom_path"] or ""),
+                    "files": files,
+                    "updated_at": str(row["updated_at"] or ""),
+                }
+            return out
+
+    # ------------------------------------------------------------------
+    # Rolling Atomic SQLite Backups & Restore
+    # ------------------------------------------------------------------
+    def _backup_pattern(self) -> re.Pattern[str]:
+        return re.compile(
+            r"^.+_(\d{8}_\d{6}_\d{3})(?:_(\d+))?\.db$",
+            re.IGNORECASE,
+        )
+
+    def _next_backup_path(self) -> Path:
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.datetime.now()
+        stamp = now.strftime("%Y%m%d_%H%M%S") + f"_{now.microsecond // 1000:03d}"
+        base_name = f"{self.package_name}_{stamp}.db"
+        cand = self.backup_dir / base_name
+        if not cand.exists():
+            return cand
+        seq = 1
+        while True:
+            cand = self.backup_dir / f"{self.package_name}_{stamp}_{seq:02d}.db"
+            if not cand.exists():
+                return cand
+            seq += 1
+
+    def create_backup(self, max_backups: Optional[int] = None) -> Path:
+        """Create a crash-safe SQLite backup inside `.bp2sw_backups/` and prune oldest backups."""
+        keep = max(1, int(max_backups if max_backups is not None else self.max_backups))
+        with self._lock:
+            self._ensure_open()
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            final_path = self._next_backup_path()
+            tmp_path = (
+                self.backup_dir
+                / f".{final_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+            )
+            dst_conn: Optional[sqlite3.Connection] = None
+            try:
+                dst_conn = sqlite3.connect(str(tmp_path), timeout=5.0)
+                self._conn.backup(dst_conn)
+                dst_conn.commit()
+            except sqlite3.Error as exc:
+                if dst_conn is not None:
+                    try:
+                        dst_conn.close()
+                    except sqlite3.Error:
+                        pass
+                    dst_conn = None
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    p_tmp = Path(str(tmp_path) + suffix)
+                    if p_tmp.exists():
+                        try:
+                            p_tmp.unlink()
+                        except OSError:
+                            pass
+                raise ProjectStoreError(f"创建项目数据库备份失败：{exc}") from exc
+            except Exception:
+                if dst_conn is not None:
+                    try:
+                        dst_conn.close()
+                    except sqlite3.Error:
+                        pass
+                    dst_conn = None
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    p_tmp = Path(str(tmp_path) + suffix)
+                    if p_tmp.exists():
+                        try:
+                            p_tmp.unlink()
+                        except OSError:
+                            pass
+                raise
+            finally:
+                if dst_conn is not None:
+                    dst_conn.close()
+            os.replace(tmp_path, final_path)
+
+            # Prune oldest backups beyond `keep`
+            backups = self.list_backups()
+            for stale in backups[keep:]:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    p_stale = Path(str(stale.path) + suffix)
+                    if p_stale.exists():
+                        try:
+                            p_stale.unlink()
+                        except OSError:
+                            pass
+            return final_path
+
+    def list_backups(self) -> List[BackupInfo]:
+        """List rolling backups inside `.bp2sw_backups/` sorted newest-first (survives folder rename)."""
+        if not self.backup_dir.is_dir():
+            return []
+        pat = self._backup_pattern()
+        found: List[Tuple[Tuple[str, int, str], BackupInfo]] = []
+        try:
+            entries = list(self.backup_dir.iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            m = pat.match(entry.name)
+            if not m:
+                continue
+            ts_raw = m.group(1)
+            seq_num = int(m.group(2)) if m.group(2) else 0
+            try:
+                st = entry.stat()
+                size_bytes = int(st.st_size)
+            except OSError:
+                continue
+            try:
+                dt = datetime.datetime.strptime(ts_raw[:15], "%Y%m%d_%H%M%S")
+                created_at = f"{dt.strftime('%Y-%m-%d %H:%M:%S')}.{ts_raw[16:]}"
+            except ValueError:
+                created_at = ts_raw
+            info = BackupInfo(
+                path=entry.resolve(),
+                filename=entry.name,
+                size_bytes=size_bytes,
+                created_at=created_at,
+            )
+            found.append(((ts_raw, seq_num, entry.name), info))
+        found.sort(key=lambda item: item[0], reverse=True)
+        return [info for _key, info in found]
+
+    def restore_from_backup(
+        self,
+        backup_path: Path | str,
+        max_backups: Optional[int] = None,
+    ) -> Path:
+        """Validate backup integrity/schema, take a safety backup, restore via sqlite3.backup(), and prune stale specs."""
+        bp = Path(backup_path).resolve()
+        validate_project_db_file(bp)
+        with self._lock:
+            self._ensure_open()
+            try:
+                old_spec_rels = {
+                    str(r["spec_rel_path"])
+                    for r in self._conn.execute(
+                        "SELECT spec_rel_path FROM drawings WHERE spec_rel_path != ''"
+                    ).fetchall()
+                }
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"读取当前数据库规格索引失败：{exc}") from exc
+
+            safety_backup = self.create_backup(max_backups=max_backups)
+            src_conn: Optional[sqlite3.Connection] = None
+            try:
+                src_conn = sqlite3.connect(str(bp), timeout=5.0)
+                src_conn.execute("PRAGMA busy_timeout = 5000")
+                src_conn.backup(self._conn)
+                self._conn.commit()
+                self._apply_pragmas()
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"从备份恢复项目数据库失败 ({bp.name})：{exc}") from exc
+            finally:
+                if src_conn is not None:
+                    src_conn.close()
+
+            restored_tasks = self.load_tasks(reingest_missing_previews=False)
+            new_spec_map = self.sync_spec_files(restored_tasks)
+            self._prune_stale_spec_files(old_spec_rels, set(new_spec_map.values()))
+            return safety_backup
+
+    # ------------------------------------------------------------------
+    # Export ZIP & Merge External Package
+    # ------------------------------------------------------------------
+    def export_zip(self, dest_zip_path: Path | str) -> Path:
+        """Archive the entire `.bp2sw` package into a crash-consistent `.zip` file."""
+        dest = Path(dest_zip_path).resolve()
+        if dest.is_relative_to(self.root):
+            raise ProjectStoreError("导出 ZIP 目标路径不能位于当前项目包目录内部。")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        skip_root_files = {
+            PROJECT_DB_NAME.lower(),
+            f"{PROJECT_DB_NAME}-wal".lower(),
+            f"{PROJECT_DB_NAME}-shm".lower(),
+            f"{PROJECT_DB_NAME}-journal".lower(),
+        }
+
+        with self._lock:
+            self._ensure_open()
+            stage_dir = Path(tempfile.mkdtemp(prefix="bp2sw_zip_"))
+            clean_db = stage_dir / PROJECT_DB_NAME
+            tmp_zip = (
+                dest.parent
+                / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+            )
+            try:
+                dst_conn = sqlite3.connect(str(clean_db), timeout=5.0)
+                try:
+                    self._conn.backup(dst_conn)
+                    dst_conn.commit()
+                finally:
+                    dst_conn.close()
+
+                pkg_arc_root = self.root.name
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    # Write crash-consistent DB snapshot first
+                    zf.write(clean_db, arcname=f"{pkg_arc_root}/{PROJECT_DB_NAME}")
+
+                    # Ensure standard directories exist in archive even when empty
+                    for sub in STANDARD_PACKAGE_SUBDIRS:
+                        sub_dir = self.root / sub
+                        if sub_dir.is_dir():
+                            zf.writestr(f"{pkg_arc_root}/{sub}/", b"")
+
+                    for cur_dir, dirnames, filenames in os.walk(self.root):
+                        dirnames.sort()
+                        filenames.sort()
+                        cur_path = Path(cur_dir)
+                        rel_dir = cur_path.relative_to(self.root)
+                        for fn in filenames:
+                            low = fn.lower()
+                            if low.endswith(".tmp"):
+                                continue
+                            if str(rel_dir) == "." and low in skip_root_files:
+                                continue
+                            if low.endswith(("-wal", "-shm", "-journal")) and PROJECT_DB_NAME.lower() in low:
+                                continue
+                            full_p = cur_path / fn
+                            rel_posix = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                            zf.write(full_p, arcname=f"{pkg_arc_root}/{rel_posix}")
+
+                os.replace(tmp_zip, dest)
+                return dest
+            except sqlite3.Error as exc:
+                if tmp_zip.exists():
+                    try:
+                        tmp_zip.unlink()
+                    except OSError:
+                        pass
+                raise ProjectStoreError(f"导出项目包压缩档失败：{exc}") from exc
+            except Exception:
+                if tmp_zip.exists():
+                    try:
+                        tmp_zip.unlink()
+                    except OSError:
+                        pass
+                raise
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _copy_package_rel_file(
+        self,
+        other_root: Path,
+        rel_path: str,
+        col_name: str,
+    ) -> Tuple[Optional[Path], bool]:
+        """Copy an allowlisted relative path from `other_root` into `self.root`, disambiguating MD5 collisions."""
+        rel = str(rel_path or "").strip()
+        if not rel:
+            return None, False
+        try:
+            src, clean_rel = _validate_rel_path_for_column(other_root, rel, col_name)
+        except ProjectStoreError as exc:
+            logger.warning("合并时拒绝非法内部路径 (%s=%r): %s", col_name, rel, exc)
+            return None, False
+        if not src.is_file():
+            return None, False
+
+        dst, _dst_rel = _validate_rel_path_for_column(self.root, clean_rel, col_name)
+        src_md5 = compute_file_md5(src)[0]
+        if dst.is_file():
+            if compute_file_md5(dst)[0] == src_md5:
+                return dst, False
+            stem, ext = os.path.splitext(dst.name)
+            disamb_name = sanitize_filename(
+                f"{stem}_{src_md5[:8]}{ext}",
+                fallback=f"artifact_{src_md5[:8]}",
+                fallback_ext=ext,
+            )
+            disamb_rel = (Path(clean_rel).parent / disamb_name).as_posix()
+            dst, _ = _validate_rel_path_for_column(self.root, disamb_rel, col_name)
+            if dst.is_file() and compute_file_md5(dst)[0] == src_md5:
+                return dst, False
+        _atomic_copy_file(src, dst)
+        return dst, True
+
+    def merge_from(
+        self,
+        other_pkg_root: Path | str,
+        *,
+        auto_backup: bool = True,
+        max_backups: Optional[int] = None,
+    ) -> MergeReport:
+        """Merge another `.bp2sw` package into this package (auto-backing up first)."""
+        other_root = Path(other_pkg_root).resolve()
+        if other_root == self.root:
+            raise ProjectStoreError("不能将当前项目包合并到自身。")
+        if not other_root.is_dir():
+            raise ProjectStoreError(f"待合并的项目包目录不存在：{other_root}")
+        other_db_path = other_root / PROJECT_DB_NAME
+        other_meta = validate_project_db_file(other_db_path)
+
+        with self._lock:
+            self._ensure_open()
+            backup_path = self.create_backup(max_backups=max_backups) if auto_backup else None
+            added = 0
+            updated = 0
+            skipped = 0
+            files_copied = 0
+
+            # Copy missing BOM if current package lacks one (strictly inside other_root/00_BOM)
+            if self.resolve_bom_path() is None:
+                other_bom_rel = str(other_meta.get("bom_rel_path") or "").strip()
+                if other_bom_rel:
+                    try:
+                        cand_bom, _ = _validate_rel_path_for_column(other_root, other_bom_rel, "bom_rel_path")
+                        if cand_bom.is_file():
+                            self.import_bom_file(cand_bom)
+                            files_copied += 1
+                    except ProjectStoreError as exc:
+                        logger.warning("合并时忽略外部项目包非法 BOM 路径 (%s): %s", other_bom_rel, exc)
+
+            src_conn: Optional[sqlite3.Connection] = None
+            try:
+                src_conn = sqlite3.connect(str(other_db_path), timeout=5.0)
+                src_conn.row_factory = sqlite3.Row
+                cur_rows = self._conn.execute(
+                    "SELECT * FROM drawings ORDER BY position ASC, rowid ASC"
+                ).fetchall()
+                by_md5: Dict[str, Dict[str, Any]] = {}
+                by_tid: Dict[str, Dict[str, Any]] = {}
+                used_tids: Set[str] = set()
+                max_pos = -1
+
+                for r in cur_rows:
+                    t_cur = self._hydrate_task_from_row(r, reingest_missing_previews=False)
+                    entry = {
+                        "task": t_cur,
+                        "position": int(r["position"]),
+                        "updated_at": str(r["updated_at"] or ""),
+                        "original_filename": str(r["original_filename"] or ""),
+                    }
+                    used_tids.add(t_cur.task_id)
+                    by_tid[t_cur.task_id] = entry
+                    md5_k = (t_cur.file_md5 or "").strip().lower()
+                    if md5_k and md5_k not in by_md5:
+                        by_md5[md5_k] = entry
+                    max_pos = max(max_pos, int(r["position"]))
+
+                incoming_rows = src_conn.execute(
+                    "SELECT * FROM drawings ORDER BY position ASC, rowid ASC"
+                ).fetchall()
+
+                def _materialize_incoming_files(inc_task: TaskRecord, inc_row: sqlite3.Row) -> int:
+                    copied_here = 0
+                    # Clear untrusted absolute paths before resolving strictly from allowlisted relative columns
+                    for attr, _col in _TASK_REL_PATH_COLUMNS:
+                        setattr(inc_task, attr, "")
+
+                    # 1. Source drawing file -> only from allowlisted `other_root/00_原始图纸_Sources/`
+                    src_rel = str(inc_row["source_rel_path"] or "").strip()
+                    inc_src_abs: Optional[Path] = None
+                    if src_rel:
+                        try:
+                            cand, _ = _validate_rel_path_for_column(other_root, src_rel, "source_rel_path")
+                            if cand.is_file():
+                                inc_src_abs = cand
+                        except ProjectStoreError as exc:
+                            logger.warning("合并时拒绝外部源图非法路径 (%s): %s", src_rel, exc)
+
+                    if inc_src_abs is not None:
+                        dest_src, md5_h, sz, m_ns, did_copy = self.import_source_file(
+                            inc_src_abs,
+                            source_group=inc_task.source_group,
+                            file_md5=inc_task.file_md5,
+                        )
+                        if did_copy:
+                            copied_here += 1
+                        inc_task.source_path = str(dest_src)
+                        inc_task.file_md5 = md5_h
+                        inc_task.file_size = sz
+                        inc_task.file_mtime_ns = m_ns
+                        if inc_task.source_kind == "image":
+                            inc_task.image_path = str(dest_src)
+                        if inc_task.source_kind == "dxf":
+                            inc_task.dxf_path = str(dest_src)
+
+                    # 2. Other allowlisted relative artifacts (parts, drawings, previews, non-raster caches)
+                    for attr, col in _TASK_REL_PATH_COLUMNS:
+                        if col == "source_rel_path":
+                            continue
+                        if col == "image_rel_path" and inc_task.source_kind == "image" and inc_task.image_path:
+                            continue
+                        if col == "dxf_rel_path" and inc_task.source_kind == "dxf" and inc_task.dxf_path:
+                            continue
+                        rel_val = str(inc_row[col] or "").strip()
+                        if not rel_val:
+                            continue
+                        copied_dst, did_copy = self._copy_package_rel_file(other_root, rel_val, col)
+                        if copied_dst is not None:
+                            setattr(inc_task, attr, str(copied_dst))
+                            if did_copy:
+                                copied_here += 1
+                    return copied_here
+
+                merged_entries: List[Dict[str, Any]] = [by_tid[str(r["task_id"])] for r in cur_rows]
+
+                for inc_row in incoming_rows:
+                    try:
+                        inc_task = TaskRecord.model_validate_json(inc_row["record_json"])
+                    except (ValidationError, ValueError, TypeError) as exc:
+                        raise ProjectStoreError(f"外部项目包图纸记录 JSON 已损坏：{exc}") from exc
+                    inc_md5 = (inc_task.file_md5 or str(inc_row["file_md5"] or "")).strip().lower()
+                    inc_task.file_md5 = inc_md5
+                    inc_updated = str(inc_row["updated_at"] or "")
+
+                    match: Optional[Dict[str, Any]] = None
+                    if inc_md5 and inc_md5 in by_md5:
+                        match = by_md5[inc_md5]
+                    elif inc_task.task_id in by_tid:
+                        cand_match = by_tid[inc_task.task_id]
+                        cur_md5 = (cand_match["task"].file_md5 or "").strip().lower()
+                        if not cur_md5 or not inc_md5 or cur_md5 == inc_md5:
+                            match = cand_match
+
+                    if match is None:
+                        files_copied += _materialize_incoming_files(inc_task, inc_row)
+                        if inc_task.task_id in used_tids:
+                            new_tid = str(uuid.uuid4())[:8]
+                            while new_tid in used_tids:
+                                new_tid = str(uuid.uuid4())[:8]
+                            inc_task.task_id = new_tid
+                        used_tids.add(inc_task.task_id)
+                        max_pos += 1
+                        new_entry = {
+                            "task": inc_task,
+                            "position": max_pos,
+                            "updated_at": inc_updated or _now_iso(),
+                            "original_filename": str(inc_row["original_filename"] or ""),
+                        }
+                        merged_entries.append(new_entry)
+                        by_tid[inc_task.task_id] = new_entry
+                        if inc_task.file_md5:
+                            by_md5[inc_task.file_md5] = new_entry
+                        added += 1
+                        continue
+
+                    existing_task: TaskRecord = match["task"]
+                    existing_has_spec = bool((existing_task.spec_json or "").strip())
+                    incoming_has_spec = bool((inc_task.spec_json or "").strip())
+                    should_update = (not existing_has_spec and incoming_has_spec) or (
+                        inc_updated > match["updated_at"]
+                        and (incoming_has_spec or not existing_has_spec)
+                    )
+                    if not should_update:
+                        skipped += 1
+                        continue
+
+                    files_copied += _materialize_incoming_files(inc_task, inc_row)
+                    # Preserve existing local artifacts if incoming lacks them
+                    for attr, _col in _TASK_REL_PATH_COLUMNS:
+                        inc_val = getattr(inc_task, attr, "")
+                        cur_val = getattr(existing_task, attr, "")
+                        if (not inc_val or not os.path.isfile(inc_val)) and cur_val and os.path.isfile(cur_val):
+                            setattr(inc_task, attr, cur_val)
+                    inc_task.task_id = existing_task.task_id
+                    match["task"] = inc_task
+                    match["updated_at"] = inc_updated or _now_iso()
+                    if inc_task.file_md5:
+                        by_md5[inc_task.file_md5] = match
+                    updated += 1
+
+                # Merge folder snapshots
+                for snap_row in src_conn.execute("SELECT * FROM folder_snapshots").fetchall():
+                    try:
+                        snap_files = json.loads(snap_row["files_json"])
+                    except json.JSONDecodeError:
+                        snap_files = {}
+                    if isinstance(snap_files, dict):
+                        self.save_folder_snapshot(
+                            str(snap_row["folder_path"]),
+                            snap_files,
+                            bom_path=str(snap_row["bom_path"] or ""),
+                            merge_existing=True,
+                        )
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"合并外部项目包失败：{exc}") from exc
+            finally:
+                if src_conn is not None:
+                    src_conn.close()
+
+            # Save merged tasks + live-sync specs
+            merged_entries.sort(key=lambda e: e["position"])
+            ordered_tasks = [e["task"] for e in merged_entries]
+            self.save_tasks(ordered_tasks)
+
+            # Restore merged timestamps accurately for items we kept
+            try:
+                with self._conn:
+                    for entry in merged_entries:
+                        if entry["updated_at"]:
+                            self._conn.execute(
+                                "UPDATE drawings SET updated_at = ? WHERE task_id = ?",
+                                (entry["updated_at"], entry["task"].task_id),
+                            )
+            except sqlite3.Error as exc:
+                raise ProjectStoreError(f"更新合并后时间戳失败：{exc}") from exc
+
+            return MergeReport(
+                added=added,
+                updated=updated,
+                skipped=skipped,
+                files_copied=files_copied,
+                backup_path=backup_path,
+            )
+
+
+# ======================================================================
+# Mode 2: Per-Folder Manifest (`.bp2sw_folder.json`)
+# ======================================================================
+def _task_to_manifest_entry(task: TaskRecord, updated_at: str) -> Dict[str, Any]:
+    return {
+        "file_md5": task.file_md5,
+        "file_size": int(task.file_size or 0),
+        "mtime_ns": int(task.file_mtime_ns or 0),
+        "drawing_number": task.drawing_number,
+        "part_name": task.part_name,
+        "material": task.material,
+        "bom_qty": task.bom_qty,
+        "bom_weight_kg": task.bom_weight_kg,
+        "rotation_deg": int(task.rotation_deg or 0),
+        "analyze_status": task.analyze_status,
+        "sw_status": task.sw_status,
+        "qa_status": task.qa_status,
+        "spec_json": task.spec_json,
+        "custom_script": task.custom_script,
+        "calculated_mass_kg": task.calculated_mass_kg,
+        "mass_diff_pct": task.mass_diff_pct,
+        "part_path": task.part_path,
+        "step_path": task.step_path,
+        "drawing_path": task.drawing_path,
+        "pdf_path": task.pdf_path,
+        "dwg_path": task.dwg_path,
+        "qa_score": task.qa_score,
+        "qa_summary": task.qa_summary,
+        "notes": task.notes,
+        "updated_at": updated_at,
+    }
+
+
+def load_folder_manifest(folder_path: Path | str) -> Optional[Dict[str, Any]]:
+    """Load `.bp2sw_folder.json` from `folder_path` if present and valid; return None otherwise."""
+    manifest_path = Path(folder_path) / FOLDER_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("读取目录清单失败 (%s): %s", manifest_path, exc)
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        logger.warning("目录清单格式无效，已忽略：%s", manifest_path)
+        return None
+    return data
+
+
+def save_folder_manifest(
+    folder_path: Path | str,
+    tasks_in_folder: Sequence[TaskRecord],
+    *,
+    output_dir: str = "",
+    bom_path: str = "",
+    merge_existing: bool = True,
+) -> Tuple[bool, str]:
+    """Atomically write `.bp2sw_folder.json` inside `folder_path`; return `(ok, error_msg)`."""
+    folder = Path(folder_path)
+    if not folder.is_dir():
+        return False, f"目录不存在：{folder}"
+
+    now = _now_iso()
+    existing = load_folder_manifest(folder) if merge_existing else None
+    files_map: Dict[str, Dict[str, Any]] = {}
+    eff_output_dir = output_dir
+    eff_bom_path = bom_path
+    if existing is not None:
+        raw_files = existing.get("files", {})
+        if isinstance(raw_files, dict):
+            for k, v in raw_files.items():
+                if isinstance(v, dict):
+                    files_map[str(k)] = dict(v)
+        if not eff_output_dir:
+            eff_output_dir = str(existing.get("output_dir") or "")
+        if not eff_bom_path:
+            eff_bom_path = str(existing.get("bom_path") or "")
+
+    lower_to_key = {k.lower(): k for k in files_map}
+    for task in tasks_in_folder:
+        src = task.source_path or task.image_path
+        if not src:
+            continue
+        src_p = Path(src)
+        filename = src_p.name
+        if not filename:
+            continue
+        if (not task.file_md5 or task.file_size == 0) and src_p.is_file():
+            try:
+                md5_h, sz, m_ns = compute_file_md5(src_p)
+                task.file_md5 = md5_h
+                task.file_size = sz
+                task.file_mtime_ns = m_ns
+            except OSError:
+                pass
+        old_key = lower_to_key.get(filename.lower())
+        if old_key is not None and old_key != filename:
+            files_map.pop(old_key, None)
+        files_map[filename] = _task_to_manifest_entry(task, now)
+        lower_to_key[filename.lower()] = filename
+
+    payload = {
+        "schema_version": FOLDER_MANIFEST_SCHEMA_VERSION,
+        "folder_name": folder.name or str(folder),
+        "output_dir": eff_output_dir,
+        "bom_path": eff_bom_path,
+        "updated_at": now,
+        "files": files_map,
+    }
+    try:
+        atomic_write_text(
+            folder / FOLDER_MANIFEST_NAME,
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return True, ""
+    except (PermissionError, OSError) as exc:
+        return False, str(exc)
+
+
+def _is_internal_cache_path(folder: Path) -> bool:
+    for part in folder.parts:
+        if part.lower() in INTERNAL_CACHE_DIR_NAMES:
+            return True
+    return False
+
+
+def sync_folder_manifests_for_tasks(
+    tasks: Sequence[TaskRecord],
+    *,
+    output_dir: str = "",
+    bom_path: str = "",
+) -> List[Tuple[str, str]]:
+    """Sync `.bp2sw_folder.json` for every non-cache local source folder referenced by `tasks`."""
+    by_folder: Dict[str, Tuple[Path, List[TaskRecord]]] = {}
+    for task in tasks:
+        src = task.source_path or task.image_path
+        if not src:
+            continue
+        parent = Path(os.path.abspath(src)).parent
+        if not parent.is_dir() or _is_internal_cache_path(parent):
+            continue
+        key = _norm_path_key(str(parent))
+        if key not in by_folder:
+            by_folder[key] = (parent, [])
+        by_folder[key][1].append(task)
+
+    warnings: List[Tuple[str, str]] = []
+    for _key, (folder, folder_tasks) in by_folder.items():
+        ok, err = save_folder_manifest(
+            folder,
+            folder_tasks,
+            output_dir=output_dir,
+            bom_path=bom_path,
+            merge_existing=True,
+        )
+        if not ok:
+            warnings.append((str(folder), err))
+    return warnings
+
+
+# ======================================================================
+# MD5 4-State Smart Reconciliation (Shared by Mode 1 & Mode 2)
+# ======================================================================
+def _entry_from_task(task: TaskRecord, original_filename: str = "") -> Dict[str, Any]:
+    src = task.source_path or task.image_path
+    fname = original_filename or (Path(src).name if src else "")
+    return {
+        "filename": fname,
+        "source_path": src,
+        "file_md5": (task.file_md5 or "").strip().lower(),
+        "file_size": int(task.file_size or 0),
+        "mtime_ns": int(task.file_mtime_ns or 0),
+        "drawing_number": task.drawing_number,
+        "part_name": task.part_name,
+        "material": task.material,
+        "bom_qty": task.bom_qty,
+        "bom_weight_kg": task.bom_weight_kg,
+        "rotation_deg": int(task.rotation_deg or 0),
+        "spec_json": task.spec_json,
+        "custom_script": task.custom_script,
+        "calculated_mass_kg": task.calculated_mass_kg,
+        "mass_diff_pct": task.mass_diff_pct,
+        "notes": task.notes,
+    }
+
+
+def _has_spec(entry: Dict[str, Any]) -> bool:
+    return bool(str(entry.get("spec_json") or "").strip())
+
+
+def _has_spec_or_script(entry: Dict[str, Any]) -> bool:
+    return bool(str(entry.get("spec_json") or "").strip() or str(entry.get("custom_script") or "").strip())
+
+
+def _hydrate_task_metadata_from_entry(task: TaskRecord, entry: Dict[str, Any]) -> None:
+    if not task.drawing_number and entry.get("drawing_number"):
+        task.drawing_number = str(entry["drawing_number"])
+    if not task.part_name and entry.get("part_name"):
+        task.part_name = str(entry["part_name"])
+    if not task.material and entry.get("material"):
+        task.material = str(entry["material"])
+    if not task.bom_qty and entry.get("bom_qty"):
+        task.bom_qty = str(entry["bom_qty"])
+    if task.bom_weight_kg is None and entry.get("bom_weight_kg") is not None:
+        task.bom_weight_kg = entry["bom_weight_kg"]
+    if entry.get("calculated_mass_kg") is not None:
+        task.calculated_mass_kg = entry["calculated_mass_kg"]
+    if entry.get("mass_diff_pct") is not None:
+        task.mass_diff_pct = entry["mass_diff_pct"]
+
+
+def accept_modified_task_spec(task: TaskRecord) -> bool:
+    """Confirm reusing preserved spec/script for a modified drawing's new MD5."""
+    if task.md5_state != "modified" and not (task.previous_spec_json or "").strip():
+        return False
+    if not (task.spec_json or "").strip() and (task.previous_spec_json or "").strip():
+        task.spec_json = task.previous_spec_json
+    if not (task.custom_script or "").strip() and (task.previous_custom_script or "").strip():
+        task.custom_script = task.previous_custom_script
+    task.md5_state = "exact"
+    task.previous_md5 = ""
+    task.previous_spec_json = ""
+    task.previous_custom_script = ""
+    task.analyze_status = "已缓存(MD5)"
+    task.notes = "已人工确认沿用旧规格并更新文件 MD5"
+    return True
+
+
+def reconcile_imported_tasks(
+    incoming_tasks: Sequence[TaskRecord],
+    *,
+    folder_manifests_by_dir: Optional[Dict[str, Dict[str, Any]]] = None,
+    active_package: Optional[EquipmentProjectPackage] = None,
+    scanned_dirs: Optional[Sequence[str]] = None,
+    existing_tasks: Optional[Sequence[TaskRecord]] = None,
+) -> ReconciliationReport:
+    """Run MD5 4-state reconciliation (exact, modified, missing/moved, new) across Mode 1 & Mode 2."""
+    report = ReconciliationReport()
+
+    # 1. Ensure MD5 / size / mtime_ns are populated for all incoming local files
+    for task in incoming_tasks:
+        src = task.source_path or task.image_path
+        if src and os.path.isfile(src) and (not task.file_md5 or task.file_size == 0):
+            try:
+                md5_h, sz, m_ns = compute_file_md5(src)
+                task.file_md5 = md5_h
+                task.file_size = sz
+                task.file_mtime_ns = m_ns
+            except OSError:
+                pass
+
+    # 2. Load/normalize per-folder manifests
+    norm_manifests: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    if folder_manifests_by_dir is not None:
+        for raw_dir, manifest in folder_manifests_by_dir.items():
+            if not raw_dir or not isinstance(manifest, dict):
+                continue
+            abs_dir = os.path.abspath(raw_dir)
+            norm_manifests[_norm_path_key(abs_dir)] = (abs_dir, manifest)
+    else:
+        probe_dirs: List[str] = []
+        for d in scanned_dirs or ():
+            if d:
+                probe_dirs.append(os.path.abspath(d))
+        for task in incoming_tasks:
+            src = task.source_path or task.image_path
+            if src:
+                probe_dirs.append(os.path.abspath(str(Path(src).parent)))
+        seen_probe: Set[str] = set()
+        for d in probe_dirs:
+            dk = _norm_path_key(d)
+            if dk in seen_probe:
+                continue
+            seen_probe.add(dk)
+            manifest = load_folder_manifest(d)
+            if manifest is not None:
+                norm_manifests[dk] = (d, manifest)
+
+    # 3. Build lookup indices from manifests
+    md5_by_dir: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    md5_all: Dict[str, Tuple[Dict[str, Any], str]] = {}
+    fname_by_dir: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    dno_all: Dict[str, Dict[str, Any]] = {}
+
+    for dk, (_abs_dir, manifest) in norm_manifests.items():
+        files_dict = manifest.get("files", {})
+        if not isinstance(files_dict, dict):
+            continue
+        dir_md5_map = md5_by_dir.setdefault(dk, {})
+        dir_fn_map = fname_by_dir.setdefault(dk, {})
+        for fname, entry in files_dict.items():
+            if not isinstance(entry, dict):
+                continue
+            e_md5 = str(entry.get("file_md5") or "").strip().lower()
+            dir_fn_map[str(fname).lower()] = entry
+            if e_md5 and (_has_spec(entry) or e_md5 not in dir_md5_map):
+                dir_md5_map[e_md5] = entry
+            if e_md5 and _has_spec(entry) and e_md5 not in md5_all:
+                md5_all[e_md5] = (entry, "other_folder_manifest")
+            e_dno = normalize_drawing_no(str(entry.get("drawing_number") or guess_drawing_no_from_filename(fname)))
+            if e_dno and _has_spec_or_script(entry) and e_dno not in dno_all:
+                dno_all[e_dno] = entry
+
+    # 4. Build lookup indices from active_package (Mode 1)
+    pkg_md5: Dict[str, Dict[str, Any]] = {}
+    pkg_fname_by_dir: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    pkg_fname_any: Dict[str, Dict[str, Any]] = {}
+    pkg_dno: Dict[str, Dict[str, Any]] = {}
+    pkg_snapshots: Dict[str, Dict[str, Any]] = {}
+    pkg_existing_paths_by_md5: Dict[str, List[str]] = {}
+
+    if active_package is not None:
+        for item in active_package.list_drawing_entries():
+            t_pkg: TaskRecord = item["task"]
+            orig_fn = item["original_filename"]
+            entry = _entry_from_task(t_pkg, original_filename=orig_fn)
+            e_md5 = entry["file_md5"]
+            if e_md5 and (_has_spec(entry) or e_md5 not in pkg_md5):
+                pkg_md5[e_md5] = entry
+            src_p = entry["source_path"]
+            if e_md5 and src_p and os.path.isfile(src_p):
+                pkg_existing_paths_by_md5.setdefault(e_md5, []).append(os.path.abspath(src_p))
+            fn_low = (entry["filename"] or "").lower()
+            if fn_low:
+                if src_p:
+                    p_dk = _norm_path_key(str(Path(src_p).parent))
+                    pkg_fname_by_dir.setdefault(p_dk, {})[fn_low] = entry
+                if _has_spec_or_script(entry) or fn_low not in pkg_fname_any:
+                    pkg_fname_any[fn_low] = entry
+            e_dno = normalize_drawing_no(t_pkg.drawing_number or guess_drawing_no_from_filename(entry["filename"]))
+            if e_dno and _has_spec_or_script(entry) and e_dno not in pkg_dno:
+                pkg_dno[e_dno] = entry
+
+        pkg_snapshots = active_package.load_folder_snapshots()
+
+    # 5. Classify each incoming task (Exact / Modified / New)
+    incoming_names_by_dir: Dict[str, Set[str]] = {}
+    incoming_paths_by_md5: Dict[str, List[str]] = {}
+
+    for task in incoming_tasks:
+        src = task.source_path or task.image_path
+        abs_src = os.path.abspath(src) if src else ""
+        fname = Path(abs_src).name if abs_src else ""
+        dk = _norm_path_key(str(Path(abs_src).parent)) if abs_src else ""
+        md5 = (task.file_md5 or "").strip().lower()
+        norm_dno = normalize_drawing_no(task.drawing_number or guess_drawing_no_from_filename(fname))
+
+        if dk and fname:
+            incoming_names_by_dir.setdefault(dk, set()).add(fname.lower())
+        if md5 and abs_src:
+            incoming_paths_by_md5.setdefault(md5, []).append(abs_src)
+
+        # State 1: Exact MD5 Hit (with valid non-empty spec_json)
+        exact_entry: Optional[Dict[str, Any]] = None
+        exact_origin = ""
+        if md5:
+            cand = md5_by_dir.get(dk, {}).get(md5)
+            if cand is not None and _has_spec(cand):
+                exact_entry = cand
+                exact_origin = "folder_manifest"
+            elif md5 in md5_all and _has_spec(md5_all[md5][0]):
+                exact_entry, exact_origin = md5_all[md5]
+            elif md5 in pkg_md5 and _has_spec(pkg_md5[md5]):
+                exact_entry = pkg_md5[md5]
+                exact_origin = "project_package"
+
+        if exact_entry is not None:
+            task.spec_json = str(exact_entry.get("spec_json") or "")
+            if exact_entry.get("custom_script"):
+                task.custom_script = str(exact_entry["custom_script"])
+            task.rotation_deg = int(exact_entry.get("rotation_deg") or 0)
+            _hydrate_task_metadata_from_entry(task, exact_entry)
+            task.previous_md5 = ""
+            task.previous_spec_json = ""
+            task.previous_custom_script = ""
+            task.md5_state = "exact"
+            task.analyze_status = "已缓存(MD5)"
+            prev_notes = str(exact_entry.get("notes") or "").strip()
+            task.notes = prev_notes or "命中 MD5 缓存，免重新 AI 识图"
+            report.exact_hits.append(
+                ReconcileExactHit(
+                    task_id=task.task_id,
+                    drawing_number=task.drawing_number,
+                    filename=fname,
+                    file_md5=md5,
+                    source_origin=exact_origin,
+                )
+            )
+            continue
+
+        # State 2: Modified File (same filename in folder/package OR same normalized drawing_number, different MD5)
+        mod_entry: Optional[Dict[str, Any]] = None
+        mod_reason = ""
+        if fname:
+            cand_same_dir = fname_by_dir.get(dk, {}).get(fname.lower())
+            if cand_same_dir is not None and _has_spec_or_script(cand_same_dir):
+                old_m = str(cand_same_dir.get("file_md5") or "").strip().lower()
+                if old_m != md5:
+                    mod_entry = cand_same_dir
+                    mod_reason = "同目录同名文件"
+            if mod_entry is None:
+                cand_pkg = pkg_fname_by_dir.get(dk, {}).get(fname.lower()) or pkg_fname_any.get(fname.lower())
+                if cand_pkg is not None and _has_spec_or_script(cand_pkg):
+                    old_m = str(cand_pkg.get("file_md5") or "").strip().lower()
+                    if old_m != md5:
+                        mod_entry = cand_pkg
+                        mod_reason = "项目包同名文件"
+        if mod_entry is None and norm_dno:
+            cand_dno = dno_all.get(norm_dno) or pkg_dno.get(norm_dno)
+            if cand_dno is not None and _has_spec_or_script(cand_dno):
+                old_m = str(cand_dno.get("file_md5") or "").strip().lower()
+                if old_m != md5:
+                    mod_entry = cand_dno
+                    mod_reason = "同图号匹配"
+
+        if mod_entry is not None:
+            old_md5 = str(mod_entry.get("file_md5") or "").strip().lower()
+            old_spec = str(mod_entry.get("spec_json") or "")
+            old_script = str(mod_entry.get("custom_script") or "")
+            task.previous_md5 = old_md5
+            task.previous_spec_json = old_spec
+            task.previous_custom_script = old_script
+            task.spec_json = old_spec
+            task.custom_script = old_script
+            if not task.rotation_deg and mod_entry.get("rotation_deg"):
+                task.rotation_deg = int(mod_entry["rotation_deg"])
+            _hydrate_task_metadata_from_entry(task, mod_entry)
+            task.md5_state = "modified"
+            task.analyze_status = "待复核(MD5变化)"
+            task.notes = (
+                "图纸文件MD5已变化（可能为改版或仅重存），已保留旧规格与脚本；"
+                "右键可选择【沿用旧规格并更新MD5】或【重新AI识图】"
+            )
+            report.modified_files.append(
+                ReconcileModifiedItem(
+                    task_id=task.task_id,
+                    drawing_number=task.drawing_number,
+                    filename=fname,
+                    old_md5=old_md5,
+                    new_md5=md5,
+                    match_reason=mod_reason,
+                )
+            )
+            continue
+
+        # State 4: New Drawing
+        task.md5_state = "new"
+        if not task.analyze_status:
+            task.analyze_status = "待识图"
+        report.new_files.append(
+            ReconcileNewItem(
+                task_id=task.task_id,
+                drawing_number=task.drawing_number,
+                filename=fname,
+                file_md5=md5,
+            )
+        )
+
+    # 6. State 3: Missing & Moved Drawings
+    scanned_dir_keys: Set[str] = {_norm_path_key(d) for d in (scanned_dirs or ()) if d}
+    relevant_dirs: Dict[str, Tuple[str, Dict[str, Dict[str, Any]]]] = {}
+
+    for dk, (abs_dir, manifest) in norm_manifests.items():
+        files_dict = manifest.get("files", {})
+        if isinstance(files_dict, dict):
+            relevant_dirs[dk] = (abs_dir, dict(files_dict))
+
+    incoming_dir_keys = set(incoming_names_by_dir.keys())
+    for dk, snap in pkg_snapshots.items():
+        if dk not in scanned_dir_keys and dk not in incoming_dir_keys and dk not in relevant_dirs:
+            continue
+        snap_files = snap.get("files", {})
+        if not isinstance(snap_files, dict):
+            continue
+        if dk not in relevant_dirs:
+            relevant_dirs[dk] = (str(snap["folder_path"]), dict(snap_files))
+        else:
+            existing_map = relevant_dirs[dk][1]
+            existing_low = {k.lower() for k in existing_map}
+            for fn, ent in snap_files.items():
+                if fn.lower() not in existing_low:
+                    existing_map[fn] = ent
+
+    existing_paths_by_md5: Dict[str, List[str]] = {}
+    for ex_t in existing_tasks or ():
+        ex_src = ex_t.source_path or ex_t.image_path
+        ex_md5 = (ex_t.file_md5 or "").strip().lower()
+        if ex_md5 and ex_src and os.path.isfile(ex_src):
+            existing_paths_by_md5.setdefault(ex_md5, []).append(os.path.abspath(ex_src))
+
+    reported_missing_keys: Set[Tuple[str, str]] = set()
+    for dk, (folder_display, prev_files) in relevant_dirs.items():
+        cur_names = incoming_names_by_dir.get(dk, set())
+        for prev_fn, prev_entry in prev_files.items():
+            if not isinstance(prev_entry, dict):
+                continue
+            fn_low = str(prev_fn).lower()
+            if fn_low in cur_names:
+                continue
+            dedup_key = (dk, fn_low)
+            if dedup_key in reported_missing_keys:
+                continue
+            candidate_path = Path(folder_display) / prev_fn
+            if candidate_path.is_file():
+                continue
+            reported_missing_keys.add(dedup_key)
+
+            prev_md5 = str(prev_entry.get("file_md5") or "").strip().lower()
+            prev_dno = str(prev_entry.get("drawing_number") or guess_drawing_no_from_filename(prev_fn))
+            prev_part = str(prev_entry.get("part_name") or "")
+            cand_norm = _norm_path_key(str(candidate_path))
+
+            moved_to: Optional[str] = None
+            if prev_md5:
+                for p_inc in incoming_paths_by_md5.get(prev_md5, ()):
+                    if _norm_path_key(p_inc) != cand_norm:
+                        moved_to = p_inc
+                        break
+                if moved_to is None:
+                    for p_ex in existing_paths_by_md5.get(prev_md5, ()):
+                        if _norm_path_key(p_ex) != cand_norm:
+                            moved_to = p_ex
+                            break
+                if moved_to is None:
+                    for p_pkg in pkg_existing_paths_by_md5.get(prev_md5, ()):
+                        if _norm_path_key(p_pkg) != cand_norm:
+                            moved_to = p_pkg
+                            break
+
+            if moved_to is not None:
+                report.moved_files.append(
+                    ReconcileMovedItem(
+                        old_folder=folder_display,
+                        old_filename=str(prev_fn),
+                        new_path=moved_to,
+                        drawing_number=prev_dno,
+                        file_md5=prev_md5,
+                    )
+                )
+            else:
+                report.missing_files.append(
+                    ReconcileMissingItem(
+                        folder=folder_display,
+                        filename=str(prev_fn),
+                        drawing_number=prev_dno,
+                        part_name=prev_part,
+                        file_md5=prev_md5,
+                    )
+                )
+
+    return report

@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import shiboken6
 from PySide6.QtCore import QSize, Qt, QThread, QThreadPool, QTimer
@@ -34,9 +34,11 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -71,8 +73,21 @@ from ..excel_tracker import (
     normalize_drawing_no,
 )
 from ..folder_scanner import is_ignored_dir_name, is_ignored_file_name, scan_folders
-from ..physics_validator import ValidationResult, validate_blueprint_spec
+from ..physics_validator import ValidationResult, needs_qa_repair, validate_blueprint_spec
 from ..presets import get_demo_presets
+from ..project_store import (
+    BackupInfo,
+    EquipmentProjectPackage,
+    ProjectStoreError,
+    ReconcileModifiedItem,
+    ReconciliationReport,
+    accept_modified_task_spec,
+    compute_file_md5,
+    ensure_package_dir_name,
+    is_project_package_dir,
+    reconcile_imported_tasks,
+    sync_folder_manifests_for_tasks,
+)
 from ..schemas import BlueprintSpec, QAReport, TaskRecord
 from ..sw_engine import BuildOutput
 from ..updater import UpdateInfo
@@ -86,9 +101,18 @@ from ..workers import (
 from .folder_import_dialog import MultiFolderImportDialog
 from .icons import make_icon
 from .image_viewer import ImageViewerWidget
+from .project_panel import (
+    ProjectExplorerPanel,
+    task_has_completed_sw_artifacts,
+    task_has_recoverable_completed_spec,
+    task_is_analyzed_complete,
+    task_is_sw_complete,
+    task_matches_panel_filter,
+)
 from .settings_dialog import SettingsDialog
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette, get_theme_qss
 from .update_dialog import UpdateCheckThread, UpdateDialog
+from .workspace_wizard import WorkspaceWizardDialog
 
 
 IMG_EXTS = ALL_SUPPORTED_EXTS
@@ -106,6 +130,7 @@ ACTIVE_STATUS_TOKENS: Tuple[str, ...] = (
     "等待AGY",
     "建模中",
     "质检中",
+    "自愈纠错",
     "执行",
 )
 
@@ -124,41 +149,29 @@ def _classify_analyzed_spec(
 
 def _has_recoverable_completed_spec(task: TaskRecord) -> bool:
     """Return True when task holds a valid non-unreadable spec (and custom script when required)."""
-    spec = task.get_spec()
-    if spec is None:
-        return False
-    if (spec.drawing_number or "").strip().upper().startswith("UNREADABLE"):
-        return False
-    if spec.category == "custom_script" and not (task.custom_script or "").strip():
-        return False
-    return True
+    return task_has_recoverable_completed_spec(task)
 
 
 def is_task_analyzed_complete(task: TaskRecord) -> bool:
     """Return True when a task already has a complete, usable blueprint recognition result."""
-    if not _has_recoverable_completed_spec(task):
-        return False
-    return "完成" in task.analyze_status or "已核对" in task.analyze_status
+    return task_is_analyzed_complete(task)
 
 
 def has_completed_sw_artifacts(task: TaskRecord) -> bool:
     """Return True when at least one exported SolidWorks/drawing artifact exists on disk."""
-    return any(
-        bool(p) and os.path.exists(p)
-        for p in (task.part_path, task.step_path, task.drawing_path, task.pdf_path, task.dwg_path)
-    )
+    return task_has_completed_sw_artifacts(task)
 
 
 def is_task_sw_complete(task: TaskRecord) -> bool:
     """Return True when a task finished SolidWorks modeling and still has artifacts on disk."""
-    return task.sw_status == "完成" and has_completed_sw_artifacts(task)
+    return task_is_sw_complete(task)
 
 
 def _restore_prior_complete_status_if_valid(
     task: TaskRecord,
     update_notes: bool = False,
 ) -> bool:
-    """Restore completed analyze_status (and optionally notes) if task holds a valid spec."""
+    """Restore completed or MD5-modified analyze_status if task holds a valid spec."""
     spec = task.get_spec()
     if spec is None:
         return False
@@ -166,6 +179,14 @@ def _restore_prior_complete_status_if_valid(
         return False
     if spec.category == "custom_script" and not (task.custom_script or "").strip():
         return False
+    if task.md5_state == "modified":
+        task.analyze_status = "待复核(MD5变化)"
+        if update_notes:
+            task.notes = (
+                "图纸文件MD5已变化（可能为改版或仅重存），已保留旧规格与脚本；"
+                "右键可选择【沿用旧规格并更新MD5】或【重新AI识图】"
+            )
+        return True
     status, notes, _val = _classify_analyzed_spec(spec)
     task.analyze_status = status
     if update_notes:
@@ -350,6 +371,172 @@ class AntigravityBridgeDialog(QDialog):
         QApplication.clipboard().setText(self.prompt_text)
 
 
+class ReconciliationReportDialog(QDialog):
+    """Displays MD5 reconciliation hits, modified files, moved/missing drawings, and new drawings."""
+
+    def __init__(
+        self,
+        report: Optional[ReconciliationReport],
+        parent=None,
+        palette: Optional[ThemePalette] = None,
+    ):
+        super().__init__(parent)
+        self._report = report
+        pal = palette or get_theme_palette("dark_cad")
+        self.setWindowTitle("MD5 与缺失图纸比对报告")
+        self.resize(780, 500)
+
+        v = QVBoxLayout(self)
+        v.setSpacing(10)
+
+        summary_txt = report.summary_line() if report is not None else "本次会话尚未产生图纸导入 MD5 比对记录。"
+        self.lbl_summary = QLabel(summary_txt)
+        self.lbl_summary.setObjectName("infoBanner")
+        self.lbl_summary.setWordWrap(True)
+        v.addWidget(self.lbl_summary)
+
+        self.tabs = QTabWidget()
+        v.addWidget(self.tabs, stretch=1)
+
+        def _make_table(headers: List[str], rows: List[List[str]]) -> QTableWidget:
+            tbl = QTableWidget(len(rows), len(headers))
+            tbl.setHorizontalHeaderLabels(headers)
+            tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            tbl.setAlternatingRowColors(True)
+            tbl.verticalHeader().setVisible(False)
+            hdr = tbl.horizontalHeader()
+            for col_idx in range(len(headers)):
+                mode = QHeaderView.ResizeMode.Stretch if col_idx == len(headers) - 1 else QHeaderView.ResizeMode.ResizeToContents
+                hdr.setSectionResizeMode(col_idx, mode)
+            for r_idx, row_vals in enumerate(rows):
+                for c_idx, val in enumerate(row_vals):
+                    tbl.setItem(r_idx, c_idx, QTableWidgetItem(str(val)))
+            return tbl
+
+        miss_rows: List[List[str]] = []
+        if report is not None:
+            for item in report.missing_files:
+                miss_rows.append(["缺失", item.drawing_number or "-", item.filename, item.folder])
+            for item in report.moved_files:
+                miss_rows.append(["已迁移", item.drawing_number or "-", item.old_filename, f"{item.old_folder} -> {item.new_path}"])
+        self.tbl_missing = _make_table(["类型", "图号", "原文件名", "原目录 / 迁移目标"], miss_rows)
+        self.tabs.addTab(self.tbl_missing, f"缺失与迁移 ({len(miss_rows)})")
+
+        mod_rows: List[List[str]] = []
+        if report is not None:
+            for item in report.modified_files:
+                mod_rows.append([item.drawing_number or "-", item.filename, item.match_reason, f"{item.old_md5[:10]} -> {item.new_md5[:10]}"])
+        self.tbl_modified = _make_table(["图号", "文件名", "匹配方式", "MD5 变化"], mod_rows)
+        self.tabs.addTab(self.tbl_modified, f"图纸变动 ({len(mod_rows)})")
+
+        exact_rows: List[List[str]] = []
+        if report is not None:
+            for item in report.exact_hits:
+                exact_rows.append([item.drawing_number or "-", item.filename, item.source_origin, item.file_md5[:12]])
+        self.tbl_exact = _make_table(["图号", "文件名", "缓存来源", "MD5"], exact_rows)
+        self.tabs.addTab(self.tbl_exact, f"命中MD5缓存 ({len(exact_rows)})")
+
+        new_rows: List[List[str]] = []
+        if report is not None:
+            for item in report.new_files:
+                new_rows.append([item.drawing_number or "-", item.filename, item.file_md5[:12]])
+        self.tbl_new = _make_table(["图号", "文件名", "MD5"], new_rows)
+        self.tabs.addTab(self.tbl_new, f"新增图纸 ({len(new_rows)})")
+
+        if miss_rows:
+            self.tabs.setCurrentIndex(0)
+        elif mod_rows:
+            self.tabs.setCurrentIndex(1)
+        elif exact_rows:
+            self.tabs.setCurrentIndex(2)
+        else:
+            self.tabs.setCurrentIndex(3)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_close = QPushButton("关闭")
+        btn_close.setIconSize(QSize(14, 14))
+        btn_close.setIcon(make_icon("check", pal.text_secondary, disabled_color=pal.text_disabled, size=14))
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_close)
+        v.addLayout(btn_row)
+
+
+class RestoreBackupDialog(QDialog):
+    """Select a timestamped rolling backup of `.bp2sw_project.db` to restore."""
+
+    def __init__(
+        self,
+        backups: Sequence[BackupInfo],
+        parent=None,
+        palette: Optional[ThemePalette] = None,
+    ):
+        super().__init__(parent)
+        self._backups: List[BackupInfo] = list(backups)
+        pal = palette or get_theme_palette("dark_cad")
+        self.setWindowTitle("从本地备份恢复项目数据库")
+        self.resize(640, 380)
+
+        v = QVBoxLayout(self)
+        v.setSpacing(10)
+
+        banner = QLabel(
+            "请选择要恢复的本地备份。恢复前将自动先为当前数据库创建一份安全备份，并校验所选备份完整性。"
+        )
+        banner.setObjectName("infoBanner")
+        banner.setWordWrap(True)
+        v.addWidget(banner)
+
+        self.tbl = QTableWidget(len(self._backups), 3)
+        self.tbl.setHorizontalHeaderLabels(["备份文件名", "创建时间", "大小"])
+        self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.verticalHeader().setVisible(False)
+        hdr = self.tbl.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        for row_idx, info in enumerate(self._backups):
+            size_kb = f"{info.size_bytes / 1024.0:.1f} KB" if info.size_bytes >= 1024 else f"{info.size_bytes} B"
+            self.tbl.setItem(row_idx, 0, QTableWidgetItem(info.filename))
+            self.tbl.setItem(row_idx, 1, QTableWidgetItem(info.created_at))
+            self.tbl.setItem(row_idx, 2, QTableWidgetItem(size_kb))
+        v.addWidget(self.tbl, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_restore = QPushButton("恢复所选备份")
+        self.btn_restore.setObjectName("primaryBtn")
+        self.btn_restore.setIconSize(QSize(14, 14))
+        self.btn_restore.setIcon(make_icon("database", "#ffffff", disabled_color=pal.text_disabled, size=14))
+        self.btn_restore.setEnabled(bool(self._backups))
+        self.btn_restore.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_restore)
+        v.addLayout(btn_row)
+
+        if self._backups:
+            self.tbl.selectRow(0)
+        self.tbl.itemSelectionChanged.connect(self._sync_btn)
+
+    def _sync_btn(self) -> None:
+        self.btn_restore.setEnabled(self.selected_backup() is not None)
+
+    def selected_backup(self) -> Optional[BackupInfo]:
+        rows = self.tbl.selectionModel().selectedRows()
+        if not rows:
+            return None
+        idx = rows[0].row()
+        if 0 <= idx < len(self._backups):
+            return self._backups[idx]
+        return None
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -361,7 +548,10 @@ class MainWindow(QMainWindow):
         self._active_runnables = []
         self._batch_cancel_events: List[threading.Event] = []
         self._pending_reanalyze_snapshots: Dict[str, dict] = {}
+        self._qa_repair_pending_build: Set[str] = set()
+        self._queues_cancelled: bool = False
         self._quota_breaker_tripped: bool = False
+        AntigravityCLIAgent.reset_cancel()
         self._update_thread: Optional[UpdateCheckThread] = None
         self._latest_update_info: Optional[UpdateInfo] = None
         # Active background job tracker: key=(kind, tid) -> (stage_text, start_epoch)
@@ -375,10 +565,22 @@ class MainWindow(QMainWindow):
         self._activity_running = False
         self._import_worker: Optional[ImportIngestWorker] = None
         self._pending_import_batches: List[List[Tuple[str, str]]] = []
+        self._pending_import_scanned_dirs: List[List[str]] = []
+        self._pending_import_extra_modified: List[List[ReconcileModifiedItem]] = []
+        self._current_import_tasks: List[TaskRecord] = []
+        self._current_import_scanned_dirs: List[str] = []
+        self._current_import_extra_modified: List[ReconcileModifiedItem] = []
         self._import_dirty_count: int = 0
         self._closing: bool = False
         self._saving_state: bool = False
         self._spec_valid_cache: Dict[str, Tuple[str, bool]] = {}
+        self._active_package: Optional[EquipmentProjectPackage] = None
+        self._last_bom_path: str = ""
+        self._last_reconciliation_report: Optional[ReconciliationReport] = None
+        self._warned_readonly_folders: Set[str] = set()
+        self._panel_filter_kind: str = "all"
+        self._panel_filter_value: str = ""
+        self._startup_wizard_checked: bool = False
 
         self.thread_pool = QThreadPool.globalInstance()
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
@@ -425,6 +627,12 @@ class MainWindow(QMainWindow):
 
         # 文件(&F)
         m_file = mb.addMenu("文件(&F)")
+        self.act_workspace_wizard = QAction("工作区与导入向导...", self)
+        self.act_workspace_wizard.setShortcut(QKeySequence("Ctrl+N"))
+        self.act_workspace_wizard.triggered.connect(self.open_workspace_wizard)
+        m_file.addAction(self.act_workspace_wizard)
+        m_file.addSeparator()
+
         act_import_files = QAction("导入图纸/CAD文件...", self)
         act_import_files.setShortcut(QKeySequence("Ctrl+O"))
         act_import_files.triggered.connect(self._import_files)
@@ -495,6 +703,13 @@ class MainWindow(QMainWindow):
 
         # 视图(&V)
         m_view = mb.addMenu("视图(&V)")
+        self.act_toggle_project_panel = QAction("显示左侧项目面板", self)
+        self.act_toggle_project_panel.setCheckable(True)
+        self.act_toggle_project_panel.setChecked(self.cfg.show_project_panel)
+        self.act_toggle_project_panel.setShortcut(QKeySequence("Ctrl+B"))
+        self.act_toggle_project_panel.toggled.connect(self._set_project_panel_visible)
+        m_view.addAction(self.act_toggle_project_panel)
+
         self.act_toggle_log = QAction("显示执行日志面板", self)
         self.act_toggle_log.setCheckable(True)
         self.act_toggle_log.setChecked(self._log_expanded)
@@ -547,11 +762,28 @@ class MainWindow(QMainWindow):
         tb.setObjectName("mainToolBar")
         tb.setMovable(False)
         tb.setFloatable(False)
+        tb.setIconSize(QSize(15, 15))
         tb.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
         self.main_toolbar = tb
 
-        # Group 1 — Import
+        # Group 1 — Navigation, Wizard & Import
+        self.btn_toggle_project_panel = QPushButton("项目面板", tb)
+        self.btn_toggle_project_panel.setCheckable(True)
+        self.btn_toggle_project_panel.setChecked(self.cfg.show_project_panel)
+        self.btn_toggle_project_panel.setIconSize(QSize(15, 15))
+        self.btn_toggle_project_panel.setFixedHeight(32)
+        self.btn_toggle_project_panel.setToolTip("显示 / 隐藏左侧项目导航面板 (Ctrl+B)")
+        self.btn_toggle_project_panel.toggled.connect(self._set_project_panel_visible)
+        tb.addWidget(self.btn_toggle_project_panel)
+
+        self.btn_workspace_wizard = QPushButton("向导", tb)
+        self.btn_workspace_wizard.setIconSize(QSize(15, 15))
+        self.btn_workspace_wizard.setFixedHeight(32)
+        self.btn_workspace_wizard.setToolTip("打开工作区与导入向导 (Ctrl+N)：选择项目包模式或临时目录模式")
+        self.btn_workspace_wizard.clicked.connect(self.open_workspace_wizard)
+        tb.addWidget(self.btn_workspace_wizard)
+
         import_menu = QMenu(tb)
         act_i_files = import_menu.addAction("导入图纸/CAD文件...")
         act_i_files.triggered.connect(self._import_files)
@@ -566,15 +798,46 @@ class MainWindow(QMainWindow):
         act_i_demo.triggered.connect(self._load_demo_presets)
 
         self.btn_import_menu = QToolButton(tb)
-        self.btn_import_menu.setText("导入")
+        self.btn_import_menu.setText("临时导入")
         self.btn_import_menu.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.btn_import_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_import_menu.setIconSize(QSize(15, 15))
         self.btn_import_menu.setMenu(import_menu)
-        self.btn_import_menu.setToolTip("点击导入图纸/CAD（支持 JPG/PNG/WMF/DWG/DXF/DWF/PDF），或展开更多导入选项")
+        self.btn_import_menu.setToolTip("点击临时导入图纸（原图保留原地不复制，仅写 .bp2sw_folder.json 缓存）")
         self.btn_import_menu.setFixedHeight(32)
         self.btn_import_menu.clicked.connect(self._import_files)
         tb.addWidget(self.btn_import_menu)
+
+        # Project Package menu ("项目包")
+        self.project_menu = QMenu(tb)
+        self.act_pkg_new = self.project_menu.addAction(
+            "新建设备项目包 (.bp2sw)...",
+            lambda _checked=False: self._ui_create_project_package(),
+        )
+        self.act_pkg_open = self.project_menu.addAction("打开设备项目包 (.bp2sw)...", self._ui_open_project_package)
+        self.act_pkg_pack = self.project_menu.addAction("将当前图纸打包为设备项目包 (.bp2sw)...", self._ui_pack_current_to_package)
+        self.act_pkg_open_dir = self.project_menu.addAction("打开当前项目包文件夹", self._open_active_package_folder)
+        self.project_menu.addSeparator()
+        self.act_pkg_export_zip = self.project_menu.addAction("导出项目包压缩档 (.zip)...", self._ui_export_package_zip)
+        self.act_pkg_merge = self.project_menu.addAction("导入/合并另一个项目包 (.bp2sw)...", self._ui_merge_project_package)
+        self.project_menu.addSeparator()
+        self.act_pkg_backup_now = self.project_menu.addAction("立即备份项目数据库", self._ui_backup_package_now)
+        self.act_pkg_restore = self.project_menu.addAction("从备份恢复数据库...", self._ui_restore_package_backup)
+        self.act_pkg_open_backups = self.project_menu.addAction("打开备份目录", self._open_package_backup_folder)
+        self.project_menu.addSeparator()
+        self.act_pkg_switch_folder = self.project_menu.addAction("切换回文件夹模式 (目录 .bp2sw_folder.json)", self._ui_switch_to_folder_mode)
+        self.project_menu.addSeparator()
+        self.act_reconcile_report = self.project_menu.addAction("查看 MD5 与缺失图纸比对报告", self._show_reconciliation_report_dialog)
+
+        self.btn_project_menu = QToolButton(tb)
+        self.btn_project_menu.setText("项目包")
+        self.btn_project_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_project_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_project_menu.setIconSize(QSize(15, 15))
+        self.btn_project_menu.setMenu(self.project_menu)
+        self.btn_project_menu.setToolTip("管理设备项目包 (.bp2sw) 或文件夹目录清单 (.bp2sw_folder.json)")
+        self.btn_project_menu.setFixedHeight(32)
+        tb.addWidget(self.btn_project_menu)
 
         tb.addSeparator()
 
@@ -617,7 +880,7 @@ class MainWindow(QMainWindow):
         # Group 3 — Engine & Settings
         self.cb_engine_bar = QComboBox(tb)
         self.cb_engine_bar.setFixedHeight(32)
-        self.cb_engine_bar.setFixedWidth(168)
+        self.cb_engine_bar.setFixedWidth(148)
         self._engine_keys = list(AI_ENGINES.keys())
         for idx, k in enumerate(self._engine_keys):
             self.cb_engine_bar.addItem(ENGINE_SHORT_LABELS.get(k, k), k)
@@ -645,11 +908,60 @@ class MainWindow(QMainWindow):
         main_vbox.setContentsMargins(8, 6, 8, 4)
         main_vbox.setSpacing(6)
 
-        # ---- Main 3-Pane Horizontal Splitter + Bottom Log Vertical Splitter ----
-        self.v_split = QSplitter(Qt.Orientation.Vertical)
-        h_split = QSplitter(Qt.Orientation.Horizontal)
+        # ---- Persistent Workspace Mode Banner ----
+        self.workspace_banner = QFrame()
+        self.workspace_banner.setObjectName("workspaceBanner")
+        self.workspace_banner.setProperty("mode", "folder")
+        banner_row = QHBoxLayout(self.workspace_banner)
+        banner_row.setContentsMargins(10, 5, 10, 5)
+        banner_row.setSpacing(10)
 
-        # === LEFT PANE: Task Queue Table ===
+        self.lbl_banner_pill = QLabel("临时/目录模式")
+        self.lbl_banner_pill.setObjectName("modePill")
+        self.lbl_banner_pill.setProperty("mode", "folder")
+        banner_row.addWidget(self.lbl_banner_pill)
+
+        self.lbl_banner_title = QLabel("当前未打开项目包")
+        self.lbl_banner_title.setObjectName("bannerTitle")
+        banner_row.addWidget(self.lbl_banner_title)
+
+        self.lbl_banner_desc = QLabel("")
+        self.lbl_banner_desc.setObjectName("bannerDesc")
+        self.lbl_banner_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        banner_row.addWidget(self.lbl_banner_desc, stretch=1)
+
+        self.btn_banner_primary = QPushButton("打包为项目包")
+        self.btn_banner_primary.setFixedHeight(26)
+        self.btn_banner_primary.setIconSize(QSize(14, 14))
+        self.btn_banner_primary.clicked.connect(self._on_banner_primary_clicked)
+        banner_row.addWidget(self.btn_banner_primary)
+
+        self.btn_banner_switch = QPushButton("工作区向导")
+        self.btn_banner_switch.setFixedHeight(26)
+        self.btn_banner_switch.setIconSize(QSize(14, 14))
+        self.btn_banner_switch.clicked.connect(self._on_banner_switch_clicked)
+        banner_row.addWidget(self.btn_banner_switch)
+        main_vbox.addWidget(self.workspace_banner)
+
+        # ---- Main 4-Pane Horizontal Splitter + Bottom Log Vertical Splitter ----
+        self.v_split = QSplitter(Qt.Orientation.Vertical)
+        self.h_split = QSplitter(Qt.Orientation.Horizontal)
+        h_split = self.h_split
+
+        # === PANE 0: Collapsible Left Project Explorer Panel ===
+        self.project_panel = ProjectExplorerPanel(palette=self._theme_palette)
+        self.project_panel.filter_changed.connect(self._on_project_panel_filter_changed)
+        self.project_panel.wizard_requested.connect(self.open_workspace_wizard)
+        self.project_panel.import_requested.connect(self._import_files)
+        self.project_panel.import_folder_requested.connect(self._import_folder)
+        self.project_panel.open_path_requested.connect(self._open_path_external)
+        self.project_panel.open_recent_package_requested.connect(self._ui_open_recent_package)
+        self.project_panel.pack_to_package_requested.connect(self._ui_pack_current_to_package)
+        self.project_panel.backup_now_requested.connect(self._ui_backup_package_now)
+        self.project_panel.switch_to_folder_mode_requested.connect(self._ui_switch_to_folder_mode)
+        h_split.addWidget(self.project_panel)
+
+        # === PANE 1: Task Queue Table ===
         left_panel = QWidget()
         left_vbox = QVBoxLayout(left_panel)
         left_vbox.setContentsMargins(0, 0, 0, 0)
@@ -870,7 +1182,8 @@ class MainWindow(QMainWindow):
         right_vbox.addWidget(self.spec_tabs, stretch=1)
         h_split.addWidget(right_panel)
 
-        h_split.setSizes([445, 595, 420])
+        h_split.setSizes([240, 390, 510, 400])
+        self._set_project_panel_visible(self.cfg.show_project_panel, save=False)
         self.v_split.addWidget(h_split)
 
         # === BOTTOM PANE: Collapsible Live Log + Contextual Stop ===
@@ -953,6 +1266,12 @@ class MainWindow(QMainWindow):
         self.btn_output_cfg.setFixedHeight(24)
         self.btn_output_cfg.clicked.connect(lambda: self._open_settings(tab_index=2))
 
+        self.btn_project_mode = QPushButton("文件夹模式: .bp2sw_folder.json")
+        self.btn_project_mode.setObjectName("statusFlatBtn")
+        self.btn_project_mode.setIconSize(QSize(14, 14))
+        self.btn_project_mode.setFixedHeight(24)
+        self.btn_project_mode.clicked.connect(self._popup_project_menu_from_status)
+
         self.lbl_stats = QLabel("总计 0 | 识图 0 | SW 0 | QA 0")
         self.lbl_stats.setObjectName("mutedLabel")
 
@@ -963,9 +1282,11 @@ class MainWindow(QMainWindow):
         self.btn_version.setToolTip("检查 GitHub Releases 最新版本并支持一键自动更新")
         self.btn_version.clicked.connect(lambda: self._check_for_updates(silent=False))
         self._refresh_engine_label()
+        self._refresh_project_mode_ui(refresh_panel=False)
 
         sb.addWidget(self.btn_sw_status)
         sb.addWidget(self.lbl_bridge_status)
+        sb.addWidget(self.btn_project_mode)
         sb.addWidget(self.btn_output_cfg)
         sb.addPermanentWidget(self.lbl_stats)
         sb.addPermanentWidget(self.btn_version)
@@ -979,7 +1300,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "menu_theme"):
             self.menu_theme.setIcon(make_icon("palette", fg, disabled_color=dis, size=14))
 
+        self.btn_toggle_project_panel.setIcon(make_icon("sidebar", fg, disabled_color=dis, size=15))
+        self.btn_workspace_wizard.setIcon(make_icon("compass", fg, disabled_color=dis, size=15))
         self.btn_import_menu.setIcon(make_icon("import", fg, disabled_color=dis, size=15))
+        self.btn_project_menu.setIcon(make_icon("database", fg, disabled_color=dis, size=15))
         self.btn_analyze_batch.setIcon(make_icon("scan", white, disabled_color=dis, size=15))
         self.btn_sw_batch.setIcon(make_icon("cube", white, disabled_color=dis, size=15))
         self.btn_qa_batch.setIcon(make_icon("shield-check", fg, disabled_color=dis, size=15))
@@ -1004,6 +1328,8 @@ class MainWindow(QMainWindow):
         sw_dot_color = p.sw_idle if self._sw_state is None else (p.sw_ok if self._sw_state else p.sw_err)
         self.btn_sw_status.setIcon(make_icon("dot", sw_dot_color, size=14))
         self.btn_output_cfg.setIcon(make_icon("export", fg, disabled_color=dis, size=14))
+        mode_icon = "database" if self._active_package is not None else "folder"
+        self.btn_project_mode.setIcon(make_icon(mode_icon, fg, disabled_color=dis, size=14))
 
         if self._latest_update_info is not None:
             self.btn_version.setIcon(make_icon("download", white, disabled_color=dis, size=14))
@@ -1036,9 +1362,13 @@ class MainWindow(QMainWindow):
         ):
             viewer.apply_theme(palette)
 
+        if hasattr(self, "project_panel"):
+            self.project_panel.apply_theme(palette)
+
         self._refresh_theme_icons()
+        self._refresh_project_mode_ui(refresh_panel=False)
         self._set_activity_running_style(self._activity_running)
-        self._rebuild_table()
+        self._rebuild_table(refresh_fs=False)
 
         if save:
             self.cfg.save()
@@ -1221,17 +1551,224 @@ class MainWindow(QMainWindow):
         out_dir.mkdir(parents=True, exist_ok=True)
         return out_dir / "bp2sw_project_state.json"
 
+    def _repolish_widget(self, widget: QWidget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _on_banner_primary_clicked(self) -> None:
+        if self._active_package is not None:
+            self._open_active_package_folder()
+        else:
+            self._ui_pack_current_to_package()
+
+    def _on_banner_switch_clicked(self) -> None:
+        if self._active_package is not None:
+            self._ui_switch_to_folder_mode()
+        else:
+            self.open_workspace_wizard()
+
+    def _set_project_panel_visible(self, visible: bool, save: bool = True) -> None:
+        show = bool(visible)
+        if hasattr(self, "project_panel"):
+            self.project_panel.setVisible(show)
+        if hasattr(self, "act_toggle_project_panel"):
+            self.act_toggle_project_panel.blockSignals(True)
+            self.act_toggle_project_panel.setChecked(show)
+            self.act_toggle_project_panel.blockSignals(False)
+        if hasattr(self, "btn_toggle_project_panel"):
+            self.btn_toggle_project_panel.blockSignals(True)
+            self.btn_toggle_project_panel.setChecked(show)
+            self.btn_toggle_project_panel.blockSignals(False)
+        if save:
+            self.cfg.show_project_panel = show
+            self.cfg.save()
+
+    def _refresh_project_panel(
+        self,
+        *,
+        apply_if_changed: bool = True,
+        refresh_fs: bool = True,
+    ) -> None:
+        if not hasattr(self, "project_panel"):
+            return
+        effective_kind, effective_val = self.project_panel.refresh_state(
+            active_package=self._active_package,
+            tasks=self.tasks,
+            recent_packages=self.cfg.recent_packages,
+            output_dir=self.cfg.output_dir,
+            active_filter=(self._panel_filter_kind, self._panel_filter_value),
+            has_valid_spec=self._has_valid_spec,
+            refresh_fs=refresh_fs,
+        )
+        if (effective_kind, effective_val) != (self._panel_filter_kind, self._panel_filter_value):
+            self._panel_filter_kind = effective_kind
+            self._panel_filter_value = effective_val
+            if apply_if_changed:
+                self._apply_table_filter()
+
+    def _on_project_panel_filter_changed(self, filter_kind: str, filter_value: str) -> None:
+        self._panel_filter_kind = filter_kind or "all"
+        self._panel_filter_value = filter_value or ""
+        self._apply_table_filter()
+
+    def _task_matches_panel_filter(self, task: TaskRecord) -> bool:
+        return task_matches_panel_filter(
+            task,
+            self._panel_filter_kind,
+            self._panel_filter_value,
+            has_valid_spec=self._has_valid_spec,
+        )
+
+    def _is_task_archived_in_package(self, task: TaskRecord) -> bool:
+        if self._active_package is None:
+            return False
+        src = (task.source_path or "").strip()
+        if not src:
+            return False
+        try:
+            return Path(src).resolve().is_relative_to(self._active_package.root.resolve())
+        except (OSError, ValueError):
+            return False
+
+    def _refresh_project_mode_ui(self, *, refresh_panel: bool = True) -> None:
+        is_pkg = self._active_package is not None
+        for act in (
+            self.act_pkg_open_dir,
+            self.act_pkg_export_zip,
+            self.act_pkg_merge,
+            self.act_pkg_backup_now,
+            self.act_pkg_restore,
+            self.act_pkg_open_backups,
+            self.act_pkg_switch_folder,
+        ):
+            act.setEnabled(is_pkg)
+
+        p = self._theme_palette
+        mode_val = "package" if is_pkg else "folder"
+        if is_pkg and self._active_package is not None:
+            pkg = self._active_package
+            self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — [项目包] {pkg.root.name}")
+            self.btn_import_menu.setText("归档导入")
+            self.btn_import_menu.setToolTip(
+                f"点击导入图纸到项目包 {pkg.root.name}（自动复制归档至 00_原始图纸_Sources\\）"
+            )
+            self.btn_project_mode.setText(f"项目包模式: {pkg.root.name}")
+            self.btn_project_mode.setToolTip(
+                f"当前设备项目包：{pkg.root}\n"
+                "所有图纸、解析规格 JSON、BOM 与 SolidWorks 输出均保存在此项目包内。\n"
+                "点击打开项目包管理菜单"
+            )
+            self.btn_project_mode.setIcon(
+                make_icon("database", p.text_secondary, disabled_color=p.text_disabled, size=14)
+            )
+            self.lbl_banner_pill.setText("项目包模式")
+            self.lbl_banner_title.setText(pkg.root.name)
+            self.lbl_banner_title.setToolTip(str(pkg.root))
+            self.lbl_banner_desc.setText(
+                "新导入图纸自动复制归档到包内 00_原始图纸_Sources\\ · 所有输出保存在包内"
+            )
+            self.btn_banner_primary.setText("打开包目录")
+            self.btn_banner_primary.setIcon(
+                make_icon("folder-open", p.text_secondary, disabled_color=p.text_disabled, size=14)
+            )
+            self.btn_banner_switch.setText("切回临时模式")
+            self.btn_banner_switch.setIcon(
+                make_icon("folder", p.text_secondary, disabled_color=p.text_disabled, size=14)
+            )
+        else:
+            out_name = Path(self.cfg.output_dir).name or self.cfg.output_dir
+            self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — [临时/目录模式]")
+            self.btn_import_menu.setText("临时导入")
+            self.btn_import_menu.setToolTip(
+                "点击临时导入图纸（原图保留原地不复制，仅写 .bp2sw_folder.json 缓存）"
+            )
+            self.btn_project_mode.setText("文件夹模式: .bp2sw_folder.json")
+            self.btn_project_mode.setToolTip(
+                "当前为文件夹模式，识图结果自动保存在各自目录的 .bp2sw_folder.json 中。\n"
+                "点击打开项目包管理菜单"
+            )
+            self.btn_project_mode.setIcon(
+                make_icon("folder", p.text_secondary, disabled_color=p.text_disabled, size=14)
+            )
+            self.lbl_banner_pill.setText("临时/目录模式")
+            self.lbl_banner_title.setText("当前未打开项目包")
+            self.lbl_banner_title.setToolTip(self.cfg.output_dir)
+            self.lbl_banner_desc.setText(
+                f"原图保留在原目录不复制（写 .bp2sw_folder.json）· 输出目录：{out_name}"
+            )
+            self.btn_banner_primary.setText("打包为项目包")
+            self.btn_banner_primary.setIcon(
+                make_icon("package", p.text_secondary, disabled_color=p.text_disabled, size=14)
+            )
+            self.btn_banner_switch.setText("工作区向导")
+            self.btn_banner_switch.setIcon(
+                make_icon("compass", p.text_secondary, disabled_color=p.text_disabled, size=14)
+            )
+
+        self.workspace_banner.setProperty("mode", mode_val)
+        self._repolish_widget(self.workspace_banner)
+        self.lbl_banner_pill.setProperty("mode", mode_val)
+        self._repolish_widget(self.lbl_banner_pill)
+        self._repolish_widget(self.lbl_banner_title)
+        self._repolish_widget(self.lbl_banner_desc)
+        if refresh_panel:
+            self._refresh_project_panel(refresh_fs=True)
+
+    def _popup_project_menu_from_status(self) -> None:
+        pos = self.btn_project_mode.mapToGlobal(self.btn_project_mode.rect().topLeft())
+        self.project_menu.exec(pos)
+
+    def _enter_package_output_scope(self, pkg_root: Path, *, snapshot_standalone: bool = True) -> None:
+        if snapshot_standalone and (not self.cfg.active_package_path or not self.cfg.standalone_output_dir):
+            self.cfg.standalone_output_dir = self.cfg.output_dir
+            self.cfg.standalone_use_type_subfolders = self.cfg.use_type_subfolders
+            self.cfg.standalone_parts_output_dir = self.cfg.parts_output_dir
+            self.cfg.standalone_drawings_output_dir = self.cfg.drawings_output_dir
+        self.cfg.active_package_path = str(pkg_root)
+        self.cfg.record_recent_package(pkg_root)
+        self.cfg.output_dir = str(pkg_root)
+        self.cfg.use_type_subfolders = True
+        self.cfg.parts_output_dir = ""
+        self.cfg.drawings_output_dir = ""
+        self.cfg.save()
+        self.sw_worker.update_config(dataclasses.replace(self.cfg))
+        self._refresh_engine_label()
+
+    def _restore_standalone_output_scope(self) -> None:
+        self.cfg.active_package_path = ""
+        if self.cfg.standalone_output_dir:
+            self.cfg.output_dir = self.cfg.standalone_output_dir
+            self.cfg.use_type_subfolders = self.cfg.standalone_use_type_subfolders
+            self.cfg.parts_output_dir = self.cfg.standalone_parts_output_dir
+            self.cfg.drawings_output_dir = self.cfg.standalone_drawings_output_dir
+        self.cfg.save()
+        self.sw_worker.update_config(dataclasses.replace(self.cfg))
+        self._refresh_engine_label()
+
     def _save_state(self):
         if self._saving_state:
             return
         self._saving_state = True
         try:
-            payload = [t.model_dump() for t in self.tasks]
-            atomic_write_text(
-                self._state_file(),
-                json.dumps(payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            if self._active_package is not None:
+                self._active_package.save_tasks(self.tasks)
+            else:
+                payload = [t.model_dump() for t in self.tasks]
+                atomic_write_text(
+                    self._state_file(),
+                    json.dumps(payload, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                warnings = sync_folder_manifests_for_tasks(
+                    self.tasks,
+                    output_dir=self.cfg.output_dir,
+                    bom_path=self._last_bom_path,
+                )
+                for folder_str, err_msg in warnings:
+                    norm_f = os.path.normcase(os.path.abspath(folder_str))
+                    if norm_f not in self._warned_readonly_folders:
+                        self._warned_readonly_folders.add(norm_f)
+                        self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
         except Exception as e:
             try:
                 self.log(f"[状态保存失败] {e}")
@@ -1240,7 +1777,7 @@ class MainWindow(QMainWindow):
         finally:
             self._saving_state = False
 
-    def _load_saved_state(self):
+    def _load_folder_mode_state(self) -> None:
         sf = self._state_file()
         if sf.exists():
             try:
@@ -1258,6 +1795,691 @@ class MainWindow(QMainWindow):
                 self.log(f"已恢复上次项目进度：{len(self.tasks)} 张图纸。{extra}")
             except Exception as e:
                 self.log(f"加载上次状态跳过: {e}")
+
+    def _load_saved_state(self):
+        self._qa_repair_pending_build.clear()
+        pkg_path = (self.cfg.active_package_path or "").strip()
+        if pkg_path:
+            pkg: Optional[EquipmentProjectPackage] = None
+            try:
+                pkg = EquipmentProjectPackage(
+                    pkg_path,
+                    create_if_missing=False,
+                    auto_backup_on_open=True,
+                    max_backups=self.cfg.max_db_backups,
+                    decorate=True,
+                )
+                loaded = pkg.load_tasks(reingest_missing_previews=True)
+            except (ProjectStoreError, OSError) as exc:
+                if pkg is not None:
+                    try:
+                        pkg.close()
+                    except Exception:
+                        pass
+                self.log(f"[项目包打开失败] 无法打开 {pkg_path}：{exc}，已自动回退到文件夹模式。")
+                self._restore_standalone_output_scope()
+                self._refresh_project_mode_ui(refresh_panel=False)
+                self._load_folder_mode_state()
+                if not self.tasks:
+                    self._refresh_project_panel(refresh_fs=True)
+                return
+
+            self._active_package = pkg
+            self._enter_package_output_scope(pkg.root, snapshot_standalone=False)
+            normalized = 0
+            for t in loaded:
+                if _normalize_loaded_task_statuses(t):
+                    normalized += 1
+                self.tasks.append(t)
+                self.task_map[t.task_id] = t
+            bom_p = pkg.resolve_bom_path()
+            if bom_p is not None:
+                try:
+                    self.bom_data = load_bom_excel(str(bom_p))
+                    self._last_bom_path = str(bom_p)
+                except Exception as exc:
+                    self.log(f"[项目包BOM加载警告] {bom_p.name}: {exc}")
+            self._rebuild_table()
+            self._refresh_project_mode_ui(refresh_panel=False)
+            self._refresh_stop_button_state()
+            bk_note = f"，已自动备份至 {pkg.last_auto_backup_path.name}" if pkg.last_auto_backup_path else ""
+            norm_note = f"（已重置 {normalized} 项遗留瞬态状态）" if normalized else ""
+            self.log(f"已打开设备项目包 {pkg.root.name}：恢复 {len(self.tasks)} 张图纸{bk_note}。{norm_note}")
+            return
+
+        self._refresh_project_mode_ui(refresh_panel=False)
+        self._load_folder_mode_state()
+        if not self.tasks:
+            self._refresh_project_panel(refresh_fs=True)
+
+    # ------------------------------------------------------------------
+    # Project Package (Mode 1) & Folder Mode (Mode 2) Management
+    # ------------------------------------------------------------------
+    def _close_active_package(self, *, save_first: bool = True) -> None:
+        if self._active_package is None:
+            return
+        if save_first:
+            self._save_state()
+        try:
+            self._active_package.close()
+        except Exception:
+            pass
+        self._active_package = None
+
+    def create_project_package(
+        self,
+        pkg_root: Path | str,
+        *,
+        project_name: str = "",
+    ) -> EquipmentProjectPackage:
+        """Create a brand-new decorated `.bp2sw` project package and switch to Mode 1."""
+        new_pkg = EquipmentProjectPackage(
+            pkg_root,
+            create_if_missing=True,
+            auto_backup_on_open=False,
+            max_backups=self.cfg.max_db_backups,
+            project_name=project_name,
+            decorate=True,
+        )
+        self._close_active_package(save_first=True)
+        self._active_package = new_pkg
+        self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
+        self.tasks.clear()
+        self.task_map.clear()
+        self.bom_data.clear()
+        self._last_bom_path = ""
+        self._spec_valid_cache.clear()
+        self._pending_reanalyze_snapshots.clear()
+        self._qa_repair_pending_build.clear()
+        self.current_task_id = None
+        self._panel_filter_kind = "all"
+        self._panel_filter_value = ""
+        new_pkg.save_tasks(self.tasks)
+        self._rebuild_table()
+        self._refresh_project_mode_ui(refresh_panel=False)
+        self.log(f"已新建并切换到设备项目包：{new_pkg.root}")
+        return new_pkg
+
+    def open_project_package(
+        self,
+        pkg_root: Path | str,
+        *,
+        auto_backup: bool = True,
+    ) -> EquipmentProjectPackage:
+        """Validate and open an existing `.bp2sw` project package, restoring tasks & BOM."""
+        target_root = Path(pkg_root).resolve()
+        if self._active_package is not None and self._active_package.root == target_root:
+            self.cfg.record_recent_package(target_root)
+            self.cfg.save()
+            self._refresh_project_panel()
+            return self._active_package
+        new_pkg = EquipmentProjectPackage(
+            target_root,
+            create_if_missing=False,
+            auto_backup_on_open=auto_backup,
+            max_backups=self.cfg.max_db_backups,
+            decorate=True,
+        )
+        try:
+            loaded = new_pkg.load_tasks(reingest_missing_previews=True)
+        except Exception:
+            try:
+                new_pkg.close()
+            except Exception:
+                pass
+            raise
+
+        self._close_active_package(save_first=True)
+        self._active_package = new_pkg
+        self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
+        self.tasks.clear()
+        self.task_map.clear()
+        self.bom_data.clear()
+        self._last_bom_path = ""
+        self._spec_valid_cache.clear()
+        self._pending_reanalyze_snapshots.clear()
+        self._qa_repair_pending_build.clear()
+        self.current_task_id = None
+        self._panel_filter_kind = "all"
+        self._panel_filter_value = ""
+
+        for t in loaded:
+            _normalize_loaded_task_statuses(t)
+            self.tasks.append(t)
+            self.task_map[t.task_id] = t
+        bom_p = new_pkg.resolve_bom_path()
+        if bom_p is not None:
+            try:
+                self.bom_data = load_bom_excel(str(bom_p))
+                self._last_bom_path = str(bom_p)
+            except Exception as exc:
+                self.log(f"[项目包BOM加载警告] {bom_p.name}: {exc}")
+
+        self._rebuild_table()
+        self._refresh_project_mode_ui(refresh_panel=False)
+        bk_note = f"（已自动备份：{new_pkg.last_auto_backup_path.name}）" if new_pkg.last_auto_backup_path else ""
+        self.log(f"已打开设备项目包：{new_pkg.root.name}（共 {len(self.tasks)} 张图纸）{bk_note}")
+        return new_pkg
+
+    def pack_current_tasks_to_package(
+        self,
+        pkg_root: Path | str,
+        *,
+        project_name: str = "",
+    ) -> EquipmentProjectPackage:
+        """Pack current tasks, source drawings, specs, BOM, and artifacts into a new `.bp2sw` package."""
+        target_root = Path(pkg_root).resolve()
+        new_pkg = EquipmentProjectPackage(
+            target_root,
+            create_if_missing=True,
+            auto_backup_on_open=False,
+            max_backups=self.cfg.max_db_backups,
+            project_name=project_name,
+            decorate=True,
+        )
+        packed_tasks = [t.model_copy(deep=True) for t in self.tasks]
+        new_bom_path = self._last_bom_path
+        try:
+            # Snapshot original source folders before rewriting task paths
+            snaps_by_dir: Dict[str, Dict[str, Dict]] = {}
+            for t in packed_tasks:
+                orig_src = t.source_path or t.image_path
+                if orig_src and os.path.isfile(orig_src):
+                    p_src = Path(orig_src)
+                    parent_s = str(p_src.parent)
+                    if not t.file_md5:
+                        try:
+                            t.file_md5, t.file_size, t.file_mtime_ns = compute_file_md5(p_src)
+                        except OSError:
+                            pass
+                    snaps_by_dir.setdefault(parent_s, {})[p_src.name] = {
+                        "file_md5": t.file_md5,
+                        "file_size": t.file_size,
+                        "mtime_ns": t.file_mtime_ns,
+                        "drawing_number": t.drawing_number,
+                        "part_name": t.part_name,
+                    }
+            for folder_s, fmap in snaps_by_dir.items():
+                new_pkg.save_folder_snapshot(folder_s, fmap, bom_path=self._last_bom_path, merge_existing=True)
+
+            copied_sources = 0
+            cad_cache_dir = new_pkg.root / "_cad_cache"
+            previews_dir = new_pkg.root / "_previews"
+            for t in packed_tasks:
+                orig_src = t.source_path or t.image_path
+                if orig_src and os.path.isfile(orig_src):
+                    dst_src, md5_h, sz, m_ns, did_copy = new_pkg.import_source_file(
+                        orig_src,
+                        source_group=t.source_group,
+                        file_md5=t.file_md5,
+                    )
+                    if did_copy:
+                        copied_sources += 1
+                    was_same_image = bool(t.image_path) and os.path.normcase(os.path.abspath(t.image_path)) == os.path.normcase(os.path.abspath(orig_src))
+                    was_same_dxf = bool(t.dxf_path) and os.path.normcase(os.path.abspath(t.dxf_path)) == os.path.normcase(os.path.abspath(orig_src))
+                    t.source_path = str(dst_src)
+                    t.file_md5 = md5_h
+                    t.file_size = sz
+                    t.file_mtime_ns = m_ns
+                    if t.source_kind == "image" or was_same_image:
+                        t.image_path = str(dst_src)
+                    elif t.image_path and os.path.isfile(t.image_path):
+                        c_img = new_pkg.copy_artifact_into_package(t.image_path, cad_cache_dir)
+                        if c_img is not None:
+                            t.image_path = str(c_img)
+                    if was_same_dxf:
+                        t.dxf_path = str(dst_src)
+                    elif t.dxf_path and os.path.isfile(t.dxf_path):
+                        c_dxf = new_pkg.copy_artifact_into_package(t.dxf_path, cad_cache_dir)
+                        if c_dxf is not None:
+                            t.dxf_path = str(c_dxf)
+
+                for attr, subdir, use_grp in (
+                    ("part_path", new_pkg.parts_dir, True),
+                    ("step_path", new_pkg.parts_dir, True),
+                    ("drawing_path", new_pkg.drawings_dir, True),
+                    ("pdf_path", new_pkg.drawings_dir, True),
+                    ("dwg_path", new_pkg.drawings_dir, True),
+                    ("preview_3d_path", previews_dir, False),
+                    ("preview_drw_path", previews_dir, False),
+                ):
+                    val = getattr(t, attr, "")
+                    if val and os.path.isfile(val):
+                        copied_art = new_pkg.copy_artifact_into_package(
+                            val,
+                            subdir,
+                            source_group=t.source_group if use_grp else "",
+                        )
+                        if copied_art is not None:
+                            setattr(t, attr, str(copied_art))
+
+            bom_src = self._last_bom_path
+            if (not bom_src or not os.path.isfile(bom_src)) and self._active_package is not None:
+                prev_bom = self._active_package.resolve_bom_path()
+                if prev_bom is not None:
+                    bom_src = str(prev_bom)
+            if bom_src and os.path.isfile(bom_src):
+                dst_bom, _bmd5, _bsz = new_pkg.import_bom_file(bom_src)
+                new_bom_path = str(dst_bom)
+
+            spec_map = new_pkg.save_tasks(packed_tasks)
+        except Exception:
+            try:
+                new_pkg.close()
+            except Exception:
+                pass
+            raise
+
+        self.tasks = packed_tasks
+        self.task_map = {t.task_id: t for t in self.tasks}
+        self._last_bom_path = new_bom_path
+        self._spec_valid_cache.clear()
+        self._qa_repair_pending_build.clear()
+        self._close_active_package(save_first=False)
+        self._active_package = new_pkg
+        self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
+        self._rebuild_table()
+        self._refresh_project_mode_ui(refresh_panel=False)
+        self.log(
+            f"已将当前 {len(self.tasks)} 项任务打包至设备项目包 {new_pkg.root.name} "
+            f"（复制原图 {copied_sources} 份，同步规格 JSON {len(spec_map)} 份）。"
+        )
+        return new_pkg
+
+    def switch_to_folder_mode(self) -> None:
+        """Close the active `.bp2sw` package, restore standalone output dir, and return to Folder Mode."""
+        if self._active_package is None:
+            return
+        old_name = self._active_package.root.name
+        self._close_active_package(save_first=True)
+        self._restore_standalone_output_scope()
+        self.tasks.clear()
+        self.task_map.clear()
+        self.bom_data.clear()
+        self._last_bom_path = ""
+        self._spec_valid_cache.clear()
+        self._pending_reanalyze_snapshots.clear()
+        self._qa_repair_pending_build.clear()
+        self.current_task_id = None
+        self._panel_filter_kind = "all"
+        self._panel_filter_value = ""
+        self._refresh_project_mode_ui(refresh_panel=False)
+        self._load_folder_mode_state()
+        if not self.tasks:
+            self._rebuild_table()
+        self.log(f"已退出设备项目包 ({old_name})，切换回文件夹模式 (.bp2sw_folder.json)。")
+
+    def accept_modified_task(self, tid: str) -> bool:
+        """Accept preserved old spec/script for a task whose file MD5 changed and persist immediately."""
+        t = self.task_map.get(tid)
+        if t is None:
+            return False
+        if not accept_modified_task_spec(t):
+            return False
+        self._refresh_task_row(tid)
+        self.log(f"[{t.drawing_number}] 已确认沿用旧规格并更新文件 MD5（{t.file_md5[:10]}）。")
+        return True
+
+    def _prompt_new_package_location(self, title: str, default_name: str) -> Optional[Tuple[Path, str]]:
+        parent_dir = QFileDialog.getExistingDirectory(self, "选择设备项目包存放目录", self.cfg.last_import_dir)
+        if not parent_dir:
+            return None
+        name, ok = QInputDialog.getText(
+            self,
+            title,
+            "请输入设备/项目名称（将创建 <名称>.bp2sw 项目包文件夹）：",
+            text=default_name,
+        )
+        if not ok or not name.strip():
+            return None
+        pkg_root = Path(parent_dir) / ensure_package_dir_name(name.strip())
+        if pkg_root.exists() and is_project_package_dir(pkg_root):
+            QMessageBox.warning(
+                self,
+                "项目包已存在",
+                f"目标路径已存在有效项目包：\n{pkg_root}\n\n请改用【打开设备项目包】或输入新名称。",
+            )
+            return None
+        self.cfg.last_import_dir = parent_dir
+        self.cfg.save()
+        return pkg_root, name.strip()
+
+    def _ui_create_project_package(self, *, offer_import_prompt: bool = True) -> bool:
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再切换项目包。")
+            return False
+        res = self._prompt_new_package_location("新建设备项目包", self.cfg.machine_model_default or "新设备项目")
+        if res is None:
+            return False
+        pkg_root, name = res
+        try:
+            self.create_project_package(pkg_root, project_name=name)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "新建项目包失败", str(exc))
+            return False
+
+        if offer_import_prompt:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("项目包已创建 — 是否立即导入图纸？")
+            box.setText(
+                f"已创建设备项目包 {pkg_root.name}。\n\n"
+                "接下来导入的图纸将自动复制归档到包内 00_原始图纸_Sources\\，"
+                "原目录文件保持不变。是否立即导入图纸？"
+            )
+            btn_folder = box.addButton("导入文件夹（推荐）", QMessageBox.ButtonRole.AcceptRole)
+            btn_files = box.addButton("导入单张/多张文件", QMessageBox.ButtonRole.ActionRole)
+            btn_later = box.addButton("稍后手动导入", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_folder)
+            box.setEscapeButton(btn_later)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_folder:
+                self._import_folder()
+            elif clicked == btn_files:
+                self._import_files()
+        return True
+
+    def _ui_open_recent_package(self, pkg_path: str) -> None:
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再打开其他项目包。")
+            return
+        cleaned = (pkg_path or "").strip()
+        if not cleaned or not is_project_package_dir(Path(cleaned)):
+            QMessageBox.warning(
+                self,
+                "项目包不可用",
+                f"所选最近项目包已不存在或缺少项目数据库：\n{cleaned}",
+            )
+            target_key = os.path.normcase(os.path.abspath(cleaned)) if cleaned else ""
+            if target_key:
+                self.cfg.recent_packages = [
+                    p
+                    for p in self.cfg.recent_packages
+                    if os.path.normcase(os.path.abspath(p)) != target_key
+                ]
+                self.cfg.save()
+                self._refresh_project_panel()
+            return
+        try:
+            self.open_project_package(cleaned)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "打开项目包失败", str(exc))
+
+    def open_workspace_wizard(self) -> Optional[str]:
+        """Open the Workspace & Import Mode Wizard and dispatch the user's selected workflow."""
+        dlg = WorkspaceWizardDialog(
+            active_package_path=str(self._active_package.root) if self._active_package is not None else "",
+            active_task_count=len(self.tasks),
+            recent_packages=self.cfg.recent_packages,
+            show_on_startup=self.cfg.show_startup_wizard,
+            standalone_output_dir=(
+                self.cfg.standalone_output_dir
+                if self._active_package is not None
+                else self.cfg.output_dir
+            ),
+            parent=self,
+            palette=self._theme_palette,
+        )
+        try:
+            dlg.exec()
+            new_show = dlg.show_on_startup()
+            if new_show != self.cfg.show_startup_wizard:
+                self.cfg.show_startup_wizard = new_show
+                self.cfg.save()
+            action = dlg.selected_action
+            recent_path = dlg.selected_recent_path
+        finally:
+            dlg.deleteLater()
+
+        if not action:
+            return None
+        if action == "continue":
+            return action
+        if action == "new_package_import":
+            if self._ui_create_project_package(offer_import_prompt=False):
+                self._import_folder()
+            return action
+        if action == "new_package_empty":
+            self._ui_create_project_package(offer_import_prompt=False)
+            return action
+        if action == "open_package":
+            self._ui_open_project_package()
+            return action
+        if action == "open_recent":
+            self._ui_open_recent_package(recent_path)
+            return action
+        if action in ("temp_import_folder", "temp_import_files", "temp_enter"):
+            if self._active_package is not None:
+                if self._has_active_or_queued_jobs():
+                    QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再切换模式。")
+                    return action
+                self.switch_to_folder_mode()
+            if action == "temp_import_folder":
+                self._import_folder()
+            elif action == "temp_import_files":
+                self._import_files()
+            return action
+        return action
+
+    def _should_auto_show_startup_wizard(self) -> bool:
+        return (
+            bool(self.cfg.show_startup_wizard)
+            and not self._closing
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen"
+        )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._startup_wizard_checked:
+            self._startup_wizard_checked = True
+            if self._should_auto_show_startup_wizard():
+                QTimer.singleShot(120, self._maybe_show_startup_wizard)
+
+    def _maybe_show_startup_wizard(self) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        if self._should_auto_show_startup_wizard() and self.isVisible():
+            self.open_workspace_wizard()
+
+    def _ui_open_project_package(self) -> None:
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再打开其他项目包。")
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择设备项目包文件夹 (.bp2sw)", self.cfg.last_import_dir)
+        if not folder:
+            return
+        try:
+            self.open_project_package(folder)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "打开项目包失败", str(exc))
+
+    def _ui_pack_current_to_package(self) -> None:
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再打包项目包。")
+            return
+        default_name = (
+            self._active_package.package_name + "_副本"
+            if self._active_package is not None
+            else (self.cfg.machine_model_default or "设备图纸包")
+        )
+        res = self._prompt_new_package_location("打包为设备项目包", default_name)
+        if res is None:
+            return
+        pkg_root, name = res
+        try:
+            self.pack_current_tasks_to_package(pkg_root, project_name=name)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "打包项目包失败", str(exc))
+
+    def _open_active_package_folder(self) -> None:
+        if self._active_package is None:
+            return
+        self._open_path_external(str(self._active_package.root), "当前设备项目包文件夹")
+
+    def _ui_export_package_zip(self) -> None:
+        if self._active_package is None:
+            return
+        self._save_state()
+        default_zip = str(self._active_package.root.parent / f"{self._active_package.package_name}.zip")
+        dest, _ = QFileDialog.getSaveFileName(self, "导出项目包压缩档 (.zip)", default_zip, "ZIP Archive (*.zip)")
+        if not dest:
+            return
+        try:
+            out_zip = self._active_package.export_zip(dest)
+            self.log(f"已导出设备项目包压缩档：{out_zip}")
+            QMessageBox.information(self, "导出成功", f"项目包压缩档已保存至：\n{out_zip}")
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+
+    def _ui_merge_project_package(self) -> None:
+        if self._active_package is None:
+            return
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再合并项目包。")
+            return
+        other = QFileDialog.getExistingDirectory(self, "选择待合并的外部项目包 (.bp2sw)", self.cfg.last_import_dir)
+        if not other:
+            return
+        self._save_state()
+        try:
+            report = self._active_package.merge_from(other, auto_backup=True, max_backups=self.cfg.max_db_backups)
+            loaded = self._active_package.load_tasks(reingest_missing_previews=True)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "合并失败", str(exc))
+            return
+
+        for t in loaded:
+            _normalize_loaded_task_statuses(t)
+        self.tasks = loaded
+        self.task_map = {t.task_id: t for t in self.tasks}
+        self._spec_valid_cache.clear()
+        self._pending_reanalyze_snapshots.clear()
+        self._qa_repair_pending_build.clear()
+        bom_p = self._active_package.resolve_bom_path()
+        if bom_p is not None:
+            try:
+                self.bom_data = load_bom_excel(str(bom_p))
+                self._last_bom_path = str(bom_p)
+            except Exception as exc:
+                self.log(f"[项目包BOM加载警告] {bom_p.name}: {exc}")
+        self._rebuild_table()
+        msg = (
+            f"合并完成：新增 {report.added} 项 | 更新 {report.updated} 项 | "
+            f"跳过 {report.skipped} 项 | 复制文件 {report.files_copied} 份"
+        )
+        if report.backup_path:
+            msg += f"\n（合并前已自动备份至：{report.backup_path.name}）"
+        self.log(f"[项目包合并] {msg}")
+        QMessageBox.information(self, "项目包合并完成", msg)
+
+    def _ui_backup_package_now(self) -> None:
+        if self._active_package is None:
+            return
+        self._save_state()
+        try:
+            bk = self._active_package.create_backup(max_backups=self.cfg.max_db_backups)
+            self._refresh_project_panel()
+            self.log(f"[本地备份] 已创建数据库备份：{bk.name}")
+            QMessageBox.information(self, "备份成功", f"已创建项目数据库备份：\n{bk}")
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "备份失败", str(exc))
+
+    def _ui_restore_package_backup(self) -> None:
+        if self._active_package is None:
+            return
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再恢复备份。")
+            return
+        backups = self._active_package.list_backups()
+        if not backups:
+            QMessageBox.information(self, "暂无本地备份", "当前项目包尚未生成任何本地数据库备份。")
+            return
+        dlg = RestoreBackupDialog(backups, parent=self, palette=self._theme_palette)
+        try:
+            if not dlg.exec():
+                return
+            chosen = dlg.selected_backup()
+        finally:
+            dlg.deleteLater()
+        if chosen is None:
+            return
+        try:
+            safety = self._active_package.restore_from_backup(chosen.path, max_backups=self.cfg.max_db_backups)
+            loaded = self._active_package.load_tasks(reingest_missing_previews=True)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "恢复备份失败", str(exc))
+            return
+        for t in loaded:
+            _normalize_loaded_task_statuses(t)
+        self.tasks = loaded
+        self.task_map = {t.task_id: t for t in self.tasks}
+        self._spec_valid_cache.clear()
+        self._pending_reanalyze_snapshots.clear()
+        self._qa_repair_pending_build.clear()
+        self.bom_data.clear()
+        self._last_bom_path = ""
+        bom_p = self._active_package.resolve_bom_path()
+        if bom_p is not None:
+            try:
+                self.bom_data = load_bom_excel(str(bom_p))
+                self._last_bom_path = str(bom_p)
+            except Exception as exc:
+                self.log(f"[项目包BOM加载警告] {bom_p.name}: {exc}")
+        self._rebuild_table()
+        self.log(f"[备份恢复] 已从 {chosen.filename} 恢复项目数据库（恢复前安全备份：{safety.name}）。")
+        QMessageBox.information(
+            self,
+            "恢复成功",
+            f"已从备份 {chosen.filename} 恢复项目数据库（当前共 {len(self.tasks)} 项）。\n恢复前安全备份：{safety.name}",
+        )
+
+    def _open_package_backup_folder(self) -> None:
+        if self._active_package is None:
+            return
+        self._active_package.backup_dir.mkdir(parents=True, exist_ok=True)
+        self._open_path_external(str(self._active_package.backup_dir), "项目数据库备份目录")
+
+    def _ui_switch_to_folder_mode(self) -> None:
+        if self._active_package is None:
+            return
+        if self._has_active_or_queued_jobs():
+            QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再切换模式。")
+            return
+        self.switch_to_folder_mode()
+
+    def _show_reconciliation_report_dialog(self) -> None:
+        dlg = ReconciliationReportDialog(
+            self._last_reconciliation_report,
+            parent=self,
+            palette=self._theme_palette,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def _notify_missing_drawings(self, report: ReconciliationReport) -> None:
+        if not report.missing_files or self._closing:
+            return
+        preview_lines = [
+            f"- {item.filename} ({item.drawing_number or '未识别图号'}) [{item.folder}]"
+            for item in report.missing_files[:8]
+        ]
+        if len(report.missing_files) > 8:
+            preview_lines.append(f"... 共 {len(report.missing_files)} 份缺失图纸")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("检测到缺失图纸")
+        box.setText(
+            f"本次导入检测到 {len(report.missing_files)} 份历史记录中的图纸在原目录已缺失：\n\n"
+            + "\n".join(preview_lines)
+        )
+        btn_view = box.addButton("查看完整比对报告", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("知道了", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == btn_view:
+            self._show_reconciliation_report_dialog()
 
     # ------------------------------------------------------------------
     # Antigravity Real-Time Bridge Watcher
@@ -1307,6 +2529,11 @@ class MainWindow(QMainWindow):
             all_warns = list(res.spec.warnings) + list(val.warnings)
             t.analyze_status = "完成(AGY)" if not all_warns else "待复核(AGY)"
             t.notes = "；".join(all_warns) if all_warns else f"AGY识别完成({res.spec.category})"
+            t.previous_md5 = ""
+            t.previous_spec_json = ""
+            t.previous_custom_script = ""
+            if t.file_md5:
+                t.md5_state = "exact"
             self._refresh_task_row(t.task_id)
             self.log(
                 f"[Antigravity并发回传] {t.drawing_number} {t.part_name} | 类别={res.spec.category} | 理论重={val.estimated_mass_kg}kg"
@@ -1327,17 +2554,182 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Import & Preset Loading
     # ------------------------------------------------------------------
+    def _reconcile_and_commit_imported_tasks(
+        self,
+        batch_tasks: List[TaskRecord],
+        *,
+        scanned_dirs: Optional[Sequence[str]] = None,
+        already_in_tasks: bool = False,
+        extra_modified: Optional[List[ReconcileModifiedItem]] = None,
+    ) -> ReconciliationReport:
+        report = reconcile_imported_tasks(
+            batch_tasks,
+            active_package=self._active_package,
+            scanned_dirs=scanned_dirs,
+            existing_tasks=self.tasks,
+        )
+        if extra_modified:
+            report.modified_files = list(extra_modified) + list(report.modified_files)
+        self._last_reconciliation_report = report
+
+        if not already_in_tasks:
+            for t in batch_tasks:
+                self.tasks.append(t)
+                self.task_map[t.task_id] = t
+
+        if self._active_package is not None and batch_tasks:
+            batch_ids = {t.task_id for t in batch_tasks}
+            pre_existing = [t for t in self.tasks if t.task_id not in batch_ids]
+
+            snaps_by_dir: Dict[str, Dict[str, Dict]] = {}
+            for t in batch_tasks:
+                orig_src = t.source_path or t.image_path
+                if not orig_src or not os.path.isfile(orig_src):
+                    continue
+                p_src = Path(orig_src)
+                if not p_src.resolve().is_relative_to(self._active_package.root):
+                    snaps_by_dir.setdefault(str(p_src.parent), {})[p_src.name] = {
+                        "file_md5": t.file_md5,
+                        "file_size": t.file_size,
+                        "mtime_ns": t.file_mtime_ns,
+                        "drawing_number": t.drawing_number,
+                        "part_name": t.part_name,
+                    }
+            for folder_s, fmap in snaps_by_dir.items():
+                self._active_package.save_folder_snapshot(
+                    folder_s,
+                    fmap,
+                    bom_path=self._last_bom_path,
+                    merge_existing=True,
+                )
+
+            drop_dup_ids: Set[str] = set()
+            copied_count = 0
+            for t in batch_tasks:
+                orig_src = t.source_path or t.image_path
+                orig_name_low = Path(orig_src).name.lower() if orig_src else ""
+                norm_dno = normalize_drawing_no(t.drawing_number)
+
+                # Copy source file into package first
+                if orig_src and os.path.isfile(orig_src):
+                    try:
+                        was_same_img = bool(t.image_path) and os.path.normcase(os.path.abspath(t.image_path)) == os.path.normcase(os.path.abspath(orig_src))
+                        was_same_dxf = bool(t.dxf_path) and os.path.normcase(os.path.abspath(t.dxf_path)) == os.path.normcase(os.path.abspath(orig_src))
+                        copied, md5_h, sz, m_ns, _did_copy = self._active_package.import_source_file(
+                            orig_src,
+                            source_group=t.source_group,
+                            file_md5=t.file_md5,
+                        )
+                        if _did_copy:
+                            copied_count += 1
+                        t.source_path = str(copied)
+                        t.file_md5 = md5_h
+                        t.file_size = sz
+                        t.file_mtime_ns = m_ns
+                        if t.source_kind == "image" or was_same_img:
+                            t.image_path = str(copied)
+                        if was_same_dxf:
+                            t.dxf_path = str(copied)
+                    except (ProjectStoreError, OSError) as exc:
+                        self.log(f"[项目包复制源图失败] {Path(orig_src).name}: {exc}")
+
+                # Avoid duplicate rows when re-importing external files already tracked in active package
+                if t.md5_state != "modified":
+                    norm_src = os.path.normcase(os.path.abspath(t.source_path)) if t.source_path else ""
+                    dup = next(
+                        (
+                            ex
+                            for ex in pre_existing
+                            if (t.file_md5 and ex.file_md5 == t.file_md5 and ex.source_group == t.source_group)
+                            or (
+                                norm_src
+                                and ex.source_path
+                                and os.path.normcase(os.path.abspath(ex.source_path)) == norm_src
+                            )
+                        ),
+                        None,
+                    )
+                    if dup is not None:
+                        if not (dup.spec_json or "").strip() and (t.spec_json or "").strip():
+                            dup.spec_json = t.spec_json
+                            if t.custom_script:
+                                dup.custom_script = t.custom_script
+                            dup.rotation_deg = t.rotation_deg
+                            dup.analyze_status = t.analyze_status
+                            dup.md5_state = t.md5_state
+                            dup.notes = t.notes
+                            if not dup.part_name and t.part_name:
+                                dup.part_name = t.part_name
+                            if not dup.material and t.material:
+                                dup.material = t.material
+                        drop_dup_ids.add(t.task_id)
+                        continue
+                elif t.md5_state == "modified" and t.previous_md5:
+                    existing_target = next(
+                        (
+                            ex
+                            for ex in pre_existing
+                            if ex.file_md5 == t.previous_md5
+                            and (
+                                (orig_name_low and Path(ex.source_path or ex.image_path).name.lower() == orig_name_low)
+                                or (norm_dno and normalize_drawing_no(ex.drawing_number) == norm_dno)
+                            )
+                        ),
+                        None,
+                    )
+                    if existing_target is not None:
+                        existing_target.source_path = t.source_path
+                        existing_target.image_path = t.image_path
+                        existing_target.dxf_path = t.dxf_path
+                        existing_target.file_md5 = t.file_md5
+                        existing_target.file_size = t.file_size
+                        existing_target.file_mtime_ns = t.file_mtime_ns
+                        existing_target.md5_state = "modified"
+                        existing_target.previous_md5 = t.previous_md5
+                        existing_target.previous_spec_json = t.previous_spec_json
+                        existing_target.previous_custom_script = t.previous_custom_script
+                        existing_target.analyze_status = t.analyze_status
+                        existing_target.notes = t.notes
+                        drop_dup_ids.add(t.task_id)
+
+            if drop_dup_ids:
+                self.tasks = [x for x in self.tasks if x.task_id not in drop_dup_ids]
+                for did in drop_dup_ids:
+                    self.task_map.pop(did, None)
+
+            self.log(
+                f"[项目包归档] 已将 {copied_count} 份原图复制归档至 "
+                f"{self._active_package.root.name}\\00_原始图纸_Sources\\（当前包内共 {len(self.tasks)} 项图纸）。"
+            )
+        elif batch_tasks:
+            self.log(
+                f"[临时导入] 已关联 {len(batch_tasks)} 份原图（保留原地不复制，已同步 .bp2sw_folder.json）。"
+            )
+
+        if batch_tasks or extra_modified or report.missing_files or report.moved_files:
+            self._rebuild_table()
+            self._save_state()
+
+        if report.has_findings():
+            self.log(f"[MD5比对] {report.summary_line()}")
+        if report.missing_files:
+            for m in report.missing_files:
+                self.log(f"[缺失图纸] {m.filename} (图号={m.drawing_number or '-'}, 原目录={m.folder})")
+            self._notify_missing_drawings(report)
+        return report
+
     def _add_image_paths(
         self,
         paths: List[str],
         *,
         source_groups: Optional[Dict[str, str]] = None,
+        scanned_dirs: Optional[Sequence[str]] = None,
     ):
-        existing_sources = {
-            os.path.normcase(os.path.abspath(t.source_path or t.image_path))
-            for t in self.tasks
-            if (t.source_path or t.image_path)
-        }
+        existing_by_source: Dict[str, TaskRecord] = {}
+        for t in self.tasks:
+            src_k = t.source_path or t.image_path
+            if src_k:
+                existing_by_source[os.path.normcase(os.path.abspath(src_k))] = t
         norm_groups: Dict[str, str] = {}
         if source_groups:
             for k, v in source_groups.items():
@@ -1345,29 +2737,93 @@ class MainWindow(QMainWindow):
                     norm_groups[os.path.normcase(os.path.abspath(k))] = v
 
         new_items: List[Tuple[str, str]] = []
-        seen_in_batch = set()
+        in_place_modified: List[ReconcileModifiedItem] = []
+        seen_in_batch: Set[str] = set()
         for p in paths:
             ap = os.path.abspath(p)
             key = os.path.normcase(ap)
-            if key in existing_sources or key in seen_in_batch:
+            if key in seen_in_batch:
                 continue
             seen_in_batch.add(key)
+
+            if key in existing_by_source:
+                ex = existing_by_source[key]
+                if os.path.isfile(ap):
+                    try:
+                        new_md5, new_size, new_mtime_ns = compute_file_md5(ap)
+                    except OSError:
+                        continue
+                    if not ex.file_md5:
+                        ex.file_md5 = new_md5
+                        ex.file_size = new_size
+                        ex.file_mtime_ns = new_mtime_ns
+                    elif new_md5 != ex.file_md5:
+                        old_md5 = ex.file_md5
+                        if Path(ap).suffix.lower() not in RASTER_EXTS:
+                            try:
+                                ing = ingest_source_file(ap, self.cfg.output_dir)
+                                ex.image_path = ing.render_png_path
+                                ex.source_kind = ing.source_kind
+                                if ing.dxf_path:
+                                    ex.dxf_path = ing.dxf_path
+                                if ing.vector_summary:
+                                    ex.vector_summary = ing.vector_summary
+                            except Exception as exc:
+                                self.log(f"[重解析修改图纸失败] {Path(ap).name}: {exc}")
+                        ex.file_size = new_size
+                        ex.file_mtime_ns = new_mtime_ns
+                        if (ex.spec_json or "").strip() or (ex.custom_script or "").strip():
+                            if ex.md5_state != "modified":
+                                ex.previous_md5 = old_md5
+                                ex.previous_spec_json = ex.spec_json
+                                ex.previous_custom_script = ex.custom_script
+                            ex.file_md5 = new_md5
+                            ex.md5_state = "modified"
+                            ex.analyze_status = "待复核(MD5变化)"
+                            ex.notes = (
+                                "图纸文件MD5已变化（可能为改版或仅重存），已保留旧规格与脚本；"
+                                "右键可选择【沿用旧规格并更新MD5】或【重新AI识图】"
+                            )
+                            in_place_modified.append(
+                                ReconcileModifiedItem(
+                                    task_id=ex.task_id,
+                                    drawing_number=ex.drawing_number,
+                                    filename=Path(ap).name,
+                                    old_md5=old_md5,
+                                    new_md5=new_md5,
+                                    match_reason="已加载文件原地修改",
+                                )
+                            )
+                        else:
+                            ex.file_md5 = new_md5
+                continue
+
             group = norm_groups.get(key, "")
             if not group and source_groups and p in source_groups:
                 group = source_groups[p]
             new_items.append((ap, group))
 
+        scanned_list = list(scanned_dirs or ())
         if not new_items:
+            if scanned_list or in_place_modified:
+                self._reconcile_and_commit_imported_tasks(
+                    [],
+                    scanned_dirs=scanned_list,
+                    already_in_tasks=True,
+                    extra_modified=in_place_modified,
+                )
             return
 
         has_non_raster = any(Path(ap).suffix.lower() not in RASTER_EXTS for ap, _grp in new_items)
         if has_non_raster:
             self._pending_import_batches.append(new_items)
+            self._pending_import_scanned_dirs.append(scanned_list)
+            self._pending_import_extra_modified.append(in_place_modified)
             self._start_next_import_batch()
             self._refresh_stop_button_state()
             return
 
-        added = 0
+        batch_tasks: List[TaskRecord] = []
         failed = 0
         for ap, group in new_items:
             try:
@@ -1381,6 +2837,13 @@ class MainWindow(QMainWindow):
             norm = normalize_drawing_no(dno)
             bom_hit = self.bom_data.get(norm, {})
             note_init = ing.vector_summary[:180] if ing.vector_summary else ""
+            file_md5 = ""
+            file_size = 0
+            file_mtime_ns = 0
+            try:
+                file_md5, file_size, file_mtime_ns = compute_file_md5(ap)
+            except OSError:
+                pass
             task = TaskRecord(
                 task_id=str(uuid.uuid4())[:8],
                 drawing_number=bom_hit.get("drawing_number") or dno,
@@ -1395,16 +2858,22 @@ class MainWindow(QMainWindow):
                 dxf_path=ing.dxf_path,
                 vector_summary=ing.vector_summary,
                 notes=note_init,
+                file_md5=file_md5,
+                file_size=file_size,
+                file_mtime_ns=file_mtime_ns,
             )
-            self.tasks.append(task)
-            self.task_map[task.task_id] = task
-            existing_sources.add(os.path.normcase(ap))
-            added += 1
+            batch_tasks.append(task)
+            existing_by_source[os.path.normcase(ap)] = task
 
-        if added:
-            self._rebuild_table()
-            self._save_state()
-            self.log(f"已导入 {added} 份图纸/CAD文件（失败 {failed}，当前共 {len(self.tasks)} 项）。")
+        if batch_tasks or scanned_list or in_place_modified:
+            self._reconcile_and_commit_imported_tasks(
+                batch_tasks,
+                scanned_dirs=scanned_list,
+                already_in_tasks=False,
+                extra_modified=in_place_modified,
+            )
+        if batch_tasks:
+            self.log(f"已导入 {len(batch_tasks)} 份图纸/CAD文件（失败 {failed}，当前共 {len(self.tasks)} 项）。")
 
     def _start_next_import_batch(self) -> None:
         if self._import_worker is not None and self._import_worker.isRunning():
@@ -1412,6 +2881,11 @@ class MainWindow(QMainWindow):
         if not self._pending_import_batches:
             return
         items = self._pending_import_batches.pop(0)
+        scanned = self._pending_import_scanned_dirs.pop(0) if self._pending_import_scanned_dirs else []
+        extra_mod = self._pending_import_extra_modified.pop(0) if self._pending_import_extra_modified else []
+        self._current_import_tasks = []
+        self._current_import_scanned_dirs = list(scanned)
+        self._current_import_extra_modified = list(extra_mod)
         self._import_dirty_count = 0
         worker = ImportIngestWorker(items, self.cfg.output_dir, self.bom_data, parent=self)
         worker.progress.connect(self._on_import_progress)
@@ -1444,6 +2918,7 @@ class MainWindow(QMainWindow):
         self._enrich_task_from_bom(task, overwrite_existing=False)
         self.tasks.append(task)
         self.task_map[task.task_id] = task
+        self._current_import_tasks.append(task)
         self._import_dirty_count += 1
         if task.source_kind != "image":
             self.log(f"[导入完成] {Path(src).name if src else task.drawing_number} [{task.source_kind.upper()}]")
@@ -1466,8 +2941,29 @@ class MainWindow(QMainWindow):
             old_worker.deleteLater()
         self._clear_job_running("import", "__import__")
         self._import_dirty_count = 0
-        self._rebuild_table()
-        self._save_state()
+        batch_tasks = list(self._current_import_tasks)
+        batch_scanned = list(self._current_import_scanned_dirs)
+        batch_extra_mod = list(self._current_import_extra_modified)
+        self._current_import_tasks.clear()
+        self._current_import_scanned_dirs.clear()
+        self._current_import_extra_modified.clear()
+        if not cancelled and (batch_tasks or batch_scanned or batch_extra_mod):
+            self._reconcile_and_commit_imported_tasks(
+                batch_tasks,
+                scanned_dirs=batch_scanned,
+                already_in_tasks=True,
+                extra_modified=batch_extra_mod,
+            )
+        elif cancelled and (batch_tasks or batch_extra_mod):
+            self._reconcile_and_commit_imported_tasks(
+                batch_tasks,
+                scanned_dirs=None,
+                already_in_tasks=True,
+                extra_modified=batch_extra_mod,
+            )
+        else:
+            self._rebuild_table()
+            self._save_state()
         status_note = "（已取消）" if cancelled else ""
         self.log(f"后台导入结束{status_note}：新增 {added} 份，失败 {failed} 份（当前共 {len(self.tasks)} 项）。")
         if not self._closing and self._pending_import_batches:
@@ -1499,6 +2995,7 @@ class MainWindow(QMainWindow):
         for tid in remove_ids:
             self.task_map.pop(tid, None)
             self._pending_reanalyze_snapshots.pop(tid, None)
+            self._qa_repair_pending_build.discard(tid)
         if self.current_task_id in remove_ids:
             self.current_task_id = None
         if self.bom_data:
@@ -1520,12 +3017,23 @@ class MainWindow(QMainWindow):
         *,
         dropped_boms: Optional[List[str]] = None,
     ) -> bool:
+        if self._active_package is not None:
+            dest_hint = (
+                f"当前处于【项目包模式：{self._active_package.root.name}】—"
+                " 所选图纸将自动复制归档至包内 00_原始图纸_Sources\\，原目录文件保持不变。"
+            )
+        else:
+            dest_hint = (
+                "当前处于【临时/目录模式】—"
+                " 原始图纸将保留在原目录不复制，仅写入轻量化 .bp2sw_folder.json 缓存。"
+            )
         dlg = MultiFolderImportDialog(
             initial_folders=initial_folders,
             last_dir=self.cfg.last_import_dir,
             parent=self,
             palette=self._theme_palette,
             existing_task_keys=[_task_source_key(t) for t in self.tasks],
+            import_destination_hint=dest_hint,
         )
         try:
             if not dlg.exec():
@@ -1567,7 +3075,8 @@ class MainWindow(QMainWindow):
                 self._import_bom_path(bom_path, interactive=False)
 
             if paths:
-                self._add_image_paths(paths, source_groups=groups)
+                scanned_dirs = list(dict.fromkeys([f.dir_path for f in selected] + list(roots)))
+                self._add_image_paths(paths, source_groups=groups, scanned_dirs=scanned_dirs)
             return True
         finally:
             dlg.deleteLater()
@@ -1604,6 +3113,17 @@ class MainWindow(QMainWindow):
         media, boms, dirs = filter_dropped_paths(local_paths)
         if not (media or boms or dirs):
             event.ignore()
+            return
+        if len(dirs) == 1 and not media and not boms and is_project_package_dir(Path(dirs[0])):
+            if self._has_active_or_queued_jobs():
+                QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再打开其他项目包。")
+                event.acceptProposedAction()
+                return
+            try:
+                self.open_project_package(dirs[0])
+            except (ProjectStoreError, OSError) as exc:
+                QMessageBox.warning(self, "打开项目包失败", str(exc))
+            event.acceptProposedAction()
             return
         if dirs:
             self._open_multi_folder_import(initial_folders=dirs, dropped_boms=boms)
@@ -1673,10 +3193,23 @@ class MainWindow(QMainWindow):
 
         found: List[str] = []
         source_groups: Dict[str, str] = {}
+        scanned_dirs: List[str] = [os.path.abspath(folder)]
+
+        def _collect_dirs(node) -> None:
+            scanned_dirs.append(os.path.abspath(node.path))
+            for ch in node.children:
+                _collect_dirs(ch)
+
         for root_node in scan.roots:
+            _collect_dirs(root_node)
             for sf in root_node.iter_files():
                 found.append(sf.path)
                 source_groups[os.path.normcase(os.path.abspath(sf.path))] = sf.source_group
+        for cur_dir, dirnames, filenames in os.walk(folder):
+            dirnames[:] = [d for d in dirnames if not is_ignored_dir_name(d)]
+            if any(fn.lower() == ".bp2sw_folder.json" for fn in filenames):
+                scanned_dirs.append(os.path.abspath(cur_dir))
+        scanned_dirs = list(dict.fromkeys(scanned_dirs))
 
         if replace_outside:
             ok, _removed = self._prune_tasks_outside(set(source_groups.keys()))
@@ -1690,11 +3223,15 @@ class MainWindow(QMainWindow):
         if auto_bom and (replace_outside or not self.bom_data):
             try:
                 self.bom_data = load_bom_excel(auto_bom)
+                self._last_bom_path = os.path.abspath(auto_bom)
+                if self._active_package is not None:
+                    dst_bom, _bmd5, _bsz = self._active_package.import_bom_file(auto_bom)
+                    self._last_bom_path = str(dst_bom)
                 self.log(f"已自动识别并加载 BOM 表: {os.path.basename(auto_bom)} ({len(self.bom_data)} 项)")
             except Exception as e:
                 self.log(f"自动解析 BOM 失败: {e}")
 
-        self._add_image_paths(found, source_groups=source_groups)
+        self._add_image_paths(found, source_groups=source_groups, scanned_dirs=scanned_dirs)
         # Also enrich any already-loaded tasks with newly found BOM info!
         if self.bom_data:
             enriched = sum(
@@ -1715,6 +3252,12 @@ class MainWindow(QMainWindow):
     def _import_bom_path(self, xlsx: str, interactive: bool = True):
         try:
             self.bom_data = load_bom_excel(xlsx)
+            self._last_bom_path = os.path.abspath(xlsx)
+            pkg_bom_note = ""
+            if self._active_package is not None:
+                dst_bom, _bmd5, _bsz = self._active_package.import_bom_file(xlsx)
+                self._last_bom_path = str(dst_bom)
+                pkg_bom_note = f"（已复制到项目包 00_BOM/{dst_bom.name}）"
             matched = 0
             for t in self.tasks:
                 norm = normalize_drawing_no(
@@ -1725,7 +3268,7 @@ class MainWindow(QMainWindow):
                     matched += 1
             self._rebuild_table()
             self._save_state()
-            self.log(f"BOM 导入成功：{len(self.bom_data)} 条记录，已匹配当前列表 {matched} 项。")
+            self.log(f"BOM 导入成功：{len(self.bom_data)} 条记录，已匹配当前列表 {matched} 项。{pkg_bom_note}")
         except Exception as e:
             self.log(f"BOM 导入失败 ({os.path.basename(xlsx)}): {e}")
             if interactive:
@@ -1772,7 +3315,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Table Management & Selection
     # ------------------------------------------------------------------
-    def _rebuild_table(self):
+    def _rebuild_table(self, *, refresh_fs: bool = True):
         prev_tid = self.current_task_id
         checked_by_id: Dict[str, Qt.CheckState] = {}
         for r in range(self.tbl.rowCount()):
@@ -1792,6 +3335,7 @@ class MainWindow(QMainWindow):
             self.tbl.blockSignals(False)
             self._populating_table = False
         self._refresh_group_filter_items()
+        self._refresh_project_panel(apply_if_changed=False, refresh_fs=refresh_fs)
         self._apply_table_filter()
         self._update_stats()
         self._refresh_stop_button_state()
@@ -1808,11 +3352,11 @@ class MainWindow(QMainWindow):
 
     def _style_for_status(self, text: str) -> Optional[Tuple[QColor, QColor]]:
         p = self._theme_palette
-        if any(k in text for k in ("完成", "通过", "已核对")):
+        if any(k in text for k in ("完成", "通过", "已核对", "已缓存")):
             return QColor(p.badge_ok_bg), QColor(p.badge_ok_fg)
         if any(k in text for k in ("失败", "错误", "未通过")):
             return QColor(p.badge_err_bg), QColor(p.badge_err_fg)
-        if any(k in text for k in ("中", "排队", "执行", "等待AGY")):
+        if any(k in text for k in ("中", "排队", "执行", "等待AGY", "自愈纠错")):
             return QColor(p.badge_run_bg), QColor(p.badge_run_fg)
         if any(k in text for k in ("警告", "待复核", "存疑")):
             return QColor(p.badge_warn_bg), QColor(p.badge_warn_fg)
@@ -1845,6 +3389,10 @@ class MainWindow(QMainWindow):
                 tip_lines.append(f"分组: {t.source_group}")
             if t.source_path:
                 tip_lines.append(f"源文件: {t.source_path}")
+            if self._is_task_archived_in_package(t):
+                tip_lines.append("存储: 项目包内已归档")
+            else:
+                tip_lines.append("存储: 外部原目录（临时模式）")
             row_tip = "\n".join(tip_lines)
             vals = [t.drawing_number, t.part_name or (Path(t.image_path).stem if t.image_path else "-"), t.analyze_status, t.sw_status, t.qa_status, diff_str]
             for c_off, val in enumerate(vals, start=1):
@@ -1909,13 +3457,15 @@ class MainWindow(QMainWindow):
         self.btn_sw_batch.setText(f"2. SW建模出图 ({n_sw})")
         self.btn_qa_batch.setText(f"3. 视觉 QA ({n_qa})")
 
-    def _refresh_task_row(self, tid: str):
+    def _refresh_task_row(self, tid: str, *, refresh_fs: bool = False):
         for r, t in enumerate(self.tasks):
             if t.task_id == tid:
                 self._populate_row(r, t, keep_checked=True)
                 break
         if self.current_task_id == tid and tid in self.task_map:
             self._show_task_details(self.task_map[tid])
+        self._refresh_project_panel(apply_if_changed=False, refresh_fs=refresh_fs)
+        self._apply_table_filter()
         self._update_stats()
         self._refresh_stop_button_state()
         self._save_state()
@@ -1955,7 +3505,8 @@ class MainWindow(QMainWindow):
             group_mismatch = bool(selected_group) and (t.source_group != selected_group)
             hay = f"{t.drawing_number} {t.part_name} {t.material} {t.source_group} {t.image_path}".lower()
             search_mismatch = bool(q) and (q not in hay)
-            self.tbl.setRowHidden(r, group_mismatch or search_mismatch)
+            panel_mismatch = not self._task_matches_panel_filter(t)
+            self.tbl.setRowHidden(r, group_mismatch or search_mismatch or panel_mismatch)
         self._refresh_selection_and_pipeline_counts()
 
     def _batch_check(self, mode: str):
@@ -2025,6 +3576,7 @@ class MainWindow(QMainWindow):
         self.task_map.pop(tid, None)
         self._spec_valid_cache.pop(tid, None)
         self._pending_reanalyze_snapshots.pop(tid, None)
+        self._qa_repair_pending_build.discard(tid)
         if self.tasks:
             next_idx = min(max(0, row_idx), len(self.tasks) - 1)
             self.current_task_id = self.tasks[next_idx].task_id
@@ -2043,6 +3595,7 @@ class MainWindow(QMainWindow):
             self.task_map.clear()
             self._spec_valid_cache.clear()
             self._pending_reanalyze_snapshots.clear()
+            self._qa_repair_pending_build.clear()
             self.current_task_id = None
             self._rebuild_table()
             self._save_state()
@@ -2056,7 +3609,18 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
         sw_busy = self._is_sw_build_active()
-        act_ai = menu.addAction("单张识图", self._run_single_analyze)
+        if t.md5_state == "modified":
+            menu.addAction(
+                "沿用旧规格并更新MD5",
+                lambda _checked=False, _tid=t.task_id: self.accept_modified_task(_tid),
+            )
+            menu.addSeparator()
+        ai_label = (
+            "重新 AI 识图（强制重识）"
+            if (is_task_analyzed_complete(t) or "已缓存" in t.analyze_status)
+            else "单张识图"
+        )
+        act_ai = menu.addAction(ai_label, self._run_single_analyze)
         act_ai.setEnabled(bool(t.image_path) and os.path.exists(t.image_path))
         sw_label = "单张 SW 建模出图（优先插队）" if sw_busy else "单张 SW 建模出图"
         act_sw = menu.addAction(sw_label, self._run_single_sw)
@@ -2134,10 +3698,21 @@ class MainWindow(QMainWindow):
         if t.dxf_path:
             src_tag += " (矢量DXF已提取)"
         group_html = f" &nbsp;|&nbsp; <b>分组：</b>{html.escape(t.source_group)}" if t.source_group else ""
+        if self._is_task_archived_in_package(t) and self._active_package is not None:
+            try:
+                rel_path = Path(t.source_path).resolve().relative_to(self._active_package.root.resolve()).as_posix()
+            except (OSError, ValueError):
+                rel_path = Path(t.source_path).name
+            storage_html = f"<b>存储位置：</b>项目包内已归档 ({html.escape(rel_path)})"
+        else:
+            src_ref = t.source_path or t.image_path
+            parent_dir = str(Path(src_ref).parent) if src_ref else "无外部原文件"
+            storage_html = f"<b>存储位置：</b>外部原目录引用 ({html.escape(parent_dir)})"
         self.lbl_summary.setText(
             f"<b>图号：</b>{html.escape(t.drawing_number or '-')} &nbsp;|&nbsp; <b>名称：</b>{html.escape(t.part_name or '-')} &nbsp;|&nbsp; <b>材料：</b>{html.escape(t.material or '-')}{group_html}<br>"
             f"<b>源文件：</b>{html.escape(src_tag)} &nbsp;|&nbsp; <b>建模类别：</b>{html.escape(cat_txt)} &nbsp;|&nbsp; <b>识图置信度：</b>{html.escape(conf_txt)}<br>"
             f"<b>重量核对：</b>蓝图 {html.escape(wt_bp)} vs 3D计算 {html.escape(wt_3d)} {html.escape(diff)}<br>"
+            f"{storage_html}<br>"
             f"<b>备注：</b>{html.escape(t.notes or '无')}"
         )
 
@@ -2167,7 +3742,11 @@ class MainWindow(QMainWindow):
 
     def _update_stats(self):
         total = len(self.tasks)
-        ai_done = sum(1 for t in self.tasks if "完成" in t.analyze_status or "已核对" in t.analyze_status)
+        ai_done = sum(
+            1
+            for t in self.tasks
+            if "完成" in t.analyze_status or "已核对" in t.analyze_status or "已缓存" in t.analyze_status
+        )
         sw_done = sum(1 for t in self.tasks if "完成" in t.sw_status)
         qa_pass = sum(1 for t in self.tasks if "通过" in t.qa_status)
         self.lbl_stats.setText(f"总计 {total} | 识图 {ai_done} | SW {sw_done} | QA {qa_pass}")
@@ -2202,6 +3781,11 @@ class MainWindow(QMainWindow):
         t.mass_diff_pct = val.mass_diff_pct
         t.analyze_status = "已核对" if val.ok else "待复核(警告)"
         t.notes = "；".join(val.warnings) if val.warnings else "参数校验通过"
+        t.previous_md5 = ""
+        t.previous_spec_json = ""
+        t.previous_custom_script = ""
+        if t.file_md5:
+            t.md5_state = "exact"
         self._refresh_task_row(t.task_id)
         self.log(f"[{t.drawing_number}] 已应用人工编辑的规格 JSON，理论质量={val.estimated_mass_kg} kg。")
 
@@ -2238,6 +3822,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _dispatch_analyze(self, task_list: List[TaskRecord]):
+        self._queues_cancelled = False
         self._quota_breaker_tripped = False
         valid = [t for t in task_list if t.image_path and os.path.exists(t.image_path)]
         if not valid:
@@ -2254,6 +3839,9 @@ class MainWindow(QMainWindow):
                 valid, self.bom_data, self.cfg.output_dir, max_parallel=self.cfg.max_gemini_workers
             )
             for t in valid:
+                self._snapshot_task_if_recoverable(t)
+                t.qa_repair_round = 0
+                self._qa_repair_pending_build.discard(t.task_id)
                 t.analyze_status = "等待AGY并发..."
                 r = row_by_id.get(t.task_id)
                 if r is not None:
@@ -2283,6 +3871,9 @@ class MainWindow(QMainWindow):
         self._batch_cancel_events.append(batch_cancel)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
         for t in valid:
+            self._snapshot_task_if_recoverable(t)
+            t.qa_repair_round = 0
+            self._qa_repair_pending_build.discard(t.task_id)
             t.analyze_status = "排队中"
             r = row_by_id.get(t.task_id)
             if r is not None:
@@ -2365,12 +3956,27 @@ class MainWindow(QMainWindow):
     def _handle_ai_finished(self, runnable, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
         self._release_runnable(runnable)
         self._clear_job_running("ai", tid)
-        self._on_ai_finished(tid, spec_json, applied_rot, val, custom_script)
+        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+            return
+        self._on_ai_finished(
+            tid,
+            spec_json,
+            applied_rot,
+            val,
+            custom_script,
+            force_auto_build=bool(getattr(runnable, "force_auto_build", False)),
+        )
 
     def _handle_ai_failed(self, runnable, tid: str, err: str):
         self._release_runnable(runnable)
         self._clear_job_running("ai", tid)
-        self._on_ai_failed(tid, err)
+        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+            return
+        self._on_ai_failed(
+            tid,
+            err,
+            is_qa_repair=bool(getattr(runnable, "force_auto_build", False)),
+        )
 
     def _on_ai_started(self, tid: str):
         if self._closing or not shiboken6.isValid(self):
@@ -2402,6 +4008,10 @@ class MainWindow(QMainWindow):
         "mass_diff_pct",
         "rotation_deg",
         "analyze_status",
+        "md5_state",
+        "previous_md5",
+        "previous_spec_json",
+        "previous_custom_script",
     )
 
     def _snapshot_task_if_recoverable(self, task: TaskRecord) -> None:
@@ -2419,7 +4029,7 @@ class MainWindow(QMainWindow):
             return False
         for field, value in snap.items():
             setattr(task, field, value)
-        if not ("完成" in task.analyze_status or "已核对" in task.analyze_status):
+        if not any(k in task.analyze_status for k in ("完成", "已核对", "已缓存", "MD5变化")):
             _restore_prior_complete_status_if_valid(task)
         return True
 
@@ -2447,13 +4057,30 @@ class MainWindow(QMainWindow):
         self._set_job_running("ai", tid, "生成异形件SW脚本中...", reset_start=False)
         self.log(f"[{t.drawing_number}] 蓝图尺寸识别完成 ({t.part_name}, {t.material})，正在自动生成异形件 SW 建模脚本...")
 
-    def _on_ai_finished(self, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
+    def _on_ai_finished(
+        self,
+        tid: str,
+        spec_json: str,
+        applied_rot: int,
+        val: ValidationResult,
+        custom_script: str,
+        *,
+        force_auto_build: Optional[bool] = None,
+    ):
         if self._closing or not shiboken6.isValid(self):
             return
+        if force_auto_build is None:
+            is_qa_repair = tid in self._qa_repair_pending_build
+            self._qa_repair_pending_build.discard(tid)
+        else:
+            is_qa_repair = bool(force_auto_build)
+            if is_qa_repair:
+                self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
             return
-        self._pending_reanalyze_snapshots.pop(tid, None)
+        if is_qa_repair or tid not in self._qa_repair_pending_build:
+            self._pending_reanalyze_snapshots.pop(tid, None)
         spec = BlueprintSpec.model_validate_json(spec_json)
         t.spec_json = spec_json
         t.rotation_deg = applied_rot
@@ -2464,23 +4091,39 @@ class MainWindow(QMainWindow):
             t.bom_weight_kg = spec.blueprint_weight_kg
         if custom_script:
             t.custom_script = custom_script
+        elif is_qa_repair and spec.category != "custom_script":
+            t.custom_script = ""
         t.calculated_mass_kg = val.estimated_mass_kg
         t.mass_diff_pct = val.mass_diff_pct
         status, notes, val = _classify_analyzed_spec(spec, val=val)
         t.analyze_status = status
         t.notes = notes
+        t.previous_md5 = ""
+        t.previous_spec_json = ""
+        t.previous_custom_script = ""
+        if t.file_md5:
+            t.md5_state = "exact"
         self._refresh_task_row(tid)
         self.log(f"[识图完成] {t.drawing_number} {t.part_name} | 类别={spec.category} | 理论重={val.estimated_mass_kg}kg")
 
-        if self.cfg.auto_build_sw_after_analyze:
+        if is_qa_repair or self.cfg.auto_build_sw_after_analyze:
             self._dispatch_sw([t])
 
-    def _on_ai_failed(self, tid: str, err: str):
+    def _on_ai_failed(self, tid: str, err: str, *, is_qa_repair: Optional[bool] = None):
         if self._closing or not shiboken6.isValid(self):
             return
+        if is_qa_repair is None:
+            was_qa_repair = tid in self._qa_repair_pending_build
+            self._qa_repair_pending_build.discard(tid)
+        else:
+            was_qa_repair = bool(is_qa_repair)
+            if was_qa_repair:
+                self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
             return
+        if was_qa_repair or (is_qa_repair is None and "自愈纠错" in t.qa_status):
+            t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
         if is_quota_exhausted_error(err):
             rolled_back = self._rollback_reanalyze_snapshot(t)
             if rolled_back or _restore_prior_complete_status_if_valid(t):
@@ -2497,7 +4140,16 @@ class MainWindow(QMainWindow):
                     reason="检测到订阅配额已达上限，已自动暂停剩余任务（请切换模型或等待配额重置）"
                 )
             return
-        self._pending_reanalyze_snapshots.pop(tid, None)
+        if was_qa_repair:
+            rolled_back = self._rollback_reanalyze_snapshot(t)
+            if not rolled_back and not _restore_prior_complete_status_if_valid(t):
+                t.analyze_status = "失败"
+                t.notes = err.splitlines()[0][:160]
+            self._refresh_task_row(tid)
+            self.log(f"[视觉QA自动纠错失败] {t.drawing_number}: {err}（已保留纠错前的有效规格与脚本）")
+            return
+        if tid not in self._qa_repair_pending_build:
+            self._pending_reanalyze_snapshots.pop(tid, None)
         t.analyze_status = "失败"
         t.notes = err.splitlines()[0][:160]
         self._refresh_task_row(tid)
@@ -2505,6 +4157,12 @@ class MainWindow(QMainWindow):
 
     # ---- Visual QA ----
     def _dispatch_qa(self, task_list: List[TaskRecord], *, interactive: bool = True):
+        if interactive:
+            self._queues_cancelled = False
+        elif self._queues_cancelled or (
+            self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled()
+        ):
+            return
         self._quota_breaker_tripped = False
         ready = [t for t in task_list if t.preview_drw_path and os.path.exists(t.preview_drw_path) and t.image_path and os.path.exists(t.image_path)]
         if not ready:
@@ -2545,7 +4203,8 @@ class MainWindow(QMainWindow):
                 dlg.exec()
             return
 
-        AntigravityCLIAgent.reset_cancel()
+        if interactive:
+            AntigravityCLIAgent.reset_cancel()
         batch_cancel = threading.Event()
         self._batch_cancel_events.append(batch_cancel)
         for t in ready:
@@ -2576,11 +4235,15 @@ class MainWindow(QMainWindow):
     def _handle_qa_finished(self, runnable, tid: str, report: QAReport):
         self._release_runnable(runnable)
         self._clear_job_running("qa", tid)
+        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+            return
         self._on_qa_finished(tid, report)
 
     def _handle_qa_failed(self, runnable, tid: str, err: str):
         self._release_runnable(runnable)
         self._clear_job_running("qa", tid)
+        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+            return
         self._on_qa_failed(tid, err)
 
     def _run_batch_qa(self):
@@ -2589,6 +4252,37 @@ class MainWindow(QMainWindow):
     def _run_single_qa(self):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._dispatch_qa([self.task_map[self.current_task_id]])
+
+    def _dispatch_qa_repair_analyze(self, task: TaskRecord, feedback: str) -> None:
+        """Dispatch an autonomous QA closed-loop re-analyze + forced SW rebuild pass."""
+        batch_cancel = threading.Event()
+        self._batch_cancel_events.append(batch_cancel)
+        self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
+        bom_hint = self.bom_data.get(normalize_drawing_no(task.drawing_number))
+        runnable = GeminiAnalyzeRunnable(
+            dataclasses.replace(self.cfg),
+            task.model_copy(deep=True),
+            bom_hint=bom_hint,
+            cancel_event=batch_cancel,
+            repair_feedback=feedback,
+            previous_spec=task.get_spec(),
+            previous_script=task.custom_script,
+            force_auto_build=True,
+        )
+        runnable.signals.started.connect(self._on_ai_started)
+        runnable.signals.progress.connect(self._on_ai_progress)
+        runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
+        runnable.signals.finished.connect(
+            lambda tid, sj, rot, val, scr, _r=runnable: self._handle_ai_finished(_r, tid, sj, rot, val, scr)
+        )
+        runnable.signals.failed.connect(
+            lambda tid, err, _r=runnable: self._handle_ai_failed(_r, tid, err)
+        )
+        runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+        runnable.setAutoDelete(False)
+        self._active_runnables.append(runnable)
+        self.thread_pool.start(runnable)
+        self._refresh_stop_button_state()
 
     def _on_qa_finished(self, tid: str, report: QAReport):
         if self._closing or not shiboken6.isValid(self):
@@ -2605,9 +4299,36 @@ class MainWindow(QMainWindow):
         self._refresh_task_row(tid)
         self.log(f"[视觉QA] {t.drawing_number}: {t.qa_status} | {report.summary}")
 
+        if (
+            self.cfg.auto_qa_repair_rounds > 0
+            and self.cfg.auto_qa_after_sw
+            and self.cfg.ai_engine in ("antigravity_cli", "gemini_api")
+            and not self._closing
+            and not self._queues_cancelled
+            and not (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
+            and not self._quota_breaker_tripped
+            and t.qa_repair_round < self.cfg.auto_qa_repair_rounds
+            and bool(t.image_path)
+            and os.path.exists(t.image_path)
+            and self._check_engine_ready(interactive=False)
+        ):
+            need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
+            if need_repair:
+                self._snapshot_task_if_recoverable(t)
+                t.qa_repair_round += 1
+                t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
+                t.analyze_status = "排队中"
+                self._qa_repair_pending_build.add(tid)
+                self._refresh_task_row(tid)
+                self.log(
+                    f"[{t.drawing_number}] 视觉QA第 {t.qa_repair_round} 轮未达标 ({report.score}分)，自动回灌缺陷重新识图并重建..."
+                )
+                self._dispatch_qa_repair_analyze(t, feedback)
+
     def _on_qa_failed(self, tid: str, err: str):
         if self._closing or not shiboken6.isValid(self):
             return
+        self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
             return
@@ -2737,8 +4458,18 @@ class MainWindow(QMainWindow):
             box.exec()
             clicked = box.clickedButton()
             if clicked == btn_todo:
+                self._queues_cancelled = False
+                AntigravityCLIAgent.reset_cancel()
+                for t in todo:
+                    t.qa_repair_round = 0
+                    self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(todo)
             elif clicked == btn_all:
+                self._queues_cancelled = False
+                AntigravityCLIAgent.reset_cancel()
+                for t in ready:
+                    t.qa_repair_round = 0
+                    self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(ready)
             return
         if done and not todo:
@@ -2750,13 +4481,28 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
             )
             if ans == QMessageBox.StandardButton.Yes:
+                self._queues_cancelled = False
+                AntigravityCLIAgent.reset_cancel()
+                for t in ready:
+                    t.qa_repair_round = 0
+                    self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(ready)
             return
+        self._queues_cancelled = False
+        AntigravityCLIAgent.reset_cancel()
+        for t in ready:
+            t.qa_repair_round = 0
+            self._qa_repair_pending_build.discard(t.task_id)
         self._dispatch_sw(ready)
 
     def _run_single_sw(self):
         if self.current_task_id and self.current_task_id in self.task_map:
-            self._dispatch_sw([self.task_map[self.current_task_id]], high_priority=True)
+            self._queues_cancelled = False
+            AntigravityCLIAgent.reset_cancel()
+            t = self.task_map[self.current_task_id]
+            t.qa_repair_round = 0
+            self._qa_repair_pending_build.discard(t.task_id)
+            self._dispatch_sw([t], high_priority=True)
 
     def _update_sw_status_tooltip(self):
         if self.cfg.sw_headless_mode:
@@ -2819,7 +4565,7 @@ class MainWindow(QMainWindow):
         if t.bom_weight_kg and t.bom_weight_kg > 0:
             t.mass_diff_pct = round((out.calculated_mass_kg - t.bom_weight_kg) / t.bom_weight_kg * 100.0, 1)
         t.notes = f"特征: {', '.join(out.features)}"
-        self._refresh_task_row(tid)
+        self._refresh_task_row(tid, refresh_fs=True)
         exported_labels = [
             lbl for lbl, p in (
                 (".SLDPRT", out.part_path),
@@ -2838,26 +4584,47 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        if self.cfg.auto_qa_after_sw and self.cfg.ai_engine != "antigravity_bridge" and t.image_path:
+        qa_dispatched = False
+        if (
+            self.cfg.auto_qa_after_sw
+            and self.cfg.ai_engine != "antigravity_bridge"
+            and not self._queues_cancelled
+            and t.image_path
+        ):
             if not (t.preview_drw_path and os.path.exists(t.preview_drw_path)):
                 self.log(f"[视觉QA跳过] {t.drawing_number}: 未生成工程图预览 PNG，已跳过自动视觉 QA。")
-            elif self._check_engine_ready(interactive=False):
+            elif (
+                not (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
+                and self._check_engine_ready(interactive=False)
+            ):
                 self._dispatch_qa([t], interactive=False)
+                qa_dispatched = True
+        if not qa_dispatched and "自愈纠错" in t.qa_status:
+            t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
+            self._refresh_task_row(tid)
 
     def _on_sw_failed(self, tid: str, err: str):
         if self._closing or not shiboken6.isValid(self):
             return
         self._clear_job_running("sw", tid)
+        self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
             return
         t.sw_status = "失败"
+        if "自愈纠错" in t.qa_status:
+            t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
         t.notes = err[:180]
         self._refresh_task_row(tid)
         self.log(f"[SW失败] {t.drawing_number}: {err}")
 
     def _stop_queues(self, reason: Optional[str] = None):
+        self._queues_cancelled = True
+        self._qa_repair_pending_build.clear()
         self._pending_import_batches.clear()
+        self._pending_import_scanned_dirs.clear()
+        self._pending_import_extra_modified.clear()
+        self._current_import_scanned_dirs.clear()
         if self._import_worker is not None:
             self._import_worker.cancel()
         self.sw_worker.clear_pending_builds()
@@ -2892,7 +4659,7 @@ class MainWindow(QMainWindow):
                         t.analyze_status = "待识图"
             if t.sw_status == "排队中":
                 t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
-            if any(k in t.qa_status for k in ("质检中", "等待AGY")):
+            if any(k in t.qa_status for k in ("质检中", "等待AGY", "自愈纠错")):
                 t.qa_status = "未质检"
         self._rebuild_table()
         self._tick_running_progress()
@@ -2998,6 +4765,24 @@ class MainWindow(QMainWindow):
         if 0 <= tab_index < dlg.tabs.count():
             dlg.tabs.setCurrentIndex(tab_index)
         if dlg.exec():
+            if self._active_package is not None:
+                pkg_root_str = str(self._active_package.root)
+                edited_out = (cfg_copy.output_dir or "").strip()
+                if edited_out and os.path.normcase(os.path.abspath(edited_out)) != os.path.normcase(os.path.abspath(pkg_root_str)):
+                    cfg_copy.standalone_output_dir = edited_out
+                if cfg_copy.parts_output_dir.strip():
+                    cfg_copy.standalone_parts_output_dir = cfg_copy.parts_output_dir.strip()
+                if cfg_copy.drawings_output_dir.strip():
+                    cfg_copy.standalone_drawings_output_dir = cfg_copy.drawings_output_dir.strip()
+                if not cfg_copy.use_type_subfolders:
+                    cfg_copy.standalone_use_type_subfolders = False
+                cfg_copy.active_package_path = pkg_root_str
+                cfg_copy.output_dir = pkg_root_str
+                cfg_copy.use_type_subfolders = True
+                cfg_copy.parts_output_dir = ""
+                cfg_copy.drawings_output_dir = ""
+                cfg_copy.save()
+                self._active_package.max_backups = cfg_copy.max_db_backups
             self.cfg = cfg_copy
             self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
             self.sw_worker.update_config(dataclasses.replace(self.cfg))
@@ -3010,6 +4795,7 @@ class MainWindow(QMainWindow):
             self.chk_auto_chain.blockSignals(False)
             self._sync_bridge_timer()
             self._refresh_engine_label()
+            self._refresh_project_mode_ui(refresh_panel=(self.cfg.theme == old_theme))
             self._update_sw_status_tooltip()
             if self.cfg.theme != old_theme:
                 self._apply_theme(self.cfg.theme, save=False)
@@ -3073,9 +4859,15 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._closing = True
+        self._qa_repair_pending_build.clear()
         self.bridge_timer.stop()
         self.activity_timer.stop()
         self._pending_import_batches.clear()
+        self._pending_import_scanned_dirs.clear()
+        self._pending_import_extra_modified.clear()
+        self._current_import_tasks.clear()
+        self._current_import_scanned_dirs.clear()
+        self._current_import_extra_modified.clear()
         if self._import_worker is not None:
             worker = self._import_worker
             self._import_worker = None
@@ -3095,6 +4887,12 @@ class MainWindow(QMainWindow):
         if self.thread_pool.waitForDone(3000):
             self._active_runnables.clear()
         self._save_state()
+        if self._active_package is not None:
+            try:
+                self._active_package.close()
+            except Exception:
+                pass
+            self._active_package = None
         sw_shutdown = self.sw_worker.shutdown
         if len(inspect.signature(sw_shutdown).parameters) >= 1:
             sw_stopped = sw_shutdown(4000)

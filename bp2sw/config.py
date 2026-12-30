@@ -214,11 +214,14 @@ class AppConfig:
     media_resolution: str = "high"
     thinking_level: str = "medium"
     max_gemini_workers: int = 4
-    timeout_ms: int = 180000
+    timeout_ms: int = 240000
     auto_build_sw_after_analyze: bool = False
     auto_qa_after_sw: bool = False
     auto_check_updates: bool = True
     auto_repair_script_retries: int = 2
+    auto_spec_self_check_retries: int = 1
+    auto_qa_repair_rounds: int = 2
+    qa_pass_score_threshold: int = 85
 
     output_dir: str = str(
         Path.home() / "Documents" / "Blueprint2SolidWorks_Output"
@@ -252,9 +255,91 @@ class AppConfig:
     machine_model_default: str = "DEMO-100"
     last_import_dir: str = str(Path.home() / "Documents")
 
+    active_package_path: str = ""
+    max_db_backups: int = 10
+    standalone_output_dir: str = ""
+    standalone_use_type_subfolders: bool = True
+    standalone_parts_output_dir: str = ""
+    standalone_drawings_output_dir: str = ""
+    show_startup_wizard: bool = True
+    show_project_panel: bool = True
+    recent_packages: List[str] = field(default_factory=list)
+
     def __post_init__(self) -> None:
         if self.sw_launch_policy not in SW_LAUNCH_POLICIES:
             self.sw_launch_policy = "attach_or_spawn"
+        self.active_package_path = str(self.active_package_path or "").strip()
+        try:
+            self.max_db_backups = max(1, int(self.max_db_backups))
+        except (TypeError, ValueError):
+            self.max_db_backups = 10
+
+        self.show_startup_wizard = bool(self.show_startup_wizard)
+        self.show_project_panel = bool(self.show_project_panel)
+        if not isinstance(self.recent_packages, (list, tuple)):
+            self.recent_packages = []
+        else:
+            normalized_recent: List[str] = []
+            seen_recent: set[str] = set()
+            for item in self.recent_packages:
+                if isinstance(item, str):
+                    raw = item
+                elif isinstance(item, os.PathLike):
+                    fs_val = os.fspath(item)
+                    if not isinstance(fs_val, str):
+                        continue
+                    raw = fs_val
+                else:
+                    continue
+                cleaned = raw.strip()
+                if not cleaned:
+                    continue
+                key = os.path.normcase(os.path.abspath(cleaned))
+                if key in seen_recent:
+                    continue
+                seen_recent.add(key)
+                normalized_recent.append(cleaned)
+                if len(normalized_recent) >= 8:
+                    break
+            self.recent_packages = normalized_recent
+
+        def _clamp_int(val: object, lo: int, hi: int, default: int) -> int:
+            if isinstance(val, bool):
+                return default
+            try:
+                parsed = int(val)  # type: ignore[arg-type]
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return max(lo, min(hi, parsed))
+
+        self.auto_spec_self_check_retries = _clamp_int(self.auto_spec_self_check_retries, 0, 2, 1)
+        self.auto_qa_repair_rounds = _clamp_int(self.auto_qa_repair_rounds, 0, 3, 2)
+        self.qa_pass_score_threshold = _clamp_int(self.qa_pass_score_threshold, 50, 100, 85)
+
+    def record_recent_package(self, pkg_path: str | Path, max_items: int = 8) -> None:
+        """Record a project package path at the top of recent_packages, deduplicated and capped."""
+        raw = str(pkg_path).strip() if pkg_path is not None else ""
+        if not raw:
+            return
+        resolved = os.path.abspath(raw)
+        limit = max(1, int(max_items))
+        new_key = os.path.normcase(resolved)
+        updated: List[str] = [resolved]
+        seen: set[str] = {new_key}
+        for existing in self.recent_packages:
+            if not isinstance(existing, str):
+                continue
+            cleaned = existing.strip()
+            if not cleaned:
+                continue
+            key = os.path.normcase(os.path.abspath(cleaned))
+            if key in seen:
+                continue
+            seen.add(key)
+            updated.append(cleaned)
+            if len(updated) >= limit:
+                break
+        self.recent_packages = updated[:limit]
 
     def resolve_parts_dir(self) -> Path:
         if self.parts_output_dir.strip():

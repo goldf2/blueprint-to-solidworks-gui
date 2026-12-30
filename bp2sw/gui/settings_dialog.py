@@ -87,6 +87,24 @@ class SettingsDialog(QDialog):
         self.chk_auto_qa.setChecked(cfg.auto_qa_after_sw)
         form_agy.addRow("", self.chk_auto_qa)
 
+        self.sp_spec_self_check = QSpinBox()
+        self.sp_spec_self_check.setRange(0, 2)
+        self.sp_spec_self_check.setValue(cfg.auto_spec_self_check_retries)
+        self.sp_spec_self_check.setToolTip("识图完成后若检测到物理校验警告、低置信度或参数缺失，自动触发像素重读修正的次数（0=关闭，1-2=自动自检重读）")
+        form_agy.addRow("识图物理自检重读次数:", self.sp_spec_self_check)
+
+        self.sp_qa_repair_rounds = QSpinBox()
+        self.sp_qa_repair_rounds.setRange(0, 3)
+        self.sp_qa_repair_rounds.setValue(cfg.auto_qa_repair_rounds)
+        self.sp_qa_repair_rounds.setToolTip("0=仅评分不返工，1-3=QA未达标自动回灌修正并重建")
+        form_agy.addRow("视觉QA闭环最大纠错轮次:", self.sp_qa_repair_rounds)
+
+        self.sp_qa_pass_threshold = QSpinBox()
+        self.sp_qa_pass_threshold.setRange(50, 100)
+        self.sp_qa_pass_threshold.setValue(cfg.qa_pass_score_threshold)
+        self.sp_qa_pass_threshold.setToolTip("视觉 QA 得分低于该阈值（或未通过/存在严重缺陷）时触发自动返工修正")
+        form_agy.addRow("视觉QA及格分数线:", self.sp_qa_pass_threshold)
+
         self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
         self.chk_auto_upd.setChecked(cfg.auto_check_updates)
         form_agy.addRow("", self.chk_auto_upd)
@@ -398,6 +416,9 @@ class SettingsDialog(QDialog):
         self.cfg.agy_qa_agent = self.cb_agy_qa_agent.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
         self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
+        self.cfg.auto_spec_self_check_retries = self.sp_spec_self_check.value()
+        self.cfg.auto_qa_repair_rounds = self.sp_qa_repair_rounds.value()
+        self.cfg.qa_pass_score_threshold = self.sp_qa_pass_threshold.value()
         self.cfg.auto_check_updates = self.chk_auto_upd.isChecked()
 
         self.cfg.gemini_api_key = self.ed_api_key.text().strip()

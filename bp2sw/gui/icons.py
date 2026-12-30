@@ -135,6 +135,32 @@ ICONS: Dict[str, str] = {
         '<circle cx="9.5" cy="14.5" r="1" fill="currentColor"/>'
         '<path d="M14.5 16.5a2 2 0 0 0 1.5-3.3"/>'
     ),
+    "database": (
+        '<ellipse cx="12" cy="5" rx="8" ry="3"/>'
+        '<path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/>'
+        '<path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>'
+    ),
+    "sidebar": (
+        '<rect x="3" y="4" width="18" height="16" rx="2"/>'
+        '<path d="M9 4v16"/>'
+    ),
+    "compass": (
+        '<circle cx="12" cy="12" r="9"/>'
+        '<polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>'
+    ),
+    "package": (
+        '<path d="M16.5 9.4 7.5 4.21"/>'
+        '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>'
+        '<path d="M3.27 6.96 12 12.01l8.73-5.05"/>'
+        '<path d="M12 22.08V12"/>'
+    ),
+    "clock": (
+        '<circle cx="12" cy="12" r="9"/>'
+        '<path d="M12 7v5l3 2"/>'
+    ),
+    "folder-open": (
+        '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>'
+    ),
 }
 
 _ICON_CACHE: Dict[Tuple[str, str, Optional[str], int], QIcon] = {}
