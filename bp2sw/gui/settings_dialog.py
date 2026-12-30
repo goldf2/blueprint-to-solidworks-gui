@@ -47,7 +47,7 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self._palette = palette or get_theme_palette(cfg.theme)
         self.setWindowTitle("系统设置 - 智能体引擎、保存路径与生成类型")
-        self.resize(700, 660)
+        self.resize(700, 720)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget(self)
@@ -83,7 +83,11 @@ class SettingsDialog(QDialog):
         self.chk_auto_sw.setChecked(cfg.auto_build_sw_after_analyze)
         form_agy.addRow("", self.chk_auto_sw)
 
-        self.chk_auto_qa = QCheckBox("SolidWorks 建模出图完成后自动触发视觉质检 QA")
+        self.chk_pregen_script = QCheckBox("识图阶段同时预生成异形件 SW 脚本（默认关闭：建模时按需生成，可省约 60% Token）")
+        self.chk_pregen_script.setChecked(cfg.pregenerate_custom_script_on_analyze)
+        form_agy.addRow("", self.chk_pregen_script)
+
+        self.chk_auto_qa = QCheckBox("SolidWorks 建模出图完成后自动触发视觉质检")
         self.chk_auto_qa.setChecked(cfg.auto_qa_after_sw)
         form_agy.addRow("", self.chk_auto_qa)
 
@@ -97,13 +101,13 @@ class SettingsDialog(QDialog):
         self.sp_qa_repair_rounds.setRange(0, 3)
         self.sp_qa_repair_rounds.setValue(cfg.auto_qa_repair_rounds)
         self.sp_qa_repair_rounds.setToolTip("0=仅评分不返工，1-3=QA未达标自动回灌修正并重建")
-        form_agy.addRow("视觉QA闭环最大纠错轮次:", self.sp_qa_repair_rounds)
+        form_agy.addRow("视觉质检闭环最大纠错轮次:", self.sp_qa_repair_rounds)
 
         self.sp_qa_pass_threshold = QSpinBox()
         self.sp_qa_pass_threshold.setRange(50, 100)
         self.sp_qa_pass_threshold.setValue(cfg.qa_pass_score_threshold)
-        self.sp_qa_pass_threshold.setToolTip("视觉 QA 得分低于该阈值（或未通过/存在严重缺陷）时触发自动返工修正")
-        form_agy.addRow("视觉QA及格分数线:", self.sp_qa_pass_threshold)
+        self.sp_qa_pass_threshold.setToolTip("视觉质检得分低于该阈值（或未通过/存在严重缺陷）时触发自动返工修正")
+        form_agy.addRow("视觉质检及格分数线:", self.sp_qa_pass_threshold)
 
         self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
         self.chk_auto_upd.setChecked(cfg.auto_check_updates)
@@ -124,6 +128,13 @@ class SettingsDialog(QDialog):
         self.cb_agy_model.addItems(AVAILABLE_AGY_MODELS)
         self.cb_agy_model.setCurrentText(cfg.agy_model)
         form_agy.addRow("agy CLI 模型 (medium快/high准):", self.cb_agy_model)
+
+        self.cb_agy_script_model = QComboBox()
+        self.cb_agy_script_model.setEditable(True)
+        self.cb_agy_script_model.addItems(AVAILABLE_AGY_MODELS)
+        self.cb_agy_script_model.setCurrentText(cfg.agy_script_model)
+        self.cb_agy_script_model.setToolTip("分层模型路由：留空则继承上方识图模型；可为异形件 SW 脚本单独指定模型以优化 Token 成本与质量。")
+        form_agy.addRow("异形件脚本模型 (留空同识图):", self.cb_agy_script_model)
 
         self.cb_agy_agent = QComboBox()
         self.cb_agy_agent.setEditable(True)
@@ -185,7 +196,7 @@ class SettingsDialog(QDialog):
         self.cb_qa_model.setEditable(True)
         self.cb_qa_model.addItems(AVAILABLE_GEMINI_MODELS)
         self.cb_qa_model.setCurrentText(cfg.qa_model)
-        form_ai.addRow("视觉质检 QA 模型:", self.cb_qa_model)
+        form_ai.addRow("视觉质检模型:", self.cb_qa_model)
 
         self.cb_res = QComboBox()
         self.cb_res.addItems(AVAILABLE_RESOLUTIONS)
@@ -326,6 +337,19 @@ class SettingsDialog(QDialog):
         self.chk_sw_close_exit.setToolTip("仅关闭由本工具自行拉起的隐藏实例，绝不会关闭用户已手动打开的桌面 SolidWorks。")
         form_sw.addRow("", self.chk_sw_close_exit)
 
+        self.sp_sw_parallel_workers = QSpinBox()
+        self.sp_sw_parallel_workers.setRange(1, 4)
+        self.sp_sw_parallel_workers.setValue(cfg.sw_parallel_workers)
+        self.sp_sw_parallel_workers.setToolTip(
+            "每个额外实例会独立启动一个后台最小化 SolidWorks 进程并占用约 1–2 GB 内存；\n"
+            "交互式打开文件始终由主实例处理。建议 16 GB 内存设 2，32 GB+ 设 3–4。"
+        )
+        form_sw.addRow("并发 SolidWorks 建模实例数 (1–4):", self.sp_sw_parallel_workers)
+
+        self.chk_sw_prefetch = QCheckBox("建模队列运行期间提前并发预生成异形件 SW 脚本（隐藏 AI 等待耗时）")
+        self.chk_sw_prefetch.setChecked(cfg.sw_prefetch_custom_scripts)
+        form_sw.addRow("", self.chk_sw_prefetch)
+
         tabs.addTab(tab_sw, "保存位置与生成类型")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -411,10 +435,12 @@ class SettingsDialog(QDialog):
         self.cfg.ai_engine = self.cb_engine.currentData() or "antigravity_cli"
         self.cfg.agy_cli_path = self.ed_agy_path.text().strip() or "agy"
         self.cfg.agy_model = self.cb_agy_model.currentText().strip()
+        self.cfg.agy_script_model = self.cb_agy_script_model.currentText().strip()
         self.cfg.agy_agent = self.cb_agy_agent.currentText().strip()
         self.cfg.agy_script_agent = self.cb_agy_script_agent.currentText().strip()
         self.cfg.agy_qa_agent = self.cb_agy_qa_agent.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
+        self.cfg.pregenerate_custom_script_on_analyze = self.chk_pregen_script.isChecked()
         self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
         self.cfg.auto_spec_self_check_retries = self.sp_spec_self_check.value()
         self.cfg.auto_qa_repair_rounds = self.sp_qa_repair_rounds.value()
@@ -458,6 +484,8 @@ class SettingsDialog(QDialog):
         self.cfg.sw_hide_documents = self.chk_sw_hide_docs.isChecked()
         self.cfg.sw_export_previews_in_headless = self.chk_sw_headless_previews.isChecked()
         self.cfg.sw_close_on_exit = self.chk_sw_close_exit.isChecked()
+        self.cfg.sw_parallel_workers = self.sp_sw_parallel_workers.value()
+        self.cfg.sw_prefetch_custom_scripts = self.chk_sw_prefetch.isChecked()
 
         self.cfg.save()
         self.accept()

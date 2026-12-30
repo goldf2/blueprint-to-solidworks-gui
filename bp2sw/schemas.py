@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import math
 from typing import Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 PartCategory = Literal[
@@ -13,7 +15,10 @@ PartCategory = Literal[
     "bushing_or_flange",
     "profile_tube",
     "custom_script",
+    "non_part_drawing",
 ]
+
+SW_STATUS_SKIPPED: str = "已跳过"
 
 
 class HoleSpec(BaseModel):
@@ -187,7 +192,12 @@ class BlueprintSpec(BaseModel):
     recommended_sheet_size: Literal["A4", "A3"] = Field(default="A4", description="Recommended GB drawing sheet size.")
     recommended_scale: str = Field(default="1:1", description="Recommended drawing scale like '1:1', '1:2', '1:4'.")
     category: PartCategory = Field(
-        description="Best matching parametric modeling category; use 'custom_script' if geometry cannot be captured by the 5 parametric types."
+        description=(
+            "Best matching parametric modeling category; use 'custom_script' if single-part geometry "
+            "cannot be captured by the 5 parametric types; use 'non_part_drawing' for multi-part "
+            "assembly, layout, electrical, pneumatic, schematic, or other non-single-part drawings "
+            "without single-part manufacturing dimensions."
+        )
     )
     confidence: float = Field(default=0.85, ge=0.0, le=1.0, description="Confidence score 0.0-1.0 for dimension reading clarity.")
     warnings: List[str] = Field(default_factory=list, description="Any unclear/ambiguous dimensions or missing views.")
@@ -201,6 +211,31 @@ class BlueprintSpec(BaseModel):
         default=None,
         description="Detailed geometric description (all coordinates, features, cutouts, views) if category=='custom_script'.",
     )
+    non_part_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Concise Chinese reason when category=='non_part_drawing' "
+            "(e.g., '多零件总装配图，无单一加工尺寸' or '电气控制原理图')."
+        ),
+    )
+
+
+def is_non_part_spec(spec: Optional[BlueprintSpec]) -> bool:
+    """Return True when spec is classified as a non-single-part drawing."""
+    return spec is not None and spec.category == "non_part_drawing"
+
+
+def format_non_part_skip_reason(spec: BlueprintSpec) -> str:
+    """Resolve a human-readable skip reason for a non_part_drawing BlueprintSpec."""
+    for candidate in (spec.non_part_reason, spec.custom_geometry_summary):
+        cleaned = (candidate or "").strip()
+        if cleaned:
+            return cleaned
+    for warn in spec.warnings:
+        cleaned = (warn or "").strip()
+        if cleaned:
+            return cleaned
+    return "非单一加工零件图（装配图/原理图/示意图），已跳过 3D 建模"
 
 
 class QAIssue(BaseModel):
@@ -218,6 +253,98 @@ class QAReport(BaseModel):
     issues: List[QAIssue] = Field(default_factory=list, description="Specific discrepancies or layout overlaps found.")
 
 
+_QA_FAILED_KEYWORDS = ("未通过", "待返工", "返工失败", "质检失败", "QA失败")
+_PARAMETRIC_CATEGORIES = frozenset(
+    {
+        "plate_with_holes",
+        "shaft_or_bolt",
+        "v_pulley",
+        "bushing_or_flange",
+        "profile_tube",
+    }
+)
+
+
+def is_qa_passed(qa_status: str) -> bool:
+    """Return True only when status indicates passed and does not contain negative markers."""
+    s = qa_status or ""
+    return ("通过" in s) and ("未通过" not in s) and ("失败" not in s)
+
+
+def is_qa_failed(qa_status: str) -> bool:
+    """Return True when status indicates a failed or rework-required visual inspection."""
+    s = qa_status or ""
+    return any(k in s for k in _QA_FAILED_KEYWORDS)
+
+
+def format_qa_rework_feedback(report: QAReport) -> str:
+    """Format concise actionable feedback from a failed QAReport for defect-guided script repair."""
+    lines: List[str] = []
+    summary = (report.summary or "").strip()
+    if summary:
+        lines.append(f"质检摘要：{summary}")
+    for iss in report.issues:
+        if iss.severity not in ("critical", "warning"):
+            continue
+        desc = (iss.description or "").strip()
+        fix = (iss.suggested_fix or "").strip()
+        if not desc and not fix:
+            continue
+        line = f"[{iss.severity.upper()}] {desc}"
+        if fix:
+            line += f" -> 建议：{fix}"
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def promote_spec_for_rework(spec: BlueprintSpec, feedback: str) -> BlueprintSpec:
+    """Upgrade a parametric template spec to custom_script so AI repair can add missing features."""
+    if spec.category == "non_part_drawing":
+        return spec
+    if spec.category == "custom_script":
+        return spec
+    if spec.category not in _PARAMETRIC_CATEGORIES:
+        return spec
+
+    compact_payload: Dict[str, object] = {
+        "prev_category": spec.category,
+        "drawing_number": spec.drawing_number,
+        "part_name": spec.part_name,
+        "material": spec.material,
+    }
+    if spec.blueprint_weight_kg is not None:
+        compact_payload["blueprint_weight_kg"] = spec.blueprint_weight_kg
+    if spec.default_roughness:
+        compact_payload["default_roughness"] = spec.default_roughness
+    if spec.heat_treatment:
+        compact_payload["heat_treatment"] = spec.heat_treatment
+    sub_attr = {
+        "plate_with_holes": "plate",
+        "shaft_or_bolt": "shaft_or_bolt",
+        "v_pulley": "v_pulley",
+        "bushing_or_flange": "bushing_or_flange",
+        "profile_tube": "profile_tube",
+    }[spec.category]
+    sub_obj = getattr(spec, sub_attr, None)
+    if sub_obj is not None:
+        compact_payload[sub_attr] = sub_obj.model_dump(exclude_none=True)
+
+    compact_json = json.dumps(compact_payload, ensure_ascii=False)
+    note_lines = [
+        "原模板建模未通过质检，需按质检缺陷意见补齐特征并精确出图。",
+        f"原参数规格摘要：{compact_json}",
+    ]
+    cleaned_fb = (feedback or "").strip()
+    if cleaned_fb:
+        note_lines.append(f"质检缺陷反馈：{cleaned_fb[:800]}")
+    return spec.model_copy(
+        update={
+            "category": "custom_script",
+            "custom_geometry_summary": "\n".join(note_lines),
+        }
+    )
+
+
 class CustomScriptResponse(BaseModel):
     """Structured response for Gemini-generated custom SolidWorks build script."""
 
@@ -228,6 +355,110 @@ class CustomScriptResponse(BaseModel):
             "provided variables: sw, doc, sm, fm, empty, unwrap, select_plane, find_last_sketch, math."
         )
     )
+
+
+def coerce_non_neg_int(val: object) -> int:
+    """Defensively coerce an untrusted value to a non-negative int (rejecting bool, NaN, Inf)."""
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        return max(0, int(val)) if math.isfinite(val) else 0
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0
+        try:
+            f = float(s)
+        except ValueError:
+            return 0
+        return max(0, int(f)) if math.isfinite(f) else 0
+    return 0
+
+
+def coerce_non_neg_float(val: object) -> float:
+    """Defensively coerce an untrusted value to a finite non-negative float (rejecting bool, NaN, Inf)."""
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return max(0.0, f) if math.isfinite(f) else 0.0
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0.0
+        try:
+            f = float(s)
+        except ValueError:
+            return 0.0
+        return max(0.0, f) if math.isfinite(f) else 0.0
+    return 0.0
+
+
+def format_token_count(count: object) -> str:
+    """Format token count compactly (e.g. 850, 12.4k, 1.25M)."""
+    n = coerce_non_neg_int(count)
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000.0:.1f}k"
+    return f"{n / 1_000_000.0:.2f}M"
+
+
+class TokenUsageStats(BaseModel):
+    """Per-call or accumulated AI token consumption and elapsed-time statistics."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    cache_read_tokens: int = 0
+    total_tokens: int = 0
+    call_count: int = 0
+    duration_sec: float = 0.0
+    model_used: str = ""
+
+    @field_validator(
+        "input_tokens",
+        "output_tokens",
+        "thinking_tokens",
+        "cache_read_tokens",
+        "total_tokens",
+        "call_count",
+        mode="before",
+    )
+    @classmethod
+    def _validate_non_neg_int(cls, v: object) -> int:
+        return coerce_non_neg_int(v)
+
+    @field_validator("duration_sec", mode="before")
+    @classmethod
+    def _validate_non_neg_float(cls, v: object) -> float:
+        return coerce_non_neg_float(v)
+
+    def resolved_total(self) -> int:
+        if self.total_tokens > 0:
+            return max(0, self.total_tokens)
+        return (
+            max(0, self.input_tokens)
+            + max(0, self.output_tokens)
+            + max(0, self.thinking_tokens)
+        )
+
+    def has_usage(self) -> bool:
+        return self.resolved_total() > 0 or self.call_count > 0 or self.duration_sec > 0.0
+
+    def merged(self, other: "TokenUsageStats") -> "TokenUsageStats":
+        return TokenUsageStats(
+            input_tokens=max(0, self.input_tokens) + max(0, other.input_tokens),
+            output_tokens=max(0, self.output_tokens) + max(0, other.output_tokens),
+            thinking_tokens=max(0, self.thinking_tokens) + max(0, other.thinking_tokens),
+            cache_read_tokens=max(0, self.cache_read_tokens) + max(0, other.cache_read_tokens),
+            total_tokens=self.resolved_total() + other.resolved_total(),
+            call_count=max(0, self.call_count) + max(0, other.call_count),
+            duration_sec=round(max(0.0, self.duration_sec) + max(0.0, other.duration_sec), 3),
+            model_used=other.model_used or self.model_used,
+        )
 
 
 class TaskRecord(BaseModel):
@@ -267,7 +498,18 @@ class TaskRecord(BaseModel):
     qa_score: Optional[int] = None
     qa_summary: str = ""
     qa_repair_round: int = 0
+    qa_last_issues: str = ""
+    rework_pending: bool = False
     notes: str = ""
+
+    ai_input_tokens: int = 0
+    ai_output_tokens: int = 0
+    ai_thinking_tokens: int = 0
+    ai_cache_read_tokens: int = 0
+    ai_total_tokens: int = 0
+    ai_call_count: int = 0
+    ai_elapsed_sec: float = 0.0
+    ai_model_used: str = ""
 
     file_md5: str = ""
     file_size: int = 0
@@ -276,6 +518,58 @@ class TaskRecord(BaseModel):
     previous_md5: str = ""
     previous_spec_json: str = ""
     previous_custom_script: str = ""
+
+    @field_validator(
+        "qa_repair_round",
+        "ai_input_tokens",
+        "ai_output_tokens",
+        "ai_thinking_tokens",
+        "ai_cache_read_tokens",
+        "ai_total_tokens",
+        "ai_call_count",
+        mode="before",
+    )
+    @classmethod
+    def _validate_ai_int(cls, v: object) -> int:
+        return coerce_non_neg_int(v)
+
+    @field_validator("ai_elapsed_sec", mode="before")
+    @classmethod
+    def _validate_ai_float(cls, v: object) -> float:
+        return coerce_non_neg_float(v)
+
+    def record_usage(self, usage: Optional[TokenUsageStats], *, reset: bool = False) -> None:
+        """Store or accumulate AI token and elapsed-time statistics without clobbering valid counts."""
+        if usage is None or not usage.has_usage():
+            return
+        if reset:
+            self.ai_input_tokens = max(0, usage.input_tokens)
+            self.ai_output_tokens = max(0, usage.output_tokens)
+            self.ai_thinking_tokens = max(0, usage.thinking_tokens)
+            self.ai_cache_read_tokens = max(0, usage.cache_read_tokens)
+            self.ai_total_tokens = usage.resolved_total()
+            self.ai_call_count = max(0, usage.call_count)
+            self.ai_elapsed_sec = round(max(0.0, usage.duration_sec), 3)
+            self.ai_model_used = usage.model_used
+            return
+        merged = TokenUsageStats(
+            input_tokens=self.ai_input_tokens,
+            output_tokens=self.ai_output_tokens,
+            thinking_tokens=self.ai_thinking_tokens,
+            cache_read_tokens=self.ai_cache_read_tokens,
+            total_tokens=self.ai_total_tokens,
+            call_count=self.ai_call_count,
+            duration_sec=self.ai_elapsed_sec,
+            model_used=self.ai_model_used,
+        ).merged(usage)
+        self.ai_input_tokens = merged.input_tokens
+        self.ai_output_tokens = merged.output_tokens
+        self.ai_thinking_tokens = merged.thinking_tokens
+        self.ai_cache_read_tokens = merged.cache_read_tokens
+        self.ai_total_tokens = merged.total_tokens
+        self.ai_call_count = merged.call_count
+        self.ai_elapsed_sec = merged.duration_sec
+        self.ai_model_used = merged.model_used
 
     def get_spec(self) -> Optional[BlueprintSpec]:
         if not self.spec_json.strip():

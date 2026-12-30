@@ -32,16 +32,35 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .config import AVAILABLE_AGY_MODELS, AppConfig, atomic_write_text
 from .image_utils import compose_qa_comparison_sheet, save_oriented_copy, save_part_region_crop
-from .schemas import BlueprintSpec, CustomScriptResponse, QAReport, TaskRecord
+from .schemas import (
+    BlueprintSpec,
+    CustomScriptResponse,
+    QAReport,
+    TaskRecord,
+    TokenUsageStats,
+    coerce_non_neg_float,
+    coerce_non_neg_int,
+)
 
 
 logger = logging.getLogger(__name__)
 _schema_lock = threading.Lock()
 
+_VALID_AGY_EFFORTS: Tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_MODEL_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:-(?:none|low|medium|high|xhigh|max)|\((?:none|low|medium|high|xhigh|max)\))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _model_has_effort_suffix(model: str) -> bool:
+    """Return True when `model` already encodes an effort level suffix."""
+    return bool(_MODEL_EFFORT_SUFFIX_RE.search((model or "").strip()))
+
 
 def _write_schema_if_changed(path: Path, schema_dict: dict) -> None:
-    """Atomically write a JSON schema file only when content differs from disk."""
-    content = json.dumps(schema_dict, indent=2, ensure_ascii=False)
+    """Atomically write a compact JSON schema file only when content differs from disk."""
+    content = json.dumps(schema_dict, ensure_ascii=False, separators=(",", ":"))
     with _schema_lock:
         try:
             if path.exists() and path.read_text(encoding="utf-8") == content:
@@ -127,9 +146,16 @@ def is_transient_cli_error(err_text: str, configured_model: str = "") -> bool:
 
 
 def inline_json_schema(schema: dict) -> dict:
-    """Recursively dereference local $defs/$ref and unwrap nullable two-branch anyOf."""
+    """Recursively dereference local $defs/$ref, unwrap nullable anyOf, and strip metadata titles/additionalProperties."""
     root_defs = schema.get("$defs")
     defs: Dict[str, dict] = root_defs if isinstance(root_defs, dict) else {}
+
+    def _resolve_value(key: str, val: object, seen: Set[str]) -> object:
+        if key == "properties" and isinstance(val, dict):
+            return {pk: _resolve(pv, seen) for pk, pv in val.items()}
+        if key in ("default", "enum", "const"):
+            return val
+        return _resolve(val, seen)
 
     def _resolve(node: object, seen: Set[str]) -> object:
         if isinstance(node, list):
@@ -145,15 +171,19 @@ def inline_json_schema(schema: dict) -> dict:
                 resolved_target = _resolve(target, seen | {def_name})
                 merged: dict = dict(resolved_target) if isinstance(resolved_target, dict) else {}
                 for k, v in node.items():
-                    if k in ("$ref", "$defs"):
+                    if k in ("$ref", "$defs", "title", "additionalProperties"):
                         continue
                     if k == "default" and v is None:
                         continue
-                    merged[k] = _resolve(v, seen)
+                    merged[k] = _resolve_value(k, v, seen)
                 if "default" in merged and merged["default"] is None:
                     merged.pop("default")
                 return merged
-            out_ref = {k: _resolve(v, seen) for k, v in node.items() if k != "$defs"}
+            out_ref = {
+                k: _resolve_value(k, v, seen)
+                for k, v in node.items()
+                if k not in ("$defs", "title", "additionalProperties")
+            }
             if "default" in out_ref and out_ref["default"] is None:
                 out_ref.pop("default")
             return out_ref
@@ -165,12 +195,12 @@ def inline_json_schema(schema: dict) -> dict:
                 base = _resolve(non_null[0], seen)
                 merged = dict(base) if isinstance(base, dict) else {}
                 for k, v in node.items():
-                    if k in ("anyOf", "$defs"):
+                    if k in ("anyOf", "$defs", "title", "additionalProperties"):
                         continue
                     if k == "default" and v is None:
                         continue
                     if v is not None:
-                        merged[k] = _resolve(v, seen)
+                        merged[k] = _resolve_value(k, v, seen)
                 if "default" in merged and merged["default"] is None:
                     merged.pop("default")
                 desc = merged.get("description")
@@ -183,11 +213,11 @@ def inline_json_schema(schema: dict) -> dict:
 
         out: dict = {}
         for k, v in node.items():
-            if k == "$defs":
+            if k in ("$defs", "title", "additionalProperties"):
                 continue
             if k == "default" and v is None:
                 continue
-            out[k] = _resolve(v, seen)
+            out[k] = _resolve_value(k, v, seen)
         return out
 
     result = _resolve(schema, set())
@@ -307,6 +337,7 @@ class AntigravityBridgeManager:
         prompt = (
             f"请使用 `bp2sw-concurrent-reader` 技能，读取 `{batch_path}` 中的 {len(items)} 张待识图蓝图，"
             f"开启最多 {max(1, int(max_parallel))} 个并发子代理完成扶正识图与重量验算，"
+            f"若遇多零件装配图、布置图、电气/气动原理图或无单件加工尺寸的示意图，请将 `category` 设为 `non_part_drawing` 并填写 `non_part_reason`；"
             f"每完成一张立即按 Schema 写入对应的 `output_result_path`（JSON 文件），桌面 GUI 正在实时监听自动导入。"
         )
         return batch_path, prompt
@@ -539,6 +570,25 @@ class AntigravityCLIAgent:
     def __init__(self, cfg: AppConfig, ignore_global_cancel: bool = False):
         self.cfg = cfg
         self._ignore_global_cancel = bool(ignore_global_cancel)
+        self._usage_lock = threading.Lock()
+        self._accumulated_usage = TokenUsageStats()
+
+    @property
+    def last_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            return self._accumulated_usage.model_copy()
+
+    def consume_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            snap = self._accumulated_usage.model_copy()
+            self._accumulated_usage = TokenUsageStats()
+            return snap
+
+    def _record_usage(self, call_usage: Optional[TokenUsageStats]) -> None:
+        if call_usage is None or not call_usage.has_usage():
+            return
+        with self._usage_lock:
+            self._accumulated_usage = self._accumulated_usage.merged(call_usage)
 
     @classmethod
     def reset_cancel(cls):
@@ -673,25 +723,24 @@ class AntigravityCLIAgent:
         with AntigravityCLIAgent._agents_lock:
             if not force_refresh and exe in AntigravityCLIAgent._agents_cache:
                 return list(AntigravityCLIAgent._agents_cache[exe])
-        try:
-            res = subprocess.run(
-                [exe, "agent"],
-                env=self._build_agy_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return []
-        if res.returncode != 0:
-            return []
-        agents = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
-        with AntigravityCLIAgent._agents_lock:
+            try:
+                res = subprocess.run(
+                    [exe, "agent"],
+                    env=self._build_agy_env(),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return []
+            if res.returncode != 0:
+                return []
+            agents = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
             AntigravityCLIAgent._agents_cache[exe] = list(agents)
-        return agents
+            return agents
 
     def _resolve_agent_name(self, configured_name: str) -> Optional[str]:
         cleaned = (configured_name or "").strip()
@@ -726,16 +775,89 @@ class AntigravityCLIAgent:
             return dicts[-1]
         raise RuntimeError(f"无法解析 JSON 内容：{s[:400]}")
 
-    def _extract_json_from_cli_stdout(self, stdout_text: str) -> dict:
+    def _extract_agy_usage(
+        self,
+        obj: object,
+        *,
+        fallback_duration_sec: float = 0.0,
+        model_name: Optional[str] = None,
+    ) -> TokenUsageStats:
+        model_used = (
+            model_name.strip()
+            if isinstance(model_name, str) and model_name.strip()
+            else (self.cfg.agy_model.strip() or "antigravity_cli")
+        )
+        safe_fallback_dur = coerce_non_neg_float(fallback_duration_sec)
+        env_dur = coerce_non_neg_float(obj.get("duration_seconds")) if isinstance(obj, dict) else 0.0
+        duration_sec = round(env_dur if env_dur > 0 else safe_fallback_dur, 3)
+        raw_usage = obj.get("usage") if isinstance(obj, dict) else None
+        if isinstance(raw_usage, dict):
+            return TokenUsageStats(
+                input_tokens=coerce_non_neg_int(raw_usage.get("input_tokens")),
+                output_tokens=coerce_non_neg_int(raw_usage.get("output_tokens")),
+                thinking_tokens=coerce_non_neg_int(raw_usage.get("thinking_tokens")),
+                cache_read_tokens=coerce_non_neg_int(raw_usage.get("cache_read_tokens")),
+                total_tokens=coerce_non_neg_int(raw_usage.get("total_tokens")),
+                call_count=1,
+                duration_sec=duration_sec,
+                model_used=model_used,
+            )
+        return TokenUsageStats(
+            call_count=1,
+            duration_sec=duration_sec,
+            model_used=model_used,
+        )
+
+    def _try_record_usage_from_stdout(
+        self,
+        stdout_text: str,
+        *,
+        fallback_duration_sec: float = 0.0,
+        model_name: Optional[str] = None,
+    ) -> None:
+        text = (stdout_text or "").strip()
+        if not text:
+            return
+        try:
+            obj = self._parse_json_str(text)
+        except RuntimeError:
+            return
+        if isinstance(obj, dict) and (isinstance(obj.get("usage"), dict) or obj.get("duration_seconds")):
+            self._record_usage(
+                self._extract_agy_usage(
+                    obj,
+                    fallback_duration_sec=fallback_duration_sec,
+                    model_name=model_name,
+                )
+            )
+
+    def _extract_json_and_usage_from_cli_stdout(
+        self,
+        stdout_text: str,
+        *,
+        fallback_duration_sec: float = 0.0,
+        model_name: Optional[str] = None,
+        record_on_error: bool = False,
+    ) -> Tuple[dict, TokenUsageStats]:
         text = stdout_text.strip()
         if not text:
             raise RuntimeError("agy CLI 未返回任何输出。")
         obj = self._parse_json_str(text)
+        call_usage = self._extract_agy_usage(
+            obj,
+            fallback_duration_sec=fallback_duration_sec,
+            model_name=model_name,
+        )
 
         # Unwrap official `agy --output-format json` envelope:
-        # {"conversation_id": ..., "status": "SUCCESS", "response": "...", ...}
+        # {"conversation_id": ..., "status": "SUCCESS", "response": "...",
+        #  "duration_seconds": float, "num_turns": int,
+        #  "usage": {"input_tokens": int, "output_tokens": int,
+        #            "thinking_tokens": int, "cache_read_tokens": int, "total_tokens": int}}
         if isinstance(obj, dict):
             if obj.get("status") and str(obj.get("status")).upper() not in ("SUCCESS", "OK", "COMPLETED"):
+                if record_on_error:
+                    self._record_usage(call_usage)
                 raise RuntimeError(f"agy 返回状态异常: {obj.get('status')} | {obj.get('error') or obj.get('response')}")
             for key in ("structured_output", "response", "output", "result", "text"):
                 if key in obj and obj[key]:
@@ -743,15 +865,25 @@ class AntigravityCLIAgent:
                     if isinstance(inner, str) and not inner.strip():
                         continue
                     if isinstance(inner, dict):
-                        return inner
+                        return inner, call_usage
                     if isinstance(inner, str):
-                        return self._parse_json_str(inner)
+                        try:
+                            return self._parse_json_str(inner), call_usage
+                        except RuntimeError:
+                            if record_on_error:
+                                self._record_usage(call_usage)
+                            raise
             if (
                 "status" in obj
                 and any(k in obj for k in ("conversation_id", "session_id", "response", "structured_output"))
             ):
+                if record_on_error:
+                    self._record_usage(call_usage)
                 raise RuntimeError("agy CLI 返回空结构化响应（未提交结果，可能因工具权限受限或会话提前中止）")
-        return obj
+        return obj, call_usage
+
+    def _extract_json_from_cli_stdout(self, stdout_text: str) -> dict:
+        return self._extract_json_and_usage_from_cli_stdout(stdout_text)[0]
 
     def _is_cancelled(self, cancel_event: Optional[threading.Event] = None) -> bool:
         return (not self._ignore_global_cancel and self._cancel_event.is_set()) or (
@@ -804,6 +936,7 @@ class AntigravityCLIAgent:
         progress_cb: Optional[Callable[[str], None]] = None,
         agent_name: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        model_override: Optional[str] = None,
     ) -> dict:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
@@ -822,8 +955,14 @@ class AntigravityCLIAgent:
             "--json-schema", str(schema_path),
             "--disable-slash-commands",
         ]
-        if self.cfg.agy_model.strip():
-            cmd.extend(["--model", self.cfg.agy_model.strip()])
+        effective_model = (
+            model_override if model_override is not None else self.cfg.agy_model
+        ).strip()
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        effort = (self.cfg.agy_effort or "").strip().lower()
+        if effort in _VALID_AGY_EFFORTS and not _model_has_effort_suffix(effective_model):
+            cmd.extend(["--effort", effort])
         if agent_name and agent_name.strip():
             cleaned_agent = agent_name.strip()
             resolved_agent = self._resolve_agent_name(cleaned_agent)
@@ -897,6 +1036,7 @@ class AntigravityCLIAgent:
                     except OSError:
                         pass
                     raise RuntimeError("任务已被用户取消。")
+                t0 = time.monotonic()
                 try:
                     stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
@@ -907,15 +1047,34 @@ class AntigravityCLIAgent:
                     with self._proc_lock:
                         self._active_procs.discard(proc)
 
+                elapsed_s = time.monotonic() - t0
+                model_label = effective_model or "antigravity_cli"
                 if self._is_cancelled(cancel_event):
+                    self._try_record_usage_from_stdout(
+                        stdout_s,
+                        fallback_duration_sec=elapsed_s,
+                        model_name=model_label,
+                    )
                     raise RuntimeError("任务已被用户取消。")
                 if proc.returncode != 0:
+                    self._try_record_usage_from_stdout(
+                        stdout_s,
+                        fallback_duration_sec=elapsed_s,
+                        model_name=model_label,
+                    )
                     raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
-                return self._extract_json_from_cli_stdout(stdout_s)
+                payload, call_usage = self._extract_json_and_usage_from_cli_stdout(
+                    stdout_s,
+                    fallback_duration_sec=elapsed_s,
+                    model_name=model_label,
+                    record_on_error=True,
+                )
+                self._record_usage(call_usage)
+                return payload
             except RuntimeError as exc:
                 err_text = str(exc)
                 if self._is_cancelled(cancel_event) or not is_transient_cli_error(
-                    err_text, configured_model=self.cfg.agy_model
+                    err_text, configured_model=effective_model
                 ):
                     raise
                 if "agy cli 调用超时" in err_text.lower():
@@ -1051,6 +1210,7 @@ class AntigravityCLIAgent:
                     f"文字规范：若原图零件名称、材料或技术要求含繁体中文，请统一转写为简体中文输出。\n"
                     f"参数化模板优先：含扳手扁方(`wrench_flats`)、端面孔/PCD螺孔(`end_bolt_holes`)、径向孔(`radial_holes`)的轴请优先选 `shaft_or_bolt`；"
                     f"套筒/法兰请使用 `bushing_or_flange` 并按图填写 `chamfer_mm`、`bore_fillet_mm`、`step_fillet_mm`，避免不必要地回退到 `custom_script`。\n"
+                    f"若为多零件装配图、布置图、电气/气动原理图或无单件制造尺寸的示意图，请设 `category=\"non_part_drawing\"` 并填写简明 `non_part_reason`（勿强行套用零件模板）。\n"
                     f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
                     f"{repair_block}"
                 )
@@ -1160,6 +1320,10 @@ class AntigravityCLIAgent:
                 "6. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation 与 python_code（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
                 f"{img_note}{vec_block}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
+            run_kwargs: Dict[str, object] = {}
+            script_model = self.cfg.agy_script_model.strip()
+            if script_model and script_model != self.cfg.agy_model.strip():
+                run_kwargs["model_override"] = script_model
             data = self._run_agy(
                 prompt,
                 script_schema,
@@ -1167,6 +1331,7 @@ class AntigravityCLIAgent:
                 progress_cb=progress_cb,
                 agent_name=self.cfg.agy_script_agent,
                 cancel_event=cancel_event,
+                **run_kwargs,
             )
             return CustomScriptResponse.model_validate(data)
         finally:

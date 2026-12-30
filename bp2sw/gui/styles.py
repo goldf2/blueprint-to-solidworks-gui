@@ -82,6 +82,8 @@ class ThemePalette:
     badge_run_fg: str
     badge_warn_bg: str
     badge_warn_fg: str
+    badge_skip_bg: str
+    badge_skip_fg: str
 
     # Status indicator dots & scrollbars
     progress_chunk: str
@@ -163,6 +165,8 @@ THEMES: Dict[str, ThemePalette] = {
         badge_run_fg="#dbeafe",
         badge_warn_bg="#713f12",
         badge_warn_fg="#fef3c7",
+        badge_skip_bg="#334155",
+        badge_skip_fg="#cbd5e1",
         progress_chunk="#1d4ed8",
         sw_ok="#10b981",
         sw_err="#ef4444",
@@ -233,6 +237,8 @@ THEMES: Dict[str, ThemePalette] = {
         badge_run_fg="#1e3a8a",
         badge_warn_bg="#fef3c7",
         badge_warn_fg="#78350f",
+        badge_skip_bg="#e2e8f0",
+        badge_skip_fg="#334155",
         progress_chunk="#93c5fd",
         sw_ok="#047857",
         sw_err="#b91c1c",
@@ -303,6 +309,8 @@ THEMES: Dict[str, ThemePalette] = {
         badge_run_fg="#dbeafe",
         badge_warn_bg="#713f12",
         badge_warn_fg="#fef3c7",
+        badge_skip_bg="#3f3f46",
+        badge_skip_fg="#d4d4d8",
         progress_chunk="#2563eb",
         sw_ok="#10b981",
         sw_err="#f87171",
@@ -373,6 +381,8 @@ THEMES: Dict[str, ThemePalette] = {
         badge_run_fg="#e0f2fe",
         badge_warn_bg="#78350f",
         badge_warn_fg="#fef3c7",
+        badge_skip_bg="#1e3a5f",
+        badge_skip_fg="#cbd5e1",
         progress_chunk="#0369a1",
         sw_ok="#2dd4bf",
         sw_err="#fb7185",
@@ -675,6 +685,79 @@ QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {{
 
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus {{
     border-color: {p.primary_border};
+}}
+
+QSpinBox {{
+    padding-right: 22px;
+}}
+
+QSpinBox::up-button, QSpinBox::down-button {{
+    subcontrol-origin: border;
+    width: 20px;
+    background-color: {p.btn_bg};
+    border-left: 1px solid {p.border_strong};
+}}
+
+QSpinBox::up-button {{
+    subcontrol-position: top right;
+    top: 1px;
+    right: 1px;
+    border-top-right-radius: 4px;
+    border-bottom: 1px solid {p.border};
+}}
+
+QSpinBox::down-button {{
+    subcontrol-position: bottom right;
+    bottom: 1px;
+    right: 1px;
+    border-bottom-right-radius: 4px;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background-color: {p.btn_hover};
+    border-left-color: {p.primary_border};
+}}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{
+    background-color: {p.btn_pressed};
+}}
+
+QSpinBox::up-button:disabled, QSpinBox::down-button:disabled {{
+    background-color: {p.btn_disabled_bg};
+    border-left-color: {p.btn_disabled_border};
+}}
+
+QSpinBox::up-arrow, QSpinBox::down-arrow {{
+    background: transparent;
+    image: none;
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+}}
+
+QSpinBox::up-arrow {{
+    border-bottom: 5px solid {p.text_secondary};
+}}
+
+QSpinBox::down-arrow {{
+    border-top: 5px solid {p.text_secondary};
+}}
+
+QSpinBox::up-arrow:hover {{
+    border-bottom-color: {p.text};
+}}
+
+QSpinBox::down-arrow:hover {{
+    border-top-color: {p.text};
+}}
+
+QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off {{
+    border-bottom-color: {p.text_disabled};
+}}
+
+QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off {{
+    border-top-color: {p.text_disabled};
 }}
 
 QComboBox QAbstractItemView {{

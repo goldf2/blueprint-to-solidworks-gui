@@ -19,15 +19,23 @@ import os
 import re
 import stat
 import struct
+import subprocess
 import tempfile
+import threading
+import time
 import traceback
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
 import pythoncom
 import win32com.client
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +52,8 @@ from .schemas import (
     ProfileTubeSpec,
     ShaftOrBoltSpec,
     VPulleySpec,
+    format_non_part_skip_reason,
+    is_non_part_spec,
 )
 
 MAT_DB = "solidworks materials.sldmat"
@@ -62,6 +72,67 @@ _SW_SAVE_AS_OPTIONS_SILENT = 1     # swSaveAsOptions_e.swSaveAsOptions_Silent
 _SW_DOC_TYPES: Tuple[int, ...] = (1, 2, 3)  # Part, Assembly, Drawing
 
 
+def find_sldworks_executable() -> Optional[str]:
+    """Locate local SLDWORKS.exe via HKCR CLSID LocalServer32 registry keys, then standard install roots."""
+    if winreg is not None:
+        for prog_id in SW_PROG_IDS:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, f"{prog_id}\\CLSID") as clsid_key:
+                    clsid_val, _ = winreg.QueryValueEx(clsid_key, "")
+                clsid = str(clsid_val or "").strip()
+                if not clsid:
+                    continue
+                with winreg.OpenKey(
+                    winreg.HKEY_CLASSES_ROOT, f"CLSID\\{clsid}\\LocalServer32"
+                ) as srv_key:
+                    srv_val, _ = winreg.QueryValueEx(srv_key, "")
+                raw_cmd = os.path.expandvars(str(srv_val or "").strip())
+                if not raw_cmd:
+                    continue
+                if raw_cmd.startswith('"'):
+                    end_q = raw_cmd.find('"', 1)
+                    exe_path = raw_cmd[1:end_q].strip() if end_q > 1 else raw_cmd.strip('"').strip()
+                else:
+                    exe_match = re.match(r"^(.+?\.exe)(?:\s|$)", raw_cmd, flags=re.IGNORECASE)
+                    exe_path = exe_match.group(1).strip() if exe_match else raw_cmd
+                if exe_path and os.path.isfile(exe_path):
+                    return exe_path
+            except (OSError, TypeError):
+                continue
+
+    roots: List[str] = []
+    for raw_root in (
+        os.environ.get("PROGRAMFILES"),
+        os.environ.get("PROGRAMFILES(X86)"),
+        r"C:\Program Files",
+    ):
+        if raw_root and raw_root not in roots:
+            roots.append(raw_root)
+
+    for root in roots:
+        corp_dir = os.path.join(root, "SOLIDWORKS Corp")
+        if not os.path.isdir(corp_dir):
+            continue
+        try:
+            subdirs = [
+                d
+                for d in os.listdir(corp_dir)
+                if d.lower().startswith("solidworks")
+                and os.path.isdir(os.path.join(corp_dir, d))
+            ]
+        except OSError:
+            continue
+        subdirs.sort(
+            key=lambda name: (tuple(int(n) for n in re.findall(r"\d+", name)), name.lower()),
+            reverse=True,
+        )
+        for d in subdirs:
+            candidate = os.path.join(corp_dir, d, "SLDWORKS.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def unwrap(v):
     """Safely unwrap a 0-arg COM getter without invoking CDispatch.__call__."""
     if callable(v) and not hasattr(v, "_oleobj_"):
@@ -71,6 +142,10 @@ def unwrap(v):
 
 def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", (name or "Part").strip())
+
+
+class NonPartDrawingError(ValueError):
+    """Raised when a non-single-part drawing spec is passed to 3D modeling."""
 
 
 class CustomScriptExecutionError(RuntimeError):
@@ -662,6 +737,10 @@ class BuildOutput:
 class SolidWorksEngine:
     """Single-threaded STA SolidWorks COM controller."""
 
+    _input_dim_lock = threading.Lock()
+    _input_dim_refcount: int = 0
+    _input_dim_saved_pref: Optional[bool] = None
+
     def __init__(self, cfg: AppConfig, manage_com: bool = True):
         self.cfg = cfg
         self._manage_com = bool(manage_com)
@@ -669,7 +748,10 @@ class SolidWorksEngine:
         self._empty = None
         self.connected_version: str = ""
         self.connected_year: Optional[int] = None
+        self.connected_pid: Optional[int] = None
         self._owns_sw_process: bool = False
+        self._isolated_spawn: bool = False
+        self._spawned_proc: Optional[subprocess.Popen] = None
         self._coinitialized: bool = False
 
     @property
@@ -704,26 +786,365 @@ class SolidWorksEngine:
         except Exception as exc:
             logger.debug("ExitApp cleanup skipped: %s", exc)
 
+    @staticmethod
+    def _terminate_spawned_proc(
+        proc: Optional[subprocess.Popen], grace_s: float = 5.0
+    ) -> None:
+        """Cleanly wait/terminate/kill only this engine's own spawned Popen handle."""
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and grace_s > 0:
+                try:
+                    proc.wait(timeout=grace_s)
+                except subprocess.TimeoutExpired:
+                    pass
+                if proc.poll() is not None:
+                    return
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        except Exception as exc:
+            logger.debug("Spawned SolidWorks process cleanup skipped: %s", exc)
+
     @classmethod
-    def _configure_headless_owned_app(cls, app) -> None:
-        app.Visible = False
+    def _bind_rot_moniker_for_pid(cls, pid: int) -> Tuple[Optional[object], bool]:
+        """Look up SolidWorks ROT moniker strictly for `pid`, preferring LaunchComplete."""
+        rot = None
+        ctx = None
+        enum = None
+        complete_name = f"solidworks_launchcomplete_pid_{pid}"
+        early_name = f"solidworks_pid_{pid}"
+        early_moniker = None
+
+        def _bind(moniker) -> Optional[object]:
+            try:
+                unk = rot.GetObject(moniker)
+                if unk is None:
+                    return None
+                try:
+                    disp = unk.QueryInterface(pythoncom.IID_IDispatch)
+                    return win32com.client.Dispatch(disp)
+                except (AttributeError, TypeError):
+                    return win32com.client.Dispatch(unk)
+            except Exception as exc:
+                logger.debug("ROT moniker bind for PID=%d failed: %s", pid, exc)
+                return None
+
+        try:
+            rot = pythoncom.GetRunningObjectTable()
+            ctx = pythoncom.CreateBindCtx(0)
+            enum = rot.EnumRunning()
+            while True:
+                ms = enum.Next(1)
+                if not ms:
+                    break
+                moniker = ms[0]
+                try:
+                    raw_name = str(moniker.GetDisplayName(ctx, None) or "")
+                except Exception:
+                    continue
+                norm = raw_name.strip().lstrip("!").lower()
+                if norm == complete_name:
+                    app = _bind(moniker)
+                    if app is not None:
+                        return app, True
+                elif norm == early_name and early_moniker is None:
+                    early_moniker = moniker
+            if early_moniker is not None:
+                app = _bind(early_moniker)
+                if app is not None:
+                    return app, False
+            return None, False
+        finally:
+            enum = None
+            ctx = None
+            rot = None
+
+    def _attach_rot_by_pid(
+        self,
+        pid: int,
+        *,
+        timeout_s: float = 60.0,
+        cancel_event: Optional[threading.Event] = None,
+        proc: Optional[subprocess.Popen] = None,
+    ) -> Optional[object]:
+        """Poll ROT until the newly spawned SolidWorks `pid` registers and completes startup."""
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+
+        def _sleep_poll(interval: float = 0.25) -> None:
+            if cancel_event is not None:
+                cancel_event.wait(interval)
+            else:
+                time.sleep(interval)
+
+        app = None
+        launch_complete = False
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if proc is not None and proc.poll() is not None:
+                return None
+            try:
+                cand, is_complete = self._bind_rot_moniker_for_pid(pid)
+            except Exception as exc:
+                logger.debug("ROT poll for PID=%d failed: %s", pid, exc)
+                cand, is_complete = None, False
+            if cand is not None:
+                actual_pid = self._try_get_process_id(cand)
+                if actual_pid is not None and actual_pid != pid:
+                    logger.debug(
+                        "Ignoring ROT object with mismatched PID=%s (expected %d)",
+                        actual_pid,
+                        pid,
+                    )
+                else:
+                    app = cand
+                    launch_complete = is_complete
+                    break
+            _sleep_poll(0.25)
+
+        if app is None:
+            return None
+
+        if not launch_complete:
+            ready = False
+            while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                if proc is not None and proc.poll() is not None:
+                    return None
+                try:
+                    completed = bool(unwrap(getattr(app, "StartupProcessCompleted", True)))
+                    if completed:
+                        _ = unwrap(app.RevisionNumber)
+                        ready = True
+                        break
+                except Exception as exc:
+                    logger.debug("Waiting for SolidWorks PID=%d startup readiness: %s", pid, exc)
+                _sleep_poll(0.25)
+            if not ready:
+                return None
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if proc is not None and proc.poll() is not None:
+            return None
+        actual_pid = self._try_get_process_id(app)
+        if actual_pid is not None and actual_pid != pid:
+            logger.debug(
+                "Rejecting SolidWorks object with mismatched PID=%s after startup (expected %d)",
+                actual_pid,
+                pid,
+            )
+            return None
+        return app
+
+    def _spawn_isolated_sw_process(
+        self,
+        *,
+        avoid_pids: Optional[Set[int]] = None,
+        timeout_s: float = 60.0,
+        cancel_event: Optional[threading.Event] = None,
+        keep_minimized_visible: bool = False,
+    ) -> Tuple[bool, str]:
+        """Launch an isolated `SLDWORKS.exe /r` child process and bind exclusively via its ROT PID moniker."""
+        exe_path = find_sldworks_executable()
+        if not exe_path:
+            return False, "未找到本地 SLDWORKS.exe，无法拉起独立并发实例。"
+
+        popen_kwargs: dict = {"close_fds": True}
+        if hasattr(subprocess, "STARTUPINFO"):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+            popen_kwargs["startupinfo"] = si
+
+        try:
+            proc = subprocess.Popen([exe_path, "/r"], **popen_kwargs)
+        except OSError as exc:
+            return False, f"拉起独立 SLDWORKS.exe 失败: {exc}"
+
+        if avoid_pids and proc.pid in avoid_pids:
+            self._terminate_spawned_proc(proc, grace_s=0.0)
+            return False, f"新启动进程 PID={proc.pid} 与已有实例冲突。"
+
+        app = self._attach_rot_by_pid(
+            proc.pid,
+            timeout_s=timeout_s,
+            cancel_event=cancel_event,
+            proc=proc,
+        )
+        if app is None:
+            rc = proc.poll()
+            if rc is not None:
+                msg = f"独立 SolidWorks 进程 (PID={proc.pid}) 启动后提前退出 (returncode={rc})。"
+            elif cancel_event is not None and cancel_event.is_set():
+                msg = f"已取消等待独立 SolidWorks 进程 (PID={proc.pid}) 注册。"
+            else:
+                msg = f"等待独立 SolidWorks 进程 (PID={proc.pid}) 注册 ROT 超时。"
+            self._terminate_spawned_proc(proc, grace_s=0.0)
+            return False, msg
+
+        pid_verified = False
+        try:
+            actual_pid = self._try_get_process_id(app)
+            if actual_pid is not None and (
+                actual_pid != proc.pid or (avoid_pids and actual_pid in avoid_pids)
+            ):
+                self._terminate_spawned_proc(proc, grace_s=0.0)
+                return False, f"独立实例 PID 校验失败 (actual={actual_pid}, expected={proc.pid})。"
+            if actual_pid == proc.pid and (not avoid_pids or actual_pid not in avoid_pids):
+                pid_verified = True
+
+            ok, msg = self._finalize_connection(
+                app,
+                owns_process=True,
+                minimized_visible=keep_minimized_visible,
+            )
+            if self.connected_pid is None:
+                self.connected_pid = self._try_get_process_id(app)
+            if (
+                self.connected_pid is None
+                or self.connected_pid != proc.pid
+                or (avoid_pids and self.connected_pid in avoid_pids)
+            ):
+                bad_pid = self.connected_pid
+                self.sw = None
+                self._owns_sw_process = False
+                self._isolated_spawn = False
+                self.connected_version = ""
+                self.connected_year = None
+                self.connected_pid = None
+                self._spawned_proc = None
+                self._terminate_spawned_proc(proc, grace_s=0.0)
+                return False, f"独立实例 PID 校验失败 (actual={bad_pid}, expected={proc.pid})。"
+
+            pid_verified = True
+            if keep_minimized_visible:
+                self._configure_minimized_owned_app(app)
+            else:
+                self._configure_headless_owned_app(app)
+                self._settle_headless_hidden(app, cancel_event=cancel_event)
+            self._spawned_proc = proc
+            self._isolated_spawn = True
+            return ok, msg
+        except Exception as exc:
+            if pid_verified:
+                self._try_exit_app(app)
+            self._terminate_spawned_proc(proc, grace_s=3.0)
+            self.sw = None
+            self._owns_sw_process = False
+            self._isolated_spawn = False
+            self.connected_version = ""
+            self.connected_year = None
+            self.connected_pid = None
+            self._spawned_proc = None
+            return False, f"独立 SolidWorks 实例初始化失败: {exc}"
+
+    @classmethod
+    def _configure_minimized_owned_app(cls, app) -> None:
         cls._try_set_com_attr(app, "UserControl", False)
+        app.Visible = True
         cls._try_set_com_attr(app, "FrameState", 1)
 
-    def _finalize_connection(self, app, owns_process: bool) -> Tuple[bool, str]:
+    @classmethod
+    def _configure_headless_owned_app(cls, app) -> None:
+        # On SolidWorks 2026, setting FrameState after Visible=False flips Visible back to True.
+        cls._try_set_com_attr(app, "FrameState", 1)
+        cls._try_set_com_attr(app, "UserControl", False)
+        app.Visible = False
+
+    @classmethod
+    def _settle_headless_hidden(
+        cls,
+        app,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        settle_s: float = 0.8,
+        max_wait_s: float = 3.0,
+    ) -> None:
+        # SolidWorks 2026 may asynchronously flip Visible back to True once ~0.2-0.5s after startup completes.
+        start = time.monotonic()
+        stable_since: Optional[float] = None
+        while time.monotonic() - start < max_wait_s:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            try:
+                vis = bool(unwrap(app.Visible))
+            except Exception as exc:
+                logger.debug("Optional Visible settle check skipped: %s", exc)
+                return
+            if vis:
+                stable_since = None
+                cls._try_set_com_attr(app, "UserControl", False)
+                cls._try_set_com_attr(app, "Visible", False)
+            else:
+                if stable_since is None:
+                    stable_since = time.monotonic()
+                elif time.monotonic() - stable_since >= settle_s:
+                    return
+            if cancel_event is not None:
+                if cancel_event.wait(0.25):
+                    return
+            else:
+                time.sleep(0.25)
+
+    @staticmethod
+    def _try_get_process_id(app) -> Optional[int]:
+        if app is None:
+            return None
+        try:
+            val = unwrap(app.GetProcessID)
+        except Exception as exc:
+            logger.debug("GetProcessID unavailable: %s", exc)
+            return None
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+        return None
+
+    def _finalize_connection(
+        self,
+        app,
+        owns_process: bool,
+        *,
+        minimized_visible: bool = False,
+    ) -> Tuple[bool, str]:
         ver = str(unwrap(app.RevisionNumber))
         year = solidworks_year_from_revision(ver)
         self.sw = app
         self._owns_sw_process = owns_process
         self.connected_version = ver
         self.connected_year = year
+        self.connected_pid = self._try_get_process_id(app)
         base = f"已连接 SolidWorks {year} (v{ver})" if year is not None else f"已连接 SolidWorks {ver}"
         if self.cfg.sw_headless_mode:
-            tag = "[无头模式-独立实例]" if owns_process else "[无头模式-静默文档]"
+            if owns_process and minimized_visible:
+                tag = "[后台最小化-独立实例]"
+            elif owns_process:
+                tag = "[无头模式-独立实例]"
+            else:
+                tag = "[无头模式-静默文档]"
             return True, f"{base} {tag}"
         return True, base
 
-    def connect(self) -> Tuple[bool, str]:
+    def connect(
+        self,
+        *,
+        avoid_pids: Optional[Set[int]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        spawn_timeout_s: float = 60.0,
+        keep_minimized_visible: bool = False,
+    ) -> Tuple[bool, str]:
         if self._manage_com and not self._coinitialized:
             pythoncom.CoInitialize()
             self._coinitialized = True
@@ -735,7 +1156,11 @@ class SolidWorksEngine:
             if self._is_sw_alive(self.sw):
                 if self._owns_sw_process:
                     if self.cfg.sw_headless_mode:
-                        return self._finalize_connection(self.sw, owns_process=True)
+                        return self._finalize_connection(
+                            self.sw,
+                            owns_process=True,
+                            minimized_visible=keep_minimized_visible,
+                        )
                     # Switching owned headless SW -> interactive: reveal existing owned instance
                     try:
                         self.sw.Visible = True
@@ -764,6 +1189,13 @@ class SolidWorksEngine:
 
         if self.cfg.sw_headless_mode:
             if self.cfg.sw_launch_policy == "spawn_dedicated":
+                if avoid_pids is not None:
+                    return self._spawn_isolated_sw_process(
+                        avoid_pids=avoid_pids,
+                        timeout_s=spawn_timeout_s,
+                        cancel_event=cancel_event,
+                        keep_minimized_visible=keep_minimized_visible,
+                    )
                 spawn_getters = (
                     (lambda pid: win32com.client.DispatchEx(pid)),
                     (lambda pid: win32com.client.Dispatch(pid)),
@@ -833,6 +1265,7 @@ class SolidWorksEngine:
         self._owns_sw_process = False
         self.connected_version = ""
         self.connected_year = None
+        self.connected_pid = None
         return False, "无法连接 SolidWorks，请先启动 SolidWorks (2025 / 2026 或兼容版本)。"
 
     def shutdown(self, close_owned_sw: Optional[bool] = None) -> None:
@@ -841,13 +1274,20 @@ class SolidWorksEngine:
             self.cfg.sw_close_on_exit if close_owned_sw is None else bool(close_owned_sw)
         )
         sw_app = self.sw
-        if sw_app is not None and should_exit:
-            self._try_exit_app(sw_app)
+        spawned_proc = self._spawned_proc
+        self._spawned_proc = None
+        if should_exit:
+            if sw_app is not None:
+                self._try_exit_app(sw_app)
+            if spawned_proc is not None:
+                self._terminate_spawned_proc(spawned_proc, grace_s=5.0)
         self.sw = None
         self._empty = None
         self._owns_sw_process = False
+        self._isolated_spawn = False
         self.connected_version = ""
         self.connected_year = None
+        self.connected_pid = None
         if self._coinitialized:
             try:
                 pythoncom.CoUninitialize()
@@ -863,21 +1303,31 @@ class SolidWorksEngine:
             yield
             return
 
-        prev_input_dim: Optional[bool] = None
         changed_input_dim = False
         set_cmd_in_progress = False
         hidden_doc_types: List[int] = []
 
         try:
             if self.cfg.sw_suppress_dialogs:
-                try:
-                    prev_input_dim = bool(self.sw.GetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE))
-                    self.sw.SetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE, False)
-                    changed_input_dim = True
-                except Exception as exc:
-                    logger.debug("Failed to toggle swInputDimValOnCreate in headless guard: %s", exc)
-                    if logs is not None:
-                        logs.append(f"[提示] 无头模式设置尺寸输入弹窗开关失败: {exc}")
+                with SolidWorksEngine._input_dim_lock:
+                    if SolidWorksEngine._input_dim_refcount == 0:
+                        try:
+                            SolidWorksEngine._input_dim_saved_pref = bool(
+                                self.sw.GetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE)
+                            )
+                        except Exception as exc:
+                            SolidWorksEngine._input_dim_saved_pref = None
+                            logger.debug("Failed to read swInputDimValOnCreate in headless guard: %s", exc)
+                            if logs is not None:
+                                logs.append(f"[提示] 无头模式读取尺寸输入弹窗开关失败: {exc}")
+                    try:
+                        self.sw.SetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE, False)
+                        SolidWorksEngine._input_dim_refcount += 1
+                        changed_input_dim = True
+                    except Exception as exc:
+                        logger.debug("Failed to toggle swInputDimValOnCreate in headless guard: %s", exc)
+                        if logs is not None:
+                            logs.append(f"[提示] 无头模式设置尺寸输入弹窗开关失败: {exc}")
                 set_cmd_in_progress = self._try_set_com_attr(self.sw, "CommandInProgress", True)
 
             if self.cfg.sw_hide_documents:
@@ -896,13 +1346,44 @@ class SolidWorksEngine:
                     self.sw.DocumentVisible(True, doc_type)
                 except Exception as exc:
                     logger.debug("DocumentVisible(True, %d) restore failed: %s", doc_type, exc)
-            if changed_input_dim and prev_input_dim is not None:
-                try:
-                    self.sw.SetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE, prev_input_dim)
-                except Exception as exc:
-                    logger.debug("Failed to restore swInputDimValOnCreate: %s", exc)
+            if changed_input_dim:
+                with SolidWorksEngine._input_dim_lock:
+                    SolidWorksEngine._input_dim_refcount = max(
+                        0, SolidWorksEngine._input_dim_refcount - 1
+                    )
+                    if (
+                        SolidWorksEngine._input_dim_refcount == 0
+                        and SolidWorksEngine._input_dim_saved_pref is not None
+                    ):
+                        saved = SolidWorksEngine._input_dim_saved_pref
+                        SolidWorksEngine._input_dim_saved_pref = None
+                        try:
+                            self.sw.SetUserPreferenceToggle(_SW_INPUT_DIM_VAL_ON_CREATE, saved)
+                        except Exception as exc:
+                            logger.debug("Failed to restore swInputDimValOnCreate: %s", exc)
             if set_cmd_in_progress:
                 self._try_set_com_attr(self.sw, "CommandInProgress", False)
+
+    @staticmethod
+    def _safe_get_doc_title(doc, fallback: str = "") -> str:
+        if doc is None:
+            return fallback
+        try:
+            val = unwrap(doc.GetTitle)
+            title = str(val or "").strip()
+            return title if title else fallback
+        except Exception as exc:
+            logger.debug("GetTitle unavailable, using fallback %r: %s", fallback, exc)
+            return fallback
+
+    def _safe_close_doc(self, doc, cached_title: str = "") -> None:
+        title = self._safe_get_doc_title(doc, fallback=cached_title)
+        if not title or self.sw is None:
+            return
+        try:
+            self.sw.CloseDoc(title)
+        except Exception as exc:
+            logger.debug("CloseDoc(%r) skipped: %s", title, exc)
 
     def _save_doc_silent(
         self,
@@ -916,6 +1397,7 @@ class SolidWorksEngine:
         """Save doc silently via Extension.SaveAs3 when headless dialog suppression is active, else doc.SaveAs."""
         err_prefix = f"SolidWorks 保存 {label} 失败" if label else "SolidWorks 保存文件失败"
         prev_state = _snapshot_file_state(path)
+        save_as3_err: Optional[object] = None
         if self.cfg.sw_headless_mode and self.cfg.sw_suppress_dialogs:
             ext = getattr(doc, "Extension", None)
             save_as3 = getattr(ext, "SaveAs3", None) if ext is not None else None
@@ -931,6 +1413,7 @@ class SolidWorksEngine:
                             logs.append(f"SaveAs3 返回成功但文件缺失或为空，回退至 SaveAs: {Path(path).name}")
                     else:
                         err_val = getattr(errs, "value", errs)
+                        save_as3_err = err_val
                         if logs is not None:
                             logs.append(f"SaveAs3 返回 False (err={err_val})，回退至 SaveAs: {Path(path).name}")
                 except Exception as exc:
@@ -938,6 +1421,7 @@ class SolidWorksEngine:
                     if logs is not None:
                         logs.append(f"SaveAs3 不可用，回退至 SaveAs ({Path(path).name}): {exc}")
         res = doc.SaveAs(path)
+        save_as_rc = res
         if isinstance(res, bool):
             save_ok = res
         elif isinstance(res, int):
@@ -953,17 +1437,32 @@ class SolidWorksEngine:
                             f"[警告] SolidWorks SaveAs 返回非零状态码 ({res})，但文件已成功写入 ({new_size} 字节): {Path(path).name}"
                         )
                     return True
-        if not save_ok:
-            code_suffix = f" (code={res})" if isinstance(res, int) else ""
+        missing_or_empty = required and save_ok and not (os.path.isfile(path) and os.path.getsize(path) > 0)
+        if not save_ok or missing_or_empty:
+            lock_exists = False
+            try:
+                target = Path(path)
+                lock_exists = (target.parent / f"~${target.name}").exists()
+            except OSError:
+                lock_exists = False
+            detail_parts: List[str] = []
+            if save_as3_err is not None:
+                detail_parts.append(f"SaveAs3 err={save_as3_err}")
+            has_int_rc = (not save_ok) and isinstance(save_as_rc, int)
+            if not save_ok and not has_int_rc:
+                detail_parts.append(f"SaveAs rc={save_as_rc}")
+            elif missing_or_empty:
+                detail_parts.append("文件缺失或为空")
+            if lock_exists:
+                detail_parts.append("检测到锁文件 ~$，目标文件可能正被另一个 SolidWorks 窗口打开占用")
+            code_suffix = f" (code={save_as_rc})" if has_int_rc else ""
+            detail_str = f"（{'；'.join(detail_parts)}）" if detail_parts else ""
+            msg = f"{err_prefix}{code_suffix}{detail_str}: {path}"
             if logs is not None:
-                logs.append(f"[错误] {err_prefix}{code_suffix}: {path}")
-            if required:
-                raise RuntimeError(f"{err_prefix}{code_suffix}: {path}")
+                logs.append(f"[错误] {msg}")
+            if required or missing_or_empty:
+                raise RuntimeError(msg)
             return False
-        if required and not (os.path.isfile(path) and os.path.getsize(path) > 0):
-            if logs is not None:
-                logs.append(f"[错误] {err_prefix}（文件缺失或为空）: {path}")
-            raise RuntimeError(f"{err_prefix}（文件缺失或为空）: {path}")
         return True
 
     def _save_doc(self, doc, path: str, label: str = "", logs: Optional[List[str]] = None) -> None:
@@ -1034,6 +1533,12 @@ class SolidWorksEngine:
         )
 
     def ensure_connected(self):
+        if self._isolated_spawn:
+            if self.sw is None or not self._is_sw_alive(self.sw):
+                raise RuntimeError(
+                    "独立并发 SolidWorks 实例已断开或无响应，已阻止回退连接到主实例。"
+                )
+            return
         if self.sw is None:
             ok, msg = self.connect()
             if not ok:
@@ -2255,6 +2760,7 @@ class SolidWorksEngine:
 
         drw = self.sw.NewDocument(tpl, 0, 0, 0)
         assert drw is not None, f"无法打开工程图模板: {tpl}"
+        drw_title = self._safe_get_doc_title(drw)
         try:
             try:
                 # swDetailingDimensionTrailingZero = 28, swRemoveTrailingZeroes = 2
@@ -3340,7 +3846,7 @@ class SolidWorksEngine:
                 logs.append("已完成国标工程图构建（未导出预览图）")
             return actual_drw_png
         finally:
-            self.sw.CloseDoc(unwrap(drw.GetTitle))
+            self._safe_close_doc(drw, drw_title)
 
     # ------------------------------------------------------------------
     # Full Part + Drawing Entry Point
@@ -3354,6 +3860,8 @@ class SolidWorksEngine:
         output_subdir: str = "",
         preview_tag: str = "",
     ) -> BuildOutput:
+        if is_non_part_spec(spec):
+            raise NonPartDrawingError(format_non_part_skip_reason(spec))
         self.ensure_connected()
         logs: List[str] = []
 
@@ -3401,6 +3909,7 @@ class SolidWorksEngine:
         with self._headless_build_guard(logs):
             doc = self.sw.NewDocument(part_tpl, 0, 0, 0)
             assert doc is not None, f"无法使用零件模板创建文档: {part_tpl}"
+            doc_title = self._safe_get_doc_title(doc)
 
             try:
                 emit(f"正在构建 3D 模型: {base_name} (模板={spec.category})")
@@ -3465,10 +3974,12 @@ class SolidWorksEngine:
 
                 # Save part & 3D preview (re-activate doc before PNG export so concurrent UI clicks never hijack snapshot)
                 errs_p = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                try:
-                    self.sw.ActivateDoc3(unwrap(doc.GetTitle), False, 0, errs_p)
-                except Exception as exc:
-                    logger.debug("ActivateDoc3 on part skipped: %s", exc)
+                act_title = self._safe_get_doc_title(doc, fallback=doc_title)
+                if act_title:
+                    try:
+                        self.sw.ActivateDoc3(act_title, False, 0, errs_p)
+                    except Exception as exc:
+                        logger.debug("ActivateDoc3 on part skipped: %s", exc)
                 if self.cfg.sw_headless_mode:
                     if self.cfg.sw_export_previews_in_headless:
                         try:
@@ -3482,6 +3993,7 @@ class SolidWorksEngine:
 
                 self._hide_reference_planes(doc)
                 self._save_doc_silent(doc, actual_part_path, logs)
+                doc_title = self._safe_get_doc_title(doc, fallback=doc_title)
                 prev_3d = self._export_preview_png(doc, prev_3d, "3D 模型", logs)
                 if step_path:
                     self._save_doc_silent(doc, step_path, logs)
@@ -3521,7 +4033,7 @@ class SolidWorksEngine:
                 else:
                     emit("按导出类型配置跳过工程图生成（仅输出 3D 模型）。")
             finally:
-                self.sw.CloseDoc(unwrap(doc.GetTitle))
+                self._safe_close_doc(doc, doc_title)
                 if not need_keep_prt:
                     try:
                         os.remove(actual_part_path)

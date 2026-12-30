@@ -23,14 +23,24 @@ from pydantic import BaseModel, Field
 
 from .cad_ingest import RASTER_EXTS, extract_bom_fallback_from_title_attrs, ingest_source_file
 from .config import AppConfig, atomic_write_text
-from .excel_tracker import guess_drawing_no_from_filename
+from .excel_tracker import (
+    guess_drawing_no_from_filename,
+    is_placeholder_drawing_no,
+    resolve_best_drawing_no,
+)
 from .physics_validator import (
     is_better_or_equal_spec_candidate,
     needs_qa_repair,
     needs_spec_self_check_retry,
     validate_blueprint_spec,
 )
-from .schemas import BlueprintSpec, QAReport
+from .schemas import (
+    BlueprintSpec,
+    QAReport,
+    TokenUsageStats,
+    format_non_part_skip_reason,
+    is_non_part_spec,
+)
 from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine, sanitize_filename
 from .version import APP_VERSION
 
@@ -99,7 +109,7 @@ class HeadlessTaskResult(BaseModel):
     source: str = ""
     drawing_number: str = ""
     part_name: str = ""
-    status: Literal["ok", "failed"]
+    status: Literal["ok", "skipped", "failed"]
     elapsed_sec: float = 0.0
     calculated_mass_kg: float = 0.0
     artifacts: HeadlessTaskArtifacts = Field(default_factory=HeadlessTaskArtifacts)
@@ -108,6 +118,7 @@ class HeadlessTaskResult(BaseModel):
     qa_score: Optional[int] = None
     qa_repair_rounds_used: int = 0
     qa_summary: str = ""
+    token_usage: Optional[TokenUsageStats] = None
     error: str = ""
     logs: List[str] = Field(default_factory=list)
 
@@ -127,7 +138,9 @@ class HeadlessJobResponse(BaseModel):
     elapsed_sec: float = 0.0
     total: int = 0
     succeeded: int = 0
+    skipped: int = 0
     failed: int = 0
+    total_tokens: int = 0
     results: List[HeadlessTaskResult] = Field(default_factory=list)
     error: str = ""
 
@@ -169,15 +182,18 @@ def _load_spec_from_file(path: Path) -> Tuple[BlueprintSpec, str, str]:
     return BlueprintSpec.model_validate(data), "", ""
 
 
-def _aggregate_status(results: Sequence[HeadlessTaskResult]) -> Tuple[int, int, int, Literal["ok", "partial", "failed"]]:
+def _aggregate_status(
+    results: Sequence[HeadlessTaskResult],
+) -> Tuple[int, int, int, int, Literal["ok", "partial", "failed"]]:
     total = len(results)
     succeeded = sum(1 for r in results if r.status == "ok")
-    failed = total - succeeded
+    skipped = sum(1 for r in results if r.status == "skipped")
+    failed = total - succeeded - skipped
     if total > 0 and failed == 0:
-        return total, succeeded, failed, "ok"
-    if succeeded > 0 and failed > 0:
-        return total, succeeded, failed, "partial"
-    return total, succeeded, failed, "failed"
+        return total, succeeded, skipped, failed, "ok"
+    if failed > 0 and (succeeded + skipped) > 0:
+        return total, succeeded, skipped, failed, "partial"
+    return total, succeeded, skipped, failed, "failed"
 
 
 class HeadlessCADRunner:
@@ -431,7 +447,7 @@ class HeadlessCADRunner:
         if not has_valid_spec:
             for tid, src, _spec, load_err, _scr, _dxf in work_items:
                 results.append(HeadlessTaskResult(task_id=tid, source=src, status="failed", error=load_err))
-            total, succeeded, failed, status = _aggregate_status(results)
+            total, succeeded, skipped, failed, status = _aggregate_status(results)
             return HeadlessJobResponse(
                 job_id=request.job_id,
                 mode=request.mode,
@@ -443,9 +459,50 @@ class HeadlessCADRunner:
                 elapsed_sec=round(time.monotonic() - t0, 3),
                 total=total,
                 succeeded=succeeded,
+                skipped=skipped,
                 failed=failed,
                 results=results,
                 error="所有输入规格 JSON 均校验失败。",
+            )
+
+        has_buildable_spec = any(
+            item[2] is not None and not is_non_part_spec(item[2]) for item in work_items
+        )
+        if not has_buildable_spec:
+            for tid, src, spec, load_err, _scr, _dxf in work_items:
+                if spec is None:
+                    results.append(HeadlessTaskResult(task_id=tid, source=src, status="failed", error=load_err))
+                    continue
+                reason = format_non_part_skip_reason(spec)
+                spec_json_path = _persist_spec_json(spec, job_cfg.output_dir, tid)
+                emit(f"[{spec.drawing_number}] 已跳过非零件图: {reason}")
+                results.append(
+                    HeadlessTaskResult(
+                        task_id=tid,
+                        source=src,
+                        drawing_number=spec.drawing_number,
+                        part_name=spec.part_name,
+                        status="skipped",
+                        artifacts=HeadlessTaskArtifacts(spec_json=spec_json_path),
+                        error=reason,
+                        logs=[f"已跳过非零件图: {reason}"],
+                    )
+                )
+            total, succeeded, skipped, failed, status = _aggregate_status(results)
+            return HeadlessJobResponse(
+                job_id=request.job_id,
+                mode=request.mode,
+                status=status,
+                sw_connected=False,
+                sw_headless=bool(job_cfg.sw_headless_mode),
+                started_at=started_at,
+                finished_at=_utc_now_iso(),
+                elapsed_sec=round(time.monotonic() - t0, 3),
+                total=total,
+                succeeded=succeeded,
+                skipped=skipped,
+                failed=failed,
+                results=results,
             )
 
         engine = None
@@ -483,6 +540,25 @@ class HeadlessCADRunner:
                         continue
                     item_t0 = time.monotonic()
                     item_logs: List[str] = []
+                    if is_non_part_spec(spec):
+                        reason = format_non_part_skip_reason(spec)
+                        spec_json_path = _persist_spec_json(spec, job_cfg.output_dir, tid)
+                        item_logs.append(f"已跳过非零件图: {reason}")
+                        emit(f"[{spec.drawing_number}] 已跳过非零件图: {reason}")
+                        results.append(
+                            HeadlessTaskResult(
+                                task_id=tid,
+                                source=src,
+                                drawing_number=spec.drawing_number,
+                                part_name=spec.part_name,
+                                status="skipped",
+                                elapsed_sec=round(time.monotonic() - item_t0, 3),
+                                artifacts=HeadlessTaskArtifacts(spec_json=spec_json_path),
+                                error=reason,
+                                logs=item_logs,
+                            )
+                        )
+                        continue
                     try:
                         emit(f"[{spec.drawing_number}] 开始无头构建 ({spec.category})...")
                         out: BuildOutput = engine.build_part_and_drawing(
@@ -536,7 +612,7 @@ class HeadlessCADRunner:
             if engine is not None:
                 _safe_shutdown_engine(engine)
 
-        total, succeeded, failed, status = _aggregate_status(results)
+        total, succeeded, skipped, failed, status = _aggregate_status(results)
         return HeadlessJobResponse(
             job_id=request.job_id,
             mode=request.mode,
@@ -549,6 +625,7 @@ class HeadlessCADRunner:
             elapsed_sec=round(time.monotonic() - t0, 3),
             total=total,
             succeeded=succeeded,
+            skipped=skipped,
             failed=failed,
             results=results,
             error=top_error,
@@ -589,7 +666,7 @@ class HeadlessCADRunner:
                 )
                 for idx, src_path in enumerate(request.input_files, start=1)
             ]
-            total, succeeded, failed, status = _aggregate_status(failed_results)
+            total, succeeded, skipped, failed, status = _aggregate_status(failed_results)
             return HeadlessJobResponse(
                 job_id=request.job_id,
                 mode=request.mode,
@@ -601,6 +678,7 @@ class HeadlessCADRunner:
                 elapsed_sec=round(time.monotonic() - t0, 3),
                 total=total,
                 succeeded=succeeded,
+                skipped=skipped,
                 failed=failed,
                 results=failed_results,
                 error=err_msg,
@@ -634,11 +712,50 @@ class HeadlessCADRunner:
                         )
                     )
             else:
+                consume_fn = getattr(agent, "consume_usage", None)
+
+                def _drain_agent_usage() -> Optional[TokenUsageStats]:
+                    if not callable(consume_fn):
+                        return None
+                    try:
+                        snap = consume_fn()
+                    except Exception:
+                        return None
+                    if isinstance(snap, TokenUsageStats) and snap.has_usage():
+                        return snap
+                    return None
+
+                def _make_skipped_result(
+                    tid: str,
+                    src_path: str,
+                    spec: BlueprintSpec,
+                    item_t0: float,
+                    item_logs: List[str],
+                ) -> HeadlessTaskResult:
+                    reason = format_non_part_skip_reason(spec)
+                    spec_json_path = _persist_spec_json(spec, job_cfg.output_dir, tid)
+                    skip_msg = f"已跳过非零件图: {reason}"
+                    item_logs.append(skip_msg)
+                    emit(f"[{spec.drawing_number}] {skip_msg}")
+                    return HeadlessTaskResult(
+                        task_id=tid,
+                        source=src_path,
+                        drawing_number=spec.drawing_number,
+                        part_name=spec.part_name,
+                        status="skipped",
+                        elapsed_sec=round(time.monotonic() - item_t0, 3),
+                        artifacts=HeadlessTaskArtifacts(spec_json=spec_json_path),
+                        token_usage=_drain_agent_usage(),
+                        error=reason,
+                        logs=item_logs,
+                    )
+
                 for idx, src_path in enumerate(request.input_files, start=1):
                     tid = f"pipe_{idx:03d}"
                     item_t0 = time.monotonic()
                     item_logs: List[str] = []
                     spec: Optional[BlueprintSpec] = None
+                    _drain_agent_usage()
                     try:
                         if not os.path.isfile(src_path):
                             raise FileNotFoundError(f"输入蓝图/CAD 文件不存在: {src_path}")
@@ -662,11 +779,14 @@ class HeadlessCADRunner:
                             )
 
                         bom_hint = dict(tb_fb)
+                        tb_dno = (bom_hint.get("drawing_number") or "").strip()
+                        guessed_dno = guess_drawing_no_from_filename(src_path) if src_path else ""
                         fallback_dno = (
-                            (bom_hint.get("drawing_number") or "").strip()
-                            or guess_drawing_no_from_filename(src_path)
+                            tb_dno
+                            if (tb_dno and not is_placeholder_drawing_no(tb_dno))
+                            else (guessed_dno if (guessed_dno and not is_placeholder_drawing_no(guessed_dno)) else "")
                         )
-                        if fallback_dno and not (bom_hint.get("drawing_number") or "").strip():
+                        if fallback_dno and not tb_dno:
                             bom_hint["drawing_number"] = fallback_dno
                         if vector_summary:
                             bom_hint["vector_summary"] = vector_summary
@@ -683,11 +803,16 @@ class HeadlessCADRunner:
                             auto_retry_upright=True,
                             progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
                         )
-                        if not (spec.drawing_number or "").strip() and fallback_dno:
-                            spec.drawing_number = fallback_dno
+                        best_dno = resolve_best_drawing_no(spec.drawing_number, fallback_dno, src_path, render_png)
+                        if best_dno and best_dno != spec.drawing_number:
+                            spec = spec.model_copy(update={"drawing_number": best_dno})
                         val = validate_blueprint_spec(spec)
                         for warn in val.warnings:
                             item_logs.append(f"[物理校验警告] {warn}")
+
+                        if is_non_part_spec(spec):
+                            results.append(_make_skipped_result(tid, src_path, spec, item_t0, item_logs))
+                            continue
 
                         # Stage 1: Physics / Completeness Spec Self-Check Loop
                         max_self_checks = max(0, int(job_cfg.auto_spec_self_check_retries))
@@ -715,8 +840,11 @@ class HeadlessCADRunner:
                                     progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
                                     **sc_kw,
                                 )
-                                if not (cand_spec.drawing_number or "").strip() and fallback_dno:
-                                    cand_spec.drawing_number = fallback_dno
+                                cand_best_dno = resolve_best_drawing_no(
+                                    cand_spec.drawing_number, fallback_dno, src_path, render_png
+                                )
+                                if cand_best_dno and cand_best_dno != cand_spec.drawing_number:
+                                    cand_spec = cand_spec.model_copy(update={"drawing_number": cand_best_dno})
                                 cand_val = validate_blueprint_spec(cand_spec)
                                 if is_better_or_equal_spec_candidate(cand_spec, cand_val, spec, val):
                                     spec = cand_spec
@@ -727,6 +855,8 @@ class HeadlessCADRunner:
                                     )
                                     item_logs.append(msg_acc)
                                     emit(msg_acc)
+                                    if is_non_part_spec(spec):
+                                        break
                                 else:
                                     msg_rej = (
                                         f"[{spec.drawing_number}] 阶段1自检第 {sc_round} 轮候选规格未优于原结果，保留原规格。"
@@ -740,6 +870,10 @@ class HeadlessCADRunner:
                                 item_logs.append(msg_sc_err)
                                 emit(msg_sc_err)
                                 break
+
+                        if is_non_part_spec(spec):
+                            results.append(_make_skipped_result(tid, src_path, spec, item_t0, item_logs))
+                            continue
 
                         def _gen_script_kw() -> dict:
                             if not part_crop_path:
@@ -884,8 +1018,19 @@ class HeadlessCADRunner:
                                             progress_cb=lambda m, _l=item_logs: (_l.append(m), emit(m)),
                                             **an_extra,
                                         )
-                                        if not (cand_spec.drawing_number or "").strip() and fallback_dno:
-                                            cand_spec.drawing_number = fallback_dno
+                                        cand_best_dno = resolve_best_drawing_no(
+                                            cand_spec.drawing_number, fallback_dno, src_path, render_png
+                                        )
+                                        if cand_best_dno and cand_best_dno != cand_spec.drawing_number:
+                                            cand_spec = cand_spec.model_copy(update={"drawing_number": cand_best_dno})
+                                        if is_non_part_spec(cand_spec):
+                                            msg_np = (
+                                                f"[{spec.drawing_number}] 视觉 QA 第 {qa_round} 轮将图纸重分类为非零件图"
+                                                "（保留上一轮有效构建产物与 QA 报告）。"
+                                            )
+                                            item_logs.append(msg_np)
+                                            emit(msg_np)
+                                            break
                                         if cand_spec.category == "custom_script":
                                             emit(f"[{cand_spec.drawing_number}] 正在根据视觉 QA 反馈重新生成异形件 SW 脚本...")
                                             cand_gen = agent.generate_custom_sw_script(
@@ -962,6 +1107,7 @@ class HeadlessCADRunner:
                                 item_logs.append("[警告] 已请求视觉 QA，但缺少工程图与 3D 预览 PNG，已跳过 QA。")
 
                         merged_logs = item_logs + [m for m in out.log_lines if m not in item_logs]
+                        item_usage = _drain_agent_usage()
                         results.append(
                             HeadlessTaskResult(
                                 task_id=tid,
@@ -986,6 +1132,7 @@ class HeadlessCADRunner:
                                 qa_score=qa_score,
                                 qa_repair_rounds_used=qa_repair_rounds_used,
                                 qa_summary=qa_summary,
+                                token_usage=item_usage,
                                 logs=merged_logs,
                             )
                         )
@@ -993,6 +1140,7 @@ class HeadlessCADRunner:
                         err_msg = str(exc)
                         item_logs.append(f"流水线失败: {err_msg}")
                         emit(f"[{Path(src_path).name}] 失败: {err_msg}")
+                        item_usage = _drain_agent_usage()
                         results.append(
                             HeadlessTaskResult(
                                 task_id=tid,
@@ -1001,6 +1149,7 @@ class HeadlessCADRunner:
                                 part_name=spec.part_name if spec else "",
                                 status="failed",
                                 elapsed_sec=round(time.monotonic() - item_t0, 3),
+                                token_usage=item_usage,
                                 error=err_msg,
                                 logs=item_logs,
                             )
@@ -1009,7 +1158,8 @@ class HeadlessCADRunner:
             if engine is not None:
                 _safe_shutdown_engine(engine)
 
-        total, succeeded, failed, status = _aggregate_status(results)
+        total, succeeded, skipped, failed, status = _aggregate_status(results)
+        total_tokens = sum(r.token_usage.resolved_total() for r in results if r.token_usage is not None)
         return HeadlessJobResponse(
             job_id=request.job_id,
             mode=request.mode,
@@ -1022,7 +1172,9 @@ class HeadlessCADRunner:
             elapsed_sec=round(time.monotonic() - t0, 3),
             total=total,
             succeeded=succeeded,
+            skipped=skipped,
             failed=failed,
+            total_tokens=total_tokens,
             results=results,
             error=top_error,
         )

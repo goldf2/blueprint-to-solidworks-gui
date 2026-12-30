@@ -603,7 +603,7 @@ class TestMainWindowUILayout(unittest.TestCase):
 
         expected_ai = sum(1 for t in self.win.tasks if t.image_path and os.path.exists(t.image_path))
         self.assertEqual(self.win.btn_analyze_batch.text(), f"1. 识图 ({expected_ai})")
-        self.assertEqual(self.win.btn_qa_batch.text(), "3. 视觉 QA (0)")
+        self.assertEqual(self.win.btn_qa_batch.text(), "3. 视觉质检 (0)")
 
         # Uncheck row 0 directly and verify itemChanged updates counts immediately
         self.win.tbl.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
@@ -5953,7 +5953,7 @@ class TestHeadlessGUIAndWorker(unittest.TestCase):
                         win._on_sw_finished("h1", out, "")
                         mock_info.assert_not_called()
 
-                    self.assertIn("跳过自动视觉 QA", win.log_box.toPlainText())
+                    self.assertIn("跳过自动视觉质检", win.log_box.toPlainText())
                 finally:
                     win.bridge_timer.stop()
                     win.activity_timer.stop()
@@ -11229,7 +11229,7 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertIn("缺少2个Ø8孔", r_rep.repair_feedback)
                         self.assertEqual(r_rep.previous_script, "STALE_CUSTOM_SCRIPT")
                         self.assertTrue(r_rep.force_auto_build)
-                        self.assertIn("视觉QA第 1 轮未达标 (68分)", win.log_box.toPlainText())
+                        self.assertIn("视觉质检第 1 轮未达标 (68分)", win.log_box.toPlainText())
 
                         # 2) _on_ai_finished rebuilds automatically even with auto_build_sw_after_analyze=False
                         #    and clears stale custom_script because repaired spec is plate_with_holes
@@ -11439,7 +11439,7 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertEqual(t.analyze_status, "完成")
                         self.assertEqual(t.qa_status, "未通过(64)")
                         self.assertNotIn("t_iso", win._qa_repair_pending_build)
-                        self.assertIn("[视觉QA自动纠错失败]", win.log_box.toPlainText())
+                        self.assertIn("[视觉质检自动纠错失败]", win.log_box.toPlainText())
 
                         # --- Regression 2: Overlapping manual runnable (force_auto_build=False) vs QA-repair runnable ---
                         t.qa_repair_round = 0
@@ -14915,6 +14915,927 @@ class TestWorkspaceUxUpgrade(unittest.TestCase):
                             win.close()
                             win.deleteLater()
                             _drain_qt_deletes(self.app)
+
+
+# ==============================================================================
+# Merged v1.2.0 + feat/parallel-sw-modeling Regression Test Suites
+# ==============================================================================
+
+
+class TestTokenUsageTracking(unittest.TestCase):
+    """Token usage stats, coercion, post-response preservation, effort/model routing, compact schema."""
+
+    def test_token_usage_stats_format_and_coercion(self):
+        from bp2sw.schemas import (
+            TokenUsageStats,
+            coerce_non_neg_float,
+            coerce_non_neg_int,
+            format_token_count,
+        )
+
+        for bad in (True, False, None, -5, float("nan"), float("inf"), float("-inf"), "abc", ""):
+            self.assertEqual(coerce_non_neg_int(bad), 0)
+            self.assertEqual(coerce_non_neg_float(bad), 0.0)
+        self.assertEqual(coerce_non_neg_int("42"), 42)
+        self.assertAlmostEqual(coerce_non_neg_float("3.14159"), 3.14159)
+        self.assertEqual(format_token_count(950), "950")
+        self.assertEqual(format_token_count(12400), "12.4k")
+        self.assertEqual(format_token_count(1250000), "1.25M")
+
+        u = TokenUsageStats(input_tokens=100, output_tokens=50, thinking_tokens=20, call_count=1, duration_sec=1.5, model_used="m1")
+        self.assertEqual(u.resolved_total(), 170)
+        tr = TaskRecord(
+            task_id="tok1",
+            image_path="a.png",
+            ai_input_tokens=True,  # type: ignore[arg-type]
+            ai_elapsed_sec="nan",  # type: ignore[arg-type]
+        )
+        self.assertEqual(tr.ai_input_tokens, 0)
+        self.assertEqual(tr.ai_elapsed_sec, 0.0)
+        tr.record_usage(u)
+        tr.record_usage(TokenUsageStats(input_tokens=10, output_tokens=5, call_count=1, duration_sec=0.5, model_used="m2"))
+        self.assertEqual(tr.ai_total_tokens, 185)
+        self.assertEqual(tr.ai_call_count, 2)
+        self.assertEqual(tr.ai_model_used, "m2")
+
+    def test_agy_cli_usage_extraction_and_error_preservation(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+
+        agent = AntigravityCLIAgent(AppConfig(agy_model="gemini-4-neon-medium"))
+        env_ok = json.dumps(
+            {
+                "status": "SUCCESS",
+                "duration_seconds": 4.2,
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 250,
+                    "thinking_tokens": 50,
+                    "cache_read_tokens": 300,
+                    "total_tokens": 1300,
+                },
+                "response": '{"drawing_number":"D-1"}',
+            }
+        )
+        payload, u = agent._extract_json_and_usage_from_cli_stdout(env_ok, model_name="gemini-4-neon-medium")
+        self.assertEqual(payload["drawing_number"], "D-1")
+        self.assertEqual(u.resolved_total(), 1300)
+        self.assertEqual(u.cache_read_tokens, 300)
+        self.assertAlmostEqual(u.duration_sec, 4.2)
+
+        env_empty = json.dumps(
+            {
+                "conversation_id": "c1",
+                "status": "SUCCESS",
+                "response": "",
+                "usage": {"input_tokens": 400, "output_tokens": 20, "total_tokens": 420},
+            }
+        )
+        with self.assertRaises(RuntimeError):
+            agent._extract_json_and_usage_from_cli_stdout(env_empty, record_on_error=True)
+        self.assertEqual(agent.consume_usage().resolved_total(), 420)
+        self.assertEqual(agent.last_usage.resolved_total(), 0)
+
+    def test_gemini_agent_records_usage_before_validation(self):
+        from bp2sw.gemini_agent import _extract_usage_from_interaction
+
+        class _FakeUsage:
+            total_input_tokens = 200
+            total_output_tokens = 80
+            total_thought_tokens = 30
+            total_cached_tokens = 40
+            total_tokens = 310
+
+        class _FakeInter:
+            usage = _FakeUsage()
+
+        u = _extract_usage_from_interaction(_FakeInter(), elapsed_sec=1.23, model_name="gemini-4-neon")
+        self.assertEqual(u.input_tokens, 200)
+        self.assertEqual(u.output_tokens, 80)
+        self.assertEqual(u.thinking_tokens, 30)
+        self.assertEqual(u.cache_read_tokens, 40)
+        self.assertEqual(u.total_tokens, 310)
+        self.assertAlmostEqual(u.duration_sec, 1.23)
+
+    def test_smart_effort_and_compact_schema_and_settings_persist(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.antigravity_agent import _model_has_effort_suffix, inline_json_schema
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        self.assertTrue(_model_has_effort_suffix("gemini-4-neon-medium"))
+        self.assertTrue(_model_has_effort_suffix("gemini-4-carbon (high)"))
+        self.assertFalse(_model_has_effort_suffix("gemini-4-neon"))
+        self.assertFalse(_model_has_effort_suffix(""))
+
+        inlined = inline_json_schema(
+            {
+                "type": "object",
+                "title": "Root",
+                "additionalProperties": False,
+                "properties": {"title": {"type": "string", "title": "FieldTitle"}},
+            }
+        )
+        self.assertNotIn("title", inlined)
+        self.assertNotIn("additionalProperties", inlined)
+        self.assertIn("title", inlined["properties"])
+        self.assertNotIn("title", inlined["properties"]["title"])
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = AppConfig(output_dir=td)
+                dlg = SettingsDialog(cfg)
+                try:
+                    self.assertFalse(dlg.chk_pregen_script.isChecked())
+                    dlg.chk_pregen_script.setChecked(True)
+                    dlg.cb_agy_script_model.setCurrentText("gemini-4-carbon-high")
+                    dlg.sp_sw_parallel_workers.setValue(3)
+                    dlg.chk_sw_prefetch.setChecked(False)
+                    dlg._on_accept()
+                    reloaded = AppConfig.load()
+                    self.assertTrue(reloaded.pregenerate_custom_script_on_analyze)
+                    self.assertEqual(reloaded.agy_script_model, "gemini-4-carbon-high")
+                    self.assertEqual(reloaded.sw_parallel_workers, 3)
+                    self.assertFalse(reloaded.sw_prefetch_custom_scripts)
+                finally:
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_deferred_custom_script_on_analyze_and_excel_token_columns(self):
+        import openpyxl
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.schemas import CustomScriptResponse, TokenUsageStats
+        from bp2sw.workers import GeminiAnalyzeRunnable
+
+        AntigravityCLIAgent.reset_cancel()
+        calls: List[str] = []
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                self._u = TokenUsageStats()
+
+            def analyze_blueprint(self, *_a, **_kw):
+                calls.append("analyze")
+                self._u = self._u.merged(TokenUsageStats(input_tokens=50, output_tokens=20, call_count=1, duration_sec=0.4, model_used="m-ana"))
+                return BlueprintSpec(drawing_number="CS-1", part_name="异形件", category="custom_script", confidence=0.9), 0
+
+            def generate_custom_sw_script(self, *_a, **_kw):
+                calls.append("script")
+                return CustomScriptResponse(explanation="ok", python_code="x=1")
+
+            def consume_usage(self):
+                s = self._u
+                self._u = TokenUsageStats()
+                return s
+
+        with tempfile.TemporaryDirectory() as td:
+            t = TaskRecord(task_id="def1", image_path=str(Path(td) / "CS-1.png"))
+            out_events: List[tuple] = []
+            err_events: List[tuple] = []
+            with patch("bp2sw.workers._make_agent", _FakeAgent):
+                r = GeminiAnalyzeRunnable(AppConfig(output_dir=td, pregenerate_custom_script_on_analyze=False, auto_spec_self_check_retries=0), t)
+                r.signals.finished.connect(lambda *args: out_events.append(args))
+                r.signals.failed.connect(lambda *args: err_events.append(args))
+                r.run()
+            self.assertEqual(err_events, [])
+            self.assertEqual(calls, ["analyze"])
+            self.assertEqual(out_events[0][4], "")
+            self.assertEqual(r.last_usage.resolved_total(), 70)
+
+            t.record_usage(r.last_usage)
+            xlsx = Path(td) / "prog.xlsx"
+            export_progress_excel([t], str(xlsx))
+            wb = openpyxl.load_workbook(xlsx)
+            try:
+                ws = wb["建模与出图进度表"]
+                ws2 = wb["统计汇总"]
+                self.assertEqual(ws.cell(1, 8).value, "视觉质检状态")
+                self.assertEqual(ws.cell(1, 18).value, "总Token")
+                self.assertEqual(ws.cell(2, 18).value, 70)
+                summary = {ws2.cell(r_i, 1).value: ws2.cell(r_i, 2).value for r_i in range(1, ws2.max_row + 1)}
+                self.assertEqual(summary["累计总 Token"], 70)
+            finally:
+                wb.close()
+
+    def test_headless_runner_tracks_token_usage(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+        from bp2sw.schemas import TokenUsageStats
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                self._u = TokenUsageStats()
+
+            def analyze_blueprint(self, *_a, **_kw):
+                self._u = TokenUsageStats(input_tokens=120, output_tokens=30, call_count=1, duration_sec=0.5, model_used="hd-m")
+                return BlueprintSpec(drawing_number="HD-1", part_name="板", category="plate_with_holes", plate=PlateSpec(length_mm=50, width_mm=50, thickness_mm=5)), 0
+
+            def consume_usage(self):
+                s = self._u
+                self._u = TokenUsageStats()
+                return s
+
+        class _FakeEng:
+            def __init__(self, _cfg):
+                self.connected_version = "34.0"
+
+            def connect(self):
+                return True, "ok"
+
+            def build_part_and_drawing(self, _spec, **_kw):
+                from bp2sw.sw_engine import BuildOutput
+                return BuildOutput(part_path="", drawing_path="", pdf_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=0.1, features=[], log_lines=[])
+
+            def shutdown(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "HD-1.png"
+            img.write_bytes(b"png")
+            runner = HeadlessCADRunner(base_cfg=AppConfig(output_dir=td), engine_factory=_FakeEng, agent_factory=lambda c: _FakeAgent())
+            resp = runner.run_job(HeadlessJobRequest(mode="full_pipeline", input_files=[str(img)]))
+            self.assertEqual(resp.status, "ok")
+            self.assertEqual(resp.total_tokens, 150)
+            self.assertEqual(resp.results[0].token_usage.resolved_total(), 150)
+
+
+class TestDrawingNoAndAgentsLock(unittest.TestCase):
+    """Placeholder drawing number healing and thread-safe agent discovery."""
+
+    def test_placeholder_drawing_no_and_resolve_best(self):
+        from bp2sw.excel_tracker import is_placeholder_drawing_no, resolve_best_drawing_no
+
+        for ph in ("", "   ", "空白", "未标注", "未知", "cli_deadbeef.png", "render_0123abcd", "N/A", "-"):
+            self.assertTrue(is_placeholder_drawing_no(ph), ph)
+        self.assertFalse(is_placeholder_drawing_no("AB-102"))
+        self.assertEqual(resolve_best_drawing_no("cli_deadbeef.png", "OLD-01", "C:/x/NEW-02.dwg"), "OLD-01")
+        self.assertEqual(resolve_best_drawing_no("未标注", "", "C:/x/NEW-02.dwg"), "NEW-02")
+        self.assertEqual(resolve_best_drawing_no("PART-99", "OLD-01", "C:/x/NEW-02.dwg"), "PART-99")
+
+    def test_list_available_agents_serializes_concurrent_calls(self):
+        import concurrent.futures
+        import threading
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+
+        calls = 0
+        lock = threading.Lock()
+
+        def _fake_run(*_a, **_kw):
+            nonlocal calls
+            with lock:
+                calls += 1
+            time.sleep(0.05)
+
+            class _Res:
+                returncode = 0
+                stdout = "blueprint-reader\ndrawing-qa-critic\n"
+
+            return _Res()
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "agy.exe"
+            fake_exe.write_bytes(b"exe")
+            AntigravityCLIAgent._agents_cache.clear()
+            ag = AntigravityCLIAgent(AppConfig(agy_cli_path=str(fake_exe)))
+            with patch("bp2sw.antigravity_agent.subprocess.run", side_effect=_fake_run):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    results = list(ex.map(lambda _: ag.list_available_agents(), range(4)))
+            self.assertEqual(calls, 1)
+            for res in results:
+                self.assertEqual(res, ["blueprint-reader", "drawing-qa-critic"])
+
+
+class TestParallelSolidWorksPool(unittest.TestCase):
+    """Multi-instance SolidWorks pool, single-instance lock, safe close/save diagnostics, clamping."""
+
+    def test_config_clamping_and_single_instance_lock(self):
+        from main import acquire_single_instance_lock
+
+        c1 = AppConfig(sw_parallel_workers=99, sw_aux_recycle_every=True)  # type: ignore[arg-type]
+        self.assertEqual(c1.sw_parallel_workers, 4)
+        self.assertEqual(c1.sw_aux_recycle_every, 40)
+        c2 = AppConfig(sw_parallel_workers=1.7, sw_aux_recycle_every=-5)  # type: ignore[arg-type]
+        self.assertEqual(c2.sw_parallel_workers, 1)
+        self.assertEqual(c2.sw_aux_recycle_every, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "app.lock"
+            lk1, pid1 = acquire_single_instance_lock(lp)
+            self.assertIsNotNone(lk1)
+            self.assertIsNone(pid1)
+            lk2, pid2 = acquire_single_instance_lock(lp)
+            self.assertIsNone(lk2)
+            self.assertTrue(pid2 is None or pid2 > 0)
+            lk1.unlock()
+
+    def test_safe_close_doc_and_save_lock_hint_and_isolated_guard(self):
+        from bp2sw.sw_engine import SolidWorksEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = SolidWorksEngine(AppConfig(output_dir=td, sw_headless_mode=True, sw_suppress_dialogs=True))
+            closed: List[str] = []
+
+            class _FakeSW:
+                def CloseDoc(self, title):
+                    closed.append(title)
+
+            class _BrokenDoc:
+                def GetTitle(self):
+                    raise RuntimeError("COM dead")
+
+            eng.sw = _FakeSW()
+            eng._safe_close_doc(_BrokenDoc(), cached_title="Part1.SLDPRT")
+            self.assertEqual(closed, ["Part1.SLDPRT"])
+
+            target = Path(td) / "locked.pdf"
+            (Path(td) / "~$locked.pdf").write_bytes(b"lock")
+
+            class _LockDoc:
+                class Extension:
+                    @staticmethod
+                    def SaveAs3(_p, _v, _o, _e1, _e2, errs, _warns):
+                        errs.value = 16
+                        return False
+
+                @staticmethod
+                def SaveAs(_p):
+                    return 512
+
+            with self.assertRaises(RuntimeError) as ctx:
+                eng._save_doc_silent(_LockDoc(), str(target), label="PDF")
+            err_s = str(ctx.exception)
+            self.assertIn("(code=512)", err_s)
+            self.assertIn("SaveAs3 err=16", err_s)
+            self.assertIn("~$", err_s)
+
+            eng._isolated_spawn = True
+            eng.sw = None
+            with self.assertRaises(RuntimeError) as ctx_iso:
+                eng.ensure_connected()
+            self.assertIn("独立并发 SolidWorks 实例已断开", str(ctx_iso.exception))
+
+    def test_worker_pool_helpers_and_pid_guard_and_prefetch_skip(self):
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=2, sw_prefetch_custom_scripts=True)
+            w = SolidWorksQueueWorker(cfg)
+            self.assertEqual(w.active_build_task_ids(), set())
+            self.assertIsNone(w.active_build_task_id())
+            self.assertEqual(w.ready_worker_count(), 0)
+            self.assertFalse(w.is_busy_with_builds())
+            self.assertFalse(w.is_stopping())
+
+            # Pool status sequence ignores out-of-order updates
+            emitted: List[tuple] = []
+            w.sw_pool_status_changed.connect(lambda r, t, fb: emitted.append((r, t, fb)))
+            w._emit_pool_status((2, (2, 2, False)))
+            w._emit_pool_status((1, (1, 2, True)))
+            self.assertEqual(emitted, [(2, 2, False)])
+
+            # Prefetch skips rework_pending and non_part_drawing tasks
+            cs_json = BlueprintSpec(drawing_number="CS-1", part_name="异形", category="custom_script").model_dump_json()
+            np_json = BlueprintSpec(drawing_number="NP-1", part_name="装配", category="non_part_drawing").model_dump_json()
+            w.enqueue_build(TaskRecord(task_id="rw1", image_path="a.png", spec_json=cs_json, rework_pending=True))
+            w.enqueue_build(TaskRecord(task_id="np1", image_path="b.png", spec_json=np_json))
+            self.assertEqual(len(w._prefetch_inflight), 0)
+            w.clear_pending_builds()
+
+
+class TestOvernightStabilityAndRecovery(unittest.TestCase):
+    """Log cap, debounced save, async Excel export, and disk output reconciliation."""
+
+    def test_reconcile_tasks_with_disk_outputs_and_guards(self):
+        from bp2sw.excel_tracker import reconcile_tasks_with_disk_outputs
+        from bp2sw.schemas import SW_STATUS_SKIPPED
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(
+                output_dir=td,
+                export_sldprt=True,
+                export_step=False,
+                export_slddrw=True,
+                export_pdf=True,
+                export_dwg=False,
+            )
+            parts = cfg.resolve_parts_dir()
+            drws = cfg.resolve_drawings_dir()
+            parts.mkdir(parents=True, exist_ok=True)
+            drws.mkdir(parents=True, exist_ok=True)
+            (parts / "D-1_板.SLDPRT").write_bytes(b"prt")
+            (drws / "D-1_板.SLDDRW").write_bytes(b"drw")
+            (drws / "D-1_板.pdf").write_bytes(b"pdf")
+            # Incomplete (missing pdf)
+            (parts / "D-2_轴.SLDPRT").write_bytes(b"prt")
+            (drws / "D-2_轴.SLDDRW").write_bytes(b"drw")
+            # Locked
+            (parts / "D-3_套.SLDPRT").write_bytes(b"prt")
+            (drws / "D-3_套.SLDDRW").write_bytes(b"drw")
+            (drws / "D-3_套.pdf").write_bytes(b"pdf")
+            (drws / "~$D-3_套.pdf").write_bytes(b"lock")
+
+            t1 = TaskRecord(task_id="t1", drawing_number="D-1", part_name="板", image_path="a.png", sw_status="失败", notes="超时")
+            t2 = TaskRecord(task_id="t2", drawing_number="D-2", part_name="轴", image_path="b.png", sw_status="待建模")
+            t3 = TaskRecord(task_id="t3", drawing_number="D-3", part_name="套", image_path="c.png", sw_status="待建模")
+            t4 = TaskRecord(task_id="t4", drawing_number="D-1", part_name="板", image_path="d.png", sw_status=SW_STATUS_SKIPPED)
+            t5 = TaskRecord(task_id="t5", drawing_number="D-1", part_name="板", image_path="e.png", sw_status="待建模")
+            rec = reconcile_tasks_with_disk_outputs([t1, t2, t3, t4, t5], cfg, exclude_task_ids={"t5"})
+            self.assertEqual(rec, 1)
+            self.assertEqual(t1.sw_status, "完成")
+            self.assertIn("自动恢复", t1.notes)
+            self.assertEqual(t2.sw_status, "待建模")
+            self.assertEqual(t3.sw_status, "待建模")
+            self.assertEqual(t4.sw_status, SW_STATUS_SKIPPED)
+            self.assertEqual(t5.sw_status, "待建模")
+
+    def test_log_box_max_blocks_and_debounced_save(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                from PySide6.QtCore import Signal, QObject
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=td, auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    self.assertEqual(win.log_box.maximumBlockCount(), 3000)
+                    win._schedule_save_state()
+                    win._schedule_save_state()
+                    self.assertTrue(win._save_state_timer.isActive())
+                    self.assertTrue(win._state_dirty)
+                    win._save_state()
+                    self.assertFalse(win._state_dirty)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+
+class TestNonPartDrawingWorkflow(unittest.TestCase):
+    """Non-part drawing classification, skipping across physics/SW/worker/headless/excel/UI."""
+
+    def test_schema_physics_sw_worker_headless_and_themes(self):
+        import threading
+        from bp2sw.gui.styles import THEMES
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest, _aggregate_status, HeadlessTaskResult
+        from bp2sw.physics_validator import validate_blueprint_spec
+        from bp2sw.schemas import (
+            SW_STATUS_SKIPPED,
+            format_non_part_skip_reason,
+            is_non_part_spec,
+        )
+        from bp2sw.sw_engine import NonPartDrawingError, SolidWorksEngine
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        np_spec = BlueprintSpec(drawing_number="ASM-01", part_name="总装图", category="non_part_drawing", non_part_reason="多零件装配图")
+        self.assertTrue(is_non_part_spec(np_spec))
+        self.assertEqual(format_non_part_skip_reason(np_spec), "多零件装配图")
+        vr = validate_blueprint_spec(np_spec)
+        self.assertTrue(vr.ok)
+        self.assertIsNone(vr.estimated_mass_kg)
+        self.assertEqual(vr.warnings, [])
+
+        for tid, pal in THEMES.items():
+            self.assertTrue(bool(pal.badge_skip_bg) and bool(pal.badge_skip_fg), tid)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "no_create"
+            eng = SolidWorksEngine(AppConfig(output_dir=str(out_dir)))
+            with self.assertRaises(NonPartDrawingError):
+                eng.build_part_and_drawing(np_spec)
+            self.assertFalse(out_dir.exists())
+
+            # Headless skips SW construction when all specs are non-part
+            class _NoSW:
+                def __init__(self, _c):
+                    raise AssertionError("SW must not connect for all-non-part batch")
+
+            runner = HeadlessCADRunner(base_cfg=AppConfig(output_dir=td), engine_factory=_NoSW)
+            resp = runner.run_job(HeadlessJobRequest(mode="build_from_spec", spec_inline=np_spec))
+            self.assertEqual(resp.status, "ok")
+            self.assertEqual(resp.skipped, 1)
+            self.assertFalse(resp.sw_connected)
+
+            # Mixed status aggregation
+            self.assertEqual(
+                _aggregate_status([HeadlessTaskResult(task_id="a", status="skipped"), HeadlessTaskResult(task_id="b", status="failed")])[4],
+                "partial",
+            )
+
+            # Worker emits task_skipped without calling SW
+            w = SolidWorksQueueWorker(AppConfig(output_dir=td))
+            skipped_ev: List[tuple] = []
+            w.task_skipped.connect(lambda tid, r: skipped_ev.append((tid, r)))
+            t_np = TaskRecord(task_id="tnp", image_path="x.png", spec_json=np_spec.model_dump_json())
+            res = w._execute_build_task(object(), t_np, AppConfig(output_dir=td), 0, threading.Event(), worker_idx=0)
+            self.assertIsNone(res)
+            self.assertEqual(skipped_ev, [("tnp", "多零件装配图")])
+
+            # Excel skips reconcile & counts skipped in summary
+            t_np.sw_status = SW_STATUS_SKIPPED
+            t_np.qa_status = SW_STATUS_SKIPPED
+            xlsx = Path(td) / "np.xlsx"
+            export_progress_excel([t_np], str(xlsx))
+            import openpyxl
+            wb = openpyxl.load_workbook(xlsx)
+            try:
+                ws2 = wb["统计汇总"]
+                summary = {ws2.cell(r_i, 1).value: ws2.cell(r_i, 2).value for r_i in range(1, ws2.max_row + 1)}
+                self.assertEqual(summary["已跳过非零件图"], 1)
+            finally:
+                wb.close()
+
+
+class TestQARenameAndReworkWorkflow(unittest.TestCase):
+    """'通过' in '未通过' fix, 质检 labels, promote_spec_for_rework, manual pass/rework."""
+
+    def test_qa_helpers_and_excel_counts(self):
+        import openpyxl
+        from bp2sw.schemas import (
+            QAIssue,
+            QAReport,
+            format_qa_rework_feedback,
+            is_qa_failed,
+            is_qa_passed,
+            promote_spec_for_rework,
+        )
+
+        self.assertTrue(is_qa_passed("通过(92)"))
+        self.assertTrue(is_qa_passed("通过(人工)"))
+        self.assertFalse(is_qa_passed("未通过(52)"))
+        self.assertFalse(is_qa_passed("质检失败"))
+        self.assertTrue(is_qa_failed("未通过(52)"))
+        self.assertTrue(is_qa_failed("待返工"))
+        self.assertTrue(is_qa_failed("质检失败"))
+        self.assertFalse(is_qa_failed("通过(92)"))
+
+        pl = BlueprintSpec(drawing_number="P-1", part_name="板", category="plate_with_holes", plate=PlateSpec(length_mm=80, width_mm=40, thickness_mm=8))
+        rep = QAReport(passed=False, score=58, summary="漏孔", issues=[QAIssue(severity="critical", description="缺Ø6孔", suggested_fix="补孔")])
+        fb = format_qa_rework_feedback(rep)
+        self.assertIn("漏孔", fb)
+        self.assertIn("缺Ø6孔", fb)
+        prom = promote_spec_for_rework(pl, fb)
+        self.assertEqual(prom.category, "custom_script")
+        self.assertIn("plate", prom.custom_geometry_summary or "")
+
+        t_ok = TaskRecord(task_id="a", drawing_number="A", image_path="a.png", qa_status="通过(90)")
+        t_ng = TaskRecord(task_id="b", drawing_number="B", image_path="b.png", qa_status="未通过(52)")
+        with tempfile.TemporaryDirectory() as td:
+            xlsx = Path(td) / "qa.xlsx"
+            export_progress_excel([t_ok, t_ng], str(xlsx))
+            wb = openpyxl.load_workbook(xlsx)
+            try:
+                ws2 = wb["统计汇总"]
+                summary = {ws2.cell(r_i, 1).value: ws2.cell(r_i, 2).value for r_i in range(1, ws2.max_row + 1)}
+                self.assertEqual(summary["视觉质检通过"], 1)
+                self.assertEqual(summary["视觉质检未通过"], 1)
+            finally:
+                wb.close()
+
+    def test_sw_worker_rework_regenerates_script_with_feedback(self):
+        import threading
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        captured_err: List[str] = []
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def generate_custom_sw_script(self, _spec, **kw):
+                captured_err.append(kw.get("previous_error", ""))
+                return CustomScriptResponse(explanation="fix", python_code="fixed=1")
+
+            def consume_usage(self):
+                return None
+
+        class _FakeEngine:
+            def build_part_and_drawing(self, _spec, custom_script="", **_kw):
+                assert custom_script == "fixed=1"
+                return BuildOutput(part_path="", drawing_path="", pdf_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=0.5, features=[], log_lines=[])
+
+        with tempfile.TemporaryDirectory() as td:
+            cs_json = BlueprintSpec(drawing_number="RW-1", part_name="异形", category="custom_script").model_dump_json()
+            t = TaskRecord(
+                task_id="rw1",
+                image_path="a.png",
+                spec_json=cs_json,
+                custom_script="old=0",
+                rework_pending=True,
+                qa_last_issues="缺侧孔Ø8",
+            )
+            w = SolidWorksQueueWorker(AppConfig(output_dir=td, ai_engine="gemini_api", gemini_api_key="test-key"))
+            with patch("bp2sw.workers._make_agent", _FakeAgent):
+                err = w._execute_build_task(_FakeEngine(), t, w.cfg, 0, threading.Event(), worker_idx=0)
+            self.assertIsNone(err)
+            self.assertEqual(len(captured_err), 1)
+            self.assertIn("缺侧孔Ø8", captured_err[0])
+
+    def test_main_window_colors_stats_batch_check_and_manual_pass(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=td, auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    p = win._theme_palette
+                    self.assertEqual(win._style_for_status("未通过(52)")[0].name(), p.badge_err_bg.lower())
+                    self.assertEqual(win._style_for_status("通过(88)")[0].name(), p.badge_ok_bg.lower())
+                    self.assertEqual(win._style_for_status("待返工")[0].name(), p.badge_warn_bg.lower())
+                    self.assertEqual(win._style_for_status("已跳过")[0].name(), p.badge_skip_bg.lower())
+                    self.assertEqual(win._style_for_status("完成(非零件图)")[0].name(), p.badge_ok_bg.lower())
+
+                    t1 = TaskRecord(task_id="q1", drawing_number="Q-1", image_path="a.png", qa_status="未通过(50)", qa_last_issues="漏孔")
+                    t2 = TaskRecord(task_id="q2", drawing_number="Q-2", image_path="b.png", qa_status="通过(92)")
+                    win.tasks = [t1, t2]
+                    win.task_map = {"q1": t1, "q2": t2}
+                    win._rebuild_table()
+                    self.assertIn("1 通过 / 1 未过", win.lbl_stats.text())
+
+                    win._batch_check("qa_failed")
+                    self.assertEqual(win.tbl.item(0, 0).checkState(), Qt.CheckState.Checked)
+                    self.assertEqual(win.tbl.item(1, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    win.current_task_id = "q1"
+                    win._mark_qa_passed_manually()
+                    self.assertEqual(t1.qa_status, "通过(人工)")
+                    self.assertEqual(t1.qa_last_issues, "")
+                    self.assertFalse(t1.rework_pending)
+                    self.assertIn("[人工复核] 已手动标记通过。", t1.qa_summary)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_manual_rework_generates_custom_script_once_and_clears_on_quota_fail(self):
+        import threading
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        AntigravityCLIAgent.reset_cancel()
+        gen_calls: List[str] = []
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def analyze_blueprint(self, *_a, **_kw):
+                return BlueprintSpec(drawing_number="RW-ONCE", part_name="异形", category="custom_script", confidence=0.95), 0
+
+            def generate_custom_sw_script(self, _spec, **kw):
+                gen_calls.append(kw.get("previous_error", ""))
+                return CustomScriptResponse(explanation="ok", python_code="repaired=1")
+
+            def consume_usage(self):
+                return None
+
+        class _FakeEngine:
+            def build_part_and_drawing(self, _spec, custom_script="", **_kw):
+                assert custom_script == "repaired=1"
+                return BuildOutput(part_path="", drawing_path="", pdf_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=0.5, features=[], log_lines=[])
+
+        class _CaptureSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+                self.queued: List[TaskRecord] = []
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+            def enqueue_build(self, task, **_kw):
+                self.queued.append(task.model_copy(deep=True))
+                return True
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            img = Path(td) / "RW-ONCE.png"
+            img.write_bytes(b"png")
+            cs_spec = BlueprintSpec(drawing_number="RW-ONCE", part_name="异形", category="custom_script", confidence=0.95)
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _CaptureSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None), \
+                 patch("bp2sw.workers._make_agent", _FakeAgent):
+                AppConfig(output_dir=td, auto_check_updates=False, ai_engine="gemini_api", gemini_api_key="test-key", auto_spec_self_check_retries=0).save()
+                win = mw_mod.MainWindow()
+                try:
+                    t = TaskRecord(
+                        task_id="rw_once",
+                        drawing_number="RW-ONCE",
+                        image_path=str(img),
+                        spec_json=cs_spec.model_dump_json(),
+                        custom_script="old=0",
+                        qa_status="未通过(55)",
+                        qa_last_issues="缺沉孔",
+                    )
+                    win.tasks = [t]
+                    win.task_map = {t.task_id: t}
+                    started_runs: List[object] = []
+                    with patch.object(win.thread_pool, "start", side_effect=lambda r: started_runs.append(r)):
+                        win._rework_tasks([t])
+                    self.assertTrue(t.rework_pending)
+                    self.assertEqual(len(started_runs), 1)
+                    # Run analyze runnable synchronously (its finished signal is already wired to win._handle_ai_finished)
+                    started_runs[0].run()
+                    self.assertEqual(len(gen_calls), 1)
+                    self.assertFalse(t.rework_pending)
+                    self.assertEqual(len(win.sw_worker.queued), 1)
+                    self.assertFalse(win.sw_worker.queued[0].rework_pending)
+                    # Execute queued build in SolidWorksQueueWorker -> must NOT call generate_custom_sw_script again!
+                    real_w = SolidWorksQueueWorker(win.cfg)
+                    err = real_w._execute_build_task(_FakeEngine(), win.sw_worker.queued[0], win.cfg, 0, threading.Event(), worker_idx=0)
+                    self.assertIsNone(err)
+                    self.assertEqual(len(gen_calls), 1)
+
+                    # Quota failure during rework pass must clear rework_pending immediately
+                    t.rework_pending = True
+                    t.qa_status = "自愈纠错(2)"
+                    win._qa_repair_pending_build.add(t.task_id)
+                    with patch.object(win, "_stop_queues", lambda **_kw: None):
+                        win._on_ai_failed(t.task_id, "Individual quota reached", is_qa_repair=True)
+                    self.assertFalse(t.rework_pending)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_restore_prior_complete_status_require_custom_script_modes(self):
+        from bp2sw.gui.main_window import _normalize_loaded_task_statuses, _restore_prior_complete_status_if_valid
+        from bp2sw.gui.project_panel import task_has_recoverable_completed_spec
+
+        cs_json = BlueprintSpec(drawing_number="DF-1", part_name="异形", category="custom_script").model_dump_json()
+        t_deferred = TaskRecord(task_id="d1", image_path="a.png", spec_json=cs_json, custom_script="", analyze_status="识图中...")
+        self.assertTrue(task_has_recoverable_completed_spec(t_deferred, require_custom_script=False))
+        self.assertFalse(task_has_recoverable_completed_spec(t_deferred, require_custom_script=True))
+        _normalize_loaded_task_statuses(t_deferred)
+        self.assertEqual(t_deferred.analyze_status, "完成")
+
+        t_quota = TaskRecord(
+            task_id="q1",
+            image_path="a.png",
+            spec_json=cs_json,
+            custom_script="",
+            analyze_status="失败",
+            notes="Individual quota reached",
+        )
+        self.assertFalse(_restore_prior_complete_status_if_valid(t_quota, require_custom_script=True))
+        _normalize_loaded_task_statuses(t_quota)
+        self.assertEqual(t_quota.analyze_status, "失败")
+
+    def test_persistence_flushed_and_isolated_across_package_switches_and_restore(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            standalone_dir = root / "standalone"
+            standalone_dir.mkdir()
+            pkg_a_dir = root / "PkgA.bp2sw"
+            pkg_b_dir = root / "PkgB.bp2sw"
+            cfg_path = root / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(standalone_dir), auto_check_updates=False, export_progress_xlsx=True).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # 1) Folder mode pending debounced save flushes before switching to PkgA
+                    t_f = TaskRecord(task_id="tf1", drawing_number="F-01", image_path="f.png")
+                    win.tasks = [t_f]
+                    win.task_map = {t_f.task_id: t_f}
+                    win._schedule_save_state()
+                    self.assertTrue(win._save_state_timer.isActive())
+                    win.create_project_package(pkg_a_dir, project_name="PkgA")
+                    saved_standalone = json.loads((standalone_dir / "bp2sw_project_state.json").read_text(encoding="utf-8"))
+                    self.assertEqual([x["drawing_number"] for x in saved_standalone], ["F-01"])
+
+                    # 2) PkgA pending async Excel export flushes to PkgA's xlsx when switching to PkgB
+                    t_a = TaskRecord(task_id="ta1", drawing_number="A-01", part_name="件A", image_path="a.png", sw_status="完成")
+                    win.tasks = [t_a]
+                    win.task_map = {t_a.task_id: t_a}
+                    win._schedule_excel_export()
+                    self.assertTrue(win._excel_export_timer.isActive())
+                    win.create_project_package(pkg_b_dir, project_name="PkgB")
+                    self.assertTrue((pkg_a_dir / "建模与出图进度表.xlsx").is_file())
+                    self.assertFalse((pkg_b_dir / "建模与出图进度表.xlsx").exists())
+
+                    # 3) Restore backup discards stale pending save/Excel instead of overwriting restored data
+                    t_old = TaskRecord(task_id="tb1", drawing_number="B-01", image_path="b.png")
+                    win.tasks = [t_old]
+                    win.task_map = {t_old.task_id: t_old}
+                    win._save_state()
+                    bk = win._active_package.create_backup(max_backups=5)
+                    t_stale = TaskRecord(task_id="tb2", drawing_number="B-STALE", image_path="s.png")
+                    win.tasks.append(t_stale)
+                    win.task_map[t_stale.task_id] = t_stale
+                    win._schedule_save_state()
+                    win._schedule_excel_export()
+                    win._flush_pending_persistence_before_switch(save_state=False, flush_excel=False)
+                    self.assertFalse(win._state_dirty)
+                    self.assertFalse(win._excel_dirty)
+                    self.assertIsNone(win._excel_pending_snapshot)
+                    self.assertTrue(bk.is_file())
+                    self.assertFalse((pkg_b_dir / "建模与出图进度表.xlsx").exists())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
 
 
 def tearDownModule() -> None:

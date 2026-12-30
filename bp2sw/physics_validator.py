@@ -59,6 +59,8 @@ class ValidationResult:
 
 def validate_blueprint_spec(spec: BlueprintSpec) -> ValidationResult:
     """Compute theoretical volume/mass and check dimensional consistency before invoking SolidWorks."""
+    if spec.category == "non_part_drawing":
+        return ValidationResult(estimated_mass_kg=None, mass_diff_pct=None, warnings=[], ok=True)
     warnings: List[str] = []
     rho = estimate_density_g_cm3(spec.material)  # g/cm^3 -> kg/dm^3; mm^3 * 1e-6 * rho = kg
     vol_mm3: Optional[float] = None
