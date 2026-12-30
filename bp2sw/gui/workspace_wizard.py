@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import canonicalize_path
 from ..project_store import is_project_package_dir
 from .icons import make_icon
 from .styles import ThemePalette, get_theme_palette
@@ -33,20 +34,19 @@ def _filter_valid_recent_packages(recent_packages: Sequence[str]) -> List[str]:
     for raw in recent_packages:
         if not isinstance(raw, str):
             continue
-        cleaned = raw.strip()
-        if not cleaned:
+        canon = canonicalize_path(raw)
+        if not canon:
             continue
         try:
-            abs_path = os.path.abspath(cleaned)
-            key = os.path.normcase(abs_path)
+            key = os.path.normcase(canon)
             if key in seen:
                 continue
-            if not is_project_package_dir(Path(abs_path)):
+            if not is_project_package_dir(Path(canon)):
                 continue
-        except OSError:
+        except (OSError, ValueError):
             continue
         seen.add(key)
-        valid.append(abs_path)
+        valid.append(canon)
     return valid
 
 

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import canonicalize_path
 from ..project_store import EquipmentProjectPackage, ProjectStoreError, is_project_package_dir
 from ..schemas import TaskRecord
 from .icons import make_icon
@@ -118,13 +119,16 @@ def task_matches_panel_filter(
         return grp == target
     if kind == "folder":
         src = (task.source_path or task.image_path or "").strip()
-        if not src:
+        if not src or not val:
             return False
         try:
-            parent_norm = os.path.normcase(os.path.abspath(str(Path(src).parent)))
+            parent_canon = canonicalize_path(Path(src).parent)
+            val_canon = canonicalize_path(val)
         except (OSError, ValueError):
             return False
-        return parent_norm == val
+        if not parent_canon or not val_canon:
+            return False
+        return os.path.normcase(parent_canon) == os.path.normcase(val_canon)
     return True
 
 
@@ -417,30 +421,26 @@ class ProjectExplorerPanel(QWidget):
                 except (ProjectStoreError, OSError):
                     backup_cnt = 0
 
-            active_norm = (
-                os.path.normcase(os.path.abspath(str(active_package.root)))
-                if active_package is not None
-                else ""
-            )
+            active_canon = canonicalize_path(active_package.root) if active_package is not None else ""
+            active_norm = os.path.normcase(active_canon) if active_canon else ""
             other_recent: List[str] = []
             seen_recent: set[str] = set()
             for raw in recent_packages:
                 if not isinstance(raw, str):
                     continue
-                cleaned = raw.strip()
-                if not cleaned:
+                canon = canonicalize_path(raw)
+                if not canon:
                     continue
                 try:
-                    abs_p = os.path.abspath(cleaned)
-                    key = os.path.normcase(abs_p)
+                    key = os.path.normcase(canon)
                     if key == active_norm or key in seen_recent:
                         continue
-                    if not is_project_package_dir(Path(abs_p)):
+                    if not is_project_package_dir(Path(canon)):
                         continue
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 seen_recent.add(key)
-                other_recent.append(abs_p)
+                other_recent.append(canon)
 
             self._cached_subdir_counts = cached_subdirs
             self._cached_backup_count = backup_cnt
@@ -511,13 +511,15 @@ class ProjectExplorerPanel(QWidget):
                     if not src:
                         continue
                     try:
-                        parent_dir = str(Path(src).parent)
-                        norm_dir = os.path.normcase(os.path.abspath(parent_dir))
+                        canon_dir = canonicalize_path(Path(src).parent)
                     except (OSError, ValueError):
                         continue
+                    if not canon_dir:
+                        continue
+                    norm_dir = os.path.normcase(canon_dir)
                     prev = folder_counts.get(norm_dir)
                     if prev is None:
-                        folder_counts[norm_dir] = (os.path.abspath(parent_dir), 1)
+                        folder_counts[norm_dir] = (canon_dir, 1)
                     else:
                         folder_counts[norm_dir] = (prev[0], prev[1] + 1)
 
@@ -588,7 +590,12 @@ class ProjectExplorerPanel(QWidget):
                 sec_recent.setExpanded(True)
 
             # Restore selection matching active_filter (or fallback to all)
-            effective_filter = active_filter if active_filter in filter_items else ("all", "")
+            lookup_filter = active_filter
+            if active_filter[0] == "folder" and active_filter[1]:
+                canon_flt = canonicalize_path(active_filter[1])
+                if canon_flt:
+                    lookup_filter = ("folder", os.path.normcase(canon_flt))
+            effective_filter = lookup_filter if lookup_filter in filter_items else ("all", "")
             target_item = filter_items.get(effective_filter)
             if target_item is not None:
                 target_item.setSelected(True)

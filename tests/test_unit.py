@@ -13844,8 +13844,8 @@ class TestWorkspaceUxUpgrade(unittest.TestCase):
             ]
             norm_cfg = AppConfig(recent_packages=mixed)  # type: ignore[arg-type]
             self.assertEqual(len(norm_cfg.recent_packages), 8)
-            self.assertEqual(norm_cfg.recent_packages[0], str(p1))
-            self.assertEqual(norm_cfg.recent_packages[1], str(p_more[0]))
+            self.assertEqual(norm_cfg.recent_packages[0], str(p1.resolve()))
+            self.assertEqual(norm_cfg.recent_packages[1], str(p_more[0].resolve()))
 
             # record_recent_package ignores blank strings
             before = list(norm_cfg.recent_packages)
@@ -13857,15 +13857,15 @@ class TestWorkspaceUxUpgrade(unittest.TestCase):
             self.assertEqual(len(norm_cfg.recent_packages), 4)
             self.assertEqual(
                 os.path.normcase(norm_cfg.recent_packages[0]),
-                os.path.normcase(os.path.abspath(str(p_more[2]))),
+                os.path.normcase(str(p_more[2].resolve())),
             )
-            norm_keys = [os.path.normcase(os.path.abspath(x)) for x in norm_cfg.recent_packages]
+            norm_keys = [os.path.normcase(cfg_mod.canonicalize_path(x)) for x in norm_cfg.recent_packages]
             self.assertEqual(len(norm_keys), len(set(norm_keys)))
 
             # max_items <= 0 clamps to 1
             norm_cfg.record_recent_package(p_more[9], max_items=0)
             self.assertEqual(len(norm_cfg.recent_packages), 1)
-            self.assertEqual(norm_cfg.recent_packages[0], os.path.abspath(str(p_more[9])))
+            self.assertEqual(norm_cfg.recent_packages[0], str(p_more[9].resolve()))
 
             # Persistence & backward-compatible load
             cfg_file = Path(td) / "ux_cfg.json"
@@ -14759,6 +14759,162 @@ class TestWorkspaceUxUpgrade(unittest.TestCase):
                     win.close()
                     win.deleteLater()
                     _drain_qt_deletes(self.app)
+
+    def test_short_path_8dot3_canonicalization_dedup_and_filtering(self):
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        import bp2sw.gui.project_panel as pp_mod
+        from bp2sw.gui.workspace_wizard import WorkspaceWizardDialog
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        # 1) canonicalize_path edge cases & OSError fallback
+        class _BytesPathLike:
+            def __fspath__(self):
+                return b"C:\\bytes_path"
+
+        self.assertEqual(cfg_mod.canonicalize_path(""), "")
+        self.assertEqual(cfg_mod.canonicalize_path("   "), "")
+        self.assertEqual(cfg_mod.canonicalize_path("bad\x00path"), "")
+        self.assertEqual(cfg_mod.canonicalize_path(None), "")  # type: ignore[arg-type]
+        self.assertEqual(cfg_mod.canonicalize_path(123), "")  # type: ignore[arg-type]
+        self.assertEqual(cfg_mod.canonicalize_path(_BytesPathLike()), "")  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            real_root = Path(td).resolve()
+            pkg_active_long = real_root / "ActiveShort.bp2sw"
+            pkg_other_long = real_root / "OtherShort.bp2sw"
+            pkg_stale_long = real_root / "MissingStale.bp2sw"
+            draw_dir_long = real_root / "ShopDrawings"
+            img_real = self._write_png(draw_dir_long / "SP-01.png")
+            with EquipmentProjectPackage(pkg_active_long, create_if_missing=True, decorate=False) as active_pkg, \
+                 EquipmentProjectPackage(pkg_other_long, create_if_missing=True, decorate=False):
+                # Fallback when Path.resolve raises OSError
+                with patch.object(Path, "resolve", side_effect=OSError("unavailable share")):
+                    fb = cfg_mod.canonicalize_path(str(pkg_other_long))
+                    self.assertEqual(os.path.normcase(fb), os.path.normcase(os.path.abspath(str(pkg_other_long))))
+
+                # Simulate Windows 8.3 short-path alias prefix (like C:\Users\RUNNER~1\... -> real_root)
+                short_prefix = str(real_root.parent / "RUNNER~1")
+                short_prefix_norm = os.path.normcase(short_prefix)
+                orig_resolve = Path.resolve
+
+                def _fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                    raw_s = str(self_path)
+                    norm_s = os.path.normcase(os.path.normpath(raw_s))
+                    if norm_s == short_prefix_norm:
+                        return real_root
+                    if norm_s.startswith(short_prefix_norm + os.sep):
+                        suffix = os.path.normpath(raw_s)[len(short_prefix) + 1 :]
+                        return orig_resolve(real_root / suffix, strict=strict)
+                    return orig_resolve(self_path, strict=strict)
+
+                short_active = f"{short_prefix}\\ActiveShort.bp2sw"
+                short_active_rel = f"{short_prefix}\\sub\\..\\ACTIVESHORT.BP2SW"
+                short_other = f"{short_prefix}\\OtherShort.bp2sw"
+                short_stale = f"{short_prefix}\\MissingStale.bp2sw"
+                short_draw_dir = f"{short_prefix}\\ShopDrawings"
+                short_img = f"{short_draw_dir}\\SP-02.png"
+
+                with patch.object(Path, "resolve", _fake_resolve):
+                    # 2) AppConfig normalization & record_recent_package deduplicate short/long/relative variants
+                    cfg = AppConfig(recent_packages=[short_active, str(pkg_active_long), short_active_rel, short_other])
+                    self.assertEqual(len(cfg.recent_packages), 2)
+                    self.assertEqual(
+                        os.path.normcase(cfg.recent_packages[0]),
+                        os.path.normcase(str(pkg_active_long)),
+                    )
+                    self.assertEqual(
+                        os.path.normcase(cfg.recent_packages[1]),
+                        os.path.normcase(str(pkg_other_long)),
+                    )
+                    cfg.record_recent_package(short_other.upper())
+                    self.assertEqual(len(cfg.recent_packages), 2)
+                    self.assertEqual(
+                        os.path.normcase(cfg.recent_packages[0]),
+                        os.path.normcase(str(pkg_other_long)),
+                    )
+
+                    # 3) WorkspaceWizardDialog deduplicates short & long variants and exposes canonical path
+                    dlg = WorkspaceWizardDialog(
+                        recent_packages=[short_active, str(pkg_active_long), short_other, str(pkg_other_long).upper()]
+                    )
+                    try:
+                        self.assertEqual(dlg.list_recent.count(), 2)
+                        dlg.list_recent.setCurrentRow(1)
+                        self.app.processEvents()
+                        dlg.btn_open_recent.click()
+                        self.assertEqual(dlg.selected_action, "open_recent")
+                        self.assertEqual(
+                            os.path.normcase(dlg.selected_recent_path),
+                            os.path.normcase(str(pkg_other_long)),
+                        )
+                    finally:
+                        dlg.close()
+                        dlg.deleteLater()
+
+                    # 4) ProjectExplorerPanel excludes active package (short alias) & merges short/long folder tasks
+                    panel = pp_mod.ProjectExplorerPanel()
+                    try:
+                        t_long = TaskRecord(task_id="tl", drawing_number="SP-01", image_path=str(img_real), source_path=str(img_real))
+                        t_short = TaskRecord(task_id="ts", drawing_number="SP-02", image_path=short_img, source_path=short_img)
+
+                        eff = panel.refresh_state(
+                            active_package=active_pkg,
+                            tasks=[t_long, t_short],
+                            recent_packages=[short_active, short_active_rel, short_other],
+                            output_dir=str(active_pkg.root),
+                            active_filter=("folder", short_draw_dir),
+                            refresh_fs=True,
+                        )
+                        expected_norm_dir = os.path.normcase(str(draw_dir_long))
+                        self.assertEqual(eff, ("folder", expected_norm_dir))
+
+                        # Folder grouping merges both tasks into 1 canonical folder node
+                        sec_groups = panel.tree.topLevelItem(1)
+                        self.assertEqual(sec_groups.childCount(), 1)
+                        self.assertEqual(sec_groups.child(0).text(0), "ShopDrawings (2)")
+
+                        # Recent packages excludes active_pkg despite short-path alias
+                        sec_recent = panel.tree.topLevelItem(3)
+                        self.assertEqual(sec_recent.childCount(), 1)
+                        self.assertEqual(sec_recent.child(0).text(0), "OtherShort.bp2sw")
+
+                        # task_matches_panel_filter matches short task <-> long filter and long task <-> short filter
+                        self.assertTrue(pp_mod.task_matches_panel_filter(t_short, "folder", expected_norm_dir))
+                        self.assertTrue(pp_mod.task_matches_panel_filter(t_long, "folder", short_draw_dir))
+                        self.assertTrue(pp_mod.task_matches_panel_filter(t_short, "folder", short_draw_dir))
+                    finally:
+                        panel.close()
+                        panel.deleteLater()
+
+                    # 5) MainWindow._ui_open_recent_package prunes stale long-path entry when triggered with short alias
+                    cfg_path = real_root / "prune_cfg.json"
+                    out_dir = real_root / "out"
+                    out_dir.mkdir()
+                    with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                         patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                         patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                        AppConfig(
+                            output_dir=str(out_dir),
+                            auto_check_updates=False,
+                            recent_packages=[str(pkg_stale_long), str(pkg_other_long)],
+                        ).save()
+                        win = mw_mod.MainWindow()
+                        try:
+                            with patch.object(mw_mod.QMessageBox, "warning") as mock_warn:
+                                win._ui_open_recent_package(short_stale)
+                                mock_warn.assert_called_once()
+                            self.assertEqual(len(win.cfg.recent_packages), 1)
+                            self.assertEqual(
+                                os.path.normcase(win.cfg.recent_packages[0]),
+                                os.path.normcase(str(pkg_other_long)),
+                            )
+                        finally:
+                            win.bridge_timer.stop()
+                            win.activity_timer.stop()
+                            win.close()
+                            win.deleteLater()
+                            _drain_qt_deletes(self.app)
 
 
 def tearDownModule() -> None:

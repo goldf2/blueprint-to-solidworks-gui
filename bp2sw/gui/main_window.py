@@ -65,7 +65,7 @@ from ..antigravity_agent import (
     is_quota_exhausted_error,
 )
 from ..cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
-from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig, atomic_write_text
+from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig, atomic_write_text, canonicalize_path
 from ..excel_tracker import (
     export_progress_excel,
     guess_drawing_no_from_filename,
@@ -2185,24 +2185,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再打开其他项目包。")
             return
         cleaned = (pkg_path or "").strip()
-        if not cleaned or not is_project_package_dir(Path(cleaned)):
+        canon_path = canonicalize_path(cleaned) if cleaned else ""
+        if not canon_path or not is_project_package_dir(Path(canon_path)):
             QMessageBox.warning(
                 self,
                 "项目包不可用",
                 f"所选最近项目包已不存在或缺少项目数据库：\n{cleaned}",
             )
-            target_key = os.path.normcase(os.path.abspath(cleaned)) if cleaned else ""
+            target_key = os.path.normcase(canon_path) if canon_path else ""
             if target_key:
                 self.cfg.recent_packages = [
                     p
                     for p in self.cfg.recent_packages
-                    if os.path.normcase(os.path.abspath(p)) != target_key
+                    if os.path.normcase(canonicalize_path(p)) != target_key
                 ]
                 self.cfg.save()
                 self._refresh_project_panel()
             return
         try:
-            self.open_project_package(cleaned)
+            self.open_project_package(canon_path)
         except (ProjectStoreError, OSError) as exc:
             QMessageBox.warning(self, "打开项目包失败", str(exc))
 

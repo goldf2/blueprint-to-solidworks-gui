@@ -13,6 +13,32 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
+def canonicalize_path(path: str | os.PathLike[str]) -> str:
+    """Canonicalize a filesystem path, resolving Windows 8.3 short names and relative segments."""
+    if isinstance(path, str):
+        raw = path
+    elif isinstance(path, os.PathLike):
+        try:
+            fs_val = os.fspath(path)
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(fs_val, str):
+            return ""
+        raw = fs_val
+    else:
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned:
+        return ""
+    try:
+        return str(Path(cleaned).resolve())
+    except (OSError, ValueError):
+        try:
+            return os.path.abspath(cleaned)
+        except (OSError, ValueError):
+            return ""
+
+
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     """Atomically write UTF-8 text to `path` via a unique same-dir temp file + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -282,23 +308,14 @@ class AppConfig:
             normalized_recent: List[str] = []
             seen_recent: set[str] = set()
             for item in self.recent_packages:
-                if isinstance(item, str):
-                    raw = item
-                elif isinstance(item, os.PathLike):
-                    fs_val = os.fspath(item)
-                    if not isinstance(fs_val, str):
-                        continue
-                    raw = fs_val
-                else:
+                canon = canonicalize_path(item)  # type: ignore[arg-type]
+                if not canon:
                     continue
-                cleaned = raw.strip()
-                if not cleaned:
-                    continue
-                key = os.path.normcase(os.path.abspath(cleaned))
+                key = os.path.normcase(canon)
                 if key in seen_recent:
                     continue
                 seen_recent.add(key)
-                normalized_recent.append(cleaned)
+                normalized_recent.append(canon)
                 if len(normalized_recent) >= 8:
                     break
             self.recent_packages = normalized_recent
@@ -318,25 +335,22 @@ class AppConfig:
 
     def record_recent_package(self, pkg_path: str | Path, max_items: int = 8) -> None:
         """Record a project package path at the top of recent_packages, deduplicated and capped."""
-        raw = str(pkg_path).strip() if pkg_path is not None else ""
-        if not raw:
+        canon = canonicalize_path(pkg_path)
+        if not canon:
             return
-        resolved = os.path.abspath(raw)
         limit = max(1, int(max_items))
-        new_key = os.path.normcase(resolved)
-        updated: List[str] = [resolved]
+        new_key = os.path.normcase(canon)
+        updated: List[str] = [canon]
         seen: set[str] = {new_key}
         for existing in self.recent_packages:
-            if not isinstance(existing, str):
+            existing_canon = canonicalize_path(existing)
+            if not existing_canon:
                 continue
-            cleaned = existing.strip()
-            if not cleaned:
-                continue
-            key = os.path.normcase(os.path.abspath(cleaned))
+            key = os.path.normcase(existing_canon)
             if key in seen:
                 continue
             seen.add(key)
-            updated.append(cleaned)
+            updated.append(existing_canon)
             if len(updated) >= limit:
                 break
         self.recent_packages = updated[:limit]
