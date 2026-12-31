@@ -94,13 +94,19 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $zipName = "Blueprint2SolidWorksStudio-$tag-win64.zip"
           $shaName = "$zipName.sha256"
-          $notes = @"
-          ## Blueprint-to-SolidWorks Studio $tag (Windows x64 Portable App)
+          $notes = @'
+          ## Blueprint-to-SolidWorks Studio __TAG__ (Windows x64 Portable App)
 
           ### 使用说明
-          1. 下载下方 **$zipName** 并解压到任意英文/中文目录（无需安装 Python）；
+          1. 下载下方 **__ZIP_NAME__** 并解压到任意英文/中文目录（无需安装 Python）；
           2. 确保本机已安装 **SolidWorks 2025 / 2026**（或兼容版本），双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
           3. 本版本已内置 **GitHub Releases 自动检查更新与一键自更新**（状态栏右下角显示当前版本与更新提示）。
+
+          ### v1.3.1-rc.2 自动更新热修复
+          - **修复 Windows 11 便携版一键自动更新点击后脚本未执行且未重启的缺陷**：
+            - 移除 `launch_updater_script()` 中与 `CREATE_NO_WINDOW` 互斥的 `DETACHED_PROCESS` 标志（Windows 11 下会导致 Windows PowerShell 5.1 立即以退出码 0 静默退出），改为 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`、显式解析 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 并将 `stdin/stdout/stderr` 重定向至 `DEVNULL`
+            - 修复更新弹窗与主窗口退出时序：校验启动失败时拦截并返回错误提示；启动成功后先 `accept()` 关闭模态弹窗，再通过 `QTimer.singleShot(0, self._shutdown_for_update)` 延迟触发主窗口关闭与 `QApplication.quit()`，并增加 `_closing` 幂等保护
+            - 强化 `apply_update.ps1` / `apply_source_update.ps1`：持久化写入 `%TEMP%\bp2sw_auto_update.log` 诊断日志（在临时目录清理后仍保留）、增强父进程退出等待循环、提高 `robocopy` 重试至 `/R:12 /W:1` 并在重启时显式传入 `-WorkingDirectory $dst`
 
           ### v1.3.1-rc.1 重点新增与修复
           - **重复原始图纸 + 已建重复 3D 模型/工程图安全隔离与一键还原**：
@@ -119,7 +125,8 @@ jobs:
           - **OpenAI / GPT 兼容 API 与 Codex CLI 双引擎**：支持官方/中转站/Ollama/vLLM 多模态 API 及 ChatGPT 订阅 Codex CLI 免 Key 自动并发
           - **双工作区制造工艺与成本报价（`mfg_quote`）**：顶部选项卡实时同步零件并落地工艺路线与成本报价，内置 5 套设备/材料/工序参数库
           - **加固版自动更新器**：完整支持 `http/https/socks5/socks5h` 与回环混合端口回退、SemVer 2.0 预发布通道与 Windows 原子替换脚本
-          "@
+          '@
+          $notes = $notes.Replace('__TAG__', $tag).Replace('__ZIP_NAME__', $zipName)
           $notesFile = "release_notes.md"
           $notes | Out-File -FilePath $notesFile -Encoding utf8
           $isPrerelease = $tag.Contains("-")

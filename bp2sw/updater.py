@@ -643,14 +643,61 @@ def _ps_quote(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _build_ps_common_functions() -> str:
+    """Emit shared PowerShell logging and error-dialog helpers (defined before wait block)."""
+    return (
+        "function Write-UpdateLog([string]$msg) {\r\n"
+        "  try {\r\n"
+        "    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')\r\n"
+        "    $dir = [System.IO.Path]::GetDirectoryName($logPath)\r\n"
+        "    if ($dir -and -not [System.IO.Directory]::Exists($dir)) {\r\n"
+        "      [System.IO.Directory]::CreateDirectory($dir) | Out-Null\r\n"
+        "    }\r\n"
+        "    $enc = New-Object System.Text.UTF8Encoding($false)\r\n"
+        "    [System.IO.File]::AppendAllText($logPath, ('[' + $ts + '] ' + $msg + [Environment]::NewLine), $enc)\r\n"
+        "  } catch {}\r\n"
+        "}\r\n"
+        "function Show-UpdateError([string]$msg) {\r\n"
+        "  try {\r\n"
+        "    Add-Type -AssemblyName System.Windows.Forms\r\n"
+        "    [System.Windows.Forms.MessageBox]::Show($msg, '自动更新失败', 'OK', 'Error') | Out-Null\r\n"
+        "  } catch {\r\n"
+        "    try { (New-Object -ComObject WScript.Shell).Popup($msg, 0, '自动更新失败', 16) | Out-Null } catch {}\r\n"
+        "  }\r\n"
+        "}\r\n"
+    )
+
+
 def _build_wait_block(wait_pid: int) -> str:
     """Emit safe process-wait lines; skip Wait-Process when pid <= 0 (PID 0 is System Idle Process)."""
     if wait_pid > 0:
         return (
-            f"Wait-Process -Id {wait_pid} -Timeout 30 -ErrorAction SilentlyContinue\r\n"
-            "Start-Sleep -Milliseconds 600\r\n"
+            f"Write-UpdateLog 'Waiting for PID {wait_pid} to exit (timeout 45s)...'\r\n"
+            "try {\r\n"
+            f"  Wait-Process -Id {wait_pid} -Timeout 45 -ErrorAction SilentlyContinue\r\n"
+            "} catch {\r\n"
+            "  Write-UpdateLog ('Wait-Process notice: ' + $_.Exception.Message)\r\n"
+            "}\r\n"
+            "$waitDeadline = [DateTime]::UtcNow.AddSeconds(10)\r\n"
+            "$waitChecks = 0\r\n"
+            "while ($waitChecks -lt 40 -and [DateTime]::UtcNow -lt $waitDeadline) {\r\n"
+            f"  $stillAlive = Get-Process -Id {wait_pid} -ErrorAction SilentlyContinue\r\n"
+            "  if (-not $stillAlive) { break }\r\n"
+            "  Start-Sleep -Milliseconds 250\r\n"
+            "  $waitChecks++\r\n"
+            "}\r\n"
+            f"if (Get-Process -Id {wait_pid} -ErrorAction SilentlyContinue) {{\r\n"
+            f"  Write-UpdateLog 'Warning: PID {wait_pid} still running after wait timeout; proceeding with robocopy retries.'\r\n"
+            "} else {\r\n"
+            f"  Write-UpdateLog 'PID {wait_pid} exited cleanly.'\r\n"
+            "}\r\n"
+            "Start-Sleep -Milliseconds 800\r\n"
+            "Write-UpdateLog 'Post-exit handle release delay complete.'\r\n"
         )
-    return "Start-Sleep -Milliseconds 600\r\n"
+    return (
+        f"Write-UpdateLog 'Skipping PID wait (wait_pid={wait_pid}).'\r\n"
+        "Start-Sleep -Milliseconds 600\r\n"
+    )
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, extract_dir: Path) -> None:
@@ -710,6 +757,7 @@ def download_and_prepare_update(
     target_app_dir: Optional[Path] = None,
     launch_exe_override: Optional[str] = None,
     stage_root_override: Optional[Path] = None,
+    log_path_override: Optional[Path] = None,
 ) -> Tuple[str, str]:
     """Download and stage the update cleanly for either frozen .exe mode or source mode.
 
@@ -727,6 +775,12 @@ def download_and_prepare_update(
     extract_dir = stage_root / "extracted"
     extract_dir.mkdir(parents=True, exist_ok=True)
 
+    log_path = (
+        Path(log_path_override).resolve()
+        if log_path_override is not None
+        else (Path(tempfile.gettempdir()) / "bp2sw_auto_update.log")
+    )
+    common_funcs = _build_ps_common_functions()
     effective_wait_pid = os.getpid() if wait_pid is None else int(wait_pid)
     wait_block = _build_wait_block(effective_wait_pid)
 
@@ -772,29 +826,33 @@ def download_and_prepare_update(
             f"$dst = {_ps_quote(str(app_dir))}\r\n"
             f"$launchExe = {_ps_quote(launch_exe)}\r\n"
             f"$stageRoot = {_ps_quote(str(stage_root))}\r\n"
-            "function Show-UpdateError([string]$msg) {\r\n"
-            "  try {\r\n"
-            "    Add-Type -AssemblyName System.Windows.Forms\r\n"
-            "    [System.Windows.Forms.MessageBox]::Show($msg, '自动更新失败', 'OK', 'Error') | Out-Null\r\n"
-            "  } catch {\r\n"
-            "    try { (New-Object -ComObject WScript.Shell).Popup($msg, 0, '自动更新失败', 16) | Out-Null } catch {}\r\n"
-            "  }\r\n"
-            "}\r\n"
+            f"$logPath = {_ps_quote(str(log_path))}\r\n"
+            f"{common_funcs}"
+            'Write-UpdateLog ("=== Auto-update (frozen) started: pid=$PID src=" + $src + " dst=" + $dst + " ===")\r\n'
             f"{wait_block}"
             "try {\r\n"
             "  $srcInternal = Join-Path $src '_internal'\r\n"
             "  $dstInternal = Join-Path $dst '_internal'\r\n"
             "  if (Test-Path -LiteralPath $srcInternal) {\r\n"
-            "    & robocopy $srcInternal $dstInternal /MIR /R:6 /W:1 /NFL /NDL /NJH /NJS | Out-Null\r\n"
-            "    if ($LASTEXITCODE -ge 8) { throw \"更新 _internal 目录失败 (robocopy exit=$LASTEXITCODE)\" }\r\n"
+            "    & robocopy $srcInternal $dstInternal /MIR /R:12 /W:1 /NFL /NDL /NJH /NJS | Out-Null\r\n"
+            "    $rcInternal = $LASTEXITCODE\r\n"
+            '    Write-UpdateLog ("robocopy _internal exit=" + $rcInternal)\r\n'
+            '    if ($rcInternal -ge 8) { throw "更新 _internal 目录失败 (robocopy exit=$rcInternal)" }\r\n'
             "  }\r\n"
-            "  & robocopy $src $dst /E /XD _internal /R:6 /W:1 /NFL /NDL /NJH /NJS | Out-Null\r\n"
-            "  if ($LASTEXITCODE -ge 8) { throw \"更新程序文件失败 (robocopy exit=$LASTEXITCODE)\" }\r\n"
-            "  Start-Process -FilePath $launchExe | Out-Null\r\n"
+            "  & robocopy $src $dst /E /XD _internal /R:12 /W:1 /NFL /NDL /NJH /NJS | Out-Null\r\n"
+            "  $rcMain = $LASTEXITCODE\r\n"
+            '  Write-UpdateLog ("robocopy root exit=" + $rcMain)\r\n'
+            '  if ($rcMain -ge 8) { throw "更新程序文件失败 (robocopy exit=$rcMain)" }\r\n'
+            '  Write-UpdateLog ("Launching updated app: " + $launchExe + " (WorkingDirectory=" + $dst + ")")\r\n'
+            "  Start-Process -FilePath $launchExe -WorkingDirectory $dst | Out-Null\r\n"
+            '  Write-UpdateLog ("Cleaning stage directory: " + $stageRoot)\r\n'
             "  Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+            "  Write-UpdateLog 'Auto-update (frozen) completed successfully.'\r\n"
             "  exit 0\r\n"
             "} catch {\r\n"
-            "  Show-UpdateError $_.Exception.Message\r\n"
+            "  $errMsg = $_.Exception.Message\r\n"
+            '  Write-UpdateLog ("ERROR: " + $errMsg)\r\n'
+            "  Show-UpdateError ($errMsg + [Environment]::NewLine + [Environment]::NewLine + '更新日志：' + $logPath)\r\n"
             "  exit 1\r\n"
             "}\r\n"
         )
@@ -831,9 +889,15 @@ def download_and_prepare_update(
     py_exe = Path(sys.executable).resolve()
     main_py = proj_dir / "main.py"
     if launch_exe_override:
-        launch_block = f"  Start-Process -FilePath {_ps_quote(str(launch_exe_override))} | Out-Null\r\n"
+        launch_block = (
+            f"  Write-UpdateLog ('Launching updated app: ' + {_ps_quote(str(launch_exe_override))} + ' (WorkingDirectory=' + $dst + ')')\r\n"
+            f"  Start-Process -FilePath {_ps_quote(str(launch_exe_override))} -WorkingDirectory $dst | Out-Null\r\n"
+        )
     else:
-        launch_block = "  Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') | Out-Null\r\n"
+        launch_block = (
+            "  Write-UpdateLog ('Launching updated app: ' + $pyExe + ' ' + $mainPy + ' (WorkingDirectory=' + $dst + ')')\r\n"
+            "  Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') -WorkingDirectory $dst | Out-Null\r\n"
+        )
 
     ps1_content = (
         "$ErrorActionPreference = 'Stop'\r\n"
@@ -842,22 +906,19 @@ def download_and_prepare_update(
         f"$pyExe = {_ps_quote(str(py_exe))}\r\n"
         f"$mainPy = {_ps_quote(str(main_py))}\r\n"
         f"$stageRoot = {_ps_quote(str(stage_root))}\r\n"
-        "function Show-UpdateError([string]$msg) {\r\n"
-        "  try {\r\n"
-        "    Add-Type -AssemblyName System.Windows.Forms\r\n"
-        "    [System.Windows.Forms.MessageBox]::Show($msg, '自动更新失败', 'OK', 'Error') | Out-Null\r\n"
-        "  } catch {\r\n"
-        "    try { (New-Object -ComObject WScript.Shell).Popup($msg, 0, '自动更新失败', 16) | Out-Null } catch {}\r\n"
-        "  }\r\n"
-        "}\r\n"
+        f"$logPath = {_ps_quote(str(log_path))}\r\n"
+        f"{common_funcs}"
+        'Write-UpdateLog ("=== Auto-update (source) started: pid=$PID src=" + $src + " dst=" + $dst + " ===")\r\n'
         f"{wait_block}"
         "try {\r\n"
         "  foreach ($sub in @('bp2sw', 'mfg_quote', 'assets', 'tests')) {\r\n"
         "    $sSub = Join-Path $src $sub\r\n"
         "    $dSub = Join-Path $dst $sub\r\n"
         "    if (Test-Path -LiteralPath $sSub) {\r\n"
-        "      & robocopy $sSub $dSub /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS | Out-Null\r\n"
-        "      if ($LASTEXITCODE -ge 8) { throw \"同步目录 $sub 失败 (robocopy exit=$LASTEXITCODE)\" }\r\n"
+        "      & robocopy $sSub $dSub /MIR /R:12 /W:1 /NFL /NDL /NJH /NJS | Out-Null\r\n"
+        "      $rcSub = $LASTEXITCODE\r\n"
+        '      Write-UpdateLog ("robocopy " + $sub + " exit=" + $rcSub)\r\n'
+        '      if ($rcSub -ge 8) { throw "同步目录 $sub 失败 (robocopy exit=$rcSub)" }\r\n'
         "    }\r\n"
         "  }\r\n"
         "  $sCfg = Join-Path $src 'config'\r\n"
@@ -879,11 +940,16 @@ def download_and_prepare_update(
         "      Copy-Item -LiteralPath $sFile -Destination (Join-Path $dst $fn) -Force\r\n"
         "    }\r\n"
         "  }\r\n"
+        "  Write-UpdateLog 'Synced config defaults and root files.'\r\n"
         f"{launch_block}"
+        '  Write-UpdateLog ("Cleaning stage directory: " + $stageRoot)\r\n'
         "  Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "  Write-UpdateLog 'Auto-update (source) completed successfully.'\r\n"
         "  exit 0\r\n"
         "} catch {\r\n"
-        "  Show-UpdateError $_.Exception.Message\r\n"
+        "  $errMsg = $_.Exception.Message\r\n"
+        '  Write-UpdateLog ("ERROR: " + $errMsg)\r\n'
+        "  Show-UpdateError ($errMsg + [Environment]::NewLine + [Environment]::NewLine + '更新日志：' + $logPath)\r\n"
         "  exit 1\r\n"
         "}\r\n"
     )
@@ -891,12 +957,37 @@ def download_and_prepare_update(
     return "source_ps1", str(ps1_path)
 
 
-def launch_updater_script(script_path: str) -> None:
-    """Spawn the detached updater script (.ps1 or legacy .bat) right before the application exits."""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+def _resolve_powershell_exe() -> str:
+    """Resolve absolute path to Windows PowerShell 5.1 executable, falling back to PATH lookup."""
+    sys_root = (
+        (os.environ.get("SystemRoot") or "").strip()
+        or (os.environ.get("WINDIR") or "").strip()
+        or r"C:\Windows"
+    )
+    candidate = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return "powershell.exe"
+
+
+def launch_updater_script(script_path: str) -> subprocess.Popen:
+    """Spawn the updater script (.ps1 or legacy .bat) right before the application exits.
+
+    On Windows 11, combining CREATE_NO_WINDOW with DETACHED_PROCESS causes powershell.exe
+    to exit immediately with code 0 without running the script; CREATE_NEW_PROCESS_GROUP
+    combined with CREATE_NO_WINDOW and DEVNULL stdio runs reliably after parent exit.
+    """
+    if os.name == "nt":
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        flags = 0
+
     if str(script_path).lower().endswith(".ps1"):
         cmd = [
-            "powershell.exe",
+            _resolve_powershell_exe(),
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
@@ -907,4 +998,13 @@ def launch_updater_script(script_path: str) -> None:
         ]
     else:
         cmd = ["cmd.exe", "/c", script_path]
-    subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+
+    return subprocess.Popen(
+        cmd,
+        cwd=tempfile.gettempdir(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )

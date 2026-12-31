@@ -7404,7 +7404,10 @@ class TestHardeningRegressions(unittest.TestCase):
                 )
             self.assertEqual(src_mode, "source_ps1")
             src_ps1_txt = Path(src_script).read_text(encoding="utf-8-sig")
-            self.assertIn("Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') | Out-Null", src_ps1_txt)
+            self.assertIn(
+                "Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') -WorkingDirectory $dst | Out-Null",
+                src_ps1_txt,
+            )
 
     def test_folder_scanner_fallback_when_cad_group_unchecked(self):
         from bp2sw.folder_scanner import collect_selected_files, scan_folders
@@ -21030,7 +21033,7 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
             parse_version,
         )
 
-        self.assertEqual(APP_VERSION, "1.3.1-rc.1")
+        self.assertEqual(APP_VERSION, "1.3.1-rc.2")
         self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
 
         # Backward-compatible parse_version ignoring +build and -prerelease
@@ -24328,6 +24331,687 @@ class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
             self.assertEqual(t_d_dxf.source_path, "")
             self.assertEqual(t_d_dxf.dxf_path, "")
             self.assertTrue(m_dxf.is_file())
+
+
+class TestV131Rc2AutoUpdaterSpawnFix(unittest.TestCase):
+    """v1.3.1-rc.2 tests: Windows 11 PowerShell spawn fix, persistent log, real E2E & modal shutdown."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    def test_resolve_powershell_exe_and_launch_flags(self):
+        import subprocess
+        import zipfile
+        from bp2sw.updater import (
+            UpdateInfo,
+            _resolve_powershell_exe,
+            download_and_prepare_update,
+            launch_updater_script,
+        )
+
+        # 1) _resolve_powershell_exe prefers %SystemRoot%, falls back to %WINDIR%, C:\Windows, then bare powershell.exe
+        with patch.dict(os.environ, {"SystemRoot": r"D:\WinSys"}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=True):
+            self.assertEqual(
+                _resolve_powershell_exe(),
+                os.path.join(r"D:\WinSys", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            )
+
+        with patch.dict(os.environ, {"WINDIR": r"E:\WinAlt"}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=True):
+            self.assertEqual(
+                _resolve_powershell_exe(),
+                os.path.join(r"E:\WinAlt", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            )
+
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=True):
+            self.assertEqual(
+                _resolve_powershell_exe(),
+                os.path.join(r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            )
+
+        with patch.dict(os.environ, {"SystemRoot": r"C:\Windows"}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=False):
+            self.assertEqual(_resolve_powershell_exe(), "powershell.exe")
+
+        # 2) launch_updater_script flags and args on Windows (.ps1 & non-.ps1)
+        fake_proc = MagicMock(name="PopenHandle")
+        resolved_ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        expected_win_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        detached_bit = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+
+        with patch("bp2sw.updater.os.name", "nt"), \
+             patch("bp2sw.updater._resolve_powershell_exe", return_value=resolved_ps), \
+             patch("bp2sw.updater.subprocess.Popen", return_value=fake_proc) as mock_popen:
+            ps1_arg = r"C:\Temp\bp2sw_auto_update\apply_update.ps1"
+            ret = launch_updater_script(ps1_arg)
+            self.assertIs(ret, fake_proc)
+            args, kwargs = mock_popen.call_args
+            self.assertEqual(
+                args[0],
+                [
+                    resolved_ps,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    ps1_arg,
+                ],
+            )
+            self.assertEqual(kwargs["cwd"], tempfile.gettempdir())
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIs(kwargs["close_fds"], True)
+            self.assertEqual(kwargs["creationflags"], expected_win_flags)
+            self.assertEqual(
+                kwargs["creationflags"] & detached_bit,
+                0,
+                "DETACHED_PROCESS must NEVER be set (breaks powershell.exe on Windows 11)",
+            )
+
+            mock_popen.reset_mock()
+            bat_arg = r"C:\Temp\legacy_update.bat"
+            ret_bat = launch_updater_script(bat_arg)
+            self.assertIs(ret_bat, fake_proc)
+            b_args, b_kwargs = mock_popen.call_args
+            self.assertEqual(b_args[0], ["cmd.exe", "/c", bat_arg])
+            self.assertEqual(b_kwargs["cwd"], tempfile.gettempdir())
+            self.assertIs(b_kwargs["stdin"], subprocess.DEVNULL)
+            self.assertIs(b_kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(b_kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIs(b_kwargs["close_fds"], True)
+            self.assertEqual(b_kwargs["creationflags"], expected_win_flags)
+            self.assertEqual(b_kwargs["creationflags"] & detached_bit, 0)
+
+        # 3) On non-Windows, creationflags must be 0
+        with patch("bp2sw.updater.os.name", "posix"), \
+             patch("bp2sw.updater._resolve_powershell_exe", return_value="powershell.exe"), \
+             patch("bp2sw.updater.subprocess.Popen", return_value=fake_proc) as mock_popen:
+            launch_updater_script("/tmp/apply_update.ps1")
+            _, p_kwargs = mock_popen.call_args
+            self.assertEqual(p_kwargs["creationflags"], 0)
+            self.assertEqual(p_kwargs["cwd"], tempfile.gettempdir())
+
+        # 4) Generated frozen & source scripts harden logging, wait loop, retries, WorkingDirectory, and catch log path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def fake_frozen_dl(_url, dest, **_kw):
+                with zipfile.ZipFile(dest, "w") as zf:
+                    zf.writestr("App/Blueprint2SolidWorksStudio.exe", "exe")
+                    zf.writestr("App/_internal/a.dll", "dll")
+                return dest
+
+            with patch("bp2sw.updater.is_frozen_app", return_value=True), \
+                 patch("bp2sw.updater._download_file", side_effect=fake_frozen_dl), \
+                 patch("bp2sw.updater._verify_sha256", return_value=None):
+                mode_f, ps1_f = download_and_prepare_update(
+                    UpdateInfo(
+                        version="1.3.1-rc.2",
+                        tag_name="v1.3.1-rc.2",
+                        name="v1.3.1-rc.2",
+                        html_url="https://ex/rel",
+                        release_notes="notes",
+                        published_at="2026-12-31",
+                        asset_name="Blueprint2SolidWorksStudio-v1.3.1-rc.2-win64.zip",
+                        asset_url="https://ex/app.zip",
+                        sha256_url="https://ex/app.sha256",
+                    ),
+                    wait_pid=4242,
+                    target_app_dir=root / "app",
+                    stage_root_override=root / "stage_f",
+                )
+            self.assertEqual(mode_f, "frozen_ps1")
+            txt_f = Path(ps1_f).read_text(encoding="utf-8-sig")
+            default_log = str(Path(tempfile.gettempdir()) / "bp2sw_auto_update.log")
+            self.assertIn(default_log, txt_f)
+            self.assertLess(
+                txt_f.index("function Write-UpdateLog"),
+                txt_f.index("Wait-Process -Id 4242"),
+                "Write-UpdateLog must be defined before wait block",
+            )
+            self.assertIn("Wait-Process -Id 4242 -Timeout 45 -ErrorAction SilentlyContinue", txt_f)
+            self.assertIn("Get-Process -Id 4242 -ErrorAction SilentlyContinue", txt_f)
+            self.assertIn("Start-Sleep -Milliseconds 800", txt_f)
+            self.assertIn("/R:12 /W:1", txt_f)
+            self.assertIn("Start-Process -FilePath $launchExe -WorkingDirectory $dst | Out-Null", txt_f)
+            self.assertIn("Show-UpdateError", txt_f)
+            self.assertIn("$logPath", txt_f.split("catch {", 1)[1])
+
+            def fake_src_dl(_url, dest, **_kw):
+                with zipfile.ZipFile(dest, "w") as zf:
+                    zf.writestr("repo/main.py", "print(1)")
+                    zf.writestr("repo/bp2sw/version.py", 'APP_VERSION = "1.3.1-rc.2"\n')
+                return dest
+
+            with patch("bp2sw.updater.is_frozen_app", return_value=False), \
+                 patch("bp2sw.updater._download_file", side_effect=fake_src_dl):
+                mode_s, ps1_s = download_and_prepare_update(
+                    UpdateInfo(
+                        version="1.3.1-rc.2",
+                        tag_name="v1.3.1-rc.2",
+                        name="v1.3.1-rc.2",
+                        html_url="https://ex/rel",
+                        release_notes="notes",
+                        published_at="2026-12-31",
+                        zipball_url="https://ex/src.zip",
+                    ),
+                    wait_pid=4343,
+                    target_app_dir=root / "repo",
+                    stage_root_override=root / "stage_s",
+                )
+            self.assertEqual(mode_s, "source_ps1")
+            txt_s = Path(ps1_s).read_text(encoding="utf-8-sig")
+            self.assertLess(
+                txt_s.index("function Write-UpdateLog"),
+                txt_s.index("Wait-Process -Id 4343"),
+            )
+            self.assertIn("/R:12 /W:1", txt_s)
+            self.assertIn(
+                "Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') -WorkingDirectory $dst | Out-Null",
+                txt_s,
+            )
+            self.assertIn("$logPath", txt_s.split("catch {", 1)[1])
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only real unmocked launch_updater_script E2E test")
+    def test_real_unmocked_launch_updater_script_e2e_on_windows(self):
+        import hashlib
+        import http.server
+        import subprocess
+        import threading
+        import time
+        import zipfile
+        from bp2sw.updater import UpdateInfo, download_and_prepare_update, launch_updater_script
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zip_path = root / "Blueprint2SolidWorksStudio-v1.3.1-rc.2-win64.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("Blueprint2SolidWorksStudio/Blueprint2SolidWorksStudio.exe", b"NEW_EXE_1_3_1_RC2")
+                zf.writestr("Blueprint2SolidWorksStudio/_internal/version_marker.txt", "1.3.1-rc.2")
+            zip_bytes = zip_path.read_bytes()
+            sha_line = f"{hashlib.sha256(zip_bytes).hexdigest()}  {zip_path.name}\n".encode("ascii")
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path == "/app.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                    elif self.path == "/app.zip.sha256":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(sha_line)))
+                        self.end_headers()
+                        self.wfile.write(sha_line)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            port = httpd.server_address[1]
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+
+            gate_file = root / "release_child.flag"
+            child_code = (
+                "import pathlib, time; "
+                f"p = pathlib.Path({str(gate_file)!r}); "
+                "deadline = time.monotonic() + 20.0; "
+                "while not p.exists() and time.monotonic() < deadline: time.sleep(0.05)"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            ps_proc = None
+            try:
+                fake_app_dir = root / "fake_app_dir"
+                (fake_app_dir / "_internal").mkdir(parents=True)
+                (fake_app_dir / "Blueprint2SolidWorksStudio.exe").write_bytes(b"OLD_EXE_1_3_0_RC1")
+                (fake_app_dir / "_internal" / "version_marker.txt").write_text("1.3.0-rc.1", encoding="utf-8")
+                (fake_app_dir / "_internal" / "stale_old.dll").write_bytes(b"STALE_DLL")
+
+                relaunch_marker = root / "relaunched_e2e.txt"
+                relaunch_tmp = root / "relaunched_e2e.tmp"
+                relaunch_cmd = root / "relaunch_probe.cmd"
+                relaunch_cmd.write_text(
+                    "@echo off\r\n"
+                    f'echo RELAUNCHED_OK>"{relaunch_tmp}"\r\n'
+                    f'echo %CD%>>"{relaunch_tmp}"\r\n'
+                    f'move /y "{relaunch_tmp}" "{relaunch_marker}" >nul\r\n',
+                    encoding="ascii",
+                )
+
+                stage_root = root / "stage_real_spawn"
+                # Intentionally include brackets in parent dir to verify wildcard-safe log writing
+                upd_log = root / "logs [rc2]" / "bp2sw_auto_update.log"
+
+                info = UpdateInfo(
+                    version="1.3.1-rc.2",
+                    tag_name="v1.3.1-rc.2",
+                    name="v1.3.1-rc.2",
+                    html_url="https://ex/v131rc2",
+                    release_notes="hotfix",
+                    published_at="2026-12-31",
+                    asset_name=zip_path.name,
+                    asset_url=f"http://127.0.0.1:{port}/app.zip",
+                    asset_size=len(zip_bytes),
+                    sha256_url=f"http://127.0.0.1:{port}/app.zip.sha256",
+                    is_prerelease=True,
+                )
+
+                self.assertIsNone(child.poll(), "Dummy wait_pid child process must be alive before launch")
+                with patch("bp2sw.updater.is_frozen_app", return_value=True):
+                    mode, ps1_path = download_and_prepare_update(
+                        info,
+                        wait_pid=child.pid,
+                        target_app_dir=fake_app_dir,
+                        launch_exe_override=str(relaunch_cmd),
+                        stage_root_override=stage_root,
+                        log_path_override=upd_log,
+                    )
+                self.assertEqual(mode, "frozen_ps1")
+
+                # REAL UNMOCKED launch_updater_script() call!
+                ps_proc = launch_updater_script(ps1_path)
+                self.assertIsInstance(ps_proc, subprocess.Popen)
+
+                # Give PowerShell a moment to start waiting on child.pid, then let child exit cleanly
+                time.sleep(0.4)
+                gate_file.write_text("go", encoding="ascii")
+                child.wait(timeout=10)
+
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline:
+                    if (
+                        relaunch_marker.exists()
+                        and not stage_root.exists()
+                        and ps_proc.poll() is not None
+                        and upd_log.exists()
+                    ):
+                        break
+                    time.sleep(0.15)
+
+                log_dump = upd_log.read_text(encoding="utf-8", errors="replace") if upd_log.exists() else "<missing log>"
+                self.assertEqual(
+                    ps_proc.poll(),
+                    0,
+                    msg=f"Updater PowerShell process failed or timed out (rc={ps_proc.poll()}). Log:\n{log_dump}",
+                )
+                self.assertEqual(
+                    (fake_app_dir / "Blueprint2SolidWorksStudio.exe").read_bytes(),
+                    b"NEW_EXE_1_3_1_RC2",
+                    msg=f"Exe was not replaced! Log:\n{log_dump}",
+                )
+                self.assertEqual(
+                    (fake_app_dir / "_internal" / "version_marker.txt").read_text(encoding="utf-8"),
+                    "1.3.1-rc.2",
+                    msg=f"_internal was not replaced! Log:\n{log_dump}",
+                )
+                self.assertFalse(
+                    (fake_app_dir / "_internal" / "stale_old.dll").exists(),
+                    msg=f"Stale _internal file was not removed! Log:\n{log_dump}",
+                )
+                self.assertTrue(
+                    relaunch_marker.exists(),
+                    msg=f"Relaunched marker not created! Log:\n{log_dump}",
+                )
+                marker_lines = [ln.strip() for ln in relaunch_marker.read_text(encoding="ascii").splitlines() if ln.strip()]
+                self.assertGreaterEqual(len(marker_lines), 2, msg=f"Unexpected marker content: {marker_lines!r}")
+                self.assertEqual(marker_lines[0], "RELAUNCHED_OK")
+                self.assertEqual(
+                    Path(marker_lines[1]).resolve(),
+                    fake_app_dir.resolve(),
+                    msg=f"Relaunched process WorkingDirectory mismatch: {marker_lines[1]!r} != {fake_app_dir}",
+                )
+                self.assertFalse(stage_root.exists(), f"stage_root should be cleaned up. Log:\n{log_dump}")
+                self.assertTrue(upd_log.exists(), "Update log should persist outside stage_root")
+                self.assertIn(str(child.pid), log_dump)
+                self.assertIn("robocopy", log_dump.lower())
+                self.assertIn("completed", log_dump.lower())
+            finally:
+                try:
+                    if not gate_file.exists():
+                        gate_file.write_text("cleanup", encoding="ascii")
+                except OSError:
+                    pass
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+                if ps_proc is not None and ps_proc.poll() is None:
+                    ps_proc.terminate()
+                    try:
+                        ps_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        ps_proc.kill()
+                        ps_proc.wait(timeout=5)
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_update_dialog_on_ready_failure_guard_and_success_order(self):
+        from PySide6.QtWidgets import QApplication, QDialog
+        from bp2sw.gui.update_dialog import UpdateDialog
+        from bp2sw.updater import UpdateInfo
+
+        app = QApplication.instance() or QApplication([])
+        info = UpdateInfo(
+            version="1.3.1-rc.2",
+            tag_name="v1.3.1-rc.2",
+            name="v1.3.1-rc.2",
+            html_url="https://ex/v131rc2",
+            release_notes="hotfix notes",
+            published_at="2026-12-31",
+            is_prerelease=True,
+        )
+
+        # 1) Failure guard: launch_updater_script raises OSError -> no accept, no restart_requested, UI re-enabled
+        dlg_fail = UpdateDialog(info)
+        try:
+            self.assertIs(dlg_fail._update_launched, False)
+            dlg_fail.btn_update.setEnabled(False)
+            dlg_fail.btn_later.setEnabled(False)
+            dlg_fail.progress.setVisible(True)
+            self.assertFalse(dlg_fail.progress.isHidden())
+
+            restarts = []
+            dlg_fail.restart_requested.connect(lambda: restarts.append("restart"))
+            accepted = []
+            orig_accept = dlg_fail.accept
+
+            def spy_accept():
+                accepted.append("accept")
+                orig_accept()
+
+            dlg_fail.accept = spy_accept  # type: ignore[method-assign]
+
+            with patch("bp2sw.gui.update_dialog.launch_updater_script", side_effect=OSError("spawn blocked")), \
+                 patch("bp2sw.gui.update_dialog.QMessageBox.warning") as mock_warn:
+                dlg_fail._on_ready("frozen_ps1", r"C:\Temp\apply_update.ps1")
+
+            self.assertEqual(restarts, [])
+            self.assertEqual(accepted, [])
+            self.assertIs(dlg_fail._update_launched, False)
+            self.assertTrue(dlg_fail.btn_update.isEnabled())
+            self.assertTrue(dlg_fail.btn_later.isEnabled())
+            self.assertTrue(dlg_fail.progress.isHidden())
+            self.assertFalse(dlg_fail.progress.isVisible())
+            self.assertIn("无法启动自动更新脚本", dlg_fail.lbl_status.text())
+            self.assertIn("spawn blocked", dlg_fail.lbl_status.text())
+            mock_warn.assert_called_once()
+        finally:
+            dlg_fail.close()
+            dlg_fail.deleteLater()
+            _drain_qt_deletes(app)
+
+        # 2) Success order: _dl_thread waited -> launch -> _update_launched=True -> accept() BEFORE restart_requested
+        dlg_ok = UpdateDialog(info)
+        try:
+            events = []
+            fake_thread = MagicMock()
+            fake_thread.isRunning.return_value = True
+            fake_thread.wait.side_effect = lambda ms: events.append(("wait", ms))
+            dlg_ok._dl_thread = fake_thread
+
+            orig_accept_ok = dlg_ok.accept
+
+            def spy_accept_ok():
+                events.append(("accept", dlg_ok._update_launched))
+                orig_accept_ok()
+
+            dlg_ok.accept = spy_accept_ok  # type: ignore[method-assign]
+            dlg_ok.restart_requested.connect(lambda: events.append(("restart", dlg_ok._update_launched)))
+
+            with patch("bp2sw.gui.update_dialog.launch_updater_script", side_effect=lambda p: events.append(("launch", p))):
+                dlg_ok._on_ready("frozen_ps1", r"C:\Temp\apply_update.ps1")
+
+            self.assertIs(dlg_ok._update_launched, True)
+            self.assertEqual(dlg_ok.result(), int(QDialog.DialogCode.Accepted))
+            self.assertEqual(
+                events,
+                [
+                    ("wait", 2000),
+                    ("launch", r"C:\Temp\apply_update.ps1"),
+                    ("accept", True),
+                    ("restart", True),
+                ],
+            )
+            dlg_ok._dl_thread = None
+        finally:
+            dlg_ok.close()
+            dlg_ok.deleteLater()
+            _drain_qt_deletes(app)
+
+    def test_main_window_deferred_update_shutdown_and_closing_idempotency(self):
+        import time
+        from PySide6.QtCore import QObject, QTimer, Signal
+        from PySide6.QtWidgets import QApplication, QDialog
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.config import AppConfig
+        from bp2sw.updater import UpdateInfo
+
+        app = QApplication.instance() or QApplication([])
+        info = UpdateInfo(
+            version="1.3.1-rc.2",
+            tag_name="v1.3.1-rc.2",
+            name="v1.3.1-rc.2",
+            html_url="https://ex/v131rc2",
+            release_notes="hotfix",
+            published_at="2026-12-31",
+            is_prerelease=True,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_file):
+                AppConfig(
+                    auto_check_updates=False,
+                    show_startup_wizard=False,
+                ).save()
+                fake_sw_cls = TestV130Stage3EmbeddedQuoteWorkbench._make_fake_sw_cls()
+                with patch.object(mw_mod, "SolidWorksQueueWorker", fake_sw_cls), \
+                     patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                    win = mw_mod.MainWindow()
+                try:
+                    # 1) Deferred scheduling: restart_requested inside dlg.exec() must NOT run _shutdown_for_update synchronously
+                    events = []
+
+                    class _StubUpdateDialog(QObject):
+                        restart_requested = Signal()
+
+                        def __init__(self, _info, http_proxy="", parent=None, palette=None):
+                            super().__init__(parent)
+
+                        def exec(self):
+                            events.append("exec_enter")
+                            self.restart_requested.emit()
+                            events.append("exec_after_emit")
+                            return int(QDialog.DialogCode.Accepted)
+
+                    with patch.object(mw_mod, "UpdateDialog", _StubUpdateDialog), \
+                         patch.object(win, "_shutdown_for_update", side_effect=lambda: events.append("shutdown")):
+                        win._open_update_dialog(info)
+                        # Must still be deferred right after dlg.exec() returned!
+                        self.assertEqual(events, ["exec_enter", "exec_after_emit"])
+
+                        deadline = time.monotonic() + 2.0
+                        while "shutdown" not in events and time.monotonic() < deadline:
+                            app.processEvents()
+                            time.sleep(0.01)
+
+                    self.assertEqual(events, ["exec_enter", "exec_after_emit", "shutdown"])
+
+                    # 2) Real UpdateDialog modal exec(): accept() exits modal loop before _shutdown_for_update fires
+                    real_events = []
+                    orig_update_dlg_cls = mw_mod.UpdateDialog
+
+                    class _TriggeringRealUpdateDialog(orig_update_dlg_cls):
+                        def exec(self):
+                            real_events.append("modal_enter")
+                            QTimer.singleShot(0, lambda: self._on_ready("frozen_ps1", r"C:\Temp\apply_update.ps1"))
+                            rc = super().exec()
+                            real_events.append(("modal_exit", rc, self._update_launched))
+                            return rc
+
+                    with patch.object(mw_mod, "UpdateDialog", _TriggeringRealUpdateDialog), \
+                         patch("bp2sw.gui.update_dialog.launch_updater_script", return_value=MagicMock()), \
+                         patch.object(win, "_shutdown_for_update", side_effect=lambda: real_events.append("shutdown")):
+                        win._open_update_dialog(info)
+                        self.assertEqual(
+                            real_events,
+                            ["modal_enter", ("modal_exit", int(QDialog.DialogCode.Accepted), True)],
+                        )
+                        deadline = time.monotonic() + 2.0
+                        while "shutdown" not in real_events and time.monotonic() < deadline:
+                            app.processEvents()
+                            time.sleep(0.01)
+
+                    self.assertEqual(
+                        real_events,
+                        ["modal_enter", ("modal_exit", int(QDialog.DialogCode.Accepted), True), "shutdown"],
+                    )
+
+                    # 3) _shutdown_for_update() _closing idempotency guard
+                    log_msgs = []
+                    close_calls = []
+
+                    def fake_close():
+                        close_calls.append("close")
+                        win._closing = True
+                        return True
+
+                    self.assertFalse(win._closing)
+                    with patch.object(win, "log", side_effect=lambda m: log_msgs.append(m)), \
+                         patch.object(win, "close", side_effect=fake_close), \
+                         patch.object(mw_mod.QApplication, "quit") as mock_quit:
+                        win._shutdown_for_update()
+                        win._shutdown_for_update()
+
+                    self.assertEqual(log_msgs, ["正在退出以应用最新版本更新..."])
+                    self.assertEqual(close_calls, ["close"])
+                    mock_quit.assert_called_once()
+                    self.assertTrue(win._closing)
+                    # Reset _closing so real closeEvent in finally performs clean teardown
+                    win._closing = False
+                finally:
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only PowerShell release workflow evaluation test")
+    def test_release_workflow_notes_powershell_verbatim_no_corruption(self):
+        import re
+        import subprocess
+        import textwrap
+        from bp2sw.updater import _ps_quote, _resolve_powershell_exe
+
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
+        wf_lines = wf_path.read_text(encoding="utf-8").splitlines()
+
+        step_idx = next(
+            (i for i, ln in enumerate(wf_lines) if "- name: Publish GitHub Release" in ln),
+            None,
+        )
+        self.assertIsNotNone(step_idx, "Publish GitHub Release step not found in release.yml")
+        assert step_idx is not None
+
+        run_idx = next(
+            (i for i in range(step_idx + 1, len(wf_lines)) if wf_lines[i].strip() == "run: |"),
+            None,
+        )
+        self.assertIsNotNone(run_idx, "run: | block not found in Publish GitHub Release step")
+        assert run_idx is not None
+
+        run_indent = len(wf_lines[run_idx]) - len(wf_lines[run_idx].lstrip(" "))
+        block_lines = []
+        for ln in wf_lines[run_idx + 1 :]:
+            if ln.strip() and (len(ln) - len(ln.lstrip(" "))) <= run_indent:
+                break
+            block_lines.append(ln)
+
+        ps_body = textwrap.dedent("\n".join(block_lines))
+        marker = '$notesFile = "release_notes.md"'
+        self.assertIn(marker, ps_body)
+        notes_setup_ps = ps_body.split(marker, 1)[0]
+        notes_setup_ps = notes_setup_ps.replace("${{ steps.meta.outputs.tag }}", "v1.3.1-rc.2")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ps1_file = root / "eval_notes.ps1"
+            out_file = root / "rendered_notes.md"
+            script_text = (
+                "$ErrorActionPreference = 'Stop'\n"
+                + notes_setup_ps.replace("\r\n", "\n")
+                + "\n"
+                + "$enc = New-Object System.Text.UTF8Encoding($false)\n"
+                + f"[System.IO.File]::WriteAllText({_ps_quote(str(out_file))}, $notes, $enc)\n"
+            )
+            ps1_file.write_text(script_text, encoding="utf-8-sig", newline="\r\n")
+
+            cp = subprocess.run(
+                [
+                    _resolve_powershell_exe(),
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps1_file),
+                ],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, msg=f"PowerShell failed:\nstdout={cp.stdout}\nstderr={cp.stderr}")
+            self.assertTrue(out_file.is_file(), "Rendered release notes file was not written")
+
+            raw_bytes = out_file.read_bytes()
+            rendered = raw_bytes.decode("utf-8")
+
+            # Must not contain ASCII control characters (\x07 BEL from `a, stray \r from `r, etc.)
+            self.assertNotIn("\x07", rendered, "Found ASCII BEL (\\x07) from unescaped PowerShell `a")
+            normalized_lf = rendered.replace("\r\n", "\n")
+            self.assertNotIn("\r", normalized_lf, "Found stray CR (\\r) from unescaped PowerShell `r")
+            bad_ctrl = re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", normalized_lf)
+            self.assertIsNone(bad_ctrl, f"Found unexpected ASCII control char: {bad_ctrl.group(0)!r}" if bad_ctrl else "")
+
+            # Interpolated release metadata
+            self.assertIn("Blueprint-to-SolidWorks Studio v1.3.1-rc.2", rendered)
+            self.assertIn("**Blueprint2SolidWorksStudio-v1.3.1-rc.2-win64.zip**", rendered)
+
+            # Literal Markdown backticks and $dst preserved verbatim
+            for token in (
+                "`accept()`",
+                "`apply_update.ps1`",
+                "`apply_source_update.ps1`",
+                "`robocopy`",
+                "`-WorkingDirectory $dst`",
+            ):
+                self.assertIn(token, rendered, f"Missing literal token {token!r} in rendered release notes")
+
+            # Zero emojis
+            emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+            self.assertIsNone(emoji_re.search(rendered), "Found emoji in rendered release notes")
 
 
 def tearDownModule() -> None:

@@ -7657,10 +7657,12 @@ class MainWindow(QMainWindow):
 
     def _open_update_dialog(self, info: UpdateInfo):
         dlg = UpdateDialog(info, http_proxy=self.cfg.http_proxy, parent=self, palette=self._theme_palette)
-        dlg.restart_requested.connect(self._shutdown_for_update)
+        dlg.restart_requested.connect(lambda: QTimer.singleShot(0, self._shutdown_for_update))
         dlg.exec()
 
     def _shutdown_for_update(self):
+        if self._closing:
+            return
         self.log("正在退出以应用最新版本更新...")
         self.close()
         QApplication.quit()

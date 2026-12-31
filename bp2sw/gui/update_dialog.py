@@ -85,6 +85,7 @@ class UpdateDialog(QDialog):
         self.info = info
         self.http_proxy = http_proxy
         self._dl_thread: Optional[UpdateDownloadThread] = None
+        self._update_launched: bool = False
         pal = palette or get_theme_palette("dark_cad")
 
         pre_badge = " [预发布测试版]" if info.is_prerelease else ""
@@ -181,9 +182,14 @@ class UpdateDialog(QDialog):
         self.lbl_status.setText("更新包校验完成，正在关闭当前窗口并自动启动新版本...")
         if self._dl_thread is not None and self._dl_thread.isRunning():
             self._dl_thread.wait(2000)
-        launch_updater_script(bat_path)
-        self.restart_requested.emit()
+        try:
+            launch_updater_script(bat_path)
+        except Exception as exc:
+            self._on_failed(f"无法启动自动更新脚本：{exc}")
+            return
+        self._update_launched = True
         self.accept()
+        self.restart_requested.emit()
 
     def reject(self):
         if self._dl_thread is not None and self._dl_thread.isRunning():
