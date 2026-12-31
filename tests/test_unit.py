@@ -20761,7 +20761,7 @@ class TestV130Stage3EmbeddedQuoteWorkbench(unittest.TestCase):
                     self.assertGreater(wb1.result.self_made_cost, 0.0)
                     for part in wb1.result.parts:
                         self.assertGreater(len(part.process_steps), 0)
-                    self.assertEqual(wb1.export_dir, pkg_root / "04_工艺与报价_Cost")
+                    self.assertEqual(wb1.export_dir.resolve(), (pkg_root / "04_工艺与报价_Cost").resolve())
 
                     # 3. Switch back to Tab 0 via Ctrl+1 action
                     win1.act_switch_sw_tab.trigger()
