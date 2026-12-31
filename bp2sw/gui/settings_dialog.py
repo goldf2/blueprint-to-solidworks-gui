@@ -12,11 +12,14 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -30,13 +33,16 @@ from ..config import (
     AVAILABLE_AGY_MODELS,
     AVAILABLE_AGY_QA_AGENTS,
     AVAILABLE_AGY_SCRIPT_AGENTS,
+    AVAILABLE_CODEX_MODELS,
     AVAILABLE_GEMINI_MODELS,
+    AVAILABLE_OPENAI_MODELS,
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
     SW_LAUNCH_POLICIES,
     AppConfig,
     detect_solidworks_templates,
 )
+from ..openai_agent import CodexCLIAgent
 from .icons import make_icon
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette
 
@@ -91,6 +97,14 @@ class SettingsDialog(QDialog):
         self.chk_auto_qa.setChecked(cfg.auto_qa_after_sw)
         form_agy.addRow("", self.chk_auto_qa)
 
+        self.chk_auto_skip_non_part = QCheckBox("导入时按文件名快速预筛非零件图（装配图/总图/原理图/明细表）")
+        self.chk_auto_skip_non_part.setChecked(cfg.auto_skip_non_part_by_filename)
+        self.chk_auto_skip_non_part.setToolTip(
+            "开启后，导入命名明确为总装图/装配图/原理图/明细表/BOM表/接线图等非零件图时自动标记跳过，\n"
+            "不消耗 AI 识图与 SW 建模队列（随时可右键【恢复按零件处理】）。"
+        )
+        form_agy.addRow("", self.chk_auto_skip_non_part)
+
         self.sp_spec_self_check = QSpinBox()
         self.sp_spec_self_check.setRange(0, 2)
         self.sp_spec_self_check.setValue(cfg.auto_spec_self_check_retries)
@@ -112,6 +126,10 @@ class SettingsDialog(QDialog):
         self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
         self.chk_auto_upd.setChecked(cfg.auto_check_updates)
         form_agy.addRow("", self.chk_auto_upd)
+
+        self.chk_include_prerelease = QCheckBox("检查更新时包含预发布测试版 (RC / Beta)")
+        self.chk_include_prerelease.setChecked(cfg.include_prerelease_updates)
+        form_agy.addRow("", self.chk_include_prerelease)
 
         agy_row = QHBoxLayout()
         self.ed_agy_path = QLineEdit(cfg.agy_cli_path)
@@ -157,14 +175,110 @@ class SettingsDialog(QDialog):
         self.cb_agy_qa_agent.setToolTip("留空则使用默认智能体；若本机未安装对应插件会自动回退。")
         form_agy.addRow("agy 质检智能体:", self.cb_agy_qa_agent)
 
+        # ---- OpenAI / GPT Compatible API GroupBox ----
+        self.grp_openai = QGroupBox("OpenAI / GPT 兼容 API 配置")
+        form_oai = QFormLayout(self.grp_openai)
+        form_oai.setSpacing(8)
+
+        oai_key_row = QHBoxLayout()
+        self.ed_openai_api_key = QLineEdit(cfg.openai_api_key)
+        self.ed_openai_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_openai_api_key.setPlaceholderText("OpenAI / 中转站 API Key（本地 Ollama/vLLM 可留空）")
+        btn_toggle_oai_key = QPushButton("显示")
+        btn_toggle_oai_key.setCheckable(True)
+        btn_toggle_oai_key.toggled.connect(
+            lambda checked: self.ed_openai_api_key.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        oai_key_row.addWidget(self.ed_openai_api_key, stretch=1)
+        oai_key_row.addWidget(btn_toggle_oai_key)
+        form_oai.addRow("OpenAI API Key:", oai_key_row)
+
+        self.ed_openai_base_url = QLineEdit(cfg.openai_base_url)
+        self.ed_openai_base_url.setPlaceholderText("https://api.openai.com/v1 或 http://localhost:11434/v1")
+        form_oai.addRow("API Base URL:", self.ed_openai_base_url)
+
+        self.cb_openai_model = QComboBox()
+        self.cb_openai_model.setEditable(True)
+        self.cb_openai_model.addItems(AVAILABLE_OPENAI_MODELS)
+        self.cb_openai_model.setCurrentText(cfg.openai_model)
+        form_oai.addRow("主识图模型:", self.cb_openai_model)
+
+        self.cb_openai_script_model = QComboBox()
+        self.cb_openai_script_model.setEditable(True)
+        self.cb_openai_script_model.addItems([""] + AVAILABLE_OPENAI_MODELS)
+        self.cb_openai_script_model.setCurrentText(cfg.openai_script_model)
+        self.cb_openai_script_model.setToolTip("留空则沿用上方主识图模型。")
+        form_oai.addRow("异形件脚本模型 (留空同主模型):", self.cb_openai_script_model)
+
+        self.cb_openai_qa_model = QComboBox()
+        self.cb_openai_qa_model.setEditable(True)
+        self.cb_openai_qa_model.addItems([""] + AVAILABLE_OPENAI_MODELS)
+        self.cb_openai_qa_model.setCurrentText(cfg.openai_qa_model)
+        self.cb_openai_qa_model.setToolTip("留空则沿用上方主识图模型。")
+        form_oai.addRow("视觉质检模型 (留空同主模型):", self.cb_openai_qa_model)
+        form_agy.addRow(self.grp_openai)
+
+        # ---- Codex CLI GroupBox ----
+        self.grp_codex = QGroupBox("Codex CLI 配置 (ChatGPT 订阅)")
+        form_cdx = QFormLayout(self.grp_codex)
+        form_cdx.setSpacing(8)
+
+        cdx_row = QHBoxLayout()
+        self.ed_codex_cli_path = QLineEdit(cfg.codex_cli_path)
+        self.ed_codex_cli_path.setPlaceholderText("默认 codex（自动搜索 PATH 与 %APPDATA%\\npm\\codex.cmd）")
+        btn_browse_cdx = QPushButton("浏览...")
+        btn_browse_cdx.setFixedWidth(72)
+        btn_browse_cdx.clicked.connect(
+            lambda: self._pick_file(self.ed_codex_cli_path, "Codex CLI (*.exe *.cmd *.bat);;All Files (*)")
+        )
+        btn_test_cdx = QPushButton("检测 codex")
+        btn_test_cdx.setFixedWidth(92)
+        btn_test_cdx.clicked.connect(self._test_codex_cli)
+        cdx_row.addWidget(self.ed_codex_cli_path, stretch=1)
+        cdx_row.addWidget(btn_browse_cdx)
+        cdx_row.addWidget(btn_test_cdx)
+        form_cdx.addRow("Codex CLI 路径:", cdx_row)
+
+        self.cb_codex_model = QComboBox()
+        self.cb_codex_model.setEditable(True)
+        self.cb_codex_model.addItems(AVAILABLE_CODEX_MODELS)
+        self.cb_codex_model.setCurrentText(cfg.codex_model)
+        self.cb_codex_model.setToolTip("留空则使用 Codex CLI 默认账号模型。")
+        form_cdx.addRow("Codex 主识图模型 (留空默认):", self.cb_codex_model)
+
+        self.cb_codex_script_model = QComboBox()
+        self.cb_codex_script_model.setEditable(True)
+        self.cb_codex_script_model.addItems(AVAILABLE_CODEX_MODELS)
+        self.cb_codex_script_model.setCurrentText(cfg.codex_script_model)
+        self.cb_codex_script_model.setToolTip("留空则沿用上方 Codex 主识图模型。")
+        form_cdx.addRow("Codex 脚本模型 (留空同主模型):", self.cb_codex_script_model)
+
+        self.cb_codex_qa_model = QComboBox()
+        self.cb_codex_qa_model.setEditable(True)
+        self.cb_codex_qa_model.addItems(AVAILABLE_CODEX_MODELS)
+        self.cb_codex_qa_model.setCurrentText(cfg.codex_qa_model)
+        self.cb_codex_qa_model.setToolTip("留空则沿用上方 Codex 主识图模型。")
+        form_cdx.addRow("Codex 质检模型 (留空同主模型):", self.cb_codex_qa_model)
+        form_agy.addRow(self.grp_codex)
+
         tip_agy = QLabel(
-            "使用【Antigravity 自动并发 (订阅套餐·免粘贴)】无需购买 Gemini API Key，也无需手动粘贴，\n"
-            "点击【1. 识图】后后台自动多线程调用本机已登录订阅账号的 agy.exe 全自动完成。"
+            "使用【Antigravity 自动并发】或【Codex CLI 自动并发】可复用订阅账号免填 API Key；\n"
+            "选择【OpenAI / GPT 兼容 API】支持官方、中转站及本地 Ollama/vLLM 端点。"
         )
         tip_agy.setObjectName("tipBanner")
         tip_agy.setWordWrap(True)
         form_agy.addRow("", tip_agy)
-        tabs.addTab(tab_agy, "Antigravity 订阅 (推荐)")
+
+        scroll_agy = QScrollArea()
+        scroll_agy.setWidgetResizable(True)
+        scroll_agy.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_agy.setWidget(tab_agy)
+        tabs.addTab(scroll_agy, "AI 智能体与引擎")
+
+        self.cb_engine.currentIndexChanged.connect(self._sync_engine_groups)
+        self._sync_engine_groups()
 
         # ---- Tab 2: Gemini API Key (Optional Standalone) ----
         tab_ai = QWidget()
@@ -341,10 +455,23 @@ class SettingsDialog(QDialog):
         self.sp_sw_parallel_workers.setRange(1, 4)
         self.sp_sw_parallel_workers.setValue(cfg.sw_parallel_workers)
         self.sp_sw_parallel_workers.setToolTip(
-            "每个额外实例会独立启动一个后台最小化 SolidWorks 进程并占用约 1–2 GB 内存；\n"
+            "设为 2–4 时会自动拉起独立最小化可见 SolidWorks 进程（SLDWORKS.exe /r + ROT PID 精准绑定），\n"
+            "同时支持常规 SolidWorks 软件模式与无头静默模式；每个额外实例约占 1–2 GB 内存，\n"
             "交互式打开文件始终由主实例处理。建议 16 GB 内存设 2，32 GB+ 设 3–4。"
         )
         form_sw.addRow("并发 SolidWorks 建模实例数 (1–4):", self.sp_sw_parallel_workers)
+
+        self.sp_sw_task_timeout = QSpinBox()
+        self.sp_sw_task_timeout.setRange(0, 1800)
+        self.sp_sw_task_timeout.setSingleStep(30)
+        self.sp_sw_task_timeout.setSpecialValueText("0 (不限时)")
+        self.sp_sw_task_timeout.setValue(cfg.sw_task_timeout_sec)
+        self.sp_sw_task_timeout.setToolTip(
+            "单件建模超时防卡死看门狗：独立子实例超过设定秒数无响应时自动回收该子进程并继续后续队列；\n"
+            "0 表示不限时，非零有效范围 60–1800 秒（保存时低于 60 的非零值自动归一为 60）。\n"
+            "复用您手动打开的主 SolidWorks 窗口时仅发出超时告警，绝不强制关闭。"
+        )
+        form_sw.addRow("单件 SW 建模超时看门狗 (秒):", self.sp_sw_task_timeout)
 
         self.chk_sw_prefetch = QCheckBox("建模队列运行期间提前并发预生成异形件 SW 脚本（隐藏 AI 等待耗时）")
         self.chk_sw_prefetch.setChecked(cfg.sw_prefetch_custom_scripts)
@@ -387,6 +514,11 @@ class SettingsDialog(QDialog):
                 "请确认已安装 SolidWorks，或手动点击【浏览...】选择模板。",
             )
 
+    def _sync_engine_groups(self) -> None:
+        engine = str(self.cb_engine.currentData() or "")
+        self.grp_openai.setVisible(engine == "openai_api")
+        self.grp_codex.setVisible(engine == "codex_cli")
+
     def _test_agy_cli(self):
         tmp = AppConfig(agy_cli_path=self.ed_agy_path.text().strip() or "agy")
         ok, msg = AntigravityCLIAgent(tmp).is_available()
@@ -394,6 +526,14 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "检测成功", f"已找到 Antigravity CLI：\n{msg}")
         else:
             QMessageBox.warning(self, "未检测到 agy CLI", msg)
+
+    def _test_codex_cli(self):
+        tmp = AppConfig(codex_cli_path=self.ed_codex_cli_path.text().strip() or "codex")
+        ok, msg = CodexCLIAgent(tmp).is_available()
+        if ok:
+            QMessageBox.information(self, "检测成功", f"已找到 Codex CLI：\n{msg}")
+        else:
+            QMessageBox.warning(self, "未检测到 Codex CLI", msg)
 
     def _browse_row(self, line_edit: QLineEdit, file_filter: str = "", is_dir: bool = False) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -431,21 +571,45 @@ class SettingsDialog(QDialog):
             self.tabs.setCurrentIndex(2)
             return
 
+        selected_engine = self.cb_engine.currentData() or "antigravity_cli"
+        raw_oai_url = self.ed_openai_base_url.text().strip()
+        if selected_engine == "openai_api" or raw_oai_url:
+            try:
+                resolved_oai_url = AppConfig(openai_base_url=raw_oai_url).resolve_openai_base_url()
+            except ValueError as exc:
+                QMessageBox.warning(self, "OpenAI Base URL 无效", str(exc))
+                self.tabs.setCurrentIndex(0)
+                self.ed_openai_base_url.setFocus()
+                return
+        else:
+            resolved_oai_url = "https://api.openai.com/v1"
+
         self.cfg.theme = self.cb_theme.currentData() or "dark_cad"
-        self.cfg.ai_engine = self.cb_engine.currentData() or "antigravity_cli"
+        self.cfg.ai_engine = selected_engine
         self.cfg.agy_cli_path = self.ed_agy_path.text().strip() or "agy"
         self.cfg.agy_model = self.cb_agy_model.currentText().strip()
         self.cfg.agy_script_model = self.cb_agy_script_model.currentText().strip()
         self.cfg.agy_agent = self.cb_agy_agent.currentText().strip()
         self.cfg.agy_script_agent = self.cb_agy_script_agent.currentText().strip()
         self.cfg.agy_qa_agent = self.cb_agy_qa_agent.currentText().strip()
+        self.cfg.openai_api_key = self.ed_openai_api_key.text().strip()
+        self.cfg.openai_base_url = resolved_oai_url
+        self.cfg.openai_model = self.cb_openai_model.currentText().strip() or "gpt-5.4"
+        self.cfg.openai_script_model = self.cb_openai_script_model.currentText().strip()
+        self.cfg.openai_qa_model = self.cb_openai_qa_model.currentText().strip()
+        self.cfg.codex_cli_path = self.ed_codex_cli_path.text().strip() or "codex"
+        self.cfg.codex_model = self.cb_codex_model.currentText().strip()
+        self.cfg.codex_script_model = self.cb_codex_script_model.currentText().strip()
+        self.cfg.codex_qa_model = self.cb_codex_qa_model.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
         self.cfg.pregenerate_custom_script_on_analyze = self.chk_pregen_script.isChecked()
         self.cfg.auto_qa_after_sw = self.chk_auto_qa.isChecked()
+        self.cfg.auto_skip_non_part_by_filename = self.chk_auto_skip_non_part.isChecked()
         self.cfg.auto_spec_self_check_retries = self.sp_spec_self_check.value()
         self.cfg.auto_qa_repair_rounds = self.sp_qa_repair_rounds.value()
         self.cfg.qa_pass_score_threshold = self.sp_qa_pass_threshold.value()
         self.cfg.auto_check_updates = self.chk_auto_upd.isChecked()
+        self.cfg.include_prerelease_updates = self.chk_include_prerelease.isChecked()
 
         self.cfg.gemini_api_key = self.ed_api_key.text().strip()
         self.cfg.gemini_model = self.cb_model.currentText().strip() or "gemini-4-neon"
@@ -485,6 +649,8 @@ class SettingsDialog(QDialog):
         self.cfg.sw_export_previews_in_headless = self.chk_sw_headless_previews.isChecked()
         self.cfg.sw_close_on_exit = self.chk_sw_close_exit.isChecked()
         self.cfg.sw_parallel_workers = self.sp_sw_parallel_workers.value()
+        raw_timeout = self.sp_sw_task_timeout.value()
+        self.cfg.sw_task_timeout_sec = 0 if raw_timeout <= 0 else max(60, min(1800, raw_timeout))
         self.cfg.sw_prefetch_custom_scripts = self.chk_sw_prefetch.isChecked()
 
         self.cfg.save()

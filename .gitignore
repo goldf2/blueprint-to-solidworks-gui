@@ -11,7 +11,11 @@ dist/
 # Local runtime state & caches
 *.log
 .bp2sw_gui_config.json
+.bp2sw_folder.json
 bp2sw_project_state.json
+config/mfg_quote.db*
+config/ui_settings.json
+config/part_reviews.json
 _antigravity_bridge/
 _cad_cache/
 _previews/

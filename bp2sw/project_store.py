@@ -28,7 +28,7 @@ from pydantic import ValidationError
 from .cad_ingest import ingest_source_file
 from .config import atomic_write_text
 from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
-from .schemas import BlueprintSpec, TaskRecord
+from .schemas import BlueprintSpec, TaskRecord, normalize_task_tags
 
 logger = logging.getLogger(__name__)
 
@@ -750,6 +750,9 @@ class EquipmentProjectPackage:
                     part_name TEXT DEFAULT '',
                     material TEXT DEFAULT '',
                     source_group TEXT DEFAULT '',
+                    custom_group TEXT DEFAULT '',
+                    tags TEXT DEFAULT '[]',
+                    manual_non_part INTEGER DEFAULT 0,
                     original_filename TEXT DEFAULT '',
                     source_rel_path TEXT DEFAULT '',
                     image_rel_path TEXT DEFAULT '',
@@ -783,6 +786,7 @@ class EquipmentProjectPackage:
                 );
                 """
             )
+            self._migrate_drawings_columns()
             defaults = {
                 "schema_version": str(SCHEMA_VERSION),
                 "project_name": project_name,
@@ -797,6 +801,21 @@ class EquipmentProjectPackage:
                     "INSERT OR IGNORE INTO project_meta(key, value) VALUES (?, ?)",
                     (k, v),
                 )
+
+    def _migrate_drawings_columns(self) -> None:
+        """Idempotently add v1.3.0 document organization columns to existing v1.2.0 databases."""
+        existing_cols = {
+            str(r[1])
+            for r in self._conn.execute("PRAGMA table_info(drawings)").fetchall()
+        }
+        migrations: Tuple[Tuple[str, str], ...] = (
+            ("custom_group", "TEXT DEFAULT ''"),
+            ("tags", "TEXT DEFAULT '[]'"),
+            ("manual_non_part", "INTEGER DEFAULT 0"),
+        )
+        for col_name, col_ddl in migrations:
+            if col_name not in existing_cols:
+                self._conn.execute(f"ALTER TABLE drawings ADD COLUMN {col_name} {col_ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -1102,6 +1121,7 @@ class EquipmentProjectPackage:
                             """
                             INSERT OR REPLACE INTO drawings (
                                 task_id, position, drawing_number, part_name, material, source_group,
+                                custom_group, tags, manual_non_part,
                                 original_filename,
                                 source_rel_path, image_rel_path, dxf_rel_path, spec_rel_path,
                                 part_rel_path, step_rel_path, drawing_rel_path, pdf_rel_path,
@@ -1111,6 +1131,7 @@ class EquipmentProjectPackage:
                                 record_json, updated_at
                             ) VALUES (
                                 ?, ?, ?, ?, ?, ?,
+                                ?, ?, ?,
                                 ?,
                                 ?, ?, ?, ?,
                                 ?, ?, ?, ?,
@@ -1127,6 +1148,9 @@ class EquipmentProjectPackage:
                                 task.part_name,
                                 task.material,
                                 task.source_group,
+                                task.custom_group,
+                                json.dumps(task.tags, ensure_ascii=False),
+                                1 if task.manual_non_part else 0,
                                 orig_fname,
                                 rel_vals["source_rel_path"],
                                 rel_vals["image_rel_path"],
@@ -1178,10 +1202,30 @@ class EquipmentProjectPackage:
         reingest_missing_previews: bool = True,
     ) -> TaskRecord:
         try:
-            task = TaskRecord.model_validate_json(row["record_json"])
+            raw_json = str(row["record_json"])
+            task = TaskRecord.model_validate_json(raw_json)
         except (ValidationError, ValueError, TypeError) as exc:
             tid = str(row["task_id"]) if "task_id" in row.keys() else "?"
             raise ProjectStoreError(f"项目数据库中的图纸记录 JSON 已损坏 (task_id={tid})：{exc}") from exc
+
+        row_keys = set(row.keys())
+        try:
+            raw_dict = json.loads(raw_json)
+            if not isinstance(raw_dict, dict):
+                raw_dict = {}
+        except json.JSONDecodeError:
+            raw_dict = {}
+        if "custom_group" in row_keys and "custom_group" not in raw_dict:
+            col_cg = str(row["custom_group"] or "").strip()
+            if col_cg:
+                task.custom_group = col_cg
+        if "tags" in row_keys and "tags" not in raw_dict:
+            col_tags = normalize_task_tags(row["tags"])
+            if col_tags:
+                task.tags = col_tags
+        if "manual_non_part" in row_keys and "manual_non_part" not in raw_dict:
+            if bool(row["manual_non_part"]):
+                task.manual_non_part = True
 
         for attr, col in _TASK_REL_PATH_COLUMNS:
             rel_val = str(row[col] or "").strip()
@@ -1481,6 +1525,8 @@ class EquipmentProjectPackage:
                 src_conn.backup(self._conn)
                 self._conn.commit()
                 self._apply_pragmas()
+                with self._conn:
+                    self._migrate_drawings_columns()
             except sqlite3.Error as exc:
                 raise ProjectStoreError(f"从备份恢复项目数据库失败 ({bp.name})：{exc}") from exc
             finally:
@@ -1868,6 +1914,9 @@ def _task_to_manifest_entry(task: TaskRecord, updated_at: str) -> Dict[str, Any]
         "qa_score": task.qa_score,
         "qa_summary": task.qa_summary,
         "notes": task.notes,
+        "custom_group": task.custom_group,
+        "tags": list(task.tags),
+        "manual_non_part": bool(task.manual_non_part),
         "updated_at": updated_at,
     }
 
@@ -2023,6 +2072,9 @@ def _entry_from_task(task: TaskRecord, original_filename: str = "") -> Dict[str,
         "calculated_mass_kg": task.calculated_mass_kg,
         "mass_diff_pct": task.mass_diff_pct,
         "notes": task.notes,
+        "custom_group": task.custom_group,
+        "tags": list(task.tags),
+        "manual_non_part": bool(task.manual_non_part),
     }
 
 
@@ -2049,6 +2101,12 @@ def _hydrate_task_metadata_from_entry(task: TaskRecord, entry: Dict[str, Any]) -
         task.calculated_mass_kg = entry["calculated_mass_kg"]
     if entry.get("mass_diff_pct") is not None:
         task.mass_diff_pct = entry["mass_diff_pct"]
+    if not task.custom_group and entry.get("custom_group"):
+        task.custom_group = str(entry["custom_group"]).strip()
+    if not task.tags and entry.get("tags"):
+        task.tags = normalize_task_tags(entry["tags"])
+    if not task.manual_non_part and bool(entry.get("manual_non_part")):
+        task.manual_non_part = True
 
 
 def accept_modified_task_spec(task: TaskRecord) -> bool:
@@ -2285,7 +2343,19 @@ def reconcile_imported_tasks(
             )
             continue
 
-        # State 4: New Drawing
+        # State 4: New Drawing (still preserve user annotations if MD5/filename existed in prior manifest without spec)
+        prior_meta_entry: Optional[Dict[str, Any]] = None
+        if md5:
+            prior_meta_entry = md5_by_dir.get(dk, {}).get(md5) or pkg_md5.get(md5)
+        if prior_meta_entry is None and fname:
+            prior_meta_entry = fname_by_dir.get(dk, {}).get(fname.lower()) or pkg_fname_by_dir.get(dk, {}).get(fname.lower())
+        if prior_meta_entry is not None:
+            if not task.custom_group and prior_meta_entry.get("custom_group"):
+                task.custom_group = str(prior_meta_entry["custom_group"]).strip()
+            if not task.tags and prior_meta_entry.get("tags"):
+                task.tags = normalize_task_tags(prior_meta_entry["tags"])
+            if not task.manual_non_part and bool(prior_meta_entry.get("manual_non_part")):
+                task.manual_non_part = True
         task.md5_state = "new"
         if not task.analyze_status:
             task.analyze_status = "待识图"

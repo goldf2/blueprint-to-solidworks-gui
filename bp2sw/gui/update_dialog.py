@@ -33,12 +33,17 @@ from .styles import ThemePalette, get_theme_palette
 class UpdateCheckThread(QThread):
     result_ready = Signal(bool, object, str)  # has_update, UpdateInfo|None, msg
 
-    def __init__(self, http_proxy: str = "", parent=None):
+    def __init__(self, http_proxy: str = "", include_prereleases: bool = False, parent=None):
         super().__init__(parent)
         self.http_proxy = http_proxy
+        self.include_prereleases = bool(include_prereleases)
 
     def run(self):
-        has_upd, info, msg = check_for_updates(APP_VERSION, http_proxy=self.http_proxy)
+        has_upd, info, msg = check_for_updates(
+            APP_VERSION,
+            http_proxy=self.http_proxy,
+            include_prereleases=self.include_prereleases,
+        )
         self.result_ready.emit(has_upd, info, msg)
 
 
@@ -82,7 +87,8 @@ class UpdateDialog(QDialog):
         self._dl_thread: Optional[UpdateDownloadThread] = None
         pal = palette or get_theme_palette("dark_cad")
 
-        self.setWindowTitle(f"发现新版本 {info.tag_name} - 自动更新")
+        pre_badge = " [预发布测试版]" if info.is_prerelease else ""
+        self.setWindowTitle(f"发现新版本 {info.tag_name}{pre_badge} - 自动更新")
         self.resize(560, 400)
 
         v = QVBoxLayout(self)
@@ -97,7 +103,7 @@ class UpdateDialog(QDialog):
         hv.setContentsMargins(12, 10, 12, 10)
         hv.setSpacing(4)
 
-        lbl_title = QLabel(f"发现新版本：{info.tag_name}")
+        lbl_title = QLabel(f"发现新版本：{info.tag_name}{pre_badge}")
         lbl_title.setObjectName("updateTitle")
         lbl_title.setWordWrap(True)
         hv.addWidget(lbl_title)

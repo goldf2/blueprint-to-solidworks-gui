@@ -29,7 +29,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Bytecode syntax check
-        run: python -m compileall -q main.py bp2sw tests
+        run: python -m compileall -q main.py bp2sw mfg_quote tests
 
       - name: Run offline unit tests
         run: python tests/test_unit.py

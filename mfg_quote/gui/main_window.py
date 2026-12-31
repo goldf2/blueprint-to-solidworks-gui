@@ -1,0 +1,3574 @@
+"""Main PySide6 workbench window for manufacturing process review, cost quoting, and production scheduling."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+from typing import Dict, List, Optional
+
+import openpyxl
+import shiboken6
+from PySide6.QtCore import QPoint, QSize, Qt, QThread, Signal
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QKeySequence,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+import mfg_quote
+from mfg_quote import (
+    CONFIG_DIR,
+    DEFAULT_Z25_BLUEPRINTS_DIR,
+    DEFAULT_Z25_BOM_XLSX,
+    DEFAULT_Z25_SPECS_DIR,
+    __version__,
+    ensure_writable_config_dir,
+)
+from mfg_quote.database import (
+    ProcessDatabase,
+    canonical_project_key,
+    parse_iso_timestamp,
+)
+from mfg_quote.engine import analyze_project
+from mfg_quote.exporters import (
+    export_customer_quote,
+    export_master_workbook,
+    export_process_cards,
+)
+from mfg_quote.gui.all_steps_table import AllStepsTableWidget
+from mfg_quote.gui.charts import CostAnalysisChartsWidget, ScheduleChartsWidget
+from mfg_quote.gui.icons import make_icon
+from mfg_quote.gui.part_review_panel import PartReviewPanel
+from mfg_quote.gui.project_library_dialog import ProjectLibraryDialog
+from mfg_quote.gui.rate_settings import RateSettingsWidget
+from mfg_quote.gui.styles import (
+    THEME_ORDER,
+    THEMES,
+    ThemePalette,
+    get_theme_palette,
+    get_theme_qss,
+)
+from mfg_quote.gui.ui_prefs import UiPrefs, load_ui_prefs, save_ui_prefs
+from mfg_quote.ingestor import (
+    audit_bom,
+    default_z25_purchased_items,
+    import_reviewed_workbook_with_catalog,
+    load_part_reviews,
+    load_purchased_bom,
+    load_z25_bom_excel,
+    merge_json_specs,
+    save_part_reviews,
+)
+from mfg_quote.models import (
+    AuditFinding,
+    PartItem,
+    PartReviewOverride,
+    ProcessStep,
+    ProjectAnalysisResult,
+    PurchasedItem,
+    ShopRatesConfig,
+)
+from mfg_quote.workspace_docs import (
+    COMPANION_DOCS_DIRNAME,
+    MANIFEST_FILENAME,
+    companion_docs_dir,
+    discover_project_in_folder,
+    load_companion_docs,
+    resolve_drawing_root_dir,
+    sync_companion_docs,
+)
+
+
+_RATE_PROFILE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("车间实务工种费率", "workshop"),
+    ("工厂内部平价 ¥40/h", "flat40"),
+    ("一线外协高配费率", "high_tier"),
+)
+
+_EMBEDDED_COLLIDING_SHORTCUTS = frozenset(
+    {"ctrl+q", "ctrl+,", "ctrl+o", "ctrl+e", "ctrl+n", "ctrl+b"}
+)
+
+_EMBEDDED_THEME_MAP: Dict[str, str] = {
+    "dark_cad": "dark_cad",
+    "solidworks_light": "solidworks_light",
+    "graphite_pro": "graphite_pro",
+    "blueprint_slate": "blueprint_slate",
+}
+
+logger = logging.getLogger(__name__)
+
+_REVIEWED_WORKBOOK_SHEETS = frozenset({"逐件工艺与成本明细", "全工序明细表"})
+
+_SAFE_BLUEPRINT_EXTS = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".bmp",
+    ".webp",
+    ".tif",
+    ".tiff",
+    ".gif",
+    ".pdf",
+})
+
+
+def _is_safe_blueprint_file(path_str: str) -> bool:
+    """Validate that a blueprint path (and resolved symlink target) is a local regular image/PDF file."""
+    raw = str(path_str or "").strip()
+    if not raw or "\x00" in raw:
+        return False
+    if raw.startswith(("\\\\", "//", "\\/", "/\\")):
+        return False
+    p = Path(raw)
+    if p.drive.startswith(("\\\\", "//")):
+        return False
+    if p.suffix.lower() not in _SAFE_BLUEPRINT_EXTS:
+        return False
+    try:
+        if not p.is_file():
+            return False
+        resolved = p.resolve()
+        resolved_str = str(resolved)
+        if not resolved_str or resolved_str.startswith(("\\\\", "//", "\\/", "/\\")):
+            return False
+        if resolved.drive.startswith(("\\\\", "//")):
+            return False
+        if resolved.suffix.lower() not in _SAFE_BLUEPRINT_EXTS:
+            return False
+        return resolved.is_file()
+    except OSError:
+        return False
+
+
+def _companion_manifest_matches_bom(
+    manifest: Optional[dict],
+    drawing_root: Optional[Path],
+    bom_path: Path,
+) -> bool:
+    """Ensure companion docs in a shared folder actually belong to bom_path (prevents cross-project leakage)."""
+    if not manifest or drawing_root is None:
+        return True
+    try:
+        bom_resolved = bom_path.resolve()
+    except OSError:
+        return True
+
+    rel = str(manifest.get("bom_relpath") or "").strip()
+    if rel:
+        try:
+            rel_cand = (drawing_root.resolve() / rel).resolve()
+            if rel_cand == bom_resolved:
+                return True
+            if rel_cand.is_file() and rel_cand != bom_resolved:
+                return False
+        except OSError:
+            pass
+
+    raw_bom = str(manifest.get("bom_path") or "").strip()
+    if raw_bom:
+        try:
+            raw_p = Path(raw_bom)
+            if raw_p.resolve() == bom_resolved:
+                return True
+            if not rel and raw_p.name.lower() == bom_path.name.lower():
+                return True
+            return False
+        except OSError:
+            return False
+    return True
+
+
+def _is_legacy_z25_bom(bom_path: Path) -> bool:
+    try:
+        if bom_path.resolve() == DEFAULT_Z25_BOM_XLSX.resolve():
+            return True
+    except OSError:
+        pass
+    return bom_path.stem.strip().upper() == "Z25-20"
+
+
+def _validate_local_project_path(
+    raw_str: str,
+    *,
+    expect_file: bool,
+    required_suffix: Optional[str] = None,
+) -> Path:
+    """Validate a local project file/dir path (blocking UNC, NUL, and symlink escapes before stat)."""
+    raw = str(raw_str or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"路径为空或包含非法字符: {raw_str!r}")
+    if raw.startswith(("\\\\", "//", "\\/", "/\\")):
+        raise ValueError(f"拒绝访问网络 UNC 路径: {raw}")
+    p = Path(raw)
+    if p.drive.startswith(("\\\\", "//")):
+        raise ValueError(f"拒绝访问网络驱动器路径: {raw}")
+    if required_suffix is not None and p.suffix.lower() != required_suffix.lower():
+        raise ValueError(f"文件扩展名无效（需为 {required_suffix}）: {raw}")
+    exists_ok = p.is_file() if expect_file else p.is_dir()
+    if not exists_ok:
+        raise FileNotFoundError(f"本地路径不存在: {p}")
+    resolved = p.resolve()
+    resolved_str = str(resolved)
+    if (
+        not resolved_str
+        or resolved_str.startswith(("\\\\", "//", "\\/", "/\\"))
+        or resolved.drive.startswith(("\\\\", "//"))
+    ):
+        raise ValueError(f"拒绝访问解析指向网络路径的链接: {raw}")
+    if required_suffix is not None and resolved.suffix.lower() != required_suffix.lower():
+        raise ValueError(f"链接目标扩展名无效（需为 {required_suffix}）: {resolved}")
+    resolved_ok = resolved.is_file() if expect_file else resolved.is_dir()
+    if not resolved_ok:
+        raise FileNotFoundError(f"解析后的本地目标不存在: {resolved}")
+    return resolved
+
+
+class _NumericItem(QTableWidgetItem):
+    """QTableWidgetItem supporting proper numeric sorting when column sorting is enabled."""
+
+    def __init__(self, text: str, sort_value: float) -> None:
+        super().__init__(text)
+        self._sort_value = sort_value
+        self.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumericItem):
+            return self._sort_value < other._sort_value
+        return super().__lt__(other)
+
+
+class ExportWorker(QThread):
+    """Non-blocking background worker executing the full deliverable export bundle."""
+
+    progress = Signal(int, str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, result: ProjectAnalysisResult, out_dir: Path) -> None:
+        super().__init__()
+        self._result = result.model_copy(deep=True)
+        self._out_dir = out_dir
+
+    def run(self) -> None:
+        try:
+            self._out_dir.mkdir(parents=True, exist_ok=True)
+            self.progress.emit(15, "正在导出 8 工作表工艺与成本总表 Excel...")
+            master_xlsx = export_master_workbook(
+                self._result,
+                self._out_dir / "Z25-20_工艺成本与排程总表.xlsx",
+            )
+
+            self.progress.emit(55, "正在生成全部零件 GB/T 工艺过程卡 (MD + HTML)...")
+            md_files, process_html = export_process_cards(self._result, self._out_dir)
+
+            self.progress.emit(85, "正在生成客户商务报价单 (HTML + Excel)...")
+            quote_html, quote_xlsx = export_customer_quote(
+                self._result,
+                self._out_dir / "Z25-20_客户报价单.html",
+                self._out_dir / "Z25-20_客户报价单.xlsx",
+            )
+
+            self.progress.emit(100, "全部文件导出完成")
+            self.finished_ok.emit({
+                "out_dir": str(self._out_dir),
+                "master_xlsx": str(master_xlsx),
+                "md_count": len(md_files),
+                "process_html": str(process_html),
+                "quote_html": str(quote_html),
+                "quote_xlsx": str(quote_xlsx),
+            })
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class MainWindow(QMainWindow):
+    """Manufacturing Process Review, Cost Quotation & Production Scheduling Workbench."""
+
+    def __init__(
+        self,
+        config_dir: Optional[Path] = None,
+        auto_load_default: bool = True,
+        embedded: bool = False,
+    ) -> None:
+        super().__init__()
+        self._embedded: bool = bool(embedded)
+        self._external_mode: bool = False
+        self._external_source_label: str = ""
+        self._shutdown_done: bool = False
+
+        if self._embedded:
+            auto_load_default = False
+            self.setWindowFlags(Qt.WindowType.Widget)
+
+        self.setWindowTitle(
+            f"制造工艺复审、成本核算与生产排程工作台 v{__version__} — MfgProcessQuoteStudio"
+        )
+        self.resize(1540, 920)
+        self.setAcceptDrops(True)
+
+        self.config_dir = config_dir if config_dir is not None else mfg_quote.CONFIG_DIR
+        ensure_writable_config_dir(self.config_dir)
+        self._ui_prefs: UiPrefs = load_ui_prefs(self.config_dir)
+        self._theme_palette: ThemePalette = get_theme_palette(self._ui_prefs.theme)
+        self._theme_actions: Dict[str, QAction] = {}
+        self._last_log_height: int = 150
+
+        self.bom_path: Optional[Path] = None
+        self.specs_dir: Optional[Path] = None
+        if self._embedded:
+            self.blueprints_dir: Optional[Path] = None
+            self.drawing_root_dir: Optional[Path] = None
+            self.project_key: str = ""
+            self.project_name: str = ""
+            self.export_dir: Path = mfg_quote.APP_ROOT / "exports"
+        else:
+            self.blueprints_dir = DEFAULT_Z25_BLUEPRINTS_DIR
+            self.drawing_root_dir = None
+            self.project_key = ""
+            self.project_name = "板式送料机 Z25-20"
+            self.export_dir = self._resolve_initial_export_dir()
+
+        self._sync_companion_docs: bool = self._ui_prefs.sync_drawing_folder_docs
+        self.last_companion_docs_dir: Optional[Path] = None
+        self.last_project_id: Optional[int] = None
+        self._legacy_global_reviews: Dict[str, PartReviewOverride] = {}
+        self._legacy_reviews_migrated: bool = False
+        self._project_library_dialog: Optional[ProjectLibraryDialog] = None
+
+        self.db, startup_db_note = self._init_startup_database()
+
+        self._raw_parts: List[PartItem] = []
+        self._purchased_items: List[PurchasedItem] = []
+        self._audit_findings: List[AuditFinding] = []
+        self._part_reviews: Dict[str, PartReviewOverride] = {}
+        self._reviews_dirty: bool = False
+        self._rates: ShopRatesConfig = ShopRatesConfig.workshop_standard_rates()
+        self.result: Optional[ProjectAnalysisResult] = None
+
+        self._selected_drawing_no: Optional[str] = None
+        self._updating_parts_table = False
+        self._updating_purchased_table = False
+        self._syncing_rate_profile = False
+        self._cost_chart_dirty = False
+        self._schedule_chart_dirty = False
+        self._export_worker: Optional[ExportWorker] = None
+
+        self._build_actions()
+        self._build_menu_bar()
+        if self._embedded:
+            self.menuBar().setVisible(False)
+        self._build_toolbar()
+        self._build_central_ui()
+        self._build_statusbar()
+        self._load_persisted_configs()
+        if self._embedded:
+            self._configure_embedded_shortcuts()
+
+        self._ensure_app_stylesheet(self._theme_palette.id)
+        self._refresh_theme_icons()
+        self.set_kpi_strip_visible(self._ui_prefs.show_kpi_strip, save=False)
+        self.set_log_drawer_visible(self._ui_prefs.show_log_drawer, save=False)
+        self._refresh_status_pills()
+        self.append_log(f"工作台已启动（v{__version__}，主题：{self._theme_palette.label}，数据库：{self.db.db_path.name}）")
+        if startup_db_note:
+            self.append_log(startup_db_note)
+
+        if auto_load_default and DEFAULT_Z25_BOM_XLSX.exists():
+            self._on_load_z25_clicked()
+
+    def _configure_embedded_shortcuts(self) -> None:
+        """Scope embedded shortcuts to this widget subtree and clear collisions with host bp2sw."""
+        for act in self.findChildren(QAction):
+            act.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            seq_str = act.shortcut().toString().strip().lower()
+            if seq_str in _EMBEDDED_COLLIDING_SHORTCUTS:
+                act.setShortcut(QKeySequence())
+
+    def _init_startup_database(self) -> tuple[ProcessDatabase, str]:
+        """Open configured active_db_path if valid and existing, else fall back cleanly to config_dir/mfg_quote.db."""
+        default_db_path = self.config_dir / "mfg_quote.db"
+        raw_custom = self._ui_prefs.active_db_path.strip()
+        if raw_custom:
+            custom_path = Path(raw_custom)
+            try:
+                db = ProcessDatabase.open_existing_database(custom_path)
+                return db, ""
+            except (ValueError, OSError) as exc:
+                self._ui_prefs.active_db_path = ""
+                note = (
+                    f"[提示] 上次配置的设备零件数据库不可用（{custom_path}：{exc}），"
+                    f"已自动回退到默认数据库：{default_db_path}"
+                )
+                return ProcessDatabase(default_db_path), note
+        return ProcessDatabase(default_db_path), ""
+
+    @staticmethod
+    def _resolve_initial_export_dir() -> Path:
+        default_dir = mfg_quote.DEFAULT_Z25_EXPORT_DIR
+        if os.environ.get("MFG_QUOTE_EXPORT_DIR", "").strip():
+            return default_dir
+        if default_dir.exists() or default_dir.parent.exists():
+            return default_dir
+        return mfg_quote.APP_ROOT / "exports"
+
+    # ------------------------------------------------------------------
+    # Actions, MenuBar & Streamlined 3-Group ToolBar
+    # ------------------------------------------------------------------
+    def _build_actions(self) -> None:
+        # File actions
+        self.act_load_z25 = QAction("载入 Z25-20 项目", self)
+        self.act_load_z25.setShortcut(QKeySequence("Ctrl+Shift+L"))
+        self.act_load_z25.triggered.connect(self._on_load_z25_clicked)
+
+        self.act_open_bom = QAction("打开自定义 BOM", self)
+        self.act_open_bom.setShortcut(QKeySequence("Ctrl+O"))
+        self.act_open_bom.triggered.connect(self._on_open_custom_bom)
+
+        self.act_open_drawing_folder = QAction("打开图纸目录（含工艺文档）...", self)
+        self.act_open_drawing_folder.triggered.connect(self._on_open_drawing_folder)
+
+        self.act_select_specs = QAction("选择规格目录", self)
+        self.act_select_specs.triggered.connect(self._on_select_specs_dir)
+
+        self.act_import_reviewed = QAction("导入已复审 Excel 汇总总成本", self)
+        self.act_import_reviewed.triggered.connect(self._on_import_reviewed_excel_clicked)
+
+        self.act_project_library = QAction("项目台账与历史工艺库...", self)
+        self.act_project_library.setShortcut(QKeySequence("Ctrl+P"))
+        self.act_project_library.triggered.connect(lambda: self.open_project_library(tab_index=0))
+
+        self.act_save_snapshot = QAction("保存当前报价快照...", self)
+        self.act_save_snapshot.triggered.connect(self._on_save_snapshot_prompt)
+
+        # Equipment-and-Parts Database lifecycle actions
+        self.act_db_new = QAction("新建设备零件数据库...", self)
+        self.act_db_new.triggered.connect(self._on_db_create_clicked)
+
+        self.act_db_open = QAction("打开/切换数据库...", self)
+        self.act_db_open.triggered.connect(self._on_db_open_clicked)
+
+        self.act_db_import = QAction("导入合并数据库 (.db/.json)...", self)
+        self.act_db_import.triggered.connect(self._on_db_import_clicked)
+
+        self.act_db_export = QAction("导出/备份数据库 (.db/.json)...", self)
+        self.act_db_export.triggered.connect(self._on_db_export_clicked)
+
+        self.act_db_save = QAction("保存当前数据库", self)
+        self.act_db_save.triggered.connect(self._on_db_save_clicked)
+
+        self.act_save_reviews = QAction("保存全部复审与参数", self)
+        self.act_save_reviews.setShortcut(QKeySequence("Ctrl+S"))
+        self.act_save_reviews.triggered.connect(self._on_save_all_reviews_clicked)
+
+        self.act_exp_master = QAction("导出 8 表总表 Excel", self)
+        self.act_exp_master.setShortcut(QKeySequence("Ctrl+E"))
+        self.act_exp_master.triggered.connect(self._on_export_master_excel)
+
+        self.act_exp_cards = QAction("导出工艺过程卡", self)
+        self.act_exp_cards.triggered.connect(self._on_export_process_cards)
+
+        self.act_exp_quote = QAction("导出客户报价单", self)
+        self.act_exp_quote.triggered.connect(self._on_export_customer_quote)
+
+        self.act_exp_all = QAction("一键全部导出", self)
+        self.act_exp_all.triggered.connect(self._on_export_all_clicked)
+
+        self.act_open_export_dir = QAction("打开导出文件夹", self)
+        self.act_open_export_dir.triggered.connect(self._on_open_export_dir)
+
+        self.act_exit = QAction("退出", self)
+        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        self.act_exit.triggered.connect(self.close)
+
+        # Review actions
+        self.act_review_confirm_next = QAction("确认当前件已复审并下一件", self)
+        self.act_review_confirm_next.setShortcut(QKeySequence("Ctrl+Return"))
+        self.act_review_confirm_next.triggered.connect(self._on_menu_confirm_next)
+
+        self.act_review_flag = QAction("标记当前件存疑待核", self)
+        self.act_review_flag.triggered.connect(self._on_menu_flag_current)
+
+        self.act_review_reset = QAction("重置当前件调参", self)
+        self.act_review_reset.triggered.connect(self._on_menu_reset_current)
+
+        self.act_review_jump_next = QAction("定位下一个待复审零件", self)
+        self.act_review_jump_next.triggered.connect(self.jump_to_next_unreviewed)
+
+        # View actions
+        self.act_toggle_kpi = QAction("显示顶部指标条", self)
+        self.act_toggle_kpi.setCheckable(True)
+        self.act_toggle_kpi.setChecked(self._ui_prefs.show_kpi_strip)
+        self.act_toggle_kpi.toggled.connect(lambda checked: self.set_kpi_strip_visible(checked, save=True))
+
+        self.act_toggle_log = QAction("显示底部操作日志抽屉", self)
+        self.act_toggle_log.setCheckable(True)
+        self.act_toggle_log.setChecked(self._ui_prefs.show_log_drawer)
+        self.act_toggle_log.toggled.connect(lambda checked: self.set_log_drawer_visible(checked, save=True))
+
+        # Tool actions
+        self.act_preset_center = QAction("基础参数预置中心", self)
+        self.act_preset_center.setShortcut(QKeySequence("Ctrl+,"))
+        self.act_preset_center.triggered.connect(lambda: self.tabs.setCurrentIndex(2))
+
+        self.act_recalc = QAction("重新计算", self)
+        self.act_recalc.setShortcut(QKeySequence("F5"))
+        self.act_recalc.triggered.connect(self._on_recalc_clicked)
+
+        self.act_sync_companion_docs = QAction(
+            f"保存时自动同步到图纸目录 {COMPANION_DOCS_DIRNAME}", self
+        )
+        self.act_sync_companion_docs.setCheckable(True)
+        self.act_sync_companion_docs.setChecked(self._sync_companion_docs)
+        self.act_sync_companion_docs.toggled.connect(
+            lambda checked: self.set_sync_companion_docs(checked, save=True)
+        )
+
+        self.act_sync_companion_now = QAction("立即同步工艺文档到图纸目录", self)
+        self.act_sync_companion_now.triggered.connect(self._on_sync_companion_docs_now)
+
+        self.act_reuse_history = QAction("跨项目历史工艺复用...", self)
+        self.act_reuse_history.triggered.connect(self._on_reuse_history_menu)
+
+        self.act_export_bundle = QAction("导出基础参数包", self)
+        self.act_export_bundle.triggered.connect(self._on_export_bundle_triggered)
+
+        self.act_import_bundle = QAction("导入基础参数包", self)
+        self.act_import_bundle.triggered.connect(self._on_import_bundle_triggered)
+
+        # Help actions
+        self.act_about = QAction("关于", self)
+        self.act_about.triggered.connect(self._show_about_dialog)
+
+    def _build_menu_bar(self) -> None:
+        mb = self.menuBar()
+        mb.clear()
+
+        # 文件(&F)
+        m_file = mb.addMenu("文件(&F)")
+        m_file.addAction(self.act_load_z25)
+        m_file.addAction(self.act_open_bom)
+        m_file.addAction(self.act_open_drawing_folder)
+        m_file.addAction(self.act_select_specs)
+        m_file.addAction(self.act_import_reviewed)
+        m_file.addSeparator()
+        m_file.addAction(self.act_project_library)
+        m_file.addAction(self.act_save_snapshot)
+        self.menu_database = m_file.addMenu("设备零件数据库")
+        self.menu_database.addAction(self.act_db_new)
+        self.menu_database.addAction(self.act_db_open)
+        self.menu_database.addAction(self.act_db_import)
+        self.menu_database.addAction(self.act_db_export)
+        self.menu_database.addSeparator()
+        self.menu_database.addAction(self.act_db_save)
+        m_file.addSeparator()
+        m_file.addAction(self.act_save_reviews)
+        m_file.addAction(self.act_exp_master)
+        m_file.addAction(self.act_exp_cards)
+        m_file.addAction(self.act_exp_quote)
+        m_file.addAction(self.act_exp_all)
+        m_file.addAction(self.act_open_export_dir)
+        m_file.addSeparator()
+        m_file.addAction(self.act_exit)
+
+        # 复审(&R)
+        m_review = mb.addMenu("复审(&R)")
+        m_review.addAction(self.act_review_confirm_next)
+        m_review.addAction(self.act_review_flag)
+        m_review.addAction(self.act_review_reset)
+        m_review.addAction(self.act_review_jump_next)
+
+        # 视图(&V)
+        m_view = mb.addMenu("视图(&V)")
+        m_view.addAction(self.act_toggle_kpi)
+        m_view.addAction(self.act_toggle_log)
+        m_view.addSeparator()
+
+        self.menu_theme = m_view.addMenu("界面主题")
+        self._theme_action_group = QActionGroup(self)
+        self._theme_action_group.setExclusive(True)
+        self._theme_actions = {}
+        for tid in THEME_ORDER:
+            act_t = QAction(THEMES[tid].label, self)
+            act_t.setCheckable(True)
+            act_t.setChecked(tid == self._theme_palette.id)
+            act_t.triggered.connect(
+                lambda checked=False, _tid=tid: self.apply_theme(_tid, save=True) if checked else None
+            )
+            self._theme_action_group.addAction(act_t)
+            self.menu_theme.addAction(act_t)
+            self._theme_actions[tid] = act_t
+
+        # 工具(&L)
+        m_tools = mb.addMenu("工具(&L)")
+        m_tools.addAction(self.act_preset_center)
+        m_tools.addAction(self.act_recalc)
+        m_tools.addSeparator()
+        m_tools.addAction(self.act_sync_companion_docs)
+        m_tools.addAction(self.act_sync_companion_now)
+        m_tools.addAction(self.act_reuse_history)
+        m_tools.addSeparator()
+        m_tools.addAction(self.act_export_bundle)
+        m_tools.addAction(self.act_import_bundle)
+
+        # 帮助(&H)
+        m_help = mb.addMenu("帮助(&H)")
+        m_help.addAction(self.act_about)
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("主工具栏", self)
+        tb.setObjectName("mainToolBar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        tb.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self.main_toolbar = tb
+
+        # Group 1 (Left): Import Split-Button + Project Library Button
+        import_menu = QMenu(tb)
+        import_menu.addAction(self.act_load_z25)
+        import_menu.addAction(self.act_open_bom)
+        import_menu.addAction(self.act_open_drawing_folder)
+        import_menu.addAction(self.act_select_specs)
+        import_menu.addSeparator()
+        import_menu.addAction(self.act_import_reviewed)
+
+        self.btn_import_menu = QToolButton(tb)
+        self.btn_import_menu.setText("导入")
+        self.btn_import_menu.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_import_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_import_menu.setIconSize(QSize(15, 15))
+        self.btn_import_menu.setFixedHeight(32)
+        self.btn_import_menu.setMenu(import_menu)
+        self.btn_import_menu.setToolTip("点击打开自定义 BOM Excel，或展开载入 Z25-20 / 图纸目录 / 规格目录 / 已复审 Excel")
+        self.btn_import_menu.clicked.connect(self._on_open_custom_bom)
+        tb.addWidget(self.btn_import_menu)
+
+        self.btn_project_library = QPushButton("项目库", tb)
+        self.btn_project_library.setIconSize(QSize(15, 15))
+        self.btn_project_library.setFixedHeight(32)
+        self.btn_project_library.setToolTip("打开设备零件数据库：多项目台账、报价快照、跨项目历史工艺复用及数据库导入/导出 (Ctrl+P)")
+        self.btn_project_library.clicked.connect(self.act_project_library.trigger)
+        tb.addWidget(self.btn_project_library)
+
+        tb.addSeparator()
+
+        # Group 2 (Center-Left): Core Actions
+        self.btn_save_reviews = QPushButton("保存复审", tb)
+        self.btn_save_reviews.setObjectName("accentBtn")
+        self.btn_save_reviews.setIconSize(QSize(15, 15))
+        self.btn_save_reviews.setFixedHeight(32)
+        self.btn_save_reviews.setToolTip("保存全部人工复审调参及 5 套基础参数预置库 (Ctrl+S)")
+        self.btn_save_reviews.clicked.connect(self.act_save_reviews.trigger)
+        tb.addWidget(self.btn_save_reviews)
+
+        self.btn_recalc = QPushButton("重新计算", tb)
+        self.btn_recalc.setIconSize(QSize(15, 15))
+        self.btn_recalc.setFixedHeight(32)
+        self.btn_recalc.setToolTip("重新执行工艺成本核算与交期排程 (F5)")
+        self.btn_recalc.clicked.connect(self.act_recalc.trigger)
+        tb.addWidget(self.btn_recalc)
+
+        export_menu = QMenu(tb)
+        export_menu.addAction(self.act_exp_master)
+        export_menu.addAction(self.act_exp_cards)
+        export_menu.addAction(self.act_exp_quote)
+        export_menu.addSeparator()
+        export_menu.addAction(self.act_open_export_dir)
+
+        self.btn_export_menu = QToolButton(tb)
+        self.btn_export_menu.setObjectName("successBtn")
+        self.btn_export_menu.setText("一键导出")
+        self.btn_export_menu.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_export_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_export_menu.setIconSize(QSize(15, 15))
+        self.btn_export_menu.setFixedHeight(32)
+        self.btn_export_menu.setMenu(export_menu)
+        self.btn_export_menu.setToolTip("点击一键导出全部文件，或展开单项导出 8 表总表/工艺卡/客户报价单")
+        self.btn_export_menu.clicked.connect(self.act_exp_all.trigger)
+        tb.addWidget(self.btn_export_menu)
+
+        # Expanding Spacer
+        spacer = QWidget(tb)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tb.addWidget(spacer)
+
+        # Group 3 (Right): Rate Profile Combo + Presets + Theme Quick Menu
+        self.cb_rate_profile = QComboBox(tb)
+        self.cb_rate_profile.setFixedHeight(32)
+        self.cb_rate_profile.setFixedWidth(174)
+        self.cb_rate_profile.setToolTip("快速切换工厂基准费率方案并实时重算总报价")
+        for label, key in _RATE_PROFILE_OPTIONS:
+            self.cb_rate_profile.addItem(label, key)
+        self.cb_rate_profile.currentIndexChanged.connect(self._on_toolbar_rate_profile_changed)
+        tb.addWidget(self.cb_rate_profile)
+
+        self.btn_presets = QPushButton("基础参数", tb)
+        self.btn_presets.setIconSize(QSize(15, 15))
+        self.btn_presets.setFixedHeight(32)
+        self.btn_presets.setToolTip("跳转到「3. 基础参数预置中心」(Ctrl+,)")
+        self.btn_presets.clicked.connect(self.act_preset_center.trigger)
+        tb.addWidget(self.btn_presets)
+
+        theme_tb_menu = QMenu(tb)
+        for tid in THEME_ORDER:
+            theme_tb_menu.addAction(self._theme_actions[tid])
+        self.btn_theme_menu = QToolButton(tb)
+        self.btn_theme_menu.setText("主题")
+        self.btn_theme_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_theme_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_theme_menu.setIconSize(QSize(15, 15))
+        self.btn_theme_menu.setFixedHeight(32)
+        self.btn_theme_menu.setMenu(theme_tb_menu)
+        self.btn_theme_menu.setToolTip("快速切换 4 套工业 CAD 界面主题")
+        tb.addWidget(self.btn_theme_menu)
+
+    # ------------------------------------------------------------------
+    # Central UI, Compact KPI Strip, Tabs & Collapsible Log Drawer
+    # ------------------------------------------------------------------
+    def _make_kpi_card(
+        self, title: str, value_obj_name: str = "kpiValue"
+    ) -> tuple[QFrame, QLabel, QLabel, QLabel]:
+        frame = QFrame()
+        frame.setObjectName("kpiCard")
+        frame.setMinimumWidth(0)
+        frame.setMaximumHeight(64)
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(9, 5, 9, 5)
+        lay.setSpacing(1)
+        t_lbl = QLabel(title)
+        t_lbl.setObjectName("kpiTitle")
+        v_lbl = QLabel("--")
+        v_lbl.setObjectName(value_obj_name)
+        s_lbl = QLabel("待载入数据")
+        s_lbl.setObjectName("kpiSub")
+        for lbl in (t_lbl, v_lbl, s_lbl):
+            lbl.setMinimumWidth(0)
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            lay.addWidget(lbl)
+        return frame, t_lbl, v_lbl, s_lbl
+
+    def _build_central_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_lay = QVBoxLayout(central)
+        main_lay.setContentsMargins(8, 6, 8, 4)
+        main_lay.setSpacing(6)
+
+        # Compact Collapsible KPI Strip (6 cards)
+        self.kpi_strip = QWidget()
+        kpi_row = QHBoxLayout(self.kpi_strip)
+        kpi_row.setContentsMargins(0, 0, 0, 0)
+        kpi_row.setSpacing(6)
+        c1, self.kpi_quote_title, self.kpi_quote_val, self.kpi_quote_sub = self._make_kpi_card(
+            "最终含税总报价", "kpiValueAccent"
+        )
+        c2, _, self.kpi_self_val, self.kpi_self_sub = self._make_kpi_card(
+            "自制件核算总成本", "kpiValue"
+        )
+        c3, _, self.kpi_pur_val, self.kpi_pur_sub = self._make_kpi_card(
+            "外购与标准件成本", "kpiValue"
+        )
+        c4, _, self.kpi_hours_val, self.kpi_hours_sub = self._make_kpi_card(
+            "总制造工时 / 瓶颈工种", "kpiValue"
+        )
+        c5, _, self.kpi_review_val, self.kpi_review_sub = self._make_kpi_card(
+            "人工复审进度", "kpiValueSuccess"
+        )
+        c6, _, self.kpi_audit_val, self.kpi_audit_sub = self._make_kpi_card(
+            "原表错漏校验", "kpiValueWarn"
+        )
+        for card in (c1, c2, c3, c4, c5, c6):
+            kpi_row.addWidget(card, 1)
+        main_lay.addWidget(self.kpi_strip)
+
+        # Vertical Splitter: Main 6-Tab Workspace (Top) + Collapsible Log Drawer (Bottom)
+        self.main_v_splitter = QSplitter(Qt.Orientation.Vertical)
+
+        self.tabs = QTabWidget()
+        self.tabs.setIconSize(QSize(15, 15))
+        self.tabs.addTab(self._build_tab_parts_review(), "1. 零件复审工作台")
+
+        self.all_steps_widget = AllStepsTableWidget(palette=self._theme_palette)
+        self.all_steps_widget.step_edited.connect(self._on_flat_step_edited)
+        self.all_steps_widget.jump_to_part_requested.connect(self._on_jump_to_part_from_tab2)
+        self.tabs.addTab(self.all_steps_widget, "2. 全工序明细表")
+
+        self.rate_settings = RateSettingsWidget(
+            config_dir=self.config_dir, palette=self._theme_palette
+        )
+        self.rate_settings.rates_changed.connect(self._on_rates_changed)
+        self.tabs.addTab(self.rate_settings, "3. 基础参数预置中心")
+
+        self.tabs.addTab(self._build_tab_cost_validation(), "4. 成本分析与原表错漏校验")
+        self.tabs.addTab(self._build_tab_schedule(), "5. 生产排程与交期预测")
+        self.tabs.addTab(self._build_tab_purchased(), "6. 外购件与标准件明细")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.main_v_splitter.addWidget(self.tabs)
+
+        # Collapsible Bottom Activity Log Drawer
+        self.log_drawer = QWidget()
+        self.log_drawer.setObjectName("logDrawer")
+        self.log_drawer.setMinimumHeight(96)
+        log_lay = QVBoxLayout(self.log_drawer)
+        log_lay.setContentsMargins(6, 4, 6, 4)
+        log_lay.setSpacing(4)
+
+        log_hdr = QHBoxLayout()
+        log_hdr.setContentsMargins(0, 0, 0, 0)
+        log_hdr.setSpacing(6)
+        self.btn_log_toggle = QPushButton("操作与核算日志")
+        self.btn_log_toggle.setObjectName("logToggleBtn")
+        self.btn_log_toggle.setIconSize(QSize(14, 14))
+        self.btn_log_toggle.setFixedHeight(24)
+        self.btn_log_toggle.setToolTip("收起底部操作日志抽屉")
+        self.btn_log_toggle.clicked.connect(lambda: self.set_log_drawer_visible(False, save=True))
+        log_hdr.addWidget(self.btn_log_toggle)
+        log_hdr.addStretch(1)
+
+        self.btn_log_clear = QPushButton("清空")
+        self.btn_log_clear.setProperty("compact", "true")
+        self.btn_log_clear.setIconSize(QSize(13, 13))
+        self.btn_log_clear.setFixedHeight(24)
+        self.btn_log_clear.clicked.connect(lambda: self.log_view.clear())
+        log_hdr.addWidget(self.btn_log_clear)
+        log_lay.addLayout(log_hdr)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("logView")
+        self.log_view.setReadOnly(True)
+        log_lay.addWidget(self.log_view, 1)
+
+        self.main_v_splitter.addWidget(self.log_drawer)
+        self.main_v_splitter.setStretchFactor(0, 1)
+        self.main_v_splitter.setStretchFactor(1, 0)
+        main_lay.addWidget(self.main_v_splitter, 1)
+
+    def _build_tab_parts_review(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(6)
+
+        # 3-Pane Horizontal Workbench: Left (Parts Table) + Center/Right (PartReviewPanel)
+        self.tab1_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # === LEFT PANE (~30% width, min 320px) ===
+        left_pane = QWidget()
+        left_pane.setMinimumWidth(320)
+        left_lay = QVBoxLayout(left_pane)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(5)
+
+        f_row1 = QHBoxLayout()
+        f_row1.setSpacing(5)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜索图号、名称、材料或路线...")
+        self.search_edit.textChanged.connect(self._apply_parts_filter)
+        f_row1.addWidget(self.search_edit, 1)
+
+        self.filter_count_lbl = QLabel("0 项")
+        self.filter_count_lbl.setObjectName("mutedLabel")
+        f_row1.addWidget(self.filter_count_lbl)
+        left_lay.addLayout(f_row1)
+
+        f_row2 = QHBoxLayout()
+        f_row2.setSpacing(4)
+        self.cat_filter = QComboBox()
+        self.cat_filter.addItems(["全部类别", "仅焊接父件", "仅子件/非焊接父件", "铸铁件", "钢件", "型材件"])
+        self.cat_filter.currentIndexChanged.connect(self._apply_parts_filter)
+        f_row2.addWidget(self.cat_filter, 1)
+
+        self.review_status_filter = QComboBox()
+        self.review_status_filter.addItems(["全部复审状态", "仅待复审", "仅存疑待核", "仅已调整", "仅已复审"])
+        self.review_status_filter.currentIndexChanged.connect(self._apply_parts_filter)
+        f_row2.addWidget(self.review_status_filter, 1)
+
+        self.verified_only_chk = QCheckBox("已核验JSON")
+        self.verified_only_chk.toggled.connect(self._apply_parts_filter)
+        f_row2.addWidget(self.verified_only_chk)
+        left_lay.addLayout(f_row2)
+
+        self.parts_table = QTableWidget(0, 18)
+        self.parts_table.setHorizontalHeaderLabels([
+            "复审状态",
+            "图号",
+            "名称",
+            "模块",
+            "材料",
+            "件数",
+            "净重(kg)",
+            "毛坯重(kg)",
+            "材料单价",
+            "工序路线简览",
+            "总工时(h)",
+            "材料/辅料(元)",
+            "加工+铆焊(元)",
+            "热/表处理(元)",
+            "单件成本(元)",
+            "核算成本(元)",
+            "原表参考(元)",
+            "与原表差额(元)",
+        ])
+        self.parts_table.setAlternatingRowColors(True)
+        self.parts_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.parts_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.parts_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.parts_table.setSortingEnabled(True)
+        self.parts_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.parts_table.customContextMenuRequested.connect(self._show_parts_context_menu)
+        self.parts_table.horizontalHeader().setSortIndicator(1, Qt.SortOrder.AscendingOrder)
+        self.parts_table.itemSelectionChanged.connect(self._on_part_row_selected)
+
+        hdr = self.parts_table.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        initial_widths = {
+            0: 66,
+            1: 68,
+            2: 106,
+            3: 80,
+            4: 72,
+            5: 44,
+            6: 66,
+            7: 72,
+            8: 68,
+            9: 130,
+            10: 68,
+            11: 86,
+            12: 88,
+            13: 86,
+            14: 86,
+            15: 82,
+            16: 86,
+            17: 90,
+        }
+        for col, width in initial_widths.items():
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            hdr.resizeSection(col, width)
+        # Reorder visual presentation so priority columns appear up front while preserving logical indices 0..17
+        for visual_pos, logical_col in enumerate((0, 1, 2, 5, 15, 9)):
+            cur_visual = hdr.visualIndex(logical_col)
+            if cur_visual != visual_pos:
+                hdr.moveSection(cur_visual, visual_pos)
+        left_lay.addWidget(self.parts_table, 1)
+        self.tab1_splitter.addWidget(left_pane)
+
+        # === CENTER + RIGHT PANES (PartReviewPanel internal horizontal splitter) ===
+        self.review_panel = PartReviewPanel(palette=self._theme_palette)
+        self.review_panel.override_updated.connect(self._on_part_override_updated)
+        self.review_panel.override_reset.connect(self._on_part_override_reset)
+        self.review_panel.advance_next_unreviewed.connect(self._on_advance_next_unreviewed)
+        self.review_panel.save_requested.connect(self._on_save_all_reviews_clicked)
+        self.review_panel.reuse_history_requested.connect(self._on_reuse_history_for_part)
+        self.tab1_splitter.addWidget(self.review_panel)
+
+        self.tab1_splitter.setStretchFactor(0, 3)
+        self.tab1_splitter.setStretchFactor(1, 7)
+        self.tab1_splitter.setSizes([450, 1050])
+        lay.addWidget(self.tab1_splitter, 1)
+        return tab
+
+    def _build_tab_cost_validation(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        self.cost_charts = CostAnalysisChartsWidget(palette=self._theme_palette)
+        self.cost_charts.setMinimumHeight(310)
+        lay.addWidget(self.cost_charts, 5)
+
+        self.audit_summary_lbl = QLabel("原表错漏校验清单")
+        self.audit_summary_lbl.setObjectName("warnLabel")
+        lay.addWidget(self.audit_summary_lbl)
+
+        self.audit_table = QTableWidget(0, 5)
+        self.audit_table.setHorizontalHeaderLabels([
+            "严重级别",
+            "图号",
+            "问题类别",
+            "详细校验说明",
+            "原表金额影响(元)",
+        ])
+        self.audit_table.setAlternatingRowColors(True)
+        self.audit_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.audit_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        hdr = self.audit_table.horizontalHeader()
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for col in (0, 1, 2, 4):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        lay.addWidget(self.audit_table, 5)
+        return tab
+
+    def _build_tab_schedule(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        self.schedule_charts = ScheduleChartsWidget(palette=self._theme_palette)
+        self.schedule_charts.setMinimumHeight(320)
+        lay.addWidget(self.schedule_charts, 5)
+
+        tables_split = QSplitter(Qt.Orientation.Horizontal)
+
+        self.wc_load_table = QTableWidget(0, 7)
+        self.wc_load_table.setHorizontalHeaderLabels([
+            "工种/工作中心",
+            "总工时(h)",
+            "台数",
+            "有效日产能(h)",
+            "负荷天数",
+            "相对负荷%",
+            "状态",
+        ])
+        self.wc_load_table.setAlternatingRowColors(True)
+        self.wc_load_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.wc_load_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        tables_split.addWidget(self.wc_load_table)
+
+        self.stage_table = QTableWidget(0, 6)
+        self.stage_table.setHorizontalHeaderLabels([
+            "阶段",
+            "阶段名称",
+            "开始(天)",
+            "工期(天)",
+            "结束(天)",
+            "说明",
+        ])
+        self.stage_table.setAlternatingRowColors(True)
+        self.stage_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        s_hdr = self.stage_table.horizontalHeader()
+        s_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for col in range(5):
+            s_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        tables_split.addWidget(self.stage_table)
+        tables_split.setSizes([520, 760])
+
+        lay.addWidget(tables_split, 5)
+        return tab
+
+    def _build_tab_purchased(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        btn_row = QHBoxLayout()
+        self.btn_add_purchased = QPushButton("新增外购/标准件")
+        self.btn_add_purchased.setObjectName("primaryBtn")
+        self.btn_del_purchased = QPushButton("删除选中行")
+        self.btn_del_purchased.setObjectName("dangerBtn")
+        self.btn_save_purchased = QPushButton("保存外购清单")
+        self.btn_save_purchased.setObjectName("successBtn")
+        self.btn_reset_purchased = QPushButton("恢复默认清单")
+
+        self.btn_add_purchased.clicked.connect(self._on_add_purchased_item)
+        self.btn_del_purchased.clicked.connect(self._on_del_purchased_item)
+        self.btn_save_purchased.clicked.connect(self._on_save_purchased_bom)
+        self.btn_reset_purchased.clicked.connect(self._on_reset_purchased_bom)
+
+        for b in (
+            self.btn_add_purchased,
+            self.btn_del_purchased,
+            self.btn_save_purchased,
+            self.btn_reset_purchased,
+        ):
+            b.setProperty("compact", "true")
+            b.setIconSize(QSize(14, 14))
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        self.purchased_total_lbl = QLabel("外购件合计：¥0.00")
+        self.purchased_total_lbl.setObjectName("accentLabel")
+        btn_row.addWidget(self.purchased_total_lbl)
+        lay.addLayout(btn_row)
+
+        self.purchased_table = QTableWidget(0, 9)
+        self.purchased_table.setHorizontalHeaderLabels([
+            "编号",
+            "名称",
+            "规格型号",
+            "类别",
+            "单台数量",
+            "估算单价(元)",
+            "单台小计(元)",
+            "采购周期(天)",
+            "备注/供应商",
+        ])
+        self.purchased_table.setAlternatingRowColors(True)
+        self.purchased_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.purchased_table.itemChanged.connect(self._on_purchased_item_edited)
+        p_hdr = self.purchased_table.horizontalHeader()
+        p_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        p_hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        for col in (0, 1, 3, 4, 5, 6, 7):
+            p_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        lay.addWidget(self.purchased_table, 1)
+        return tab
+
+    def _build_statusbar(self) -> None:
+        sb = QStatusBar(self)
+        self.setStatusBar(sb)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMaximumWidth(220)
+        self.progress_bar.setVisible(False)
+        sb.addPermanentWidget(self.progress_bar)
+
+        self.btn_status_log = QPushButton("日志")
+        self.btn_status_log.setObjectName("statusFlatBtn")
+        self.btn_status_log.setIconSize(QSize(14, 14))
+        self.btn_status_log.setFixedHeight(24)
+        self.btn_status_log.setToolTip("展开或收起底部操作与核算日志抽屉")
+        self.btn_status_log.clicked.connect(
+            lambda: self.set_log_drawer_visible(not self.log_drawer.isVisible(), save=True)
+        )
+        sb.addPermanentWidget(self.btn_status_log)
+
+        self.btn_status_review = QPushButton("复审: 0/0")
+        self.btn_status_review.setObjectName("statusFlatBtn")
+        self.btn_status_review.setIconSize(QSize(14, 14))
+        self.btn_status_review.setFixedHeight(24)
+        self.btn_status_review.setToolTip("点击跳转到下一个待复审零件")
+        self.btn_status_review.clicked.connect(self.jump_to_next_unreviewed)
+        sb.addPermanentWidget(self.btn_status_review)
+
+        self.btn_status_db = QPushButton("数据库: mfg_quote.db")
+        self.btn_status_db.setObjectName("statusFlatBtn")
+        self.btn_status_db.setIconSize(QSize(14, 14))
+        self.btn_status_db.setFixedHeight(24)
+        self.btn_status_db.setMaximumWidth(170)
+        self.btn_status_db.setToolTip("点击打开设备零件数据库管理与多项目台账")
+        self.btn_status_db.clicked.connect(lambda: self.open_project_library(tab_index=0))
+        sb.addPermanentWidget(self.btn_status_db)
+
+        self.btn_status_companion_docs = QPushButton("工艺文档: 未载入")
+        self.btn_status_companion_docs.setObjectName("statusFlatBtn")
+        self.btn_status_companion_docs.setIconSize(QSize(14, 14))
+        self.btn_status_companion_docs.setFixedHeight(24)
+        self.btn_status_companion_docs.setMaximumWidth(200)
+        self.btn_status_companion_docs.setToolTip(f"点击在资源管理器打开图纸目录 {COMPANION_DOCS_DIRNAME}")
+        self.btn_status_companion_docs.clicked.connect(self._on_open_current_companion_docs_dir)
+        sb.addPermanentWidget(self.btn_status_companion_docs)
+
+        self.btn_status_export_dir = QPushButton("导出目录")
+        self.btn_status_export_dir.setObjectName("statusFlatBtn")
+        self.btn_status_export_dir.setIconSize(QSize(14, 14))
+        self.btn_status_export_dir.setFixedHeight(24)
+        self.btn_status_export_dir.setMaximumWidth(190)
+        self.btn_status_export_dir.clicked.connect(self._on_open_export_dir)
+        sb.addPermanentWidget(self.btn_status_export_dir)
+
+        status_theme_menu = QMenu(sb)
+        for tid in THEME_ORDER:
+            status_theme_menu.addAction(self._theme_actions[tid])
+        self.btn_status_theme = QPushButton("主题")
+        self.btn_status_theme.setObjectName("statusFlatBtn")
+        self.btn_status_theme.setIconSize(QSize(14, 14))
+        self.btn_status_theme.setFixedHeight(24)
+        self.btn_status_theme.setMenu(status_theme_menu)
+        self.btn_status_theme.setToolTip("快速切换界面主题")
+        sb.addPermanentWidget(self.btn_status_theme)
+
+        self.lbl_status_version = QLabel(f"v{__version__}")
+        self.lbl_status_version.setObjectName("mutedLabel")
+        sb.addPermanentWidget(self.lbl_status_version)
+
+        sb.showMessage("就绪：通过「导入」菜单载入 Z25-20 项目或直接拖入 BOM / 规格目录开始分析。")
+
+    # ------------------------------------------------------------------
+    # Theme, View Preferences & Activity Logging
+    # ------------------------------------------------------------------
+    def _persist_ui_prefs(self) -> None:
+        saved = save_ui_prefs(self._ui_prefs, self.config_dir)
+        if saved is None:
+            self.append_log(f"[警告] 无法写入界面偏好设置：{self.config_dir / 'ui_settings.json'}")
+
+    def append_log(self, msg: str) -> None:
+        """Append a timestamped message to the collapsible bottom activity log drawer."""
+        if not hasattr(self, "log_view"):
+            return
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.log_view.appendPlainText(f"[{ts}] {msg}")
+        vbar = self.log_view.verticalScrollBar()
+        if vbar is not None:
+            vbar.setValue(vbar.maximum())
+
+    def set_kpi_strip_visible(self, visible: bool, *, save: bool = True) -> None:
+        """Show or hide the top KPI summary strip and optionally persist preference."""
+        flag = bool(visible)
+        self.kpi_strip.setVisible(flag)
+        self._ui_prefs.show_kpi_strip = flag
+        self.act_toggle_kpi.blockSignals(True)
+        self.act_toggle_kpi.setChecked(flag)
+        self.act_toggle_kpi.blockSignals(False)
+        if save:
+            self._persist_ui_prefs()
+
+    def set_log_drawer_visible(self, visible: bool, *, save: bool = True) -> None:
+        """Expand or collapse the bottom activity log drawer and optionally persist preference."""
+        flag = bool(visible)
+        sizes = self.main_v_splitter.sizes()
+        if not flag and self.log_drawer.isVisible() and len(sizes) >= 2 and sizes[1] > 40:
+            self._last_log_height = sizes[1]
+
+        self.log_drawer.setVisible(flag)
+        self._ui_prefs.show_log_drawer = flag
+        self.act_toggle_log.blockSignals(True)
+        self.act_toggle_log.setChecked(flag)
+        self.act_toggle_log.blockSignals(False)
+
+        if flag:
+            total_h = max(sum(sizes), self.main_v_splitter.height(), 500)
+            target_h = max(110, min(self._last_log_height, total_h // 2))
+            self.main_v_splitter.setSizes([max(260, total_h - target_h), target_h])
+
+        self._refresh_theme_icons()
+        if save:
+            self._persist_ui_prefs()
+
+    def _refresh_theme_icons(self) -> None:
+        p = self._theme_palette
+        fg = p.text_secondary
+        dis = p.text_disabled
+        white = "#ffffff"
+
+        # MenuBar submenu icons
+        self.menu_theme.setIcon(make_icon("palette", fg, disabled_color=dis, size=14))
+        self.menu_database.setIcon(make_icon("database", fg, disabled_color=dis, size=14))
+
+        # Toolbar icons
+        self.btn_import_menu.setIcon(make_icon("import", fg, disabled_color=dis, size=15))
+        self.btn_project_library.setIcon(make_icon("database", fg, disabled_color=dis, size=15))
+        self.btn_save_reviews.setIcon(make_icon("save", white, disabled_color=dis, size=15))
+        self.btn_recalc.setIcon(make_icon("refresh", fg, disabled_color=dis, size=15))
+        self.btn_export_menu.setIcon(make_icon("export", white, disabled_color=dis, size=15))
+        self.btn_presets.setIcon(make_icon("sliders", fg, disabled_color=dis, size=15))
+        self.btn_theme_menu.setIcon(make_icon("palette", fg, disabled_color=dis, size=15))
+
+        # Main 6 Tabs icons
+        for idx, name in enumerate(("wrench", "layers", "sliders", "chart", "calendar", "package")):
+            self.tabs.setTabIcon(idx, make_icon(name, fg, disabled_color=dis, size=15))
+
+        # Tab 6 purchased buttons
+        self.btn_add_purchased.setIcon(make_icon("plus", white, disabled_color=dis, size=14))
+        self.btn_del_purchased.setIcon(make_icon("trash", white, disabled_color=dis, size=14))
+        self.btn_save_purchased.setIcon(make_icon("save", white, disabled_color=dis, size=14))
+        self.btn_reset_purchased.setIcon(make_icon("reset", fg, disabled_color=dis, size=14))
+
+        # Log drawer icons
+        chevron = "chevron-down" if self.log_drawer.isVisible() else "chevron-right"
+        self.btn_log_toggle.setIcon(make_icon(chevron, fg, disabled_color=dis, size=14))
+        self.btn_log_clear.setIcon(make_icon("trash", fg, disabled_color=dis, size=13))
+
+        # Status bar icons
+        self.btn_status_log.setIcon(make_icon("terminal", fg, disabled_color=dis, size=14))
+        self.btn_status_review.setIcon(make_icon("check", p.kpi_success_fg, disabled_color=dis, size=14))
+        self.btn_status_db.setIcon(make_icon("database", p.kpi_accent_fg, disabled_color=dis, size=14))
+        self.btn_status_companion_docs.setIcon(make_icon("folder", fg, disabled_color=dis, size=14))
+        self.btn_status_export_dir.setIcon(make_icon("folder", fg, disabled_color=dis, size=14))
+        self.btn_status_theme.setIcon(make_icon("palette", fg, disabled_color=dis, size=14))
+
+    def _ensure_app_stylesheet(self, theme_id: str) -> None:
+        qss = get_theme_qss(theme_id)
+        if self._embedded:
+            if self.styleSheet() != qss:
+                self.setStyleSheet(qss)
+            return
+        app = QApplication.instance()
+        if app is not None:
+            if app.styleSheet() != qss:
+                app.setStyleSheet(qss)
+        elif self.styleSheet() != qss:
+            self.setStyleSheet(qss)
+
+    def apply_embedded_theme(self, theme_id: str) -> None:
+        """Apply a host bp2sw theme ID onto this embedded workbench without touching QApplication QSS."""
+        mapped_id = _EMBEDDED_THEME_MAP.get(str(theme_id or "").strip(), "dark_cad")
+        self.apply_theme(mapped_id, save=False)
+
+    def apply_theme(self, theme_id: str, *, save: bool = True) -> None:
+        """Apply one of the 4 industrial CAD themes live across QSS, icons, tables, viewer, and Matplotlib."""
+        palette = get_theme_palette(theme_id)
+        self._theme_palette = palette
+        self._ui_prefs.theme = palette.id
+
+        self._ensure_app_stylesheet(palette.id)
+
+        for tid, act in self._theme_actions.items():
+            act.blockSignals(True)
+            act.setChecked(tid == palette.id)
+            act.blockSignals(False)
+
+        self.review_panel.apply_theme(palette)
+        self.all_steps_widget.apply_theme(palette)
+        self.rate_settings.apply_theme(palette)
+        self.cost_charts.apply_theme(palette)
+        self.schedule_charts.apply_theme(palette)
+        if self._project_library_dialog is not None:
+            self._project_library_dialog.apply_theme(palette)
+
+        self._refresh_theme_icons()
+        self._refresh_status_pills()
+
+        if self.result is not None:
+            self._restyle_parts_table()
+            self._populate_audit_tab(self.result)
+            self._populate_schedule_tab(self.result)
+
+        if save:
+            self._persist_ui_prefs()
+            self.append_log(f"已切换界面主题：{palette.label}")
+
+    def _refresh_status_pills(self) -> None:
+        if self.result is not None:
+            self.btn_status_review.setText(
+                f"复审: {self.result.reviewed_part_count}/{self.result.total_part_types}"
+            )
+        else:
+            self.btn_status_review.setText("复审: 0/0")
+
+        self.btn_status_db.setText(f"数据库: {self.db.db_path.name}")
+        self.btn_status_db.setToolTip(f"当前设备零件数据库：{self.db.db_path}\n点击打开多项目台账与数据库管理")
+
+        if self.drawing_root_dir is not None:
+            folder_name = self.drawing_root_dir.name or str(self.drawing_root_dir)
+            docs_dir = self.drawing_root_dir / COMPANION_DOCS_DIRNAME
+            self.btn_status_companion_docs.setText(
+                f"工艺文档: {folder_name}\\{COMPANION_DOCS_DIRNAME}"
+            )
+            self.btn_status_companion_docs.setToolTip(
+                f"点击打开图纸伴生工艺文档目录：{docs_dir}\n自动同步：{'开启' if self._sync_companion_docs else '关闭'}"
+            )
+        else:
+            self.btn_status_companion_docs.setText("工艺文档: 未载入")
+            self.btn_status_companion_docs.setToolTip(f"载入项目后自动关联图纸目录 {COMPANION_DOCS_DIRNAME}")
+
+        exp_name = self.export_dir.name or str(self.export_dir)
+        self.btn_status_export_dir.setText(f"导出: {exp_name}")
+        self.btn_status_export_dir.setToolTip(f"点击打开导出目录：{self.export_dir}")
+
+        short_theme = self._theme_palette.label.split(" (", 1)[0]
+        self.btn_status_theme.setText(f"主题: {short_theme}")
+
+    def set_sync_companion_docs(self, enabled: bool, *, save: bool = True) -> None:
+        """Toggle automatic saving of companion docs into `<drawing_root>/_工艺文档`."""
+        flag = bool(enabled)
+        self._sync_companion_docs = flag
+        self._ui_prefs.sync_drawing_folder_docs = flag
+        self.act_sync_companion_docs.blockSignals(True)
+        self.act_sync_companion_docs.setChecked(flag)
+        self.act_sync_companion_docs.blockSignals(False)
+        self._refresh_status_pills()
+        if save:
+            self._persist_ui_prefs()
+            self.append_log(
+                f"保存时自动同步图纸目录 {COMPANION_DOCS_DIRNAME}：{'已开启' if flag else '已关闭'}"
+            )
+
+    # ------------------------------------------------------------------
+    # Drag-and-Drop Support
+    # ------------------------------------------------------------------
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            if any(u.isLocalFile() for u in mime.urls()):
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            event.ignore()
+            return
+        local_paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+        if not local_paths:
+            event.ignore()
+            return
+        self.handle_dropped_paths(local_paths)
+        event.acceptProposedAction()
+
+    @staticmethod
+    def _is_reviewed_workbook(xlsx_path: Path) -> bool:
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+        try:
+            return bool(_REVIEWED_WORKBOOK_SHEETS.intersection(wb.sheetnames))
+        finally:
+            wb.close()
+
+    def handle_dropped_paths(self, paths: List[str]) -> str:
+        """Classify dropped local paths (project folder / reviewed Excel / BOM Excel / specs JSON dir) safely."""
+        xlsx_candidates: List[Path] = []
+        project_folders: List[Path] = []
+        spec_dirs: List[Path] = []
+
+        for raw in paths:
+            if not raw:
+                continue
+            p = Path(raw)
+            if not p.exists():
+                continue
+            if p.is_file() and p.suffix.lower() == ".xlsx":
+                xlsx_candidates.append(p)
+            elif p.is_dir():
+                has_companion_manifest = (
+                    (p / COMPANION_DOCS_DIRNAME / MANIFEST_FILENAME).is_file()
+                    or (p.name == COMPANION_DOCS_DIRNAME and (p / MANIFEST_FILENAME).is_file())
+                )
+                if has_companion_manifest:
+                    project_folders.append(p)
+                    continue
+                try:
+                    has_json = any(
+                        child.is_file() and child.suffix.lower() == ".json"
+                        for child in p.iterdir()
+                    )
+                except OSError:
+                    has_json = False
+                if has_json:
+                    spec_dirs.append(p)
+
+        if not xlsx_candidates and not project_folders and not spec_dirs:
+            msg = "拖入的文件不受支持（请拖入 .xlsx BOM/复审总表、含 _工艺文档 的图纸目录或含 .json 规格目录）。"
+            self.statusBar().showMessage(msg)
+            self.append_log(f"[拖放忽略] {msg}")
+            return "ignored"
+
+        try:
+            if project_folders and not xlsx_candidates:
+                chosen_folder = project_folders[0]
+                discovered = discover_project_in_folder(chosen_folder)
+                if discovered is None:
+                    raise ValueError(f"图纸目录中未找到有效的 BOM Excel：{chosen_folder}")
+                bom_p, specs_p, bp_p = discovered
+                self.load_project(bom_p, specs_p, bp_p)
+                self.append_log(f"[拖放图纸目录] 已自动载入项目：{chosen_folder.name} ({bom_p.name})")
+                return "project_folder"
+
+            if spec_dirs and not xlsx_candidates:
+                chosen_dir = spec_dirs[0]
+                if self.bom_path is not None:
+                    self.load_project(self.bom_path, chosen_dir, self.blueprints_dir)
+                else:
+                    self.specs_dir = chosen_dir
+                    self.statusBar().showMessage(f"已设定图纸规格目录：{chosen_dir}")
+                self.append_log(f"[拖放] 已加载图纸规格目录：{chosen_dir}")
+                return "specs_dir"
+
+            xlsx_path = xlsx_candidates[0]
+            target_specs = spec_dirs[0] if spec_dirs else self.specs_dir
+
+            if self.result is not None and self._is_reviewed_workbook(xlsx_path):
+                cnt = self.import_reviewed_excel(xlsx_path)
+                if spec_dirs:
+                    self.specs_dir = target_specs
+                msg = f"已拖放导入已复审 Excel（{xlsx_path.name}），更新 {cnt} 项零件复审并重算总成本"
+                self.statusBar().showMessage(msg)
+                self.append_log(f"[拖放导入] {msg}")
+                return "reviewed_excel"
+
+            self.load_project(xlsx_path, target_specs, self.blueprints_dir)
+            self.append_log(f"[拖放载入] 已加载 BOM Excel：{xlsx_path.name}")
+            return "bom_excel"
+        except Exception as exc:
+            err_msg = f"拖放处理失败：{type(exc).__name__}: {exc}"
+            self.statusBar().showMessage(err_msg)
+            self.append_log(f"[拖放失败] {err_msg}")
+            return "error"
+
+    # ------------------------------------------------------------------
+    # Config Persistence & Rate Profile Sync
+    # ------------------------------------------------------------------
+    def _sync_rate_profile_combo(self, preset_name: str) -> None:
+        self._syncing_rate_profile = True
+        try:
+            idx = self.cb_rate_profile.findText(preset_name)
+            if idx >= 0:
+                self.cb_rate_profile.setCurrentIndex(idx)
+            self.cb_rate_profile.setToolTip(f"当前费率方案：{preset_name}")
+        finally:
+            self._syncing_rate_profile = False
+
+    def _on_toolbar_rate_profile_changed(self, idx: int) -> None:
+        if self._syncing_rate_profile or idx < 0:
+            return
+        key = str(self.cb_rate_profile.itemData(idx) or "")
+        if key == "workshop":
+            self.rate_settings.apply_workshop_preset()
+        elif key == "flat40":
+            self.rate_settings.apply_flat40_preset()
+        elif key == "high_tier":
+            self.rate_settings.apply_high_tier_preset()
+
+    def _load_persisted_configs(self) -> None:
+        ensure_writable_config_dir(self.config_dir)
+        try:
+            ShopRatesConfig.bootstrap_default_configs(self.config_dir)
+            self._rates = ShopRatesConfig.load_all_presets(self.config_dir, bootstrap=False)
+        except Exception as exc:
+            self._rates = ShopRatesConfig.workshop_standard_rates()
+            QMessageBox.warning(
+                self,
+                "基础参数预置库读取异常",
+                f"本地基础参数预置库存在损坏或格式错误，已回退默认车间实务基准:\n{self.config_dir}\n{exc}",
+            )
+
+        self.rate_settings.load_rates(self._rates)
+        self.review_panel.set_rates(self._rates)
+        self._sync_rate_profile_combo(self._rates.preset_name)
+
+        reviews_path = self.config_dir / "part_reviews.json"
+        legacy_path = self.config_dir / "process_overrides.json"
+        if not self.db.list_projects() and (reviews_path.exists() or legacy_path.exists()):
+            try:
+                self._legacy_global_reviews = load_part_reviews(
+                    reviews_path, legacy_overrides_path=legacy_path
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "复审配置读取异常",
+                    f"本地人工复审配置文件损坏:\n{reviews_path}\n{exc}",
+                )
+
+    def save_all_reviews_and_rates(
+        self,
+        *,
+        snapshot_label: Optional[str] = None,
+        snapshot_notes: str = "",
+    ) -> tuple[Path, Path]:
+        """Flush edits, recalculate, persist 5 presets + SQLite DB (+ presets & WAL checkpoint) + companion docs."""
+        self.review_panel.flush_pending_edits()
+        self._rates = self.rate_settings.collect_rates()
+        self.review_panel.set_rates(self._rates)
+        self._sync_rate_profile_combo(self._rates.preset_name)
+        self.recalculate()
+
+        reviews_path = save_part_reviews(self.config_dir / "part_reviews.json", self._part_reviews)
+        if self._external_mode and self.export_dir is not None:
+            try:
+                self.export_dir.mkdir(parents=True, exist_ok=True)
+                save_part_reviews(self.export_dir / "part_reviews.json", self._part_reviews)
+            except (PermissionError, OSError) as exc:
+                self.append_log(
+                    f"[警告] 无法写入项目报价目录复审文件 ({self.export_dir / 'part_reviews.json'})：{exc}"
+                )
+        saved_presets = self._rates.save_all_presets(self.config_dir)
+        self.db.save_presets_snapshot(self._rates)
+
+        if self.result is not None and self.project_key and (self.result.parts or not self._external_mode):
+            self.last_project_id = self.db.save_project_state(
+                self.result,
+                self._part_reviews,
+                project_key=self.project_key,
+                drawing_root_dir=self.drawing_root_dir,
+                bom_path=self.bom_path,
+                specs_dir=self.specs_dir,
+                blueprints_dir=self.blueprints_dir,
+                snapshot_label=snapshot_label,
+                snapshot_notes=snapshot_notes,
+            )
+
+        self.db.checkpoint()
+
+        self.last_companion_docs_dir = None
+        if (
+            self._sync_companion_docs
+            and self.result is not None
+            and self.drawing_root_dir is not None
+        ):
+            try:
+                synced = sync_companion_docs(
+                    self.drawing_root_dir,
+                    self.result,
+                    self._part_reviews,
+                    bom_path=self.bom_path,
+                    specs_dir=self.specs_dir,
+                    blueprints_dir=self.blueprints_dir,
+                )
+                self.last_companion_docs_dir = synced["docs_dir"]
+                self.append_log(f"已同步图纸伴生工艺文档：{self.last_companion_docs_dir}")
+            except (PermissionError, OSError, ValueError) as exc:
+                self.append_log(
+                    f"[警告] 图纸目录 {COMPANION_DOCS_DIRNAME} 同步失败（本地数据库已保存成功）：{exc}"
+                )
+
+        self._reviews_dirty = False
+        self._refresh_status_pills()
+        self._refresh_library_dialog_if_open()
+        self.append_log(
+            f"已保存复审调参、5 套基础参数预置库及本地数据库 ({self.db.db_path.name})。"
+        )
+        return reviews_path, saved_presets["shop_rates"]
+
+    def _persist_current_reviews_quietly(self, *, flush_panel: bool = True) -> None:
+        """Persist current in-memory reviews quietly to export_dir, SQLite DB, and existing companion docs."""
+        if flush_panel and hasattr(self, "review_panel") and shiboken6.isValid(self.review_panel):
+            try:
+                self.review_panel.flush_pending_edits()
+            except RuntimeError as exc:
+                logger.warning("Failed flushing review panel edits: %s", exc)
+
+        if self._external_mode and self.export_dir is not None:
+            try:
+                self.export_dir.mkdir(parents=True, exist_ok=True)
+                save_part_reviews(self.export_dir / "part_reviews.json", self._part_reviews)
+            except OSError as exc:
+                logger.warning("Failed persisting external part_reviews.json: %s", exc)
+
+        if self.result is not None and self.project_key and (self.result.parts or not self._external_mode):
+            try:
+                self.last_project_id = self.db.save_project_state(
+                    self.result,
+                    self._part_reviews,
+                    project_key=self.project_key,
+                    drawing_root_dir=self.drawing_root_dir,
+                    bom_path=self.bom_path,
+                    specs_dir=self.specs_dir,
+                    blueprints_dir=self.blueprints_dir,
+                )
+            except (ValueError, sqlite3.Error, OSError) as exc:
+                logger.warning("Failed persisting SQLite project state: %s", exc)
+
+        if (
+            self._sync_companion_docs
+            and self.result is not None
+            and self.drawing_root_dir is not None
+            and (self.drawing_root_dir / COMPANION_DOCS_DIRNAME).is_dir()
+        ):
+            try:
+                synced = sync_companion_docs(
+                    self.drawing_root_dir,
+                    self.result,
+                    self._part_reviews,
+                    bom_path=self.bom_path,
+                    specs_dir=self.specs_dir,
+                    blueprints_dir=self.blueprints_dir,
+                    include_html_summary=False,
+                )
+                self.last_companion_docs_dir = synced["docs_dir"]
+            except (PermissionError, OSError, ValueError) as exc:
+                logger.warning("Failed updating companion docs quietly: %s", exc)
+
+        if getattr(self, "db", None) is not None:
+            try:
+                self.db.checkpoint()
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("SQLite WAL checkpoint failed during quiet persist: %s", exc)
+
+        self._reviews_dirty = False
+
+    # ------------------------------------------------------------------
+    # Project Loading & Recalculation (Dual-Track Project-Isolated)
+    # ------------------------------------------------------------------
+    def _resolve_project_reviews_dual_track(
+        self,
+        *,
+        bom_path: Path,
+        drawing_root_dir: Optional[Path],
+        project_key: str,
+        parts: List[PartItem],
+    ) -> tuple[Dict[str, PartReviewOverride], Optional[dict], bool]:
+        """Resolve isolated per-project reviews comparing SQLite DB vs `<drawing_root>/_工艺文档` timestamps."""
+        db_reviews, db_ts = self.db.load_project_reviews(project_key)
+        db_exists = db_ts is not None
+
+        manifest: Optional[dict] = None
+        doc_reviews: Dict[str, PartReviewOverride] = {}
+        doc_ts: Optional[str] = None
+        doc_exists = False
+
+        if drawing_root_dir is not None:
+            raw_manifest, raw_doc_reviews, raw_doc_ts = load_companion_docs(drawing_root_dir)
+            if (raw_manifest is not None or raw_doc_ts is not None) and _companion_manifest_matches_bom(
+                raw_manifest, drawing_root_dir, bom_path
+            ):
+                manifest = raw_manifest
+                doc_reviews = raw_doc_reviews
+                doc_ts = raw_doc_ts
+                doc_exists = True
+
+        if db_exists and doc_exists:
+            db_dt = parse_iso_timestamp(db_ts)
+            doc_dt = parse_iso_timestamp(doc_ts)
+            if doc_dt is not None and db_dt is not None:
+                if doc_dt > db_dt:
+                    return doc_reviews, manifest, False
+                if db_dt > doc_dt:
+                    return db_reviews, manifest, False
+            # Tie or unparseable timestamp: prefer doc_reviews if non-empty, else db_reviews
+            chosen = doc_reviews if doc_reviews else db_reviews
+            return chosen, manifest, False
+
+        if doc_exists:
+            return doc_reviews, manifest, False
+        if db_exists:
+            return db_reviews, manifest, False
+
+        # Neither DB nor companion docs has a record for this project:
+        # Migrate legacy global config/part_reviews.json ONCE only for Z25-20!
+        if (
+            self._legacy_global_reviews
+            and not self._legacy_reviews_migrated
+            and _is_legacy_z25_bom(bom_path)
+        ):
+            valid_dnos = {p.drawing_no for p in parts}
+            migrated = {
+                dno: ov.model_copy(deep=True)
+                for dno, ov in self._legacy_global_reviews.items()
+                if dno in valid_dnos
+            }
+            return migrated, manifest, True
+
+        return {}, manifest, False
+
+    def load_z25_project(self) -> None:
+        """Load the default real Z25-20 BOM Excel, JSON specs, blueprints, and purchased BOM."""
+        self.load_project(
+            bom_path=DEFAULT_Z25_BOM_XLSX,
+            specs_dir=DEFAULT_Z25_SPECS_DIR if DEFAULT_Z25_SPECS_DIR.exists() else None,
+            blueprints_dir=DEFAULT_Z25_BLUEPRINTS_DIR if DEFAULT_Z25_BLUEPRINTS_DIR.exists() else None,
+        )
+
+    def load_project(
+        self,
+        bom_path: Path,
+        specs_dir: Optional[Path] = None,
+        blueprints_dir: Optional[Path] = None,
+    ) -> None:
+        next_parts = load_z25_bom_excel(bom_path)
+        if specs_dir is not None and specs_dir.exists():
+            next_parts = merge_json_specs(next_parts, specs_dir, blueprints_dir)
+
+        saved_pur_path = self.config_dir / "purchased_bom.json"
+        if saved_pur_path.exists():
+            next_purchased = load_purchased_bom(saved_pur_path)
+        else:
+            next_purchased = load_purchased_bom(specs_dir)
+
+        next_drawing_root = resolve_drawing_root_dir(bom_path, specs_dir, blueprints_dir)
+        next_project_key = canonical_project_key(bom_path, next_drawing_root)
+
+        resolved_reviews, companion_manifest, used_legacy_migration = (
+            self._resolve_project_reviews_dual_track(
+                bom_path=bom_path,
+                drawing_root_dir=next_drawing_root,
+                project_key=next_project_key,
+                parts=next_parts,
+            )
+        )
+
+        if _is_legacy_z25_bom(bom_path):
+            next_project_name = "板式送料机 Z25-20"
+        elif companion_manifest and str(companion_manifest.get("project_name") or "").strip():
+            next_project_name = str(companion_manifest["project_name"]).strip()
+        else:
+            next_project_name = bom_path.stem
+
+        next_findings = audit_bom(next_parts, xlsx_path=bom_path)
+        next_result = analyze_project(
+            next_parts,
+            next_purchased,
+            self._rates,
+            audit_findings=next_findings,
+            project_name=next_project_name,
+            bom_path=str(bom_path),
+            specs_dir=str(specs_dir or ""),
+            review_overrides=resolved_reviews,
+        )
+
+        # Commit project state transactionally only after parsing & analysis succeed
+        self._external_mode = False
+        self._external_source_label = ""
+        self.bom_path = bom_path
+        self.specs_dir = specs_dir
+        self.blueprints_dir = blueprints_dir
+        self.drawing_root_dir = next_drawing_root
+        self.project_key = next_project_key
+        self.project_name = next_project_name
+        self._raw_parts = next_parts
+        self._purchased_items = next_purchased
+        self._audit_findings = next_findings
+        self._part_reviews = resolved_reviews
+        self._reviews_dirty = False
+        self.result = next_result
+        if used_legacy_migration:
+            self._legacy_reviews_migrated = True
+
+        # Upsert project into SQLite immediately (no snapshot spam and NO disk write to drawing folder on load!)
+        if self.project_key:
+            self.last_project_id = self.db.save_project_state(
+                next_result,
+                self._part_reviews,
+                project_key=self.project_key,
+                drawing_root_dir=self.drawing_root_dir,
+                bom_path=self.bom_path,
+                specs_dir=self.specs_dir,
+                blueprints_dir=self.blueprints_dir,
+            )
+
+        self._refresh_all_views()
+        self._refresh_library_dialog_if_open()
+
+        msg = (
+            f"已载入 {bom_path.name}（{len(next_parts)} 种自制零件，"
+            f"{sum(1 for p in next_parts if p.has_json_spec)} 种已核验JSON规格）"
+        )
+        self.statusBar().showMessage(msg)
+        self.append_log(msg)
+
+    def _resolve_external_reviews(
+        self,
+        exp_dir: Path,
+        project_key: str,
+    ) -> Dict[str, PartReviewOverride]:
+        """Resolve newest valid PartReviewOverride map across exp_dir/part_reviews.json, companion docs, and SQLite."""
+        candidates: List[tuple[Optional[datetime.datetime], bool, Dict[str, PartReviewOverride]]] = []
+
+        direct_path = exp_dir / "part_reviews.json"
+        if direct_path.is_file():
+            try:
+                direct_revs = load_part_reviews(direct_path)
+                mtime = direct_path.stat().st_mtime
+                direct_dt = datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc)
+                candidates.append((direct_dt, bool(direct_revs), direct_revs))
+            except (ValueError, OSError) as exc:
+                self.append_log(f"[警告] 读取项目目录复审配置失败 ({direct_path.name})：{exc}")
+
+        try:
+            _manifest, doc_revs, doc_ts = load_companion_docs(exp_dir)
+            if _manifest is not None or doc_ts is not None:
+                candidates.append((parse_iso_timestamp(doc_ts), bool(doc_revs), doc_revs))
+        except (ValueError, OSError) as exc:
+            self.append_log(f"[警告] 读取伴生工艺文档复审配置失败 ({exp_dir / COMPANION_DOCS_DIRNAME})：{exc}")
+
+        if project_key:
+            try:
+                db_revs, db_ts = self.db.load_project_reviews(project_key)
+                if db_ts is not None:
+                    candidates.append((parse_iso_timestamp(db_ts), bool(db_revs), db_revs))
+            except (ValueError, sqlite3.Error) as exc:
+                self.append_log(f"[警告] 读取数据库项目复审配置失败 ({project_key})：{exc}")
+
+        chosen: Dict[str, PartReviewOverride] = {}
+        if candidates:
+            min_dt = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+            candidates.sort(key=lambda item: (item[0] or min_dt, 1 if item[1] else 0), reverse=True)
+            chosen = {dno: ov.model_copy(deep=True) for dno, ov in candidates[0][2].items()}
+        return chosen
+
+    def load_external_parts(
+        self,
+        parts: List[PartItem],
+        *,
+        project_name: str,
+        export_dir: Path,
+        source_label: str = "蓝图转 SW 工作台",
+        bom_path: Optional[str] = None,
+    ) -> ProjectAnalysisResult:
+        """Load parts pushed live from an external host workbench (e.g. bp2sw) with review persistence."""
+        exp_dir = Path(export_dir)
+        next_project_key = canonical_project_key(None, exp_dir)
+        same_external_project = self._external_mode and self.project_key == next_project_key
+
+        if hasattr(self, "review_panel") and shiboken6.isValid(self.review_panel):
+            self.review_panel.flush_pending_edits()
+
+        if same_external_project:
+            # Live in-memory reviews are authoritative on same-project re-sync (prevents reset resurrection)
+            loaded_reviews = {
+                dno: ov.model_copy(deep=True)
+                for dno, ov in self._part_reviews.items()
+                if not ov.is_empty_default()
+            }
+            next_reviews_dirty = self._reviews_dirty
+        else:
+            if self._external_mode and self.project_key and self._reviews_dirty:
+                self._persist_current_reviews_quietly(flush_panel=False)
+            loaded_reviews = self._resolve_external_reviews(exp_dir, next_project_key)
+            next_reviews_dirty = False
+
+        next_parts = [p.model_copy(deep=True) for p in parts]
+        next_purchased = (
+            [item.model_copy(deep=True) for item in self._purchased_items]
+            if same_external_project
+            else []
+        )
+        next_bom_path = Path(bom_path) if (bom_path and str(bom_path).strip()) else None
+
+        next_result = analyze_project(
+            next_parts,
+            next_purchased,
+            self._rates,
+            audit_findings=[],
+            project_name=project_name,
+            bom_path=str(next_bom_path or ""),
+            specs_dir="",
+            review_overrides=loaded_reviews,
+        )
+
+        self.export_dir = exp_dir
+        self.drawing_root_dir = exp_dir
+        self.project_name = project_name
+        self.project_key = next_project_key
+        self.bom_path = next_bom_path
+        self.specs_dir = None
+        self.blueprints_dir = None
+        self._external_mode = True
+        self._external_source_label = source_label
+        self._raw_parts = next_parts
+        self._purchased_items = next_purchased
+        self._audit_findings = []
+        self._part_reviews = loaded_reviews
+        self._reviews_dirty = next_reviews_dirty
+        self.result = next_result
+
+        if self.project_key and next_parts:
+            self.last_project_id = self.db.save_project_state(
+                next_result,
+                self._part_reviews,
+                project_key=self.project_key,
+                drawing_root_dir=self.drawing_root_dir,
+                bom_path=self.bom_path,
+                specs_dir=None,
+                blueprints_dir=None,
+            )
+
+        self._refresh_all_views()
+        self._refresh_library_dialog_if_open()
+
+        msg = (
+            f"已从「{source_label}」同步 {len(next_parts)} 种零件"
+            f"（项目：{project_name}，报价目录：{exp_dir.name}）"
+        )
+        self.statusBar().showMessage(msg)
+        self.append_log(msg)
+        return next_result
+
+    def recalculate(self) -> None:
+        if not self._raw_parts and not self._external_mode:
+            return
+        self.result = analyze_project(
+            self._raw_parts,
+            self._purchased_items,
+            self._rates,
+            audit_findings=self._audit_findings,
+            project_name=self.project_name,
+            bom_path=str(self.bom_path or ""),
+            specs_dir=str(self.specs_dir or ""),
+            review_overrides=self._part_reviews,
+        )
+        self._refresh_all_views()
+
+    def import_reviewed_excel(self, xlsx_path: Path) -> int:
+        """Import a user-edited Master Excel workbook (including Sheet 7 equipment catalog), persist, and recalculate."""
+        if not self._raw_parts:
+            raise RuntimeError("请先载入项目后再导入已复审 Excel。")
+        baseline = analyze_project(
+            self._raw_parts,
+            self._purchased_items,
+            self._rates,
+            audit_findings=self._audit_findings,
+            project_name=self.project_name,
+        )
+        imported, imported_catalog = import_reviewed_workbook_with_catalog(
+            xlsx_path, base_parts=baseline.parts, rates=self._rates
+        )
+        if imported_catalog is not None:
+            self._rates.equipment_catalog = imported_catalog
+            self.rate_settings.load_rates(self._rates)
+            self.review_panel.set_rates(self._rates)
+            self._rates.save_all_presets(self.config_dir)
+        self._part_reviews = imported
+        save_part_reviews(self.config_dir / "part_reviews.json", self._part_reviews)
+        if self._external_mode and self.export_dir is not None:
+            self.export_dir.mkdir(parents=True, exist_ok=True)
+            save_part_reviews(self.export_dir / "part_reviews.json", self._part_reviews)
+        self._reviews_dirty = False
+        self.recalculate()
+        if self.result is not None and self.project_key:
+            self.last_project_id = self.db.save_project_state(
+                self.result,
+                self._part_reviews,
+                project_key=self.project_key,
+                drawing_root_dir=self.drawing_root_dir,
+                bom_path=self.bom_path,
+                specs_dir=self.specs_dir,
+                blueprints_dir=self.blueprints_dir,
+            )
+            self._refresh_library_dialog_if_open()
+        self.append_log(f"已从 {xlsx_path.name} 导入 {len(imported)} 项复审调参并同步设备机时库。")
+        return len(imported)
+
+    # ------------------------------------------------------------------
+    # View Refreshers
+    # ------------------------------------------------------------------
+    def _refresh_all_views(self) -> None:
+        res = self.result
+        if res is None:
+            return
+
+        vat_tag = "含税" if res.rates.include_vat else "未税"
+        self.kpi_quote_title.setText(f"最终{vat_tag}总报价")
+        self.kpi_quote_val.setText(f"¥{res.grand_total_quote:,.2f}")
+        quote_sub = f"单台 ¥{res.unit_machine_quote:,.0f} | 直接成本 ¥{res.direct_cost_subtotal:,.0f}"
+        self.kpi_quote_sub.setText(quote_sub)
+        self.kpi_quote_sub.setToolTip(quote_sub)
+
+        self.kpi_self_val.setText(f"¥{res.self_made_cost:,.2f}")
+        self_sub = (
+            f"材料 ¥{res.total_material_cost:,.0f} | "
+            f"加工/焊 ¥{res.total_machining_cost + res.total_welding_cost:,.0f} | "
+            f"热/表 ¥{res.total_heat_treat_cost + res.total_surface_treat_cost:,.0f}"
+        )
+        self.kpi_self_sub.setText(self_sub)
+        self.kpi_self_sub.setToolTip(self_sub)
+
+        self.kpi_pur_val.setText(f"¥{res.purchased_cost:,.2f}")
+        pur_sub = f"共 {len(res.purchased_items)} 项外购/标准件 | 整机装配 ¥{res.final_assembly_cost:,.0f}"
+        self.kpi_pur_sub.setText(pur_sub)
+        self.kpi_pur_sub.setToolTip(pur_sub)
+
+        self.kpi_hours_val.setText(f"{res.total_hours:,.1f} h")
+        hours_sub = (
+            f"瓶颈：{res.bottleneck_workcenter} | "
+            f"交期 {res.total_working_days:.1f}天({res.total_calendar_days}日历天)"
+        )
+        self.kpi_hours_sub.setText(hours_sub)
+        self.kpi_hours_sub.setToolTip(hours_sub)
+
+        self.kpi_review_val.setText(f"{res.reviewed_part_count} / {res.total_part_types} 已复审")
+        rev_sub = f"已调整 {res.adjusted_part_count} | 存疑 {res.flagged_part_count}"
+        self.kpi_review_sub.setText(rev_sub)
+        self.kpi_review_sub.setToolTip(rev_sub)
+
+        crit_n = sum(1 for f in res.audit_findings if f.severity == "CRITICAL")
+        warn_n = sum(1 for f in res.audit_findings if f.severity == "WARNING")
+        self.kpi_audit_val.setText(f"{len(res.audit_findings)} 项提示")
+        audit_sub = f"严重 {crit_n} / 警告 {warn_n} | 净影响 {res.audit_total_financial_impact:+,.0f} 元"
+        self.kpi_audit_sub.setText(audit_sub)
+        self.kpi_audit_sub.setToolTip(audit_sub)
+
+        self._refresh_status_pills()
+        self._populate_parts_table()
+        self.all_steps_widget.set_result(res)
+        self.rate_settings.update_cost_summary(res)
+        self._populate_audit_tab(res)
+        self._populate_schedule_tab(res)
+        self._populate_purchased_table(res.purchased_items)
+
+    def _apply_parts_status_cell(self, item: QTableWidgetItem, status: str) -> None:
+        p = self._theme_palette
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        if status == "已复审":
+            item.setBackground(QColor(p.badge_ok_bg))
+            item.setForeground(QColor(p.badge_ok_fg))
+        elif status == "已调整":
+            item.setBackground(QColor(p.badge_run_bg))
+            item.setForeground(QColor(p.badge_run_fg))
+        elif status == "存疑待核":
+            item.setBackground(QColor(p.badge_warn_bg))
+            item.setForeground(QColor(p.badge_warn_fg))
+        else:
+            item.setBackground(QBrush())
+            item.setForeground(QColor(p.text_muted))
+
+    def _restyle_parts_table(self) -> None:
+        """Update theme-dependent status and diff cell colors in-place without disturbing active edits."""
+        pal = self._theme_palette
+        self._updating_parts_table = True
+        try:
+            for r in range(self.parts_table.rowCount()):
+                st_item = self.parts_table.item(r, 0)
+                if st_item is not None:
+                    self._apply_parts_status_cell(st_item, st_item.text())
+                diff_item = self.parts_table.item(r, 17)
+                if diff_item is not None:
+                    val = diff_item._sort_value if isinstance(diff_item, _NumericItem) else 0.0
+                    if val > 100:
+                        diff_item.setForeground(QColor(pal.kpi_danger_fg))
+                    elif val < -100:
+                        diff_item.setForeground(QColor(pal.kpi_success_fg))
+                    else:
+                        diff_item.setForeground(QBrush())
+        finally:
+            self._updating_parts_table = False
+
+    def _populate_parts_table(self) -> None:
+        res = self.result
+        if res is None:
+            return
+        prev_dno = self._selected_drawing_no
+        kw = self.search_edit.text().strip().lower()
+        cat_mode = self.cat_filter.currentText()
+        rev_mode = self.review_status_filter.currentText()
+        verified_only = self.verified_only_chk.isChecked()
+        pal = self._theme_palette
+
+        rev_map = {
+            "仅待复审": "待复审",
+            "仅存疑待核": "存疑待核",
+            "仅已调整": "已调整",
+            "仅已复审": "已复审",
+        }
+        want_status = rev_map.get(rev_mode)
+
+        filtered: List[PartItem] = []
+        for p in res.parts:
+            if verified_only and not p.has_json_spec:
+                continue
+            if want_status and p.review_status != want_status:
+                continue
+            if cat_mode == "仅焊接父件" and not p.is_weldment_parent:
+                continue
+            if cat_mode == "仅子件/非焊接父件" and p.is_weldment_parent:
+                continue
+            if cat_mode in ("铸铁件", "钢件", "型材件") and p.category != cat_mode:
+                continue
+            if kw:
+                hay = f"{p.drawing_no} {p.name} {p.module} {p.material} {p.route_summary} {p.features_summary}".lower()
+                if kw not in hay:
+                    continue
+            filtered.append(p)
+
+        self._updating_parts_table = True
+        try:
+            self.parts_table.setSortingEnabled(False)
+            self.parts_table.setRowCount(len(filtered))
+            batch_sets = res.rates.batch_sets
+
+            for r, p in enumerate(filtered):
+                st_item = QTableWidgetItem(p.review_status)
+                self._apply_parts_status_cell(st_item, p.review_status)
+                self.parts_table.setItem(r, 0, st_item)
+
+                dno_item = QTableWidgetItem(p.drawing_no)
+                dno_item.setData(Qt.ItemDataRole.UserRole, p.drawing_no)
+                self.parts_table.setItem(r, 1, dno_item)
+                self.parts_table.setItem(r, 2, QTableWidgetItem(p.name))
+                self.parts_table.setItem(r, 3, QTableWidgetItem(p.module))
+                self.parts_table.setItem(r, 4, QTableWidgetItem(p.material))
+                self.parts_table.setItem(r, 5, _NumericItem(str(p.qty * batch_sets), float(p.qty * batch_sets)))
+                self.parts_table.setItem(r, 6, _NumericItem(f"{p.effective_weight_kg:.2f}", p.effective_weight_kg))
+                self.parts_table.setItem(r, 7, _NumericItem(f"{p.blank_weight_kg:.2f}", p.blank_weight_kg))
+                self.parts_table.setItem(r, 8, _NumericItem(f"{p.material_unit_price:.2f}", p.material_unit_price))
+                self.parts_table.setItem(r, 9, QTableWidgetItem(p.route_summary))
+                self.parts_table.setItem(r, 10, _NumericItem(f"{p.total_process_hours:.2f}", p.total_process_hours))
+                self.parts_table.setItem(r, 11, _NumericItem(f"{p.material_cost:,.1f}", p.material_cost))
+                mach_weld = p.machining_cost + p.welding_cost
+                self.parts_table.setItem(r, 12, _NumericItem(f"{mach_weld:,.1f}", mach_weld))
+                ht_sf = p.heat_treat_cost + p.surface_treat_cost
+                self.parts_table.setItem(r, 13, _NumericItem(f"{ht_sf:,.1f}", ht_sf))
+                self.parts_table.setItem(r, 14, _NumericItem(f"{p.unit_cost:,.2f}", p.unit_cost))
+                self.parts_table.setItem(r, 15, _NumericItem(f"{p.batch_cost:,.2f}", p.batch_cost))
+
+                orig_ref = round((p.orig_total_cost or 0.0) * batch_sets, 2)
+                self.parts_table.setItem(r, 16, _NumericItem(f"{orig_ref:,.1f}", orig_ref))
+
+                diff_item = _NumericItem(f"{p.orig_diff:+,.1f}", p.orig_diff)
+                if p.orig_diff > 100:
+                    diff_item.setForeground(QColor(pal.kpi_danger_fg))
+                elif p.orig_diff < -100:
+                    diff_item.setForeground(QColor(pal.kpi_success_fg))
+                self.parts_table.setItem(r, 17, diff_item)
+
+            self.parts_table.setSortingEnabled(True)
+            self.filter_count_lbl.setText(f"{len(filtered)} / {len(res.parts)} 项")
+
+            target_row = 0 if filtered else -1
+            if prev_dno:
+                for row_i in range(self.parts_table.rowCount()):
+                    it = self.parts_table.item(row_i, 1)
+                    if it and (it.data(Qt.ItemDataRole.UserRole) or it.text()) == prev_dno:
+                        target_row = row_i
+                        break
+            if target_row >= 0:
+                self.parts_table.selectRow(target_row)
+        finally:
+            self._updating_parts_table = False
+
+        self._sync_review_panel_from_selection(flush_pending=False)
+
+    def _part_for_table_row(self, row: int) -> Optional[PartItem]:
+        if self.result is None or not (0 <= row < self.parts_table.rowCount()):
+            return None
+        item = self.parts_table.item(row, 1)
+        if item is None:
+            return None
+        dno = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
+        return next((p for p in self.result.parts if p.drawing_no == dno), None)
+
+    def build_parts_context_menu(self, row: int) -> Optional[QMenu]:
+        """Build right-click context menu for a row in Tab 1 parts_table."""
+        part = self._part_for_table_row(row)
+        if part is None:
+            return None
+        pal = self._theme_palette
+        fg = pal.text_secondary
+        dis = pal.text_disabled
+        menu = QMenu(self)
+
+        act_ok = menu.addAction(
+            make_icon("check", pal.kpi_success_fg, disabled_color=dis, size=14),
+            "确认标记已复审",
+        )
+        act_ok.triggered.connect(lambda _c=False, dno=part.drawing_no: self._context_set_part_status(dno, "已复审"))
+
+        act_flag = menu.addAction(
+            make_icon("alert", pal.kpi_warn_fg, disabled_color=dis, size=14),
+            "标记存疑待核",
+        )
+        act_flag.triggered.connect(lambda _c=False, dno=part.drawing_no: self._context_set_part_status(dno, "存疑待核"))
+
+        act_reset = menu.addAction(
+            make_icon("reset", fg, disabled_color=dis, size=14),
+            "重置本件调参",
+        )
+        act_reset.triggered.connect(lambda _c=False, dno=part.drawing_no: self._on_part_override_reset(dno))
+
+        menu.addSeparator()
+
+        act_steps = menu.addAction(
+            make_icon("layers", fg, disabled_color=dis, size=14),
+            "在全工序明细中查看该零件",
+        )
+        act_steps.triggered.connect(lambda _c=False, dno=part.drawing_no: self._jump_to_tab2_for_part(dno))
+
+        bp_path = str(part.upright_image or "").strip()
+        has_bp = _is_safe_blueprint_file(bp_path)
+        act_bp = menu.addAction(
+            make_icon("external-link", fg, disabled_color=dis, size=14),
+            "打开原蓝图文件",
+        )
+        act_bp.setEnabled(has_bp)
+        act_bp.triggered.connect(lambda _c=False, pth=bp_path: self._open_blueprint_file(pth))
+
+        act_copy = menu.addAction(
+            make_icon("copy", fg, disabled_color=dis, size=14),
+            "复制图号与名称",
+        )
+        act_copy.triggered.connect(
+            lambda _c=False, text=f"{part.drawing_no} {part.name}": (
+                QApplication.clipboard().setText(text) if QApplication.clipboard() else None
+            )
+        )
+        return menu
+
+    def _show_parts_context_menu(self, pos: QPoint) -> None:
+        item = self.parts_table.itemAt(pos)
+        row = item.row() if item is not None else self.parts_table.currentRow()
+        if row >= 0:
+            self.parts_table.selectRow(row)
+        menu = self.build_parts_context_menu(row)
+        if menu is not None:
+            menu.exec(self.parts_table.viewport().mapToGlobal(pos))
+
+    def _context_set_part_status(self, drawing_no: str, status: str) -> None:
+        ov = self._part_reviews.get(drawing_no)
+        ov = ov.model_copy(deep=True) if ov is not None else PartReviewOverride()
+        ov.review_status = status  # type: ignore[assignment]
+        self._part_reviews[drawing_no] = ov
+        self._reviews_dirty = True
+        self._selected_drawing_no = drawing_no
+        self.recalculate()
+        self.append_log(f"零件 {drawing_no} 已标记为「{status}」。")
+
+    def _jump_to_tab2_for_part(self, drawing_no: str) -> None:
+        self.tabs.setCurrentIndex(1)
+        self.all_steps_widget.wc_filter.setCurrentIndex(0)
+        self.all_steps_widget.equip_filter.setCurrentIndex(0)
+        self.all_steps_widget.status_filter.setCurrentIndex(0)
+        self.all_steps_widget.search_edit.setText(drawing_no)
+
+    def _on_jump_to_part_from_tab2(self, drawing_no: str) -> None:
+        self.tabs.setCurrentIndex(0)
+        if not self.select_part_by_drawing_no(drawing_no):
+            # Clear Tab 1 filters if target part was hidden
+            self.search_edit.blockSignals(True)
+            self.cat_filter.blockSignals(True)
+            self.review_status_filter.blockSignals(True)
+            self.verified_only_chk.blockSignals(True)
+            try:
+                self.search_edit.clear()
+                self.cat_filter.setCurrentIndex(0)
+                self.review_status_filter.setCurrentIndex(0)
+                self.verified_only_chk.setChecked(False)
+            finally:
+                self.search_edit.blockSignals(False)
+                self.cat_filter.blockSignals(False)
+                self.review_status_filter.blockSignals(False)
+                self.verified_only_chk.blockSignals(False)
+            self._populate_parts_table()
+            self.select_part_by_drawing_no(drawing_no)
+
+    def select_part_by_drawing_no(self, drawing_no: str) -> bool:
+        """Select a part row in Tab 1 by drawing_no and load it into the review panel."""
+        for r in range(self.parts_table.rowCount()):
+            it = self.parts_table.item(r, 1)
+            if it and (it.data(Qt.ItemDataRole.UserRole) or it.text()) == drawing_no:
+                self.parts_table.selectRow(r)
+                self._sync_review_panel_from_selection()
+                return True
+        return False
+
+    def jump_to_next_unreviewed(self) -> None:
+        """Switch to Tab 1 and select the next unreviewed or flagged part."""
+        if self.result is None:
+            return
+        self.tabs.setCurrentIndex(0)
+        cur = self._selected_drawing_no or ""
+        self._on_advance_next_unreviewed(cur)
+
+    def _apply_parts_filter(self) -> None:
+        self._populate_parts_table()
+
+    def _selected_part(self) -> Optional[PartItem]:
+        return self._part_for_table_row(self.parts_table.currentRow())
+
+    def _on_part_row_selected(self) -> None:
+        if self._updating_parts_table:
+            return
+        self._sync_review_panel_from_selection()
+
+    def _sync_review_panel_from_selection(self, *, flush_pending: bool = True) -> None:
+        part = self._selected_part()
+        new_dno = part.drawing_no if part is not None else None
+        prev_panel_dno = self.review_panel.current_drawing_no()
+
+        if flush_pending and prev_panel_dno is not None and prev_panel_dno != new_dno:
+            pending = self.review_panel.collect_pending_edit()
+            if pending is not None:
+                old_dno, old_ov = pending
+                if old_ov.is_empty_default():
+                    self._part_reviews.pop(old_dno, None)
+                else:
+                    self._part_reviews[old_dno] = old_ov
+                self._reviews_dirty = True
+                self._selected_drawing_no = new_dno
+                self.recalculate()
+                return
+
+        if part is None:
+            self._selected_drawing_no = None
+            self.review_panel.set_part(None, None, self._rates)
+            self._sync_library_dialog_target(None)
+            return
+        self._selected_drawing_no = part.drawing_no
+        self.review_panel.set_part(part, self._part_reviews.get(part.drawing_no), self._rates)
+        self._sync_library_dialog_target(part)
+
+    def _sync_library_dialog_target(self, part: Optional[PartItem]) -> None:
+        dlg = self._project_library_dialog
+        if dlg is not None:
+            dlg.set_current_context(
+                current_project_key=self.project_key,
+                target_part=part,
+            )
+
+    def _on_tab_changed(self, tab_index: int) -> None:
+        if self.result is None:
+            return
+        if tab_index != 0:
+            self.review_panel.flush_pending_edits()
+        if tab_index == 3 and self._cost_chart_dirty:
+            self.cost_charts.update_chart(self.result)
+            self._cost_chart_dirty = False
+        elif tab_index == 4 and self._schedule_chart_dirty:
+            self.schedule_charts.update_chart(self.result)
+            self._schedule_chart_dirty = False
+
+    def _populate_audit_tab(self, res: ProjectAnalysisResult) -> None:
+        if self.tabs.currentIndex() == 3:
+            self.cost_charts.update_chart(res)
+            self._cost_chart_dirty = False
+        else:
+            self._cost_chart_dirty = True
+
+        pal = self._theme_palette
+        self.audit_table.setRowCount(len(res.audit_findings))
+        for r, f in enumerate(res.audit_findings):
+            sev_item = QTableWidgetItem(f.severity)
+            sev_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if f.severity == "CRITICAL":
+                sev_item.setForeground(QColor(pal.kpi_danger_fg))
+            elif f.severity == "WARNING":
+                sev_item.setForeground(QColor(pal.kpi_warn_fg))
+            else:
+                sev_item.setForeground(QColor(pal.info_text))
+            self.audit_table.setItem(r, 0, sev_item)
+            self.audit_table.setItem(r, 1, QTableWidgetItem(f.drawing_no))
+            self.audit_table.setItem(r, 2, QTableWidgetItem(f.category))
+            self.audit_table.setItem(r, 3, QTableWidgetItem(f.description))
+            imp_item = _NumericItem(f"{f.financial_impact_rmb:+,.2f}", f.financial_impact_rmb)
+            if f.financial_impact_rmb > 0:
+                imp_item.setForeground(QColor(pal.kpi_danger_fg))
+            elif f.financial_impact_rmb < 0:
+                imp_item.setForeground(QColor(pal.kpi_success_fg))
+            self.audit_table.setItem(r, 4, imp_item)
+
+        self.audit_summary_lbl.setText(
+            f"原表错漏校验清单：共检出 {len(res.audit_findings)} 项，"
+            f"原表漏算/多算净额影响 {res.audit_total_financial_impact:+,.2f} 元"
+        )
+
+    def _populate_schedule_tab(self, res: ProjectAnalysisResult) -> None:
+        if self.tabs.currentIndex() == 4:
+            self.schedule_charts.update_chart(res)
+            self._schedule_chart_dirty = False
+        else:
+            self._schedule_chart_dirty = True
+
+        pal = self._theme_palette
+        self.wc_load_table.setRowCount(len(res.workcenter_loads))
+        for r, w in enumerate(res.workcenter_loads):
+            vals = [
+                w.workcenter,
+                f"{w.total_hours:.1f}",
+                str(w.machine_count),
+                f"{w.effective_daily_capacity_h:.1f}",
+                f"{w.load_days:.2f}",
+                f"{w.utilization_pct:.1f}%",
+                "瓶颈工种" if w.is_bottleneck else "正常",
+            ]
+            for c, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if c in (1, 2, 3, 4, 5):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if w.is_bottleneck:
+                    item.setForeground(QColor(pal.kpi_danger_fg))
+                self.wc_load_table.setItem(r, c, item)
+
+        self.stage_table.setRowCount(len(res.schedule_stages))
+        for r, st in enumerate(res.schedule_stages):
+            vals = [
+                f"阶段 {st.stage_no}",
+                st.name,
+                f"D{st.start_day:.1f}",
+                f"{st.duration_days:.1f}",
+                f"D{st.end_day:.1f}",
+                st.description,
+            ]
+            for c, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if c in (2, 3, 4):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if st.is_critical and c in (0, 1):
+                    item.setForeground(QColor(pal.critical_stage_fg))
+                self.stage_table.setItem(r, c, item)
+
+    def _populate_purchased_table(self, items: List[PurchasedItem]) -> None:
+        self._updating_purchased_table = True
+        try:
+            self.purchased_table.setRowCount(len(items))
+            for r, it in enumerate(items):
+                row_vals = [
+                    it.code,
+                    it.name,
+                    it.spec,
+                    it.category,
+                    str(it.qty),
+                    f"{it.unit_price_rmb:.2f}",
+                    f"{it.total_price_rmb:.2f}",
+                    f"{it.lead_days:.1f}",
+                    it.supplier_note,
+                ]
+                for c, txt in enumerate(row_vals):
+                    cell = QTableWidgetItem(txt)
+                    if c in (4, 5, 6, 7):
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    if c == 6:
+                        cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.purchased_table.setItem(r, c, cell)
+            tot_set = sum(i.total_price_rmb for i in items)
+            batch_tot = tot_set * self._rates.batch_sets
+            self.purchased_total_lbl.setText(
+                f"外购件合计：单台 ¥{tot_set:,.2f} | 批次({self._rates.batch_sets}台) ¥{batch_tot:,.2f}"
+            )
+        finally:
+            self._updating_purchased_table = False
+
+    # ------------------------------------------------------------------
+    # Review & Inline Editing Handlers
+    # ------------------------------------------------------------------
+    def _on_menu_confirm_next(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.review_panel.confirm_and_next()
+
+    def _on_menu_flag_current(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.review_panel.mark_flagged()
+
+    def _on_menu_reset_current(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.review_panel.reset_part_override()
+
+    def _on_part_override_updated(self, drawing_no: str, override: PartReviewOverride) -> None:
+        prev_status = (
+            self._part_reviews[drawing_no].review_status
+            if drawing_no in self._part_reviews
+            else "待复审"
+        )
+        if override.is_empty_default():
+            self._part_reviews.pop(drawing_no, None)
+        else:
+            self._part_reviews[drawing_no] = override
+        self._reviews_dirty = True
+        self._selected_drawing_no = drawing_no
+        self.recalculate()
+        if override.review_status != prev_status:
+            self.append_log(f"零件 {drawing_no} 复审状态更新为「{override.review_status}」。")
+
+    def _on_part_override_reset(self, drawing_no: str) -> None:
+        self._part_reviews.pop(drawing_no, None)
+        self._reviews_dirty = True
+        self._selected_drawing_no = drawing_no
+        self.recalculate()
+        self.append_log(f"零件 {drawing_no} 已重置全部人工调参。")
+
+    def _on_advance_next_unreviewed(self, current_dno: str) -> None:
+        if self.result is None:
+            return
+        row_dnos: List[str] = []
+        for r in range(self.parts_table.rowCount()):
+            it = self.parts_table.item(r, 1)
+            if it:
+                row_dnos.append(str(it.data(Qt.ItemDataRole.UserRole) or it.text()))
+        if not row_dnos:
+            return
+
+        by_dno = {p.drawing_no: p for p in self.result.parts}
+        start_idx = row_dnos.index(current_dno) + 1 if current_dno in row_dnos else 0
+        ordered = row_dnos[start_idx:] + row_dnos[:start_idx]
+
+        for cand in ordered:
+            p = by_dno.get(cand)
+            if p is not None and p.review_status in ("待复审", "存疑待核"):
+                self.select_part_by_drawing_no(cand)
+                return
+        if ordered:
+            self.select_part_by_drawing_no(ordered[0])
+
+    def _on_flat_step_edited(self, drawing_no: str, step_index: int, updated_step: ProcessStep) -> None:
+        if self.result is None:
+            return
+        part = next((p for p in self.result.parts if p.drawing_no == drawing_no), None)
+        if part is None or not (0 <= step_index < len(part.process_steps)):
+            return
+
+        ov = self._part_reviews.get(drawing_no)
+        ov = ov.model_copy(deep=True) if ov is not None else PartReviewOverride()
+        steps = [s.model_copy(deep=True) for s in part.process_steps]
+        old_step_type = steps[step_index].step_type
+
+        steps[step_index] = updated_step.model_copy(deep=True)
+        ov.custom_steps = steps
+        if updated_step.step_type == "subcontract_ht" and updated_step.fixed_cost_rmb is not None:
+            ov.heat_treat_cost_override = None
+        elif updated_step.step_type == "subcontract_sf" and updated_step.fixed_cost_rmb is not None:
+            ov.surface_treat_cost_override = None
+        elif old_step_type == "subcontract_ht" and not any(s.step_type == "subcontract_ht" for s in steps):
+            ov.heat_treat_cost_override = 0.0
+        elif old_step_type == "subcontract_sf" and not any(s.step_type == "subcontract_sf" for s in steps):
+            ov.surface_treat_cost_override = 0.0
+
+        if ov.review_status != "存疑待核":
+            ov.review_status = "已调整"
+
+        self._part_reviews[drawing_no] = ov
+        self._reviews_dirty = True
+        self.recalculate()
+
+    def _on_rates_changed(self, cfg: ShopRatesConfig) -> None:
+        prev_name = self._rates.preset_name
+        self._rates = cfg
+        self.review_panel.set_rates(cfg)
+        self._sync_rate_profile_combo(cfg.preset_name)
+        self.recalculate()
+        if cfg.preset_name != prev_name:
+            self.append_log(f"已切换基础费率方案：{cfg.preset_name}")
+        else:
+            self.append_log("基础参数预置已更新并重新核算总成本。")
+
+    def _on_recalc_clicked(self) -> None:
+        self.recalculate()
+        if self.result is not None:
+            self.append_log(f"已完成重新计算：最终总报价 ¥{self.result.grand_total_quote:,.2f}")
+
+    def _on_export_bundle_triggered(self) -> None:
+        self.rate_settings._on_export_bundle_clicked()
+
+    def _on_import_bundle_triggered(self) -> None:
+        self.rate_settings._on_import_bundle_clicked()
+
+    def _on_purchased_item_edited(self, item: QTableWidgetItem) -> None:
+        if self._updating_purchased_table:
+            return
+        r = item.row()
+        if not (0 <= r < len(self._purchased_items)):
+            return
+        target = self._purchased_items[r]
+        col = item.column()
+        txt = item.text().strip()
+        try:
+            if col == 0:
+                target.code = txt or target.code
+            elif col == 1:
+                target.name = txt or target.name
+            elif col == 2:
+                target.spec = txt
+            elif col == 3:
+                target.category = txt
+            elif col == 4:
+                val = int(float(txt))
+                if val < 1:
+                    raise ValueError("数量必须 >= 1")
+                target.qty = val
+            elif col == 5:
+                val = float(txt)
+                if val < 0:
+                    raise ValueError("单价不能为负")
+                target.unit_price_rmb = val
+            elif col == 7:
+                val = float(txt)
+                if val < 0:
+                    raise ValueError("采购周期不能为负")
+                target.lead_days = val
+            elif col == 8:
+                target.supplier_note = txt
+            target.recompute_total()
+            self.recalculate()
+        except ValueError as exc:
+            QMessageBox.warning(self, "输入无效", f"请输入有效数值：{exc}")
+            self._populate_purchased_table(self._purchased_items)
+
+    def _on_add_purchased_item(self) -> None:
+        idx = len(self._purchased_items) + 1
+        new_item = PurchasedItem(
+            code=f"PUR-{idx:03d}",
+            name="新增外购件",
+            spec="请填写规格型号",
+            category="外购件",
+            qty=1,
+            unit_price_rmb=100.0,
+            total_price_rmb=100.0,
+            lead_days=3.0,
+            supplier_note="用户新增",
+        )
+        self._purchased_items.append(new_item)
+        self.recalculate()
+
+    def _on_del_purchased_item(self) -> None:
+        row = self.purchased_table.currentRow()
+        if 0 <= row < len(self._purchased_items):
+            self._purchased_items.pop(row)
+            self.recalculate()
+
+    def _on_save_purchased_bom(self) -> None:
+        try:
+            target = self.config_dir / "purchased_bom.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = [item.model_dump() for item in self._purchased_items]
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.append_log(f"外购件与标准件清单已保存：{target}")
+            QMessageBox.information(self, "保存成功", f"外购件与标准件清单已保存至:\n{target}")
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", f"保存外购清单失败:\n{exc}")
+
+    def _on_reset_purchased_bom(self) -> None:
+        self._purchased_items = default_z25_purchased_items()
+        self.recalculate()
+        self.append_log("已恢复默认外购件与标准件清单。")
+
+    # ------------------------------------------------------------------
+    # Toolbar / Menu Actions, External Open, Exports & About
+    # ------------------------------------------------------------------
+    def _open_blueprint_file(self, bp_path: str) -> bool:
+        """Open a validated local blueprint image/PDF file via OS default viewer (never executables or UNC)."""
+        if not _is_safe_blueprint_file(bp_path):
+            msg = f"已拦截不受支持的蓝图文件路径：{bp_path or '(空)'}"
+            self.append_log(f"[安全拦截] {msg}")
+            QMessageBox.warning(
+                self,
+                "拒绝打开不安全路径",
+                f"仅允许打开本地图片或 PDF 蓝图文件（.png/.jpg/.bmp/.webp/.tif/.gif/.pdf）：\n{bp_path}",
+            )
+            return False
+        resolved = str(Path(bp_path).resolve())
+        try:
+            os.startfile(resolved)
+            return True
+        except OSError as exc:
+            self.append_log(f"[打开失败] 原蓝图文件 ({resolved}): {exc}")
+            QMessageBox.warning(self, "无法打开文件", f"无法打开原蓝图文件：\n{resolved}\n\n{exc}")
+            return False
+
+    def _open_directory(self, target_dir: Path, label: str) -> bool:
+        """Open a verified local directory in the system file explorer."""
+        raw = str(target_dir)
+        if not raw or "\x00" in raw or raw.startswith(("\\\\", "//", "\\/", "/\\")):
+            QMessageBox.warning(self, "拒绝打开目录", f"不支持打开非本地目录路径：\n{target_dir}")
+            return False
+        if not target_dir.is_dir():
+            QMessageBox.warning(self, "目录不存在", f"{label}不存在：\n{target_dir}")
+            return False
+        try:
+            os.startfile(str(target_dir.resolve()))
+            return True
+        except OSError as exc:
+            self.append_log(f"[打开失败] {label} ({target_dir}): {exc}")
+            QMessageBox.warning(self, "无法打开目录", f"无法打开 {label}：\n{target_dir}\n\n{exc}")
+            return False
+
+    def _on_open_export_dir(self) -> None:
+        try:
+            self.export_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法创建目录", f"无法访问导出目录：\n{self.export_dir}\n\n{exc}")
+            return
+        self._open_directory(self.export_dir, "导出目录")
+
+    def _show_about_dialog(self) -> None:
+        QMessageBox.about(
+            self,
+            "关于 MfgProcessQuoteStudio",
+            f"<b>MfgProcessQuoteStudio v{__version__}</b><br><br>"
+            "制造工艺复审、成本核算与生产排程分析工作台。<br>"
+            "支持双轨存储（本地设备零件 SQLite 主库 + 图纸目录 _工艺文档 伴生文档）、"
+            "多项目台账与报价快照、跨项目历史工艺复用、4 套工业 CAD 主题及 8 工作表 Excel 往返协同。",
+        )
+
+    # ------------------------------------------------------------------
+    # Dual-Track Companion Docs, Drawing Folder & Database Lifecycle
+    # ------------------------------------------------------------------
+    def _refresh_library_dialog_if_open(self) -> None:
+        dlg = self._project_library_dialog
+        if dlg is None:
+            return
+        dlg.set_current_context(
+            current_project_key=self.project_key,
+            target_part=self._selected_part(),
+        )
+        dlg.set_database(self.db)
+
+    def open_project_library(
+        self,
+        *,
+        tab_index: int = 0,
+        target_part: Optional[PartItem] = None,
+        show: bool = True,
+    ) -> ProjectLibraryDialog:
+        """Create or reveal the ProjectLibraryDialog synchronized with the active database and selection."""
+        part_ctx = target_part if target_part is not None else self._selected_part()
+        dlg = self._project_library_dialog
+        if dlg is None:
+            dlg = ProjectLibraryDialog(
+                self.db,
+                current_project_key=self.project_key,
+                target_part=part_ctx,
+                palette=self._theme_palette,
+                parent=self,
+            )
+            dlg.project_open_requested.connect(self._on_library_open_project)
+            dlg.open_companion_dir_requested.connect(self._on_library_open_companion_dir)
+            dlg.save_snapshot_requested.connect(self._on_library_save_snapshot)
+            dlg.apply_history_steps_requested.connect(self._on_library_apply_history_steps)
+            dlg.db_create_requested.connect(self._on_db_create_clicked)
+            dlg.db_open_requested.connect(self._on_db_open_clicked)
+            dlg.db_import_requested.connect(self._on_db_import_clicked)
+            dlg.db_export_requested.connect(self._on_db_export_clicked)
+            dlg.db_save_requested.connect(self._on_db_save_clicked)
+            self._project_library_dialog = dlg
+        else:
+            dlg.set_current_context(
+                current_project_key=self.project_key,
+                target_part=part_ctx,
+            )
+            dlg.set_database(self.db)
+            dlg.apply_theme(self._theme_palette)
+
+        if tab_index == 1:
+            dlg.open_history_tab_for_part(part_ctx)
+        else:
+            dlg.tabs.setCurrentIndex(0)
+
+        if show:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        return dlg
+
+    def _on_reuse_history_for_part(self, drawing_no: str) -> None:
+        part = None
+        if self.result is not None:
+            part = next((p for p in self.result.parts if p.drawing_no == drawing_no), None)
+        self.open_project_library(tab_index=1, target_part=part, show=True)
+
+    def _on_reuse_history_menu(self) -> None:
+        self.open_project_library(tab_index=1, target_part=self._selected_part(), show=True)
+
+    def _on_library_open_project(self, bom_str: str, specs_str: str, bp_str: str) -> None:
+        try:
+            bom_p = _validate_local_project_path(
+                bom_str, expect_file=True, required_suffix=".xlsx"
+            )
+            specs_p: Optional[Path] = None
+            if str(specs_str or "").strip():
+                try:
+                    specs_p = _validate_local_project_path(specs_str, expect_file=False)
+                except FileNotFoundError:
+                    specs_p = None
+
+            bp_p: Optional[Path] = None
+            if str(bp_str or "").strip():
+                try:
+                    bp_p = _validate_local_project_path(bp_str, expect_file=False)
+                except FileNotFoundError:
+                    bp_p = None
+        except FileNotFoundError as exc:
+            QMessageBox.warning(self, "BOM 文件不存在", f"未找到该项目的本地 BOM 文件：\n{exc}")
+            return
+        except ValueError as exc:
+            self.append_log(f"[安全拦截] 打开台账项目路径无效：{exc}")
+            QMessageBox.warning(self, "拒绝打开不安全路径", f"台账中记录的路径不安全或格式无效：\n{exc}")
+            return
+
+        try:
+            self.load_project(bom_p, specs_p, bp_p)
+            if self._project_library_dialog is not None:
+                self._project_library_dialog.accept()
+        except Exception as exc:
+            self.append_log(f"[打开台账项目失败] {exc}")
+            QMessageBox.critical(self, "打开项目失败", f"载入所选项目失败：\n{exc}")
+
+    def _on_library_open_companion_dir(self, root_str: str) -> None:
+        try:
+            docs_dir = companion_docs_dir(Path(root_str))
+        except ValueError as exc:
+            QMessageBox.warning(self, "路径无效", str(exc))
+            return
+        self._open_directory(docs_dir, f"{COMPANION_DOCS_DIRNAME} 目录")
+
+    def _on_open_current_companion_docs_dir(self) -> None:
+        if self.drawing_root_dir is None:
+            QMessageBox.information(self, "尚未载入项目", "请先载入项目后再打开图纸目录 _工艺文档。")
+            return
+        try:
+            docs_dir = companion_docs_dir(self.drawing_root_dir)
+        except ValueError as exc:
+            QMessageBox.warning(self, "路径无效", str(exc))
+            return
+        if not docs_dir.is_dir():
+            if self.result is not None and self._sync_companion_docs:
+                try:
+                    synced = sync_companion_docs(
+                        self.drawing_root_dir,
+                        self.result,
+                        self._part_reviews,
+                        bom_path=self.bom_path,
+                        specs_dir=self.specs_dir,
+                        blueprints_dir=self.blueprints_dir,
+                    )
+                    self.last_companion_docs_dir = synced["docs_dir"]
+                except (PermissionError, OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "无法同步目录", f"无法创建工艺文档目录：\n{exc}")
+                    return
+            else:
+                QMessageBox.information(
+                    self,
+                    "尚未生成工艺文档",
+                    f"图纸目录下尚未生成 {COMPANION_DOCS_DIRNAME}：\n{docs_dir}\n\n请先点击「保存复审」或「立即同步工艺文档到图纸目录」。",
+                )
+                return
+        self._open_directory(docs_dir, f"{COMPANION_DOCS_DIRNAME} 目录")
+
+    def _on_sync_companion_docs_now(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        if self.drawing_root_dir is None:
+            QMessageBox.warning(self, "无关联图纸目录", "当前项目未关联有效的本地图纸目录。")
+            return
+        try:
+            self.review_panel.flush_pending_edits()
+            synced = sync_companion_docs(
+                self.drawing_root_dir,
+                self.result or res,
+                self._part_reviews,
+                bom_path=self.bom_path,
+                specs_dir=self.specs_dir,
+                blueprints_dir=self.blueprints_dir,
+            )
+            self.last_companion_docs_dir = synced["docs_dir"]
+            self._refresh_status_pills()
+            self.append_log(f"已手动同步工艺文档至：{synced['docs_dir']}")
+            QMessageBox.information(
+                self,
+                "工艺文档同步完成",
+                f"已将清单、复审调参及全部零件工艺过程卡写入：\n{synced['docs_dir']}",
+            )
+        except (PermissionError, OSError, ValueError) as exc:
+            self.append_log(f"[同步失败] {exc}")
+            QMessageBox.critical(self, "同步失败", f"同步工艺文档到图纸目录失败：\n{exc}")
+
+    def _on_save_snapshot_prompt(self) -> None:
+        if self._require_result() is None:
+            return
+        default_label = f"报价快照 {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        label, ok = QInputDialog.getText(
+            self,
+            "保存当前报价快照",
+            "请输入报价快照名称（例如：初版报价 / 客户议价版）：",
+            text=default_label,
+        )
+        if not ok or not label.strip():
+            return
+        notes, ok_notes = QInputDialog.getText(
+            self,
+            "快照备注（可选）",
+            "请输入快照备注（可留空）：",
+            text="",
+        )
+        if not ok_notes:
+            return
+        self._on_library_save_snapshot(label.strip(), notes.strip())
+
+    def _on_library_save_snapshot(self, label: str, notes: str) -> None:
+        if self._require_result() is None:
+            return
+        try:
+            self.save_all_reviews_and_rates(snapshot_label=label, snapshot_notes=notes)
+            self.statusBar().showMessage(f"已保存报价快照「{label}」至数据库。")
+            self.append_log(f"已创建报价快照「{label}」（备注：{notes or '无'}）。")
+            QMessageBox.information(
+                self,
+                "报价快照已保存",
+                f"报价快照「{label}」已写入本地数据库（{self.db.db_path.name}）。",
+            )
+        except Exception as exc:
+            self.append_log(f"[快照保存失败] {exc}")
+            QMessageBox.critical(self, "保存快照失败", f"保存报价快照失败：\n{exc}")
+
+    def apply_historical_process_to_part(
+        self,
+        drawing_no: str,
+        steps: List[ProcessStep],
+        *,
+        reviewer_note: str = "",
+        include_note: bool = False,
+        source_label: str = "",
+    ) -> bool:
+        """Clone historical steps onto drawing_no, clearing stale rates so they re-score at current project rates."""
+        self.review_panel.flush_pending_edits()
+        if self.result is None or not steps:
+            return False
+        part = next((p for p in self.result.parts if p.drawing_no == drawing_no), None)
+        if part is None:
+            return False
+
+        cloned_steps: List[ProcessStep] = []
+        for idx, raw_st in enumerate(steps, start=1):
+            st = raw_st.model_copy(deep=True)
+            st.step_no = idx * 10
+            st.total_hours = 0.0
+            st.cost_rmb = 0.0
+            if st.step_type == "inhouse":
+                st.custom_rate_rmb_h = None
+                st.fixed_cost_rmb = None
+                eq = self._rates.get_equipment(st.equipment_code) if st.equipment_code else None
+                if eq is not None:
+                    st.workcenter = eq.workcenter
+                    st.equipment = eq.name
+                else:
+                    st.equipment_code = None
+                    st.equipment = self._rates.get_workcenter(st.workcenter).equipment_label
+            else:
+                st.equipment_code = None
+                st.setup_hours = 0.0
+                st.run_hours_per_unit = 0.0
+                st.custom_rate_rmb_h = None
+                st.fixed_cost_rmb = None
+            cloned_steps.append(st)
+
+        ov = self._part_reviews.get(drawing_no)
+        ov = ov.model_copy(deep=True) if ov is not None else PartReviewOverride()
+        ov.custom_steps = cloned_steps
+        ov.review_status = "已调整"
+        if include_note and reviewer_note.strip():
+            ov.reviewer_note = reviewer_note.strip()
+
+        self._part_reviews[drawing_no] = ov
+        self._reviews_dirty = True
+        self._selected_drawing_no = drawing_no
+        self.recalculate()
+        self.select_part_by_drawing_no(drawing_no)
+        src_hint = f"（来源：{source_label}）" if source_label else ""
+        self.append_log(
+            f"已套用历史工艺{src_hint}到零件 {drawing_no}（共 {len(cloned_steps)} 道工序，已按当前统一费率重算）。"
+        )
+        return True
+
+    def _on_library_apply_history_steps(
+        self,
+        target_drawing_no: str,
+        steps_obj: object,
+        reviewer_note: str,
+        include_note: bool,
+        source_label: str,
+    ) -> None:
+        if not isinstance(steps_obj, list):
+            return
+        dno = str(target_drawing_no or "").strip()
+        if not dno or self.result is None or not any(p.drawing_no == dno for p in self.result.parts):
+            QMessageBox.information(self, "未选中目标零件", "请先在主窗口 Tab 1 中选择一个有效的目标零件。")
+            return
+        ok = self.apply_historical_process_to_part(
+            dno,
+            steps_obj,
+            reviewer_note=reviewer_note,
+            include_note=include_note,
+            source_label=source_label,
+        )
+        if ok:
+            self.statusBar().showMessage(
+                f"已将历史工艺（{source_label}）套用到零件 {dno} 并按当前费率重算"
+            )
+            if self._project_library_dialog is not None:
+                self._project_library_dialog.accept()
+
+    def open_drawing_folder(self, folder: Path) -> bool:
+        """Discover and load a project (BOM + specs + blueprints + companion reviews) from a drawing folder."""
+        discovered = discover_project_in_folder(folder)
+        if discovered is None:
+            return False
+        bom_p, specs_p, bp_p = discovered
+        self.load_project(bom_p, specs_p, bp_p)
+        return True
+
+    def _on_open_drawing_folder(self) -> None:
+        start_dir = str(self.drawing_root_dir or (self.bom_path.parent if self.bom_path else Path.home()))
+        dir_str = QFileDialog.getExistingDirectory(
+            self, "选择图纸目录（自动载入 BOM 与 _工艺文档）", start_dir
+        )
+        if not dir_str:
+            return
+        try:
+            loaded = self.open_drawing_folder(Path(dir_str))
+            if not loaded:
+                QMessageBox.warning(
+                    self,
+                    "未发现 BOM 文件",
+                    f"在所选目录中未发现可加载的 BOM Excel 文件或 {COMPANION_DOCS_DIRNAME} 清单：\n{dir_str}",
+                )
+        except Exception as exc:
+            self.append_log(f"[打开图纸目录失败] {exc}")
+            QMessageBox.critical(self, "打开图纸目录失败", f"解析图纸目录失败：\n{exc}")
+
+    # --- Equipment & Parts Database Lifecycle APIs ---
+    def _set_active_database(self, db: ProcessDatabase) -> None:
+        self.db = db
+        default_db = (self.config_dir / "mfg_quote.db").resolve()
+        try:
+            is_default = db.db_path.resolve() == default_db
+        except OSError:
+            is_default = False
+        self._ui_prefs.active_db_path = "" if is_default else str(db.db_path.resolve())
+        self._persist_ui_prefs()
+        self._refresh_status_pills()
+        self._refresh_library_dialog_if_open()
+
+    def create_and_switch_database(self, path: Path, *, save_current: bool = True) -> Path:
+        """Create a brand-new SQLite equipment-and-parts DB, switch active DB, and optionally save current state."""
+        new_db = ProcessDatabase.create_new_database(path)
+        self._set_active_database(new_db)
+        new_db.save_presets_snapshot(self._rates)
+        if save_current and self.result is not None and self.project_key:
+            self.last_project_id = new_db.save_project_state(
+                self.result,
+                self._part_reviews,
+                project_key=self.project_key,
+                drawing_root_dir=self.drawing_root_dir,
+                bom_path=self.bom_path,
+                specs_dir=self.specs_dir,
+                blueprints_dir=self.blueprints_dir,
+            )
+        new_db.checkpoint()
+        self._refresh_library_dialog_if_open()
+        self.append_log(f"已新建并切换设备零件数据库：{new_db.db_path}")
+        return new_db.db_path
+
+    def open_database(self, path: Path, *, load_presets: bool = False) -> Path:
+        """Transactionally validate, open, and switch to an existing SQLite equipment-and-parts database."""
+        opened_db = ProcessDatabase.open_existing_database(path)
+        snap = opened_db.load_presets_snapshot() if load_presets else None
+
+        # Commit active database & UI preferences only after schema & preset validation succeed
+        self._set_active_database(opened_db)
+        if snap is not None:
+            self._rates = snap
+            self.rate_settings.load_rates(self._rates)
+            self.review_panel.set_rates(self._rates)
+            self._sync_rate_profile_combo(self._rates.preset_name)
+            if self._raw_parts:
+                self.recalculate()
+        self._refresh_library_dialog_if_open()
+        self.append_log(f"已打开设备零件数据库：{opened_db.db_path}")
+        return opened_db.db_path
+
+    def import_database_file(self, path: Path, *, merge: bool = True) -> Dict[str, int]:
+        """Import/merge a .db/.sqlite or v2.5 .json database backup into the active database."""
+        counts = self.db.import_database(path, merge=merge)
+        self.db.checkpoint()
+        self._refresh_library_dialog_if_open()
+        self.append_log(
+            f"已导入数据库 {path.name}：新增项目 {counts['projects_added']}，"
+            f"更新项目 {counts['projects_updated']}，导入零件 {counts['parts_imported']}，"
+            f"导入快照 {counts['snapshots_imported']}，导入参数库 {counts['presets_imported']}。"
+        )
+        return counts
+
+    def export_database_file(self, path: Path) -> Path:
+        """Flush active presets snapshot and atomically export the active database to .db/.sqlite or .json."""
+        self.db.save_presets_snapshot(self._rates)
+        self.db.checkpoint()
+        out = self.db.export_database(path)
+        self.append_log(f"已导出设备零件数据库备份：{out}")
+        return out
+
+    def _on_db_create_clicked(self) -> None:
+        file_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "新建设备零件数据库",
+            str(self.db.db_path.parent / "workshop_parts.db"),
+            "SQLite 数据库 (*.db *.sqlite)",
+        )
+        if not file_str:
+            return
+        try:
+            target = Path(file_str)
+            if target.suffix.lower() not in (".db", ".sqlite"):
+                target = target.with_suffix(".db")
+            saved = self.create_and_switch_database(target, save_current=True)
+            self.statusBar().showMessage(f"已新建并切换到数据库：{saved.name}")
+            QMessageBox.information(self, "新建数据库成功", f"已创建并切换到新的设备零件数据库：\n{saved}")
+        except Exception as exc:
+            self.append_log(f"[新建数据库失败] {exc}")
+            QMessageBox.critical(self, "新建数据库失败", f"创建设备零件数据库失败：\n{exc}")
+
+    def _on_db_open_clicked(self) -> None:
+        file_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开/切换设备零件数据库",
+            str(self.db.db_path.parent),
+            "SQLite 数据库 (*.db *.sqlite)",
+        )
+        if not file_str:
+            return
+        try:
+            target = Path(file_str)
+            probe_db = ProcessDatabase.open_existing_database(target)
+            has_presets = probe_db.load_presets_snapshot() is not None
+            load_presets = False
+            if has_presets:
+                ans = QMessageBox.question(
+                    self,
+                    "同步加载库内设备参数？",
+                    f"目标数据库「{target.name}」包含保存的设备机时与材料基础参数库。\n"
+                    "是否在切换数据库的同时加载该库的设备与基础参数配置？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                load_presets = ans == QMessageBox.StandardButton.Yes
+            opened = self.open_database(target, load_presets=load_presets)
+            self.statusBar().showMessage(f"已切换数据库：{opened.name}")
+        except Exception as exc:
+            self.append_log(f"[打开数据库失败] {exc}")
+            QMessageBox.critical(self, "打开数据库失败", f"打开设备零件数据库失败：\n{exc}")
+
+    def _on_db_import_clicked(self) -> None:
+        file_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入合并设备零件数据库",
+            str(self.db.db_path.parent),
+            "数据库文件 (*.db *.sqlite *.json)",
+        )
+        if not file_str:
+            return
+        try:
+            counts = self.import_database_file(Path(file_str), merge=True)
+            QMessageBox.information(
+                self,
+                "导入合并成功",
+                f"已将外部数据库合并到当前库（{self.db.db_path.name}）：\n\n"
+                f"- 新增项目：{counts['projects_added']} 个\n"
+                f"- 更新项目：{counts['projects_updated']} 个\n"
+                f"- 导入零件工艺记录：{counts['parts_imported']} 条\n"
+                f"- 导入报价快照：{counts['snapshots_imported']} 条\n"
+                f"- 更新基础参数快照：{counts['presets_imported']} 项",
+            )
+        except Exception as exc:
+            self.append_log(f"[导入数据库失败] {exc}")
+            QMessageBox.critical(self, "导入数据库失败", f"导入数据库文件失败：\n{exc}")
+
+    def _on_db_export_clicked(self) -> None:
+        default_name = f"{self.db.db_path.stem}_backup_{datetime.date.today().isoformat()}.db"
+        file_str, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出/备份设备零件数据库",
+            str(self.db.db_path.parent / default_name),
+            "SQLite 数据库备份 (*.db *.sqlite);;JSON 结构化备份 (*.json)",
+        )
+        if not file_str:
+            return
+        try:
+            target = Path(file_str)
+            if not target.suffix:
+                target = target.with_suffix(".json" if "json" in selected_filter.lower() else ".db")
+            out = self.export_database_file(target)
+            QMessageBox.information(self, "导出备份成功", f"设备零件数据库已一致导出至：\n{out}")
+        except Exception as exc:
+            self.append_log(f"[导出数据库失败] {exc}")
+            QMessageBox.critical(self, "导出数据库失败", f"导出数据库失败：\n{exc}")
+
+    def _on_db_save_clicked(self) -> None:
+        try:
+            self.save_all_reviews_and_rates()
+            self.statusBar().showMessage(f"已保存当前数据库并完成 WAL 落盘：{self.db.db_path.name}")
+            QMessageBox.information(
+                self,
+                "数据库保存成功",
+                f"当前项目、设备基础参数库已保存并刷盘至：\n{self.db.db_path}",
+            )
+        except Exception as exc:
+            self.append_log(f"[保存数据库失败] {exc}")
+            QMessageBox.critical(self, "保存数据库失败", f"保存当前数据库失败：\n{exc}")
+
+    def _on_load_z25_clicked(self) -> None:
+        try:
+            self.load_z25_project()
+        except Exception as exc:
+            self.append_log(f"[载入失败] {exc}")
+            QMessageBox.critical(self, "载入失败", f"载入 Z25-20 项目失败:\n{exc}")
+
+    def _on_open_custom_bom(self) -> None:
+        file_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 BOM Excel 文件",
+            str(self.bom_path.parent if self.bom_path else Path.home()),
+            "Excel 文件 (*.xlsx)",
+        )
+        if not file_str:
+            return
+        try:
+            self.load_project(Path(file_str), self.specs_dir, self.blueprints_dir)
+        except Exception as exc:
+            self.append_log(f"[打开 BOM 失败] {exc}")
+            QMessageBox.critical(self, "打开 BOM 失败", f"解析 BOM 文件失败:\n{exc}")
+
+    def _on_select_specs_dir(self) -> None:
+        dir_str = QFileDialog.getExistingDirectory(
+            self, "选择图纸解析 JSON 规格目录", str(self.specs_dir or Path.home())
+        )
+        if not dir_str:
+            return
+        if self.bom_path is None:
+            self.specs_dir = Path(dir_str)
+            self.statusBar().showMessage(f"已设定规格目录：{dir_str}")
+            self.append_log(f"已设定图纸规格目录：{dir_str}")
+            return
+        try:
+            self.load_project(self.bom_path, Path(dir_str), self.blueprints_dir)
+        except Exception as exc:
+            self.append_log(f"[合并规格失败] {exc}")
+            QMessageBox.critical(self, "合并规格失败", f"合并图纸 JSON 规格目录失败:\n{exc}")
+
+    def _on_save_all_reviews_clicked(self) -> None:
+        try:
+            rev_path, rates_path = self.save_all_reviews_and_rates()
+            cdir = rates_path.parent
+            docs_line = (
+                f"\n- 图纸伴生工艺文档：{self.last_companion_docs_dir}"
+                if self.last_companion_docs_dir is not None
+                else ""
+            )
+            self.statusBar().showMessage(
+                f"已保存至数据库 ({self.db.db_path.name}) 及基础参数预置库"
+            )
+            QMessageBox.information(
+                self,
+                "保存成功",
+                f"人工复审、基础参数预置库与本地数据库已保存：\n"
+                f"- 主数据库：{self.db.db_path}\n"
+                f"- 配置目录：{cdir}（{rev_path.name} / {rates_path.name} 及 4 套独立预置库）"
+                f"{docs_line}",
+            )
+        except Exception as exc:
+            self.append_log(f"[保存失败] {exc}")
+            QMessageBox.critical(self, "保存失败", f"保存复审与基础参数配置失败:\n{exc}")
+
+    def _on_import_reviewed_excel_clicked(self) -> None:
+        if self._require_result() is None:
+            return
+        file_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择已复审的工艺与成本总表 Excel",
+            str(self.export_dir if self.export_dir.exists() else Path.home()),
+            "Excel 文件 (*.xlsx)",
+        )
+        if not file_str:
+            return
+        try:
+            cnt = self.import_reviewed_excel(Path(file_str))
+            assert self.result is not None
+            self.statusBar().showMessage(f"已导入 {cnt} 项复审调参并实时汇总总成本")
+            QMessageBox.information(
+                self,
+                "导入成功并已重算总成本",
+                f"已从 Excel 导入 {cnt} 个零件的复审状态与调参（并同步更新设备机时价格库），\n"
+                f"配置已保存到 part_reviews.json / shop_rates.json / equipment_catalog.json。\n\n"
+                f"自制件核算总成本：¥{self.result.self_made_cost:,.2f}\n"
+                f"最终总报价：¥{self.result.grand_total_quote:,.2f}",
+            )
+        except Exception as exc:
+            self.append_log(f"[导入失败] {exc}")
+            QMessageBox.critical(self, "导入失败", f"导入已复审 Excel 失败:\n{exc}")
+
+    def _require_result(self) -> Optional[ProjectAnalysisResult]:
+        if self.result is None:
+            QMessageBox.warning(self, "尚未载入项目", "请先载入 Z25-20 项目或打开自定义 BOM。")
+            return None
+        return self.result
+
+    def _on_export_master_excel(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出 8 工作表总表 Excel",
+            str(self.export_dir / "Z25-20_工艺成本与排程总表.xlsx"),
+            "Excel 文件 (*.xlsx)",
+        )
+        if not out_str:
+            return
+        try:
+            saved = export_master_workbook(res, Path(out_str))
+            self.export_dir = saved.parent
+            self._refresh_status_pills()
+            self.append_log(f"已导出 8 工作表总表 Excel：{saved}")
+            QMessageBox.information(self, "导出成功", f"工艺、成本与排程总表已导出至:\n{saved}")
+        except Exception as exc:
+            self.append_log(f"[导出失败] {exc}")
+            QMessageBox.critical(self, "导出失败", f"导出 Excel 总表失败:\n{exc}")
+
+    def _on_export_process_cards(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        dir_str = QFileDialog.getExistingDirectory(self, "选择工艺过程卡导出目录", str(self.export_dir))
+        if not dir_str:
+            return
+        try:
+            md_files, html_book = export_process_cards(res, Path(dir_str))
+            self.export_dir = Path(dir_str)
+            self._refresh_status_pills()
+            self.append_log(f"已导出 {len(md_files)} 份工艺过程卡：{html_book}")
+            QMessageBox.information(
+                self,
+                "导出成功",
+                f"已生成 {len(md_files)} 份 Markdown 工艺过程卡及汇总打印页:\n{html_book}",
+            )
+        except Exception as exc:
+            self.append_log(f"[导出失败] {exc}")
+            QMessageBox.critical(self, "导出失败", f"导出工艺过程卡失败:\n{exc}")
+
+    def _on_export_customer_quote(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        dir_str = QFileDialog.getExistingDirectory(self, "选择客户报价单导出目录", str(self.export_dir))
+        if not dir_str:
+            return
+        try:
+            out_dir = Path(dir_str)
+            q_html, q_xlsx = export_customer_quote(
+                res,
+                out_dir / "Z25-20_客户报价单.html",
+                out_dir / "Z25-20_客户报价单.xlsx",
+            )
+            self.export_dir = out_dir
+            self._refresh_status_pills()
+            self.append_log(f"已导出客户报价单：{q_xlsx}")
+            QMessageBox.information(
+                self,
+                "导出成功",
+                f"客户报价单已导出至:\nHTML: {q_html}\nExcel: {q_xlsx}",
+            )
+        except Exception as exc:
+            self.append_log(f"[导出失败] {exc}")
+            QMessageBox.critical(self, "导出失败", f"导出客户报价单失败:\n{exc}")
+
+    def export_all_to_dir(self, out_dir: Path) -> Dict[str, object]:
+        """Synchronous export helper returning output file paths (for tests & scripting)."""
+        res = self.result
+        if res is None:
+            raise RuntimeError("项目尚未载入，无法导出。")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        master_xlsx = export_master_workbook(res, out_dir / "Z25-20_工艺成本与排程总表.xlsx")
+        md_files, process_html = export_process_cards(res, out_dir)
+        quote_html, quote_xlsx = export_customer_quote(
+            res,
+            out_dir / "Z25-20_客户报价单.html",
+            out_dir / "Z25-20_客户报价单.xlsx",
+        )
+        self.append_log(f"已同步导出全套文件至：{out_dir}")
+        return {
+            "out_dir": str(out_dir),
+            "master_xlsx": str(master_xlsx),
+            "md_count": len(md_files),
+            "process_html": str(process_html),
+            "quote_html": str(quote_html),
+            "quote_xlsx": str(quote_xlsx),
+        }
+
+    def _on_export_all_clicked(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        dir_str = QFileDialog.getExistingDirectory(self, "选择一键全部导出目标目录", str(self.export_dir))
+        if not dir_str:
+            return
+        out_dir = Path(dir_str)
+        self.export_dir = out_dir
+        self._refresh_status_pills()
+
+        self.act_exp_all.setEnabled(False)
+        self.btn_export_menu.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(5)
+        self.append_log(f"开始一键全部导出至：{out_dir}")
+
+        worker = ExportWorker(res, out_dir)
+        worker.progress.connect(self._on_export_progress)
+        worker.finished_ok.connect(self._on_export_finished)
+        worker.failed.connect(self._on_export_failed)
+        self._export_worker = worker
+        worker.start()
+
+    def _on_export_progress(self, pct: int, msg: str) -> None:
+        self.progress_bar.setValue(pct)
+        self.statusBar().showMessage(msg)
+
+    def _on_export_finished(self, outputs: Dict[str, object]) -> None:
+        self.act_exp_all.setEnabled(True)
+        self.btn_export_menu.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.statusBar().showMessage(f"一键全部导出完成：{outputs['out_dir']}")
+        self.append_log(f"一键全部导出完成：{outputs['out_dir']}")
+        QMessageBox.information(
+            self,
+            "一键全部导出完成",
+            f"全部工艺、成本与报价文件已成功生成：\n\n"
+            f"1. 8工作表总表：{outputs['master_xlsx']}\n"
+            f"2. 工艺过程卡：{outputs['md_count']} 份 Markdown + 汇总 HTML\n"
+            f"   {outputs['process_html']}\n"
+            f"3. 客户报价单(HTML)：{outputs['quote_html']}\n"
+            f"4. 客户报价单(Excel)：{outputs['quote_xlsx']}",
+        )
+
+    def _on_export_failed(self, err_msg: str) -> None:
+        self.act_exp_all.setEnabled(True)
+        self.btn_export_menu.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.statusBar().showMessage("导出失败")
+        self.append_log(f"[导出失败] {err_msg}")
+        QMessageBox.critical(self, "一键导出失败", f"后台导出过程发生错误:\n{err_msg}")
+
+    def shutdown_workers(self) -> None:
+        """Idempotently flush edits, persist reviews quietly, checkpoint DB, and stop background workers."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+
+        if hasattr(self, "review_panel") and shiboken6.isValid(self.review_panel):
+            try:
+                self.review_panel.flush_pending_edits()
+            except RuntimeError as exc:
+                logger.warning("Failed flushing review panel edits on shutdown: %s", exc)
+
+        has_non_empty_reviews = any(
+            not ov.is_empty_default() for ov in self._part_reviews.values()
+        )
+        if self._reviews_dirty or has_non_empty_reviews:
+            self._persist_current_reviews_quietly(flush_panel=False)
+
+        if getattr(self, "db", None) is not None:
+            try:
+                self.db.checkpoint()
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("SQLite WAL checkpoint failed on shutdown: %s", exc)
+            close_fn = getattr(self.db, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (sqlite3.Error, OSError) as exc:
+                    logger.warning("SQLite close failed on shutdown: %s", exc)
+
+        if self._project_library_dialog is not None:
+            if shiboken6.isValid(self._project_library_dialog):
+                self._project_library_dialog.close()
+                self._project_library_dialog.deleteLater()
+            self._project_library_dialog = None
+
+        if self._export_worker is not None:
+            if shiboken6.isValid(self._export_worker) and self._export_worker.isRunning():
+                self._export_worker.wait(5000)
+            self._export_worker = None
+
+    def closeEvent(self, event) -> None:
+        self.shutdown_workers()
+        super().closeEvent(event)
+        if not self._embedded:
+            self.deleteLater()

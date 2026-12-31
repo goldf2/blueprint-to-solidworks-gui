@@ -7,6 +7,7 @@ import json
 import os
 import re
 import threading
+import urllib.parse
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -64,6 +65,8 @@ AI_ENGINES: Dict[str, str] = {
     "antigravity_cli": "Antigravity 自动并发 (订阅套餐·免粘贴)",
     "antigravity_bridge": "Antigravity 对话协作 (手动触发桥接)",
     "gemini_api": "Gemini API Key (Google AI Studio)",
+    "openai_api": "OpenAI / GPT 兼容 API (官方/中转/本地)",
+    "codex_cli": "Codex CLI 自动并发 (ChatGPT 订阅·免 Key)",
 }
 
 SW_LAUNCH_POLICIES: Dict[str, str] = {
@@ -76,6 +79,23 @@ AVAILABLE_GEMINI_MODELS: List[str] = [
     "gemini-4-carbon",
     "gemini-helium",
     "gemini-3.5-flash-lite",
+]
+
+AVAILABLE_OPENAI_MODELS: List[str] = [
+    "gpt-5.4",
+    "gpt-5.2",
+    "gpt-4.1",
+    "gpt-4.1-mini",
+    "gpt-4o",
+    "o4-mini",
+]
+
+AVAILABLE_CODEX_MODELS: List[str] = [
+    "",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.2",
+    "o4-mini",
 ]
 
 AVAILABLE_AGY_MODELS: List[str] = [
@@ -239,6 +259,15 @@ class AppConfig:
     http_proxy: str = ""
     gemini_model: str = "gemini-4-neon"
     qa_model: str = "gemini-helium"
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-5.4"
+    openai_script_model: str = ""
+    openai_qa_model: str = ""
+    codex_cli_path: str = "codex"
+    codex_model: str = ""
+    codex_script_model: str = ""
+    codex_qa_model: str = ""
     media_resolution: str = "high"
     thinking_level: str = "medium"
     max_gemini_workers: int = 4
@@ -246,6 +275,7 @@ class AppConfig:
     auto_build_sw_after_analyze: bool = False
     auto_qa_after_sw: bool = False
     auto_check_updates: bool = True
+    include_prerelease_updates: bool = False
     auto_repair_script_retries: int = 2
     auto_spec_self_check_retries: int = 1
     auto_qa_repair_rounds: int = 2
@@ -273,6 +303,8 @@ class AppConfig:
     sw_parallel_workers: int = 1
     sw_aux_recycle_every: int = 40
     sw_prefetch_custom_scripts: bool = True
+    sw_task_timeout_sec: int = 240
+    auto_skip_non_part_by_filename: bool = True
 
     part_template: str = field(
         default_factory=lambda: _default_template_path("part", DEFAULT_PART_TEMPLATE)
@@ -350,6 +382,21 @@ class AppConfig:
         self.sw_parallel_workers = _clamp_strict_int(self.sw_parallel_workers, 1, 4, 1)
         self.sw_aux_recycle_every = _clamp_strict_int(self.sw_aux_recycle_every, 0, 500, 40)
 
+        def _normalize_sw_task_timeout(val: object, default: int = 240) -> int:
+            if isinstance(val, (bool, float)):
+                return default
+            try:
+                parsed = int(val)  # type: ignore[arg-type]
+            except (TypeError, ValueError, OverflowError):
+                return default
+            if parsed <= 0:
+                return 0
+            return max(60, min(1800, parsed))
+
+        self.sw_task_timeout_sec = _normalize_sw_task_timeout(self.sw_task_timeout_sec, 240)
+        self.auto_skip_non_part_by_filename = bool(self.auto_skip_non_part_by_filename)
+        self.include_prerelease_updates = bool(self.include_prerelease_updates)
+
     def record_recent_package(self, pkg_path: str | Path, max_items: int = 8) -> None:
         """Record a project package path at the top of recent_packages, deduplicated and capped."""
         canon = canonicalize_path(pkg_path)
@@ -404,6 +451,29 @@ class AppConfig:
             or os.environ.get("GEMINI_API_KEY", "").strip()
             or os.environ.get("GOOGLE_API_KEY", "").strip()
         )
+
+    def resolve_openai_api_key(self) -> str:
+        return self.openai_api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+
+    def resolve_openai_base_url(self) -> str:
+        raw = (self.openai_base_url or "").strip().rstrip("/")
+        if not raw:
+            return "https://api.openai.com/v1"
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"无效的 OpenAI Base URL（仅支持 http:// 或 https:// 且须包含主机名）：{raw}")
+        # Accessing `.port` validates any explicit port number (raises ValueError on invalid port).
+        _ = parsed.port
+        return raw
+
+    def is_local_openai_base_url(self) -> bool:
+        try:
+            resolved = self.resolve_openai_base_url()
+        except ValueError:
+            return False
+        host = (urllib.parse.urlsplit(resolved).hostname or "").strip().lower()
+        return host in {"localhost", "127.0.0.1", "::1"}
 
     def heal_missing_templates(
         self,

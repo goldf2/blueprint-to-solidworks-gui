@@ -1,0 +1,122 @@
+[
+  {
+    "code": "T235",
+    "name": "调质处理 T235 (HB220~250)",
+    "kind": "heat_treat",
+    "keywords": "T235",
+    "price_per_kg": 3.5,
+    "batch_min_rmb": 80.0,
+    "lead_days": 4.0,
+    "notes": "45/40Cr 轴套、轴承座及常规传动件整体调质"
+  },
+  {
+    "code": "T265",
+    "name": "高温调质 T265 (HB250~280)",
+    "kind": "heat_treat",
+    "keywords": "T265",
+    "price_per_kg": 3.8,
+    "batch_min_rmb": 80.0,
+    "lead_days": 4.0,
+    "notes": "45/40Cr 滑板头及高强度受力件调质处理"
+  },
+  {
+    "code": "42HRC",
+    "name": "淬火回火 42~45HRC",
+    "kind": "heat_treat",
+    "keywords": "42HRC,42~45HRC",
+    "price_per_kg": 6.5,
+    "batch_min_rmb": 80.0,
+    "lead_days": 4.0,
+    "notes": "齿轮、星轮与导轨板中等硬度耐磨淬火"
+  },
+  {
+    "code": "48HRC",
+    "name": "淬火回火 ≥48HRC",
+    "kind": "heat_treat",
+    "keywords": "48HRC,48~52HRC",
+    "price_per_kg": 7.5,
+    "batch_min_rmb": 80.0,
+    "lead_days": 4.0,
+    "notes": "40Cr 滑板头及高耐磨导向面整体淬火回火"
+  },
+  {
+    "code": "HF52HRC",
+    "name": "高频表面淬火 50~55HRC",
+    "kind": "heat_treat",
+    "keywords": "高频,表面淬火,高频淬火",
+    "price_per_kg": 5.5,
+    "batch_min_rmb": 100.0,
+    "lead_days": 3.0,
+    "notes": "轴颈、齿面与导轨工作面感应高频局部淬火"
+  },
+  {
+    "code": "CARB60",
+    "name": "渗碳淬火 58~62HRC",
+    "kind": "heat_treat",
+    "keywords": "渗碳,渗碳淬火,60HRC",
+    "price_per_kg": 9.5,
+    "batch_min_rmb": 150.0,
+    "lead_days": 5.0,
+    "notes": "20CrMnTi/20Cr 重载齿轮、凸轮与高耐磨销轴渗碳淬火"
+  },
+  {
+    "code": "去应力退火",
+    "name": "焊后去应力退火/时效",
+    "kind": "heat_treat",
+    "keywords": "去应力退火,去应力,退火,时效",
+    "price_per_kg": 2.2,
+    "batch_min_rmb": 80.0,
+    "lead_days": 2.0,
+    "notes": "大型焊接框架与动静滑板焊后消除残余应力"
+  },
+  {
+    "code": "发蓝",
+    "name": "碱性发蓝/发黑防锈",
+    "kind": "surface_treat",
+    "keywords": "发蓝,发黑",
+    "price_per_kg": 3.0,
+    "batch_min_rmb": 60.0,
+    "lead_days": 2.0,
+    "notes": "轴类、导轨、紧固件及精加工钢件发蓝防锈"
+  },
+  {
+    "code": "喷漆/防锈",
+    "name": "工业防锈底漆与面漆涂装",
+    "kind": "surface_treat",
+    "keywords": "喷漆/防锈,喷漆,涂装,防锈漆",
+    "price_per_kg": 2.0,
+    "batch_min_rmb": 60.0,
+    "lead_days": 2.0,
+    "notes": "焊接机架、护罩及大型结构件除锈打磨喷漆"
+  },
+  {
+    "code": "ZINC",
+    "name": "电镀白锌/彩锌",
+    "kind": "surface_treat",
+    "keywords": "镀锌,白锌,彩锌,蓝白锌",
+    "price_per_kg": 3.8,
+    "batch_min_rmb": 80.0,
+    "lead_days": 2.0,
+    "notes": "碳钢板件、支架与连接件防腐蚀电镀锌处理"
+  },
+  {
+    "code": "CHROME",
+    "name": "镀硬铬",
+    "kind": "surface_treat",
+    "keywords": "镀铬,硬铬,镀硬铬",
+    "price_per_kg": 12.0,
+    "batch_min_rmb": 150.0,
+    "lead_days": 3.0,
+    "notes": "液压活塞杆、精密导柱与高耐磨轴径镀硬铬"
+  },
+  {
+    "code": "POWDER",
+    "name": "静电喷塑",
+    "kind": "surface_treat",
+    "keywords": "喷塑,烤漆,粉末喷涂",
+    "price_per_kg": 3.2,
+    "batch_min_rmb": 100.0,
+    "lead_days": 2.0,
+    "notes": "钣金外罩、电控箱壳体与防护门静电粉末喷塑"
+  }
+]

@@ -1168,6 +1168,50 @@ QListWidget#recentPackageList::item:selected {{
     background-color: {p.selection_bg};
     color: {p.selection_fg};
 }}
+
+QTabWidget#workspaceTabs::pane {{
+    border: none;
+    border-top: 1px solid {p.border};
+    border-radius: 0px;
+    background-color: {p.window_bg};
+    top: 0px;
+}}
+
+QTabWidget#workspaceTabs > QTabBar::tab {{
+    background-color: {p.chrome_bg};
+    color: {p.text_muted};
+    border: 1px solid {p.border};
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 6px 16px;
+    margin-right: 3px;
+    font-weight: 600;
+}}
+
+QTabWidget#workspaceTabs > QTabBar::tab:hover {{
+    background-color: {p.hover_subtle};
+    color: {p.text};
+}}
+
+QTabWidget#workspaceTabs > QTabBar::tab:selected {{
+    background-color: {p.surface_bg};
+    color: {p.text};
+    border-bottom: 2px solid {p.primary_border};
+}}
+
+QFrame#quoteSyncBar {{
+    background-color: {p.banner_bg};
+    border: none;
+    border-bottom: 1px solid {p.banner_border};
+}}
+
+QFrame#quoteSyncBar QLabel#quoteSyncStatus {{
+    color: {p.banner_fg};
+    font-size: 12px;
+    font-weight: 600;
+    background-color: transparent;
+}}
 """
 
 

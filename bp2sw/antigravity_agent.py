@@ -46,6 +46,31 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 _schema_lock = threading.Lock()
 
+
+def _kill_process_tree(proc: Optional[subprocess.Popen]) -> None:
+    """Terminate a subprocess and its entire child process tree cleanly."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("taskkill /PID %s /T /F skipped: %s", pid, exc)
+    try:
+        poll_fn = getattr(proc, "poll", None)
+        rc = poll_fn() if callable(poll_fn) else None
+        if rc is None or not isinstance(rc, int):
+            proc.kill()
+    except OSError:
+        pass
+
 _VALID_AGY_EFFORTS: Tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 _MODEL_EFFORT_SUFFIX_RE = re.compile(
     r"(?:-(?:none|low|medium|high|xhigh|max)|\((?:none|low|medium|high|xhigh|max)\))\s*$",
@@ -74,6 +99,8 @@ _QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
     "individual quota reached",
     "resource_exhausted",
     "quota exceeded",
+    "insufficient_quota",
+    "rate_limit_exceeded",
     "code 429",
     "rate limit",
 )
@@ -600,15 +627,13 @@ class AntigravityCLIAgent:
 
     @classmethod
     def cancel_all_running(cls):
-        """Terminate all in-flight agy CLI subprocesses cleanly."""
+        """Terminate all in-flight agy CLI subprocesses and their child trees cleanly."""
         cls._cancel_event.set()
         with cls._proc_lock:
-            for p in list(cls._active_procs):
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
+            procs = list(cls._active_procs)
             cls._active_procs.clear()
+        for p in procs:
+            _kill_process_tree(p)
 
     def _build_agy_env(self, *, prefer_socks5_loopback: bool = False) -> Dict[str, str]:
         """Build subprocess env for agy.exe with resolved proxy vars and loopback NO_PROXY."""
@@ -1021,27 +1046,24 @@ class AntigravityCLIAgent:
                     )
                     if self._is_cancelled(cancel_event):
                         cancelled_after_spawn = True
-                        try:
-                            proc.terminate()
-                        except OSError:
-                            pass
                     else:
                         self._active_procs.add(proc)
                 if cancelled_after_spawn:
+                    _kill_process_tree(proc)
                     try:
                         proc.communicate(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.communicate()
-                    except OSError:
+                    except (subprocess.TimeoutExpired, OSError):
                         pass
                     raise RuntimeError("任务已被用户取消。")
                 t0 = time.monotonic()
                 try:
                     stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
+                    _kill_process_tree(proc)
+                    try:
+                        proc.communicate(timeout=2)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
                     raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
                 finally:
                     with self._proc_lock:

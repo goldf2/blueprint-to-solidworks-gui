@@ -1,0 +1,132 @@
+[
+  {
+    "code": "Q235-A",
+    "name": "Q235-A 碳素结构钢",
+    "category": "钢件",
+    "keywords": "Q235,Q235A,Q235B,A3",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 5.0,
+    "blank_ratio": 1.15,
+    "notes": "常用碳素钢板、扁钢、支架及一般结构焊接件"
+  },
+  {
+    "code": "Q355B",
+    "name": "Q355B 低合金高强钢",
+    "category": "钢件",
+    "keywords": "Q355,Q355B,Q345,Q345B,16Mn",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 5.6,
+    "blank_ratio": 1.15,
+    "notes": "重载机架、承力侧板与高强度焊接结构件"
+  },
+  {
+    "code": "45",
+    "name": "45# 优质碳素结构钢",
+    "category": "钢件",
+    "keywords": "45#,45钢,S45C,1045",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 5.8,
+    "blank_ratio": 1.2,
+    "notes": "传动轴、套筒、导轨板、紧固螺栓与调质机加件"
+  },
+  {
+    "code": "40Cr",
+    "name": "40Cr 合金结构钢",
+    "category": "钢件",
+    "keywords": "40Cr,40CR",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 7.5,
+    "blank_ratio": 1.22,
+    "notes": "重载主轴、齿轮、滑板头与耐磨淬火件"
+  },
+  {
+    "code": "42CrMo",
+    "name": "42CrMo 合金调质钢",
+    "category": "钢件",
+    "keywords": "42CrMo,42CRMO,SCM440",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 10.5,
+    "blank_ratio": 1.25,
+    "notes": "高载荷传动轴、大模数齿轮与高强度精密紧固件"
+  },
+  {
+    "code": "GCr15",
+    "name": "GCr15 高碳铬轴承钢",
+    "category": "钢件",
+    "keywords": "GCr15,GCR15,SUJ2",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 11.5,
+    "blank_ratio": 1.25,
+    "notes": "高耐磨导柱、滚轮、精密衬套与耐磨轴套"
+  },
+  {
+    "code": "HT250",
+    "name": "HT250 灰铸铁毛坯",
+    "category": "铸铁件",
+    "keywords": "HT250,HT200,灰铸铁,铸铁",
+    "density_g_cm3": 7.25,
+    "price_per_kg": 8.5,
+    "blank_ratio": 1.25,
+    "notes": "V型皮带轮、箱体、端盖等砂型铸造毛坯"
+  },
+  {
+    "code": "QT450",
+    "name": "QT450 球墨铸铁毛坯",
+    "category": "铸铁件",
+    "keywords": "QT450,QT500,球墨铸铁,球铁",
+    "density_g_cm3": 7.3,
+    "price_per_kg": 10.0,
+    "blank_ratio": 1.25,
+    "notes": "高韧性轴承座、曲柄与重载铸造支架"
+  },
+  {
+    "code": "304",
+    "name": "304 奥氏体不锈钢",
+    "category": "钢件",
+    "keywords": "304,SUS304,06Cr19Ni10,不锈钢",
+    "density_g_cm3": 7.93,
+    "price_per_kg": 18.5,
+    "blank_ratio": 1.18,
+    "notes": "耐腐蚀护罩、洁净机构板件与不锈钢轴套"
+  },
+  {
+    "code": "6061",
+    "name": "6061-T6 工业铝合金",
+    "category": "有色金属",
+    "keywords": "6061,6061-T6,AL6061,铝合金,铝板",
+    "density_g_cm3": 2.7,
+    "price_per_kg": 24.0,
+    "blank_ratio": 1.2,
+    "notes": "轻量化夹具板、气动安装块与精密CNC铝件"
+  },
+  {
+    "code": "H59",
+    "name": "H59 黄铜棒/板",
+    "category": "有色金属",
+    "keywords": "H59,H62,HPb59,黄铜,铜套",
+    "density_g_cm3": 8.4,
+    "price_per_kg": 52.0,
+    "blank_ratio": 1.25,
+    "notes": "滑动轴承衬套、耐磨滑块、蜗轮与导电件"
+  },
+  {
+    "code": "tube",
+    "name": "方矩钢管/槽钢型材",
+    "category": "型材件",
+    "keywords": "方钢管,矩形钢管,槽钢,角钢,焊管,钢管,型材",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 5.5,
+    "blank_ratio": 1.05,
+    "notes": "机架焊接方管、矩形管、槽钢及定尺型材"
+  },
+  {
+    "code": "welding_consumable",
+    "name": "焊接辅料(焊丝/保护气)",
+    "category": "焊接辅料",
+    "keywords": "焊丝,焊条,保护气,焊接辅料",
+    "density_g_cm3": 7.85,
+    "price_per_kg": 14.0,
+    "blank_ratio": 1.0,
+    "notes": "焊接组合件焊丝、焊条与CO2/氩气保护耗材"
+  }
+]

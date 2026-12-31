@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QFont
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from ..config import canonicalize_path
 from ..project_store import EquipmentProjectPackage, ProjectStoreError, is_project_package_dir
-from ..schemas import TaskRecord, is_non_part_spec, is_qa_failed
+from ..schemas import TaskRecord, is_qa_failed, is_task_non_part
 from .icons import make_icon
 from .styles import ThemePalette, get_theme_palette
 
@@ -103,6 +103,7 @@ def task_matches_panel_filter(
     filter_value: str,
     *,
     has_valid_spec: Optional[Callable[[TaskRecord], bool]] = None,
+    duplicate_task_ids: Optional[Set[str]] = None,
 ) -> bool:
     """Evaluate whether `task` matches a ProjectExplorerPanel `(filter_kind, filter_value)` selection."""
     kind = filter_kind or "all"
@@ -111,12 +112,12 @@ def task_matches_panel_filter(
         return True
     if kind == "status":
         if val == "todo_ai":
-            return not task_is_analyzed_complete(task)
+            return not task_is_analyzed_complete(task) and not is_task_non_part(task)
         if val == "todo_sw":
             spec_ok = has_valid_spec(task) if has_valid_spec is not None else (task.get_spec() is not None)
             if not spec_ok:
                 return False
-            if is_non_part_spec(task.get_spec()) or "跳过" in (task.sw_status or ""):
+            if is_task_non_part(task) or "跳过" in (task.sw_status or ""):
                 return False
             return not task_is_sw_complete(task)
         if val == "done_sw":
@@ -125,11 +126,17 @@ def task_matches_panel_filter(
             return task_is_md5_modified(task)
         if val == "needs_review":
             return task_needs_review(task)
+        if val == "non_part":
+            return is_task_non_part(task)
+        if val == "duplicate":
+            return bool(duplicate_task_ids and task.task_id in duplicate_task_ids)
         return True
     if kind == "group":
-        grp = (task.source_group or "").strip()
+        grp = task.effective_group()
         target = "" if val == _UNGROUPED_KEY else val
         return grp == target
+    if kind == "tag":
+        return bool(val) and (val in task.tags)
     if kind == "folder":
         src = (task.source_path or task.image_path or "").strip()
         if not src or not val:
@@ -363,6 +370,7 @@ class ProjectExplorerPanel(QWidget):
         output_dir: str,
         active_filter: Tuple[str, str] = ("all", ""),
         has_valid_spec: Optional[Callable[[TaskRecord], bool]] = None,
+        duplicate_task_ids: Optional[Set[str]] = None,
         refresh_fs: bool = True,
     ) -> Tuple[str, str]:
         """Rebuild workspace summary card and navigation tree; return effective active filter."""
@@ -400,13 +408,22 @@ class ProjectExplorerPanel(QWidget):
         done_sw_cnt = 0
         md5_mod_cnt = 0
         review_cnt = 0
+        non_part_cnt = 0
+        dup_cnt = (
+            sum(1 for t in tasks if t.task_id in duplicate_task_ids)
+            if duplicate_task_ids
+            else 0
+        )
         for t in tasks:
-            if not task_is_analyzed_complete(t):
+            np_flag = is_task_non_part(t)
+            if np_flag:
+                non_part_cnt += 1
+            if not task_is_analyzed_complete(t) and not np_flag:
                 todo_ai_cnt += 1
             sw_done = task_is_sw_complete(t)
             if sw_done:
                 done_sw_cnt += 1
-            elif spec_checker(t) and not is_non_part_spec(t.get_spec()) and "跳过" not in (t.sw_status or ""):
+            elif spec_checker(t) and not np_flag and "跳过" not in (t.sw_status or ""):
                 todo_sw_cnt += 1
             if task_is_md5_modified(t):
                 md5_mod_cnt += 1
@@ -477,19 +494,21 @@ class ProjectExplorerPanel(QWidget):
                 (f"已完工 ({done_sw_cnt})", ("status", "done_sw"), "check"),
                 (f"MD5 有变动 ({md5_mod_cnt})", ("status", "md5_modified"), "clock"),
                 (f"待复核 / 异常 ({review_cnt})", ("status", "needs_review"), "shield-check"),
+                (f"非零件图已跳过 ({non_part_cnt})", ("status", "non_part"), "ban"),
+                (f"疑似重复图纸 ({dup_cnt})", ("status", "duplicate"), "copy"),
             )
             for label, flt, ico_name in smart_defs:
                 it = self._make_child_item(sec_smart, label, "filter", flt, icon_name=ico_name)
                 filter_items[flt] = it
             sec_smart.setExpanded(True)
 
-            # Section 2: Source Groups / Folders
-            sec_groups = self._make_section_item("来源分组 / 目录", "groups")
+            # Section 2: Source Groups / Custom Groups / Folders
+            sec_groups = self._make_section_item("来源分组 / 自定义分组", "groups")
             self.tree.addTopLevelItem(sec_groups)
             group_counts: Dict[str, int] = {}
             ungrouped_cnt = 0
             for t in tasks:
-                grp = (t.source_group or "").strip()
+                grp = t.effective_group()
                 if grp:
                     group_counts[grp] = group_counts.get(grp, 0) + 1
                 else:
@@ -562,6 +581,29 @@ class ProjectExplorerPanel(QWidget):
                 empty_grp.setFlags(Qt.ItemFlag.NoItemFlags)
                 sec_groups.addChild(empty_grp)
             sec_groups.setExpanded(True)
+
+            # Section 2.5: DEVONthink-style Document Tags (shown when any task has tags)
+            tag_counts: Dict[str, int] = {}
+            for t in tasks:
+                for tag_name in t.tags:
+                    cleaned_tag = (tag_name or "").strip()
+                    if cleaned_tag:
+                        tag_counts[cleaned_tag] = tag_counts.get(cleaned_tag, 0) + 1
+            if tag_counts:
+                sec_tags = self._make_section_item("文档标记 / 标签", "tags")
+                self.tree.addTopLevelItem(sec_tags)
+                for tag_name in sorted(tag_counts.keys()):
+                    flt = ("tag", tag_name)
+                    it = self._make_child_item(
+                        sec_tags,
+                        f"{tag_name} ({tag_counts[tag_name]})",
+                        "filter",
+                        flt,
+                        icon_name="tag",
+                        tooltip=f"标记：{tag_name}",
+                    )
+                    filter_items[flt] = it
+                sec_tags.setExpanded(True)
 
             # Section 3: Package Subdirectories (Package Mode only)
             if is_pkg and active_package is not None:

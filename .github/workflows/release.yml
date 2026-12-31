@@ -36,7 +36,7 @@ jobs:
 
       - name: Run unit tests before packaging
         run: |
-          python -m compileall -q main.py bp2sw tests
+          python -m compileall -q main.py bp2sw mfg_quote tests
           python tests/test_unit.py
 
       - name: Resolve release tag & verify version sync
@@ -102,25 +102,37 @@ jobs:
           2. 确保本机已安装 **SolidWorks 2025 / 2026**（或兼容版本），双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
           3. 本版本已内置 **GitHub Releases 自动检查更新与一键自更新**（状态栏右下角显示当前版本与更新提示）。
 
-          ### 核心特性（v1.2.0 全新升级）
-          - **工作区向导 + DEVONthink 风格左侧项目面板 + 双模式持久化**：
-            - 启动与工具栏内置「工作区与导入向导」（`Ctrl+N`），明确区分 **设备项目包模式（`*.bp2sw\`）**（新导入原图自动归档至包内 `00_原始图纸_Sources\`、SQLite 数据库、自动滚动备份、支持 ZIP 导出与合并，包内文件可直接用 SolidWorks 打开）与 **临时/现有目录模式**（原图保留原地不复制，仅写 `.bp2sw_folder.json` 缓存）
-            - 顶部常驻模式提示横幅、动态窗口标题、上下文感知导入提示与任务存储归属标识；支持拖入 `.bp2sw` 目录直接打开
-            - 可折叠左侧项目面板（`Ctrl+B`）：智能状态视图筛选、来源目录分组、项目包物理目录实时计数双击打开、最近项目包快速切换、基于 **MD5** 的 4 态追踪与缺失图纸比对
-          - **3 阶段全自动闭环纠错引擎**：Stage 1 物理自检重读 → Stage 2 异形件 3D 脚本报错自动修复 → Stage 3 高清 2×2 拼图视觉 QA 自动返工重建（支持自定义返工轮数与及格分）
-          - **跨格式蓝图预处理与台湾繁体 DWG 兼容**：支持 `JPG/PNG/WMF/EMF/DWG/DXF/DWF/DWFx/PDF`，自动映射中文字体、滤除实心 Logo 遮挡、解析 `INSERT` 标题栏属性、识别矢量化扫描假样条、自动剥离图框双图送审；内置 `HYSWLongFangSong.ttf` 真字形 `cmap` 校验 + 繁转简映射，彻底解决国标 PDF 导出缺字崩溃
-          - **SolidWorks 2025 / 2026 精准建模与国标工程图**：优化回转件自动标注与防误选倒角、动态避让防文字重叠、隐藏参考基准面、支持无头静默模式与零 Qt 依赖 `--headless` SaaS Worker CLI
-          - **4 套工业 CAD 主题与 3 种 AI 智能体引擎**：支持 `dark_cad / solidworks_light / graphite_pro / blueprint_slate` 实时切换，内置 Antigravity CLI 并发代理容错与代理自动探测
+          ### 核心特性（v1.3.0-rc.1 统一工作台预发布）
+          - **4 实例并发 SolidWorks 建模、Token 消耗统计与文件名快速预筛（PR #4）**：
+            - 支持 1–4 个独立最小化 SolidWorks 进程并发建模（ROT PID 精准绑定），大幅缩短大批量零件建模与出图耗时
+            - 全链路 Token 用量统计（输入/输出/思考/缓存命中/耗时）实时汇总至任务与状态栏
+            - 导入时按文件名自动快速预筛非零件图（总装图/装配图/原理图/明细表/BOM表等），免消耗 AI 与建模配额
+          - **零卡顿异步/惰性预览引擎**：图纸预览图与缩略图改为后台异步加载与按需渲染，大批量图纸切换与滚动全程顺滑无冻结
+          - **SolidWorks 与 AI 防卡死看门狗**：单件建模与 AI 调用内置超时看门狗，独立子实例异常卡死自动回收重建并续跑队列（绝不误杀用户手动打开的主 SolidWorks 窗口）
+          - **多选操作与自定义分组/标签管理**：支持 `Shift` / `Ctrl` 批量多选、分类智能选图工具以及自定义零件分组与标签筛选
+          - **3 级智能图纸查重引擎**：基于内容哈希、归一化图号/文件名与特征指纹的 3 级重复图纸识别与主副本保留管理
+          - **OpenAI / GPT 兼容 API 与 Codex CLI 智能体引擎**：新增 OpenAI 官方/中转站/本地 Ollama & vLLM 多模态 API 及 ChatGPT 订阅 Codex CLI 自动并发引擎（免填 Key）
+          - **双工作区制造工艺与成本报价标签页（`mfg_quote`）**：主窗口无缝内嵌制造工艺规划与成本报价工作台，与识图/建模任务实时联动同步，支持设备/材料/工序/费率目录与单件复审覆盖持久化
+          - **全面加固的自动更新器（SOCKS5 / 预发布通道）**：完整支持 `http/https/socks5/socks5h` 与系统注册表代理及本地回环混合端口回退、凭证脱敏、SemVer 2.0 预发布通道切换（RC / Beta）与更安全的 Windows PowerShell 原子替换脚本
           "@
           $notesFile = "release_notes.md"
           $notes | Out-File -FilePath $notesFile -Encoding utf8
+          $isPrerelease = $tag.Contains("-")
           $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
           if ($exists) {
             gh release upload $tag $zipName $shaName --clobber
-            gh release edit $tag --notes-file $notesFile
+            if ($isPrerelease) {
+              gh release edit $tag --notes-file $notesFile --prerelease
+            } else {
+              gh release edit $tag --notes-file $notesFile --prerelease=false
+            }
           } else {
-            gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile
+            if ($isPrerelease) {
+              gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile --prerelease
+            } else {
+              gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile
+            }
           }

@@ -214,12 +214,20 @@ class HeadlessCADRunner:
         if cfg.ai_engine == "antigravity_bridge":
             raise ValueError(
                 "无头模式不支持交互式 'antigravity_bridge' 桥接引擎，"
-                "请改用 'antigravity_cli' 或 'gemini_api'。"
+                "请改用 'antigravity_cli'、'gemini_api'、'openai_api' 或 'codex_cli'。"
             )
         if cfg.ai_engine == "antigravity_cli":
             from .antigravity_agent import AntigravityCLIAgent
 
             return AntigravityCLIAgent(cfg)
+        if cfg.ai_engine == "openai_api":
+            from .openai_agent import OpenAICompatibleAgent
+
+            return OpenAICompatibleAgent(cfg)
+        if cfg.ai_engine == "codex_cli":
+            from .openai_agent import CodexCLIAgent
+
+            return CodexCLIAgent(cfg)
         from .gemini_agent import GeminiBlueprintAgent
 
         return GeminiBlueprintAgent(cfg)
@@ -713,6 +721,8 @@ class HeadlessCADRunner:
                     )
             else:
                 consume_fn = getattr(agent, "consume_usage", None)
+                if not callable(consume_fn):
+                    consume_fn = getattr(agent, "drain_usage", None)
 
                 def _drain_agent_usage() -> Optional[TokenUsageStats]:
                     if not callable(consume_fn):

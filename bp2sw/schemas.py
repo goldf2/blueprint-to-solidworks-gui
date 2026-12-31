@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Dict, List, Literal, Optional
+import os
+import re
+from typing import Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -19,6 +21,113 @@ PartCategory = Literal[
 ]
 
 SW_STATUS_SKIPPED: str = "已跳过"
+
+PRESET_DOCUMENT_TAGS: Tuple[str, ...] = (
+    "重点件",
+    "外购件",
+    "标准件",
+    "委外加工",
+    "已审核",
+    "加急",
+    "待确认",
+)
+
+_NON_PART_CHINESE_KEYWORDS: Tuple[str, ...] = (
+    "总装配图",
+    "总装图",
+    "装配图",
+    "部装图",
+    "组件图",
+    "外形布置图",
+    "总布置图",
+    "布置图",
+    "电气原理图",
+    "液压原理图",
+    "气动原理图",
+    "原理图",
+    "电路图",
+    "气路图",
+    "油路图",
+    "接线图",
+    "爆炸图",
+    "地基图",
+    "总图",
+    "明细表",
+    "物料清单",
+    "装箱单",
+)
+
+_NON_PART_BOM_RE = re.compile(r"(?<![a-z0-9])bom[\s_-]*(表|清单)", re.IGNORECASE)
+_TAG_SPLIT_RE = re.compile(r"[,，;；]+")
+
+
+def detect_non_part_filename(path_or_name: str) -> Tuple[bool, str]:
+    """Fast filename-stem check for unambiguous non-single-part drawings (assemblies, schematics, BOMs).
+
+    Inspects only the file stem (never parent directories) so genuine machined parts such as
+    '装配定位销', '总成底座', '油路块', '气路接头', '底板', '接线盒', '接线柱', '爆炸螺栓'
+    never false-positive.
+    """
+    raw = str(path_or_name or "").strip()
+    if not raw:
+        return False, ""
+    base = os.path.basename(raw.replace("\\", "/"))
+    stem, _ext = os.path.splitext(base)
+    stem = stem.strip()
+    if not stem:
+        return False, ""
+
+    for kw in _NON_PART_CHINESE_KEYWORDS:
+        if kw in stem:
+            return True, f"文件名预筛为非零件图（命中规则：{kw}）"
+
+    m_bom = _NON_PART_BOM_RE.search(stem)
+    if m_bom:
+        matched_label = f"BOM{m_bom.group(1)}"
+        return True, f"文件名预筛为非零件图（命中规则：{matched_label}）"
+
+    return False, ""
+
+
+def normalize_task_tags(raw: object, max_tags: int = 20) -> List[str]:
+    """Normalize, trim, deduplicate (preserving order), and cap document tags."""
+    items: List[object] = []
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned_str = raw.strip()
+        if not cleaned_str:
+            return []
+        if cleaned_str.startswith("["):
+            try:
+                parsed = json.loads(cleaned_str)
+                if isinstance(parsed, list):
+                    items = parsed
+                else:
+                    items = _TAG_SPLIT_RE.split(cleaned_str)
+            except json.JSONDecodeError:
+                items = _TAG_SPLIT_RE.split(cleaned_str)
+        else:
+            items = _TAG_SPLIT_RE.split(cleaned_str)
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+
+    out: List[str] = []
+    seen: set[str] = set()
+    limit = max(1, int(max_tags))
+    for elem in items:
+        if not isinstance(elem, str):
+            continue
+        tag = elem.strip()
+        if not tag or tag in seen:
+            continue
+        seen.add(tag)
+        out.append(tag)
+        if len(out) >= limit:
+            break
+    return out
 
 
 class HoleSpec(BaseModel):
@@ -474,6 +583,9 @@ class TaskRecord(BaseModel):
     source_path: str = ""
     source_kind: str = "image"  # image | wmf | dwg | dxf | dwf | dwfx | pdf
     source_group: str = ""
+    custom_group: str = ""
+    tags: List[str] = Field(default_factory=list)
+    manual_non_part: bool = False
     dxf_path: str = ""
     part_crop_path: str = ""
     vector_summary: str = ""
@@ -538,6 +650,25 @@ class TaskRecord(BaseModel):
     def _validate_ai_float(cls, v: object) -> float:
         return coerce_non_neg_float(v)
 
+    @field_validator("custom_group", mode="before")
+    @classmethod
+    def _validate_custom_group(cls, v: object) -> str:
+        return v.strip() if isinstance(v, str) else ""
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _validate_tags(cls, v: object) -> List[str]:
+        return normalize_task_tags(v, max_tags=20)
+
+    @field_validator("manual_non_part", mode="before")
+    @classmethod
+    def _validate_manual_non_part(cls, v: object) -> bool:
+        return bool(v)
+
+    def effective_group(self) -> str:
+        """Return custom_group if set, otherwise fallback to source_group."""
+        return (self.custom_group or "").strip() or (self.source_group or "").strip()
+
     def record_usage(self, usage: Optional[TokenUsageStats], *, reset: bool = False) -> None:
         """Store or accumulate AI token and elapsed-time statistics without clobbering valid counts."""
         if usage is None or not usage.has_usage():
@@ -578,3 +709,8 @@ class TaskRecord(BaseModel):
             return BlueprintSpec.model_validate_json(self.spec_json)
         except Exception:
             return None
+
+
+def is_task_non_part(task: TaskRecord) -> bool:
+    """Return True when task is manually marked non-part or its spec is non_part_drawing."""
+    return bool(task.manual_non_part) or is_non_part_spec(task.get_spec())

@@ -8,6 +8,8 @@ import heapq
 import inspect
 import logging
 import os
+import signal
+import subprocess
 import threading
 import time
 import traceback
@@ -30,6 +32,7 @@ from .excel_tracker import (
     resolve_best_drawing_no,
 )
 from .gemini_agent import GeminiBlueprintAgent
+from .openai_agent import CodexCLIAgent, OpenAICompatibleAgent
 from .physics_validator import (
     is_better_or_equal_spec_candidate,
     needs_spec_self_check_retry,
@@ -43,8 +46,78 @@ from .schemas import (
     TokenUsageStats,
     format_non_part_skip_reason,
     is_non_part_spec,
+    is_task_non_part,
 )
 from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine
+
+_SW_TIMEOUT_ERROR_PREFIX = "SolidWorks 建模超时"
+
+
+class _SWBuildTimeoutError(RuntimeError):
+    """Internal sentinel raised when the per-task SW anti-hang watchdog recycled a hung instance."""
+
+
+@dataclasses.dataclass
+class _WatchdogEntry:
+    worker_idx: int
+    task_id: str
+    drawing_number: str
+    start_mono: float
+    timeout_sec: float
+    engine: object
+    owned_pid: Optional[int]
+    owns_process: bool
+    timed_out: bool = False
+    warned_attached: bool = False
+
+
+def _format_timeout_sec(timeout_sec: float) -> str:
+    if timeout_sec >= 1.0 and abs(timeout_sec - round(timeout_sec)) < 1e-6:
+        return str(int(round(timeout_sec)))
+    return f"{timeout_sec:.2f}".rstrip("0").rstrip(".")
+
+
+def _terminate_owned_sw_process(engine: object, pid: int) -> None:
+    """Terminate ONLY an exact child SW process owned by `engine`; never touch user-opened SW."""
+    if not bool(getattr(engine, "_owns_sw_process", False)):
+        return
+    valid_pid = _valid_pid(pid)
+    if valid_pid is None:
+        return
+    proc = getattr(engine, "_spawned_proc", None)
+    if proc is not None:
+        term_fn = getattr(engine, "_terminate_spawned_proc", None)
+        if callable(term_fn):
+            try:
+                params = inspect.signature(term_fn).parameters
+                if "grace_s" in params:
+                    term_fn(proc, grace_s=0.0)
+                else:
+                    term_fn(proc)
+            except (TypeError, ValueError):
+                term_fn(proc)
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(valid_pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Watchdog taskkill /PID %d /T /F skipped: %s", valid_pid, exc)
+    else:
+        try:
+            os.kill(valid_pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 _FATAL_COM_ERROR_MARKERS = (
     "-2147417851",
@@ -56,31 +129,46 @@ _FATAL_COM_ERROR_MARKERS = (
 )
 
 
+_CANCEL_AWARE_AGENTS = (AntigravityCLIAgent, OpenAICompatibleAgent, CodexCLIAgent)
+
+
 def _make_agent(cfg: AppConfig, *, ignore_global_cancel: bool = False):
     if cfg.ai_engine == "antigravity_cli":
         return AntigravityCLIAgent(cfg, ignore_global_cancel=ignore_global_cancel)
+    if cfg.ai_engine == "openai_api":
+        return OpenAICompatibleAgent(cfg, ignore_global_cancel=ignore_global_cancel)
+    if cfg.ai_engine == "codex_cli":
+        return CodexCLIAgent(cfg, ignore_global_cancel=ignore_global_cancel)
     return GeminiBlueprintAgent(cfg)
 
 
 def _drain_usage(agent: object) -> TokenUsageStats:
-    consume = getattr(agent, "consume_usage", None)
-    if not callable(consume):
+    drain = getattr(agent, "consume_usage", None)
+    if not callable(drain):
+        drain = getattr(agent, "drain_usage", None)
+    if not callable(drain):
         return TokenUsageStats()
     try:
-        snap = consume()
+        snap = drain()
     except Exception:
         return TokenUsageStats()
     return snap if isinstance(snap, TokenUsageStats) else TokenUsageStats()
 
 
 def _can_use_ai_script(cfg: AppConfig) -> bool:
-    return (
-        (cfg.ai_engine == "gemini_api" and bool(cfg.resolve_api_key()))
-        or (
-            cfg.ai_engine == "antigravity_cli"
-            and AntigravityCLIAgent(cfg, ignore_global_cancel=True).is_available()[0]
-        )
-    )
+    if cfg.ai_engine == "gemini_api":
+        return bool(cfg.resolve_api_key())
+    if cfg.ai_engine == "antigravity_cli":
+        return AntigravityCLIAgent(cfg, ignore_global_cancel=True).is_available()[0]
+    if cfg.ai_engine == "openai_api":
+        try:
+            cfg.resolve_openai_base_url()
+        except ValueError:
+            return False
+        return bool(cfg.resolve_openai_api_key()) or cfg.is_local_openai_base_url()
+    if cfg.ai_engine == "codex_cli":
+        return bool(CodexCLIAgent.resolve_codex_binary(cfg.codex_cli_path))
+    return False
 
 
 def _prefetch_window_size(cfg: AppConfig) -> int:
@@ -275,8 +363,10 @@ class GeminiAnalyzeRunnable(QRunnable):
         self.last_usage: TokenUsageStats = TokenUsageStats()
 
     def _is_cancelled(self) -> bool:
-        return (self._cancel_event is not None and self._cancel_event.is_set()) or (
-            self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled()
+        return (
+            (self._cancel_event is not None and self._cancel_event.is_set())
+            or (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
+            or (self.cfg.ai_engine == "codex_cli" and CodexCLIAgent.is_cancelled())
         )
 
     def run(self):
@@ -292,7 +382,7 @@ class GeminiAnalyzeRunnable(QRunnable):
             _safe_emit(self.signals, self.signals.started, tid)
 
             agent = _make_agent(self.cfg)
-            cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
+            cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             merged_hint = dict(self.bom_hint or {})
             best_hint_dno = resolve_best_drawing_no(
                 merged_hint.get("drawing_number", ""),
@@ -461,8 +551,10 @@ class GeminiQARunnable(QRunnable):
         self.last_usage: TokenUsageStats = TokenUsageStats()
 
     def _is_cancelled(self) -> bool:
-        return (self._cancel_event is not None and self._cancel_event.is_set()) or (
-            self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled()
+        return (
+            (self._cancel_event is not None and self._cancel_event.is_set())
+            or (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
+            or (self.cfg.ai_engine == "codex_cli" and CodexCLIAgent.is_cancelled())
         )
 
     def run(self):
@@ -478,7 +570,7 @@ class GeminiQARunnable(QRunnable):
             _safe_emit(self.signals, self.signals.started, tid)
 
             agent = _make_agent(self.cfg)
-            cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, AntigravityCLIAgent) else {}
+            cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             try:
                 report = _call_qa_compare_drawing(
                     agent,
@@ -552,6 +644,74 @@ class SolidWorksQueueWorker(QThread):
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_inflight: Dict[str, Tuple[int, threading.Event, Future]] = {}
         self._prefetch_ready: Dict[str, Tuple[int, str]] = {}
+        self._watchdog_lock = threading.Lock()
+        self._watchdog_entries: Dict[int, _WatchdogEntry] = {}
+        self._watchdog_poll_interval: float = 1.0
+        self._watchdog_timeout_override: Optional[float] = None
+        self._watchdog_thread: Optional[threading.Thread] = None
+
+    def _ensure_watchdog_started(self) -> None:
+        with self._watchdog_lock:
+            if self._stop_event.is_set():
+                return
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return
+            th = threading.Thread(
+                target=self._run_watchdog_loop,
+                name="SW-Watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread = th
+            th.start()
+
+    def _run_watchdog_loop(self) -> None:
+        while not self._stop_event.wait(max(0.01, float(self._watchdog_poll_interval))):
+            try:
+                self._check_watchdog_once()
+            except Exception as exc:
+                logger.debug("SW-Watchdog tick error: %s", exc)
+
+    def _check_watchdog_once(self) -> None:
+        now = time.monotonic()
+        actions: List[Tuple[str, str, int, str, float, object, Optional[int]]] = []
+        with self._watchdog_lock:
+            for entry in self._watchdog_entries.values():
+                if entry.timeout_sec <= 0.0:
+                    continue
+                if (now - entry.start_mono) <= entry.timeout_sec:
+                    continue
+                owns = entry.owns_process or bool(getattr(entry.engine, "_owns_sw_process", False))
+                pid = entry.owned_pid or _valid_pid(getattr(entry.engine, "connected_pid", None))
+                if owns and pid is not None:
+                    if not entry.timed_out:
+                        entry.timed_out = True
+                        actions.append(
+                            ("kill", entry.task_id, entry.worker_idx, entry.drawing_number, entry.timeout_sec, entry.engine, pid)
+                        )
+                else:
+                    if not entry.warned_attached:
+                        entry.warned_attached = True
+                        actions.append(
+                            ("warn", entry.task_id, entry.worker_idx, entry.drawing_number, entry.timeout_sec, None, None)
+                        )
+
+        for kind, tid, w_idx, dno, timeout_sec, eng, pid in actions:
+            t_lbl = _format_timeout_sec(timeout_sec)
+            if kind == "kill" and eng is not None and pid is not None:
+                _safe_emit(
+                    self,
+                    self.task_log,
+                    tid,
+                    f"[防卡死看门狗] 实例 #{w_idx} 处理 {dno} 已超过 {t_lbl}s 无响应，正在回收独立 SW 进程 (PID={pid}) 并跳过该任务...",
+                )
+                _terminate_owned_sw_process(eng, pid)
+            elif kind == "warn":
+                _safe_emit(
+                    self,
+                    self.task_log,
+                    tid,
+                    f"[超时告警] 主实例处理 {dno} 已超过 {t_lbl}s（复用您手动打开的 SolidWorks，不会强制关闭，请检查是否存在弹窗等待确认）",
+                )
 
     def _next_seq(self) -> int:
         seq = self._seq
@@ -584,7 +744,7 @@ class SolidWorksQueueWorker(QThread):
             if self._is_build_cancelled(cancel_ev, gen):
                 return ""
             agent = _make_agent(cfg_snap, ignore_global_cancel=True)
-            cancel_kw = {"cancel_event": cancel_ev} if isinstance(agent, AntigravityCLIAgent) else {}
+            cancel_kw = {"cancel_event": cancel_ev} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             try:
                 gen_resp = _call_generate_custom_sw_script(
                     agent,
@@ -890,12 +1050,17 @@ class SolidWorksQueueWorker(QThread):
             executor.shutdown(wait=False, cancel_futures=True)
         primary_wait_ms = max(100, int((deadline - time.monotonic()) * 1000))
         primary_ok = bool(self.wait(primary_wait_ms))
+        with self._watchdog_lock:
+            wd_th = self._watchdog_thread
         aux_ok = True
         for th in aux_list:
             remaining = max(0.05, deadline - time.monotonic())
             th.join(timeout=remaining)
             if th.is_alive():
                 aux_ok = False
+        if wd_th is not None and wd_th.is_alive():
+            remaining = max(0.1, deadline - time.monotonic())
+            wd_th.join(timeout=remaining)
         return primary_ok and aux_ok
 
     def _is_build_cancelled(self, cancel_ev: threading.Event, build_gen: int) -> bool:
@@ -1000,10 +1165,18 @@ class SolidWorksQueueWorker(QThread):
         log_prefix = f"[SW#{worker_idx}] " if cmd_cfg.sw_parallel_workers > 1 else ""
         _safe_emit(self, self.task_started, tid)
         try:
+            if task.manual_non_part:
+                _safe_emit(
+                    self,
+                    self.task_skipped,
+                    tid,
+                    (task.notes or "").strip() or "已标记为非零件图，跳过 3D 建模",
+                )
+                return None
             spec = task.get_spec()
             if spec is None:
                 raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
-            if is_non_part_spec(spec):
+            if is_non_part_spec(spec) or is_task_non_part(task):
                 _safe_emit(self, self.task_skipped, tid, format_non_part_skip_reason(spec))
                 return None
 
@@ -1021,7 +1194,7 @@ class SolidWorksQueueWorker(QThread):
                     f"{log_prefix}正在根据视觉质检意见生成/修正 SolidWorks 建模脚本...",
                 )
                 agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
-                cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
+                cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                 try:
                     gen_resp = _call_generate_custom_sw_script(
                         agent,
@@ -1094,7 +1267,7 @@ class SolidWorksQueueWorker(QThread):
                         f"{log_prefix}当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
                     )
                     agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
-                    cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
+                    cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                     extra_kw = (
                         {"previous_error": f"上次建模结果未通过视觉质检，请按以下意见精确修正：\n{rework_feedback}"}
                         if rework_feedback
@@ -1123,6 +1296,26 @@ class SolidWorksQueueWorker(QThread):
             for attempt in range(retries + 1):
                 if self._is_build_cancelled(cmd_cancel, cmd_gen):
                     raise RuntimeError("建模任务已被用户取消。")
+                raw_timeout = (
+                    self._watchdog_timeout_override
+                    if self._watchdog_timeout_override is not None
+                    else getattr(cmd_cfg, "sw_task_timeout_sec", 240)
+                )
+                timeout_sec = max(0.0, float(raw_timeout or 0.0))
+                wd_entry = _WatchdogEntry(
+                    worker_idx=worker_idx,
+                    task_id=tid,
+                    drawing_number=task.drawing_number or spec.drawing_number or tid,
+                    start_mono=time.monotonic(),
+                    timeout_sec=timeout_sec,
+                    engine=engine,
+                    owned_pid=_valid_pid(getattr(engine, "connected_pid", None)),
+                    owns_process=bool(getattr(engine, "_owns_sw_process", False)),
+                )
+                if timeout_sec > 0.0:
+                    with self._watchdog_lock:
+                        self._watchdog_entries[worker_idx] = wd_entry
+                    self._ensure_watchdog_started()
                 try:
                     out = _call_build_part_and_drawing(
                         engine,
@@ -1135,8 +1328,20 @@ class SolidWorksQueueWorker(QThread):
                         output_subdir=task.source_group,
                         preview_tag=task.task_id,
                     )
+                    if wd_entry.timed_out:
+                        t_lbl = _format_timeout_sec(timeout_sec)
+                        raise _SWBuildTimeoutError(
+                            f"{_SW_TIMEOUT_ERROR_PREFIX} (>{t_lbl}s)，已自动回收隔离实例并继续后续队列"
+                        )
                     break
+                except _SWBuildTimeoutError:
+                    raise
                 except Exception as e:
+                    if wd_entry.timed_out:
+                        t_lbl = _format_timeout_sec(timeout_sec)
+                        raise _SWBuildTimeoutError(
+                            f"{_SW_TIMEOUT_ERROR_PREFIX} (>{t_lbl}s)，已自动回收隔离实例并继续后续队列"
+                        ) from e
                     last_err = f"{e}\n{traceback.format_exc(limit=4)}"
                     if (
                         spec.category == "custom_script"
@@ -1153,7 +1358,7 @@ class SolidWorksQueueWorker(QThread):
                             f"{log_prefix}自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
                         )
                         agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
-                        cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, AntigravityCLIAgent) else {}
+                        cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                         try:
                             fixed = _call_generate_custom_sw_script(
                                 agent,
@@ -1176,6 +1381,10 @@ class SolidWorksQueueWorker(QThread):
                         script = fixed.python_code
                     else:
                         raise
+                finally:
+                    with self._watchdog_lock:
+                        if self._watchdog_entries.get(worker_idx) is wd_entry:
+                            self._watchdog_entries.pop(worker_idx, None)
 
             assert out is not None
             _safe_emit(self, self.task_finished, tid, out, script)
@@ -1197,11 +1406,11 @@ class SolidWorksQueueWorker(QThread):
             com_initialized = True
 
         try:
+            consecutive_fatal_com = 0
             while True:
                 engine = None
                 close_owned_sw = True
                 had_claimed = False
-                consecutive_fatal_com = 0
                 builds_since_recycle = 0
                 should_recycle = False
                 try:
@@ -1345,25 +1554,35 @@ class SolidWorksQueueWorker(QThread):
                                 if cur is not None and cur[1] is cmd_cancel:
                                     self._active_builds.pop(task.task_id, None)
                                 self._cond.notify_all()
+                        is_timeout_err = bool(err_msg) and _SW_TIMEOUT_ERROR_PREFIX in err_msg
+                        is_fatal_com_err = bool(err_msg) and any(m in err_msg for m in _FATAL_COM_ERROR_MARKERS)
                         if err_msg is None:
                             consecutive_fatal_com = 0
-                        elif any(m in err_msg for m in _FATAL_COM_ERROR_MARKERS):
+                        elif is_timeout_err or is_fatal_com_err:
                             consecutive_fatal_com += 1
-                            is_alive_fn = getattr(engine, "_is_sw_alive", None)
-                            sw_alive = (
-                                True
-                                if not callable(is_alive_fn)
-                                else bool(is_alive_fn(getattr(engine, "sw", None)))
-                            )
-                            if not sw_alive or consecutive_fatal_com >= 2:
+                            if consecutive_fatal_com >= 2:
                                 with self._cond:
                                     self._tripped_aux_workers.add(worker_idx)
                                 _safe_emit(
                                     self,
                                     self.task_log,
                                     "",
-                                    f"[并发保护] 辅助并发实例 #{worker_idx} 出现致命 COM 异常或已断开，已自动停用该实例以防后续任务连环失败（其余正常实例继续工作）。",
+                                    f"[并发保护] 辅助并发实例 #{worker_idx} 连续 {consecutive_fatal_com} 次超时或致命 COM 异常，已自动停用该实例以防后续任务连环失败（其余正常实例继续工作）。",
                                 )
+                                should_recycle = False
+                                break
+                            is_alive_fn = getattr(engine, "_is_sw_alive", None)
+                            sw_alive = (
+                                False
+                                if is_timeout_err
+                                else (
+                                    True
+                                    if not callable(is_alive_fn)
+                                    else bool(is_alive_fn(getattr(engine, "sw", None)))
+                                )
+                            )
+                            if is_timeout_err or not sw_alive:
+                                should_recycle = self.pending_build_count() > 0
                                 break
                         else:
                             consecutive_fatal_com = 0
@@ -1437,6 +1656,7 @@ class SolidWorksQueueWorker(QThread):
 
         engine = None
         try:
+            self._ensure_watchdog_started()
             with self._cond:
                 init_cfg = dataclasses.replace(self.cfg)
             engine = _instantiate_sw_engine(init_cfg, manage_com=False)
@@ -1513,7 +1733,7 @@ class SolidWorksQueueWorker(QThread):
                         if cmd_gen is None:
                             with self._cond:
                                 cmd_gen = self._build_generation
-                        self._execute_build_task(
+                        build_err = self._execute_build_task(
                             engine,
                             task,
                             cmd_cfg,
@@ -1521,6 +1741,81 @@ class SolidWorksQueueWorker(QThread):
                             cmd_cancel,
                             worker_idx=0,
                         )
+                        if (
+                            build_err
+                            and _SW_TIMEOUT_ERROR_PREFIX in build_err
+                            and bool(getattr(engine, "_owns_sw_process", False))
+                        ):
+                            with self._aux_launch_lock:
+                                _safe_engine_shutdown(engine, close_owned_sw=True)
+                                with self._cond:
+                                    self._primary_connected = False
+                                    self._claimed_sw_pids.pop(0, None)
+                                    pool_snap = self._pool_status_snapshot_locked()
+                                    should_reconn = not self._stop_flag
+                                    reconn_cfg = dataclasses.replace(self.cfg)
+                                    aux_pids = {
+                                        p for idx, p in self._claimed_sw_pids.items() if idx != 0
+                                    }
+                                self._emit_pool_status(pool_snap)
+                                if should_reconn:
+                                    if aux_pids:
+                                        connect_cfg = dataclasses.replace(
+                                            reconn_cfg,
+                                            sw_headless_mode=True,
+                                            sw_launch_policy="spawn_dedicated",
+                                            sw_hide_documents=False,
+                                        )
+                                        reconn_avoid: Optional[Set[int]] = set(aux_pids)
+                                    else:
+                                        connect_cfg = reconn_cfg
+                                        reconn_avoid = (
+                                            set()
+                                            if (
+                                                reconn_cfg.sw_headless_mode
+                                                and reconn_cfg.sw_launch_policy == "spawn_dedicated"
+                                            )
+                                            else None
+                                        )
+                                    engine = _instantiate_sw_engine(connect_cfg, manage_com=False)
+                                    ok_r, msg_r = _call_engine_connect(
+                                        engine,
+                                        avoid_pids=reconn_avoid,
+                                        cancel_event=self._stop_event,
+                                        keep_minimized_visible=True if aux_pids and not reconn_cfg.sw_headless_mode else None,
+                                    )
+                                    pid_r = _valid_pid(getattr(engine, "connected_pid", None))
+                                    pid_collision = False
+                                    with self._cond:
+                                        live_aux_pids = {
+                                            p for idx, p in self._claimed_sw_pids.items() if idx != 0
+                                        }
+                                        if ok_r and pid_r is not None and pid_r in live_aux_pids:
+                                            pid_collision = True
+                                            self._primary_connected = False
+                                            self._claimed_sw_pids.pop(0, None)
+                                        elif ok_r:
+                                            self._primary_connected = True
+                                            if pid_r is not None:
+                                                self._claimed_sw_pids[0] = pid_r
+                                            else:
+                                                self._claimed_sw_pids.pop(0, None)
+                                        else:
+                                            self._primary_connected = False
+                                            self._claimed_sw_pids.pop(0, None)
+                                        pool_snap_r = self._pool_status_snapshot_locked()
+                                    if pid_collision:
+                                        # Never call ExitApp on a live auxiliary worker's SW process!
+                                        _safe_engine_shutdown(engine, close_owned_sw=False)
+                                        ok_r = False
+                                        msg_r = (
+                                            f"[并发保护] 主实例超时重连命中已有辅助实例进程 (PID={pid_r})，"
+                                            "已安全断开避免进程冲突。"
+                                        )
+                                    elif ok_r:
+                                        engine.cfg = reconn_cfg
+                                    _safe_emit(self, self.sw_connection_changed, ok_r, msg_r)
+                                    self._emit_pool_status(pool_snap_r)
                 finally:
                     with self._cond:
                         self._primary_active_cmd = None

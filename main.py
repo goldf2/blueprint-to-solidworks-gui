@@ -101,8 +101,11 @@ def main() -> int:
             from bp2sw.gui.icons import ICONS  # noqa: F401
             from bp2sw.gui.main_window import MainWindow  # noqa: F401
             from bp2sw.headless_runner import HeadlessCADRunner, run_headless_cli  # noqa: F401
+            from bp2sw.quote_bridge import task_records_to_part_items  # noqa: F401
             from bp2sw.sw_engine import SolidWorksEngine  # noqa: F401
             from bp2sw.updater import check_for_updates  # noqa: F401
+            import mfg_quote  # noqa: F401
+            from mfg_quote.gui.main_window import MainWindow as QuoteMainWindow  # noqa: F401
 
             ico = _resource_path("assets/app_icon.ico")
             if not ico.exists():
