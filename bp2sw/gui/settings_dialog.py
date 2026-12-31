@@ -423,7 +423,10 @@ class SettingsDialog(QDialog):
         form_sw.addRow("工程图/PDF 独立目录:", self._browse_row(self.ed_drws_dir, is_dir=True))
 
         # Export file types checkboxes
-        exp_box = QVBoxLayout()
+        grp_export = QGroupBox("生成文件类型")
+        exp_box = QVBoxLayout(grp_export)
+        exp_box.setContentsMargins(10, 10, 12, 10)
+        exp_box.setSpacing(6)
         exp_row1 = QHBoxLayout()
         self.chk_exp_prt = QCheckBox("3D 建模 (.SLDPRT)")
         self.chk_exp_prt.setChecked(cfg.export_sldprt)
@@ -449,7 +452,7 @@ class SettingsDialog(QDialog):
         exp_row2.addStretch()
         exp_box.addLayout(exp_row1)
         exp_box.addLayout(exp_row2)
-        form_sw.addRow("生成文件类型:", exp_box)
+        form_sw.addRow(grp_export)
 
         tip_exp = QLabel(
             "仅勾选 3D 模型（不勾选工程图/PDF/DWG）时，会自动跳过工程图步骤使批量建模提速约 2 倍；\n"
@@ -527,7 +530,7 @@ class SettingsDialog(QDialog):
             "同时支持常规 SolidWorks 软件模式与无头静默模式；每个额外实例约占 1–2 GB 内存，\n"
             "交互式打开文件始终由主实例处理。建议 16 GB 内存设 2，32 GB+ 设 3–4。"
         )
-        form_sw.addRow("并发 SolidWorks 建模实例数 (1–4):", self.sp_sw_parallel_workers)
+        form_sw.addRow("SW 并发建模实例数 (1–4):", self.sp_sw_parallel_workers)
 
         self.sp_sw_task_timeout = QSpinBox()
         self.sp_sw_task_timeout.setRange(0, 1800)
@@ -539,7 +542,7 @@ class SettingsDialog(QDialog):
             "0 表示不限时，非零有效范围 60–1800 秒（保存时低于 60 的非零值自动归一为 60）。\n"
             "复用您手动打开的主 SolidWorks 窗口时仅发出超时告警，绝不强制关闭。"
         )
-        form_sw.addRow("单件 SW 建模超时看门狗 (秒):", self.sp_sw_task_timeout)
+        form_sw.addRow("单件建模超时看门狗 (秒):", self.sp_sw_task_timeout)
 
         self.chk_sw_prefetch = QCheckBox("建模队列运行期间提前并发预生成异形件 SW 脚本（隐藏 AI 等待耗时）")
         self.chk_sw_prefetch.setChecked(cfg.sw_prefetch_custom_scripts)
