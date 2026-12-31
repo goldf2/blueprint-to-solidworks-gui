@@ -200,15 +200,19 @@ class SettingsDialog(QDialog):
         self.cb_agy_model.setEditable(True)
         self.cb_agy_model.addItems(AVAILABLE_AGY_MODELS)
         self.cb_agy_model.setCurrentText(cfg.agy_model)
-        form_agy.addRow("agy CLI 模型 (medium快/high准):", self.cb_agy_model)
+        self.cb_agy_model.setToolTip(
+            "留空时默认使用 gemini-helium-medium（约 50s，快速稳定）；\n"
+            "gemini-4-neon-medium 为深度思考慢速模型，复杂铸件可能超过 240s 超时。"
+        )
+        form_agy.addRow("agy CLI 模型 (留空默认 helium):", self.cb_agy_model)
 
         self.cb_agy_script_model = QComboBox()
         _configure_wide_combo(self.cb_agy_script_model)
         self.cb_agy_script_model.setEditable(True)
         self.cb_agy_script_model.addItems(AVAILABLE_AGY_MODELS)
         self.cb_agy_script_model.setCurrentText(cfg.agy_script_model)
-        self.cb_agy_script_model.setToolTip("分层模型路由：留空则继承上方识图模型；可为异形件 SW 脚本单独指定模型以优化 Token 成本与质量。")
-        form_agy.addRow("异形件脚本模型 (留空同识图):", self.cb_agy_script_model)
+        self.cb_agy_script_model.setToolTip("分层模型路由：留空则继承上方主模型；可为异形件 SW 脚本单独指定模型以优化 Token 成本与质量。")
+        form_agy.addRow("异形件脚本模型 (留空同主模型):", self.cb_agy_script_model)
 
         self.cb_agy_agent = QComboBox()
         _configure_wide_combo(self.cb_agy_agent)

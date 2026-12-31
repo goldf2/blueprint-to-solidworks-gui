@@ -245,6 +245,18 @@ def inline_json_schema(schema: dict) -> dict:
             if k == "default" and v is None:
                 continue
             out[k] = _resolve_value(k, v, seen)
+        # Gemini / Antigravity CLI tool-schema validator rejects array schemas with prefixItems
+        # and no items field (HTTP 400 INVALID_ARGUMENT). Rewrite homogeneous prefixItems -> items.
+        prefix_items = out.pop("prefixItems", None)
+        if isinstance(prefix_items, list) and prefix_items and "items" not in out:
+            unique_items: List[dict] = []
+            for pi in prefix_items:
+                if isinstance(pi, dict) and pi not in unique_items:
+                    unique_items.append(pi)
+            if len(unique_items) == 1:
+                out["items"] = unique_items[0]
+            elif unique_items:
+                out["items"] = {"anyOf": unique_items}
         return out
 
     result = _resolve(schema, set())
@@ -837,7 +849,7 @@ class AntigravityCLIAgent:
         model_used = (
             model_name.strip()
             if isinstance(model_name, str) and model_name.strip()
-            else (self.cfg.agy_model.strip() or "antigravity_cli")
+            else self.cfg.resolve_agy_model(for_script=False)
         )
         safe_fallback_dur = coerce_non_neg_float(fallback_duration_sec)
         env_dur = coerce_non_neg_float(obj.get("duration_seconds")) if isinstance(obj, dict) else 0.0
@@ -1007,9 +1019,10 @@ class AntigravityCLIAgent:
             "--json-schema", str(schema_path),
             "--disable-slash-commands",
         ]
-        effective_model = (
-            model_override if model_override is not None else self.cfg.agy_model
-        ).strip()
+        if isinstance(model_override, str) and model_override.strip():
+            effective_model = model_override.strip()
+        else:
+            effective_model = self.cfg.resolve_agy_model(for_script=False)
         if effective_model:
             cmd.extend(["--model", effective_model])
         effort = (self.cfg.agy_effort or "").strip().lower()
@@ -1259,6 +1272,8 @@ class AntigravityCLIAgent:
                     f"文字规范：若原图零件名称、材料或技术要求含繁体中文，请统一转写为简体中文输出。\n"
                     f"参数化模板优先：含扳手扁方(`wrench_flats`)、端面孔/PCD螺孔(`end_bolt_holes`)、径向孔(`radial_holes`)的轴请优先选 `shaft_or_bolt`；"
                     f"套筒/法兰请使用 `bushing_or_flange` 并按图填写 `chamfer_mm`、`bore_fillet_mm`、`step_fillet_mm`，避免不必要地回退到 `custom_script`。\n"
+                    f"完整 2D 标注与视图规划：请同步填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、PCD、倒角、圆角、公差与粗糙度，数量匹配原蓝图）"
+                    f"与 `drawing_views`（`need_top_view`、`need_side_view`、`need_section_aa`、`section_axis`、`section_offset_mm`）。\n"
                     f"若为多零件装配图、布置图、电气/气动原理图或无单件制造尺寸的示意图，请设 `category=\"non_part_drawing\"` 并填写简明 `non_part_reason`（勿强行套用零件模板）。\n"
                     f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
                     f"{repair_block}"
@@ -1356,23 +1371,21 @@ class AntigravityCLIAgent:
                 "- empty: VARIANT(VT_DISPATCH, None)（已提供 VARIANT、make_variant(vt, val) 及 VT_ARRAY/VT_DISPATCH/VT_R8/VT_I4/VT_BSTR/VT_BYREF 常量；严禁 import 或引用 win32com/pythoncom）\n"
                 "- select_plane(doc, ['前视基准面']) / ['上视基准面'] / ['右视基准面']\n"
                 "- find_last_sketch(doc)\n"
-                "- extrude_boss(doc, sk_name, depth_mm, mid_plane=False)\n"
-                "- extrude_cut_through_all(doc, sk_name)\n"
-                "- extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False)\n"
+                "- extrude_boss(doc, sk_name, depth_mm, mid_plane=False)（沿 +Normal 拉伸）\n"
+                "- extrude_cut_through_all(doc, sk_name)（双向完全贯穿切除，通孔/通窗优先使用）\n"
+                "- extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False, allow_auto_flip=True)（SolidWorks 盲孔切除默认沿 -Normal；未切入时会自动翻转方向重试）\n"
                 f"- revolve_boss(doc, sk_name, angle_deg=360.0){dxf_block}\n"
                 "关键规则：\n"
                 "1. 所有草图坐标单位为【米】（mm / 1000.0）！\n"
-                "2. 画半圆弧槽或圆弧请优先使用 sm.Create3PointArc(x1, y1, 0, x2, y2, 0, xm, ym, 0)（起点、终点、弧上中点），绝对不要反转方向！\n"
-                "3. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
-                "4. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
-                "5. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
-                "6. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation 与 python_code（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
+                "2. 方向陷阱：`extrude_boss(..., mid_plane=False)` 沿 `+Normal` 拉伸，而 SolidWorks 盲孔切除（`FeatureCut3`）默认沿 `-Normal`（反方向）！通孔/通窗/贯穿开口请优先使用 `extrude_cut_through_all`；盲孔/盲槽请使用 `extrude_cut_blind`（已内置 `allow_auto_flip=True` 自动翻转重试）。\n"
+                "3. 画半圆弧槽或圆弧请优先使用 sm.Create3PointArc(x1, y1, 0, x2, y2, 0, xm, ym, 0)（起点、终点、弧上中点），绝对不要反转方向！\n"
+                "4. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
+                "5. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
+                "6. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
+                "7. 请同步在提交 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。\n"
+                "8. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation、python_code、drawing_annotations 与 drawing_views（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
                 f"{img_note}{vec_block}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
-            run_kwargs: Dict[str, object] = {}
-            script_model = self.cfg.agy_script_model.strip()
-            if script_model and script_model != self.cfg.agy_model.strip():
-                run_kwargs["model_override"] = script_model
             data = self._run_agy(
                 prompt,
                 script_schema,
@@ -1380,7 +1393,7 @@ class AntigravityCLIAgent:
                 progress_cb=progress_cb,
                 agent_name=self.cfg.agy_script_agent,
                 cancel_event=cancel_event,
-                **run_kwargs,
+                model_override=self.cfg.resolve_agy_model(for_script=True),
             )
             return CustomScriptResponse.model_validate(data)
         finally:
@@ -1461,7 +1474,9 @@ class AntigravityCLIAgent:
                     + "\n".join(panel_descs)
                     + f"{ctx}\n"
                     "逐项核对 3D 实体几何造型与 2D 国标工程图的几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
-                    "若存在偏差请逐条写入 `issues`（注明 severity 与可执行 suggested_fix），"
+                    "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
+                    "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
+                    "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
                     "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
                 )
                 add_dirs = [str(dirs["tmp"])]
@@ -1509,7 +1524,9 @@ class AntigravityCLIAgent:
                     + "\n".join(img_items)
                     + f"{ctx}\n"
                     "逐项核对几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
-                    "若存在偏差请逐条写入 `issues`（注明 severity 与可执行 suggested_fix），"
+                    "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
+                    "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
+                    "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
                     "请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
                 )
 

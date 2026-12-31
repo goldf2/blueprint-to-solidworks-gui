@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 from .schemas import BlueprintSpec, QAIssue, QAReport
 
@@ -385,3 +385,54 @@ def needs_qa_repair(
         "修复重点：请聚焦修正 3D 实体几何造型与 BlueprintSpec 参数（尺寸/孔位/特征/类别），无需尝试修改 2D 工程图自动标注逻辑。"
     )
     return True, "\n".join(lines)
+
+
+def classify_qa_repair_action(
+    report: QAReport,
+    threshold: float = 85.0,
+) -> Literal["none", "reannotate_2d", "rebuild_3d"]:
+    """Classify the minimal QA repair action for a QAReport.
+
+    Returns:
+      - "none": report passes threshold with no critical defects.
+      - "reannotate_2d": 3D geometry is sound (score >= threshold with no critical 3D defects,
+        or only 2D annotation/view defects with no critical 3D defects) so only the 2D drawing
+        needs regeneration.
+      - "rebuild_3d": 3D geometry rebuild is required.
+    """
+    has_critical = any(issue.severity == "critical" for issue in report.issues)
+    if report.passed and report.score >= threshold and not has_critical:
+        return "none"
+
+    has_3d_critical = False
+    for issue in report.issues:
+        if issue.severity != "critical":
+            continue
+        if issue.category == "geometry_3d":
+            has_3d_critical = True
+            break
+        if issue.category in ("drawing_2d", "title_block"):
+            continue
+        if not _is_pure_2d_drawing_annotation_omission(issue):
+            has_3d_critical = True
+            break
+
+    if has_3d_critical:
+        return "rebuild_3d"
+
+    score_3d = report.geometry_3d_score
+    if score_3d is not None:
+        return "reannotate_2d" if score_3d >= threshold else "rebuild_3d"
+
+    actionable = [i for i in report.issues if i.severity in ("critical", "warning")]
+    only_2d_issues = bool(actionable) and all(
+        i.category in ("drawing_2d", "title_block") or _is_pure_2d_drawing_annotation_omission(i)
+        for i in actionable
+    )
+    summary_has_3d = _has_3d_or_value_defect_signal(
+        report.summary or "", strip_positive_negations=True
+    )
+    if only_2d_issues and not summary_has_3d:
+        return "reannotate_2d"
+
+    return "rebuild_3d"

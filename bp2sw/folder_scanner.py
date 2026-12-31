@@ -9,6 +9,7 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .cad_ingest import ALL_SUPPORTED_EXTS, FORMAT_PRIORITY
 from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
+from .project_store import EXCLUDED_DIR_NAME
 
 IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
     {
@@ -24,6 +25,7 @@ IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
         "_antigravity_bridge",
         "_backups",
         ".bp2sw_backups",
+        EXCLUDED_DIR_NAME.lower(),
         "99_重复隔离区_quarantine",
         "_重复隔离区_quarantine",
     }

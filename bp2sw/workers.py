@@ -48,6 +48,8 @@ from .project_store import (
 )
 from .schemas import (
     BlueprintSpec,
+    DrawingDimensionItem,
+    DrawingViewPlan,
     QAReport,
     TaskRecord,
     TokenUsageStats,
@@ -55,7 +57,7 @@ from .schemas import (
     is_non_part_spec,
     is_task_non_part,
 )
-from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine
+from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine, sanitize_filename
 
 _SW_TIMEOUT_ERROR_PREFIX = "SolidWorks 建模超时"
 
@@ -291,6 +293,75 @@ def _call_generate_custom_sw_script(
     if opt:
         kwargs.update(_filter_supported_kwargs(agent.generate_custom_sw_script, opt))
     return agent.generate_custom_sw_script(spec, **kwargs)
+
+
+def _merge_script_drawing_metadata(spec: BlueprintSpec, script_resp: object) -> BlueprintSpec:
+    """Merge non-empty drawing_annotations and non-None drawing_views from CustomScriptResponse into spec."""
+    updates: Dict[str, object] = {}
+    anns = getattr(script_resp, "drawing_annotations", None)
+    if isinstance(anns, list) and anns:
+        valid_anns = [a for a in anns if isinstance(a, DrawingDimensionItem)]
+        if valid_anns:
+            updates["drawing_annotations"] = valid_anns
+    views = getattr(script_resp, "drawing_views", None)
+    if isinstance(views, DrawingViewPlan):
+        updates["drawing_views"] = views
+    return spec.model_copy(update=updates) if updates else spec
+
+
+def _emit_build_quality_warnings(
+    worker: QThread,
+    tid: str,
+    log_prefix: str,
+    out: BuildOutput,
+) -> None:
+    """Surface failed blind cuts and unconsumed sketch warnings in worker logs."""
+    failed_cuts = int(getattr(out, "failed_cut_count", 0) or 0)
+    if failed_cuts > 0:
+        _safe_emit(
+            worker,
+            worker.task_log,
+            tid,
+            f"{log_prefix}[警告] 检测到 {failed_cuts} 处盲孔/切除特征失败，请核对 3D 模型。",
+        )
+    unconsumed = int(getattr(out, "unconsumed_sketch_count", 0) or 0)
+    if unconsumed > 0:
+        _safe_emit(
+            worker,
+            worker.task_log,
+            tid,
+            f"{log_prefix}[警告] 检测到 {unconsumed} 个未消耗草图（可能有切除/拉伸未切入实体）。",
+        )
+
+
+def _resolve_reannotate_output_paths(
+    cmd_cfg: AppConfig,
+    task: TaskRecord,
+    spec: BlueprintSpec,
+) -> Tuple[str, str, str, str]:
+    """Resolve (out_drw, out_pdf, out_dwg, prev_drw) for drawing-only regeneration."""
+    out_root = Path(cmd_cfg.output_dir)
+    drws_dir = cmd_cfg.resolve_drawings_dir()
+    if task.source_group and task.source_group.strip():
+        subdir_clean = sanitize_filename(
+            task.source_group.replace("/", "_").replace("\\", "_")
+        ).strip(". ")[:48]
+        if subdir_clean and subdir_clean not in (".", ".."):
+            cand_drws = (drws_dir / subdir_clean).resolve()
+            if cand_drws.is_relative_to(drws_dir.resolve()):
+                drws_dir = drws_dir / subdir_clean
+    prev_dir = out_root / "_previews"
+    dn = (spec.drawing_number or task.drawing_number or "").strip()
+    pn = (spec.part_name or task.part_name or "").strip()
+    base_name = sanitize_filename("_".join(p for p in (dn, pn) if p) or Path(task.part_path).stem or "Part")
+    prev_suffix = f"_{sanitize_filename(task.task_id)[:16]}" if (task.task_id and task.task_id.strip()) else ""
+
+    out_drw = task.drawing_path or (str(drws_dir / f"{base_name}.SLDDRW") if cmd_cfg.export_slddrw else "")
+    out_pdf = task.pdf_path or (str(drws_dir / f"{base_name}.pdf") if cmd_cfg.export_pdf else "")
+    out_dwg = task.dwg_path or (str(drws_dir / f"{base_name}.dwg") if cmd_cfg.export_dwg else "")
+    need_drw = bool(cmd_cfg.export_slddrw or cmd_cfg.export_pdf or cmd_cfg.export_dwg)
+    prev_drw = task.preview_drw_path or (str(prev_dir / f"{base_name}{prev_suffix}_drw.png") if need_drw else "")
+    return out_drw, out_pdf, out_dwg, prev_drw
 
 
 def _call_analyze_blueprint(
@@ -533,6 +604,10 @@ class GeminiAnalyzeRunnable(QRunnable):
                     if step2_usage.has_usage():
                         self.last_usage = self.last_usage.merged(step2_usage)
                 custom_code = script_resp.python_code
+                merged_spec = _merge_script_drawing_metadata(spec, script_resp)
+                if merged_spec is not spec:
+                    spec = merged_spec
+                    spec_json = spec.model_dump_json(indent=2)
 
             if self._is_cancelled():
                 return
@@ -663,6 +738,9 @@ class SolidWorksQueueWorker(QThread):
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_inflight: Dict[str, Tuple[int, threading.Event, Future]] = {}
         self._prefetch_ready: Dict[str, Tuple[int, str]] = {}
+        self._prefetch_meta: Dict[str, Tuple[int, List[DrawingDimensionItem], Optional[DrawingViewPlan]]] = {}
+        self._prefetch_failed_timeouts: Dict[str, Tuple[int, str]] = {}
+        self._task_repair_modes: Dict[str, str] = {}
         self._watchdog_lock = threading.Lock()
         self._watchdog_entries: Dict[int, _WatchdogEntry] = {}
         self._watchdog_poll_interval: float = 1.0
@@ -741,8 +819,15 @@ class SolidWorksQueueWorker(QThread):
     def _normalize_path_key(filepath: str) -> str:
         return os.path.normcase(os.path.abspath(filepath))
 
+    @staticmethod
+    def _is_timeout_error_text(err_text: str) -> bool:
+        raw = err_text or ""
+        return ("超时" in raw) or ("timeout" in raw.lower())
+
     def _invalidate_prefetch_locked(self, tid: str) -> None:
         self._prefetch_ready.pop(tid, None)
+        self._prefetch_meta.pop(tid, None)
+        self._prefetch_failed_timeouts.pop(tid, None)
         inf = self._prefetch_inflight.pop(tid, None)
         if inf is not None:
             _gen, cancel_ev, fut = inf
@@ -781,6 +866,8 @@ class SolidWorksQueueWorker(QThread):
                     **cancel_kw,
                 )
                 script_code = getattr(gen_resp, "python_code", "") or ""
+                pref_anns = list(getattr(gen_resp, "drawing_annotations", None) or [])
+                pref_views = getattr(gen_resp, "drawing_views", None)
             finally:
                 u = _drain_usage(agent)
                 if u.has_usage():
@@ -789,17 +876,31 @@ class SolidWorksQueueWorker(QThread):
                 with self._cond:
                     if gen == self._build_generation and not self._stop_flag and not cancel_ev.is_set():
                         self._prefetch_ready[tid] = (gen, script_code)
+                        if pref_anns or isinstance(pref_views, DrawingViewPlan):
+                            self._prefetch_meta[tid] = (gen, pref_anns, pref_views if isinstance(pref_views, DrawingViewPlan) else None)
                 return script_code
             return ""
         except Exception as exc:
+            err_str = str(exc)
             logger.debug("Script prefetch failed for %s: %s", tid, exc)
             if not self._is_build_cancelled(cancel_ev, gen):
-                _safe_emit(
-                    self,
-                    self.task_log,
-                    tid,
-                    f"[预生成] 后台脚本预生成失败（将在建模时重试）: {exc}",
-                )
+                if self._is_timeout_error_text(err_str):
+                    with self._cond:
+                        if gen == self._build_generation and not self._stop_flag and not cancel_ev.is_set():
+                            self._prefetch_failed_timeouts[tid] = (gen, err_str)
+                    _safe_emit(
+                        self,
+                        self.task_log,
+                        tid,
+                        f"[预生成] 后台脚本预生成超时失败: {err_str}",
+                    )
+                else:
+                    _safe_emit(
+                        self,
+                        self.task_log,
+                        tid,
+                        f"[预生成] 后台脚本预生成失败（将在建模时重试）: {exc}",
+                    )
             return ""
         finally:
             with self._cond:
@@ -814,6 +915,12 @@ class SolidWorksQueueWorker(QThread):
         stale_ready = [k for k, (g, _s) in self._prefetch_ready.items() if g != cur_gen]
         for k in stale_ready:
             self._prefetch_ready.pop(k, None)
+        stale_meta = [k for k, (g, _a, _v) in self._prefetch_meta.items() if g != cur_gen]
+        for k in stale_meta:
+            self._prefetch_meta.pop(k, None)
+        stale_timeouts = [k for k, (g, _e) in self._prefetch_failed_timeouts.items() if g != cur_gen]
+        for k in stale_timeouts:
+            self._prefetch_failed_timeouts.pop(k, None)
 
         pending_builds: List[Tuple[int, int, int, TaskRecord]] = []
         for prio, seq, cmd, payload in self._pending:
@@ -842,7 +949,10 @@ class SolidWorksQueueWorker(QThread):
             ready_entry = self._prefetch_ready.get(tid)
             if ready_entry is not None and ready_entry[0] == cur_gen:
                 continue
-            if task.rework_pending:
+            timeout_entry = self._prefetch_failed_timeouts.get(tid)
+            if timeout_entry is not None and timeout_entry[0] == cur_gen:
+                continue
+            if task.rework_pending or (task.qa_last_issues or "").strip():
                 continue
             if (task.custom_script or "").strip():
                 continue
@@ -923,11 +1033,39 @@ class SolidWorksQueueWorker(QThread):
             self._last_emitted_pool_seq = seq
         _safe_emit(self, self.sw_pool_status_changed, *snap)
 
+    _PREFETCH_AFFECTING_CFG_KEYS: Tuple[str, ...] = (
+        "ai_engine",
+        "agy_model",
+        "agy_script_model",
+        "agy_effort",
+        "agy_script_agent",
+        "gemini_model",
+        "openai_model",
+        "openai_script_model",
+        "codex_model",
+        "codex_script_model",
+        "timeout_ms",
+        "sw_prefetch_custom_scripts",
+    )
+
     def update_config(self, cfg: AppConfig) -> None:
         pool_snap: Optional[Tuple[int, Tuple[int, int, bool]]] = None
         with self._cond:
-            old_parallel = self.cfg.sw_parallel_workers
+            old_cfg = self.cfg
+            old_parallel = old_cfg.sw_parallel_workers
             self.cfg = dataclasses.replace(cfg)
+            prefetch_cfg_changed = any(
+                getattr(old_cfg, key, None) != getattr(self.cfg, key, None)
+                for key in self._PREFETCH_AFFECTING_CFG_KEYS
+            )
+            if prefetch_cfg_changed:
+                for _gen, cancel_ev, fut in self._prefetch_inflight.values():
+                    cancel_ev.set()
+                    fut.cancel()
+                self._prefetch_inflight.clear()
+                self._prefetch_ready.clear()
+                self._prefetch_meta.clear()
+                self._prefetch_failed_timeouts.clear()
             if self.cfg.sw_parallel_workers != old_parallel:
                 self._aux_disabled_until_config_change = False
                 self._tripped_aux_workers.clear()
@@ -966,12 +1104,24 @@ class SolidWorksQueueWorker(QThread):
             self._cond.notify_all()
             return True
 
-    def enqueue_build(self, task: TaskRecord, *, high_priority: bool = False) -> bool:
+    def enqueue_build(
+        self,
+        task: TaskRecord,
+        *,
+        high_priority: bool = False,
+        repair_mode: str = "rebuild_3d",
+        reannotate_only: bool = False,
+    ) -> bool:
         task_copy = task.model_copy(deep=True)
         prio = self.PRIORITY_SINGLE_BUILD if high_priority else self.PRIORITY_BATCH_BUILD
+        eff_mode = "reannotate_2d" if (reannotate_only or repair_mode == "reannotate_2d") else "rebuild_3d"
         with self._cond:
             if self._stop_flag:
                 return False
+            if eff_mode == "reannotate_2d":
+                self._task_repair_modes[task_copy.task_id] = eff_mode
+            else:
+                self._task_repair_modes.pop(task_copy.task_id, None)
             for idx, (old_prio, old_seq, cmd, payload) in enumerate(self._pending):
                 if cmd == "build" and isinstance(payload, tuple) and len(payload) == 2:
                     _gen, existing_task = payload
@@ -990,6 +1140,7 @@ class SolidWorksQueueWorker(QThread):
                         self._schedule_prefetches_locked()
                         self._cond.notify_all()
                         return False
+            self._invalidate_prefetch_locked(task_copy.task_id)
             heapq.heappush(
                 self._pending,
                 (prio, self._next_seq(), "build", (self._build_generation, task_copy)),
@@ -1009,6 +1160,9 @@ class SolidWorksQueueWorker(QThread):
                 fut.cancel()
             self._prefetch_inflight.clear()
             self._prefetch_ready.clear()
+            self._prefetch_meta.clear()
+            self._prefetch_failed_timeouts.clear()
+            self._task_repair_modes.clear()
             before = len(self._pending)
             self._pending = [item for item in self._pending if item[2] != "build"]
             removed = before - len(self._pending)
@@ -1062,6 +1216,9 @@ class SolidWorksQueueWorker(QThread):
                 fut.cancel()
             self._prefetch_inflight.clear()
             self._prefetch_ready.clear()
+            self._prefetch_meta.clear()
+            self._prefetch_failed_timeouts.clear()
+            self._task_repair_modes.clear()
             self._pending.clear()
             heapq.heappush(self._pending, (self.PRIORITY_QUIT, self._next_seq(), "quit", None))
             aux_list = list(self._aux_threads.values())
@@ -1175,6 +1332,59 @@ class SolidWorksQueueWorker(QThread):
             self._schedule_prefetches_locked()
             return (task, dataclasses.replace(self.cfg), gen, cancel_ev)
 
+    def _run_engine_with_watchdog(
+        self,
+        *,
+        worker_idx: int,
+        tid: str,
+        drawing_number: str,
+        cmd_cfg: AppConfig,
+        engine,
+        fn,
+    ):
+        """Run a SolidWorks engine operation under the per-worker anti-hang watchdog."""
+        raw_timeout = (
+            self._watchdog_timeout_override
+            if self._watchdog_timeout_override is not None
+            else getattr(cmd_cfg, "sw_task_timeout_sec", 240)
+        )
+        timeout_sec = max(0.0, float(raw_timeout or 0.0))
+        wd_entry = _WatchdogEntry(
+            worker_idx=worker_idx,
+            task_id=tid,
+            drawing_number=drawing_number,
+            start_mono=time.monotonic(),
+            timeout_sec=timeout_sec,
+            engine=engine,
+            owned_pid=_valid_pid(getattr(engine, "connected_pid", None)),
+            owns_process=bool(getattr(engine, "_owns_sw_process", False)),
+        )
+        if timeout_sec > 0.0:
+            with self._watchdog_lock:
+                self._watchdog_entries[worker_idx] = wd_entry
+            self._ensure_watchdog_started()
+        try:
+            result = fn()
+            if wd_entry.timed_out:
+                t_lbl = _format_timeout_sec(timeout_sec)
+                raise _SWBuildTimeoutError(
+                    f"{_SW_TIMEOUT_ERROR_PREFIX} (>{t_lbl}s)，已自动回收隔离实例并继续后续队列"
+                )
+            return result
+        except _SWBuildTimeoutError:
+            raise
+        except Exception as exc:
+            if wd_entry.timed_out:
+                t_lbl = _format_timeout_sec(timeout_sec)
+                raise _SWBuildTimeoutError(
+                    f"{_SW_TIMEOUT_ERROR_PREFIX} (>{t_lbl}s)，已自动回收隔离实例并继续后续队列"
+                ) from exc
+            raise
+        finally:
+            with self._watchdog_lock:
+                if self._watchdog_entries.get(worker_idx) is wd_entry:
+                    self._watchdog_entries.pop(worker_idx, None)
+
     def _execute_build_task(
         self,
         engine,
@@ -1205,6 +1415,48 @@ class SolidWorksQueueWorker(QThread):
                 return None
 
             script = task.custom_script or ""
+            with self._cond:
+                repair_mode = self._task_repair_modes.pop(tid, "rebuild_3d")
+
+            if repair_mode == "reannotate_2d":
+                if task.part_path and os.path.isfile(task.part_path):
+                    out_drw, out_pdf, out_dwg, prev_drw = _resolve_reannotate_output_paths(
+                        cmd_cfg, task, spec
+                    )
+                    _safe_emit(
+                        self,
+                        self.task_log,
+                        tid,
+                        f"{log_prefix}[仅重出2D工程图] 检测到已有 3D 零件，跳过 3D 重建直接重出工程图: {Path(task.part_path).name}",
+                    )
+                    out = self._run_engine_with_watchdog(
+                        worker_idx=worker_idx,
+                        tid=tid,
+                        drawing_number=task.drawing_number or spec.drawing_number or tid,
+                        cmd_cfg=cmd_cfg,
+                        engine=engine,
+                        fn=lambda: engine.rebuild_drawing_only(
+                            task.part_path,
+                            spec,
+                            out_drw,
+                            out_pdf,
+                            out_dwg,
+                            prev_drw,
+                            progress_cb=lambda m, _t=tid, _p=log_prefix: _safe_emit(
+                                self, self.task_log, _t, f"{_p}{m}"
+                            ),
+                        ),
+                    )
+                    _emit_build_quality_warnings(self, tid, log_prefix, out)
+                    _safe_emit(self, self.task_finished, tid, out, script)
+                    return None
+                _safe_emit(
+                    self,
+                    self.task_log,
+                    tid,
+                    f"{log_prefix}[仅重出2D工程图] 未找到已有 .SLDPRT 文件，自动回退为完整 3D+2D 重建。",
+                )
+
             retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
             out: Optional[BuildOutput] = None
             can_repair = _can_use_ai_script(cmd_cfg)
@@ -1242,14 +1494,25 @@ class SolidWorksQueueWorker(QThread):
                 if self._is_build_cancelled(cmd_cancel, cmd_gen):
                     raise RuntimeError("建模任务已被用户取消。")
                 script = gen_resp.python_code
+                spec = _merge_script_drawing_metadata(spec, gen_resp)
 
             if spec.category == "custom_script" and not script.strip() and can_repair:
                 inflight_fut: Optional[Future] = None
                 if not rework_feedback:
                     with self._cond:
                         ready_entry = self._prefetch_ready.pop(tid, None)
+                        meta_entry = self._prefetch_meta.pop(tid, None)
                         if ready_entry is not None and ready_entry[0] == cmd_gen and ready_entry[1].strip():
                             script = ready_entry[1]
+                            if meta_entry is not None and meta_entry[0] == cmd_gen:
+                                _g, p_anns, p_views = meta_entry
+                                upd_meta: Dict[str, object] = {}
+                                if p_anns:
+                                    upd_meta["drawing_annotations"] = p_anns
+                                if p_views is not None:
+                                    upd_meta["drawing_views"] = p_views
+                                if upd_meta:
+                                    spec = spec.model_copy(update=upd_meta)
                         else:
                             inf_entry = self._prefetch_inflight.get(tid)
                             if inf_entry is not None and inf_entry[0] == cmd_gen:
@@ -1276,8 +1539,18 @@ class SolidWorksQueueWorker(QThread):
                         raise RuntimeError("建模任务已被用户取消。")
                     with self._cond:
                         ready_entry = self._prefetch_ready.pop(tid, None)
+                        meta_entry = self._prefetch_meta.pop(tid, None)
                         if ready_entry is not None and ready_entry[0] == cmd_gen and ready_entry[1].strip():
                             script = ready_entry[1]
+                            if meta_entry is not None and meta_entry[0] == cmd_gen:
+                                _g, p_anns, p_views = meta_entry
+                                upd_meta = {}
+                                if p_anns:
+                                    upd_meta["drawing_annotations"] = p_anns
+                                if p_views is not None:
+                                    upd_meta["drawing_views"] = p_views
+                                if upd_meta:
+                                    spec = spec.model_copy(update=upd_meta)
                     if not script.strip():
                         try:
                             fut_val = inflight_fut.result(timeout=0)
@@ -1285,6 +1558,18 @@ class SolidWorksQueueWorker(QThread):
                                 script = fut_val
                         except Exception:
                             pass
+
+                if not script.strip() and not rework_feedback:
+                    with self._cond:
+                        pref_timeout = self._prefetch_failed_timeouts.pop(tid, None)
+                    if pref_timeout is not None and pref_timeout[0] == cmd_gen:
+                        _safe_emit(
+                            self,
+                            self.task_log,
+                            tid,
+                            f"{log_prefix}[防空等] 后台预生成已超时失败，跳过重复盲等（建议切换 gemini-helium-medium 或稍后重试）",
+                        )
+                        raise RuntimeError(pref_timeout[1])
 
                 if not script.strip():
                     _safe_emit(
@@ -1322,56 +1607,34 @@ class SolidWorksQueueWorker(QThread):
                     if self._is_build_cancelled(cmd_cancel, cmd_gen):
                         raise RuntimeError("建模任务已被用户取消。")
                     script = gen_resp.python_code
+                    spec = _merge_script_drawing_metadata(spec, gen_resp)
 
             for attempt in range(retries + 1):
                 if self._is_build_cancelled(cmd_cancel, cmd_gen):
                     raise RuntimeError("建模任务已被用户取消。")
-                raw_timeout = (
-                    self._watchdog_timeout_override
-                    if self._watchdog_timeout_override is not None
-                    else getattr(cmd_cfg, "sw_task_timeout_sec", 240)
-                )
-                timeout_sec = max(0.0, float(raw_timeout or 0.0))
-                wd_entry = _WatchdogEntry(
-                    worker_idx=worker_idx,
-                    task_id=tid,
-                    drawing_number=task.drawing_number or spec.drawing_number or tid,
-                    start_mono=time.monotonic(),
-                    timeout_sec=timeout_sec,
-                    engine=engine,
-                    owned_pid=_valid_pid(getattr(engine, "connected_pid", None)),
-                    owns_process=bool(getattr(engine, "_owns_sw_process", False)),
-                )
-                if timeout_sec > 0.0:
-                    with self._watchdog_lock:
-                        self._watchdog_entries[worker_idx] = wd_entry
-                    self._ensure_watchdog_started()
                 try:
-                    out = _call_build_part_and_drawing(
-                        engine,
-                        spec,
-                        custom_script=script,
-                        source_dxf_path=task.dxf_path,
-                        log_cb=lambda m, _t=tid, _p=log_prefix: _safe_emit(
-                            self, self.task_log, _t, f"{_p}{m}"
+                    out = self._run_engine_with_watchdog(
+                        worker_idx=worker_idx,
+                        tid=tid,
+                        drawing_number=task.drawing_number or spec.drawing_number or tid,
+                        cmd_cfg=cmd_cfg,
+                        engine=engine,
+                        fn=lambda: _call_build_part_and_drawing(
+                            engine,
+                            spec,
+                            custom_script=script,
+                            source_dxf_path=task.dxf_path,
+                            log_cb=lambda m, _t=tid, _p=log_prefix: _safe_emit(
+                                self, self.task_log, _t, f"{_p}{m}"
+                            ),
+                            output_subdir=task.source_group,
+                            preview_tag=task.task_id,
                         ),
-                        output_subdir=task.source_group,
-                        preview_tag=task.task_id,
                     )
-                    if wd_entry.timed_out:
-                        t_lbl = _format_timeout_sec(timeout_sec)
-                        raise _SWBuildTimeoutError(
-                            f"{_SW_TIMEOUT_ERROR_PREFIX} (>{t_lbl}s)，已自动回收隔离实例并继续后续队列"
-                        )
                     break
                 except _SWBuildTimeoutError:
                     raise
                 except Exception as e:
-                    if wd_entry.timed_out:
-                        t_lbl = _format_timeout_sec(timeout_sec)
-                        raise _SWBuildTimeoutError(
-                            f"{_SW_TIMEOUT_ERROR_PREFIX} (>{t_lbl}s)，已自动回收隔离实例并继续后续队列"
-                        ) from e
                     last_err = f"{e}\n{traceback.format_exc(limit=4)}"
                     if (
                         spec.category == "custom_script"
@@ -1412,14 +1675,12 @@ class SolidWorksQueueWorker(QThread):
                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
                             raise RuntimeError("建模任务已被用户取消。")
                         script = fixed.python_code
+                        spec = _merge_script_drawing_metadata(spec, fixed)
                     else:
                         raise
-                finally:
-                    with self._watchdog_lock:
-                        if self._watchdog_entries.get(worker_idx) is wd_entry:
-                            self._watchdog_entries.pop(worker_idx, None)
 
             assert out is not None
+            _emit_build_quality_warnings(self, tid, log_prefix, out)
             _safe_emit(self, self.task_finished, tid, out, script)
             return None
         except Exception as e:

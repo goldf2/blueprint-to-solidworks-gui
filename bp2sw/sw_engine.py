@@ -48,6 +48,8 @@ from .config import (
 from .schemas import (
     BlueprintSpec,
     BushingOrFlangeSpec,
+    DrawingDimensionItem,
+    DrawingViewPlan,
     PlateSpec,
     ProfileTubeSpec,
     ShaftOrBoltSpec,
@@ -68,8 +70,469 @@ SW_PROG_IDS: Tuple[str, ...] = (
 _SW_DEFAULT_TEMPLATE_PART = 8      # swDefaultTemplatePart
 _SW_DEFAULT_TEMPLATE_DRAWING = 10  # swDefaultTemplateDrawing
 _SW_INPUT_DIM_VAL_ON_CREATE = 10   # swUserPreferenceToggle_e.swInputDimValOnCreate
+_SW_VIEW_SKETCHES = 198            # swUserPreferenceToggle_e.swViewSketches
 _SW_SAVE_AS_OPTIONS_SILENT = 1     # swSaveAsOptions_e.swSaveAsOptions_Silent
 _SW_DOC_TYPES: Tuple[int, ...] = (1, 2, 3)  # Part, Assembly, Drawing
+
+_NON_SOLID_FEATURE_TYPES: FrozenSet[str] = frozenset(
+    {
+        "ProfileFeature",
+        "OriginProfileFeature",
+        "RefPlane",
+        "RefAxis",
+        "RefPoint",
+        "CoordinateSystem",
+        "HistoryFolder",
+        "FavoriteFolder",
+        "SelectionSetFolder",
+        "SensorFolder",
+        "CommentsFolder",
+        "DetailCabinet",
+        "SurfaceBodyFolder",
+        "SolidBodyFolder",
+        "CutListFolder",
+        "MaterialFolder",
+        "EnvFolder",
+        "DocsFolder",
+        "EqnFolder",
+    }
+)
+
+_SUMMARY_CALLOUT_RE = re.compile(
+    r"(?:(?:\d+\s*[×xX]\s*)?(?:M\d+(?:\.\d+)?(?:\s*[×xX]\s*\d+(?:\.\d+)?)?|[Ø∅⌀Φ]\s*\d+(?:\.\d+)?(?:\s*[Hhgfjs]\d+)?|R\d+(?:\.\d+)?|C\d+(?:\.\d+)?))"
+)
+
+
+def _extract_fallback_drawing_annotations(
+    spec: BlueprintSpec,
+    bbox_mm: Tuple[float, float, float],
+) -> List[DrawingDimensionItem]:
+    """Deterministically derive 2D drawing annotation items from spec + B-Rep bounding box.
+
+    Used when AI responses omit `drawing_annotations` so legacy tasks still get full
+    envelope, bore, hole, thread, keyway, groove, step, chamfer, and roughness callouts.
+    """
+    items: List[DrawingDimensionItem] = []
+    seen_keys: Set[str] = set()
+
+    def _add(
+        label: str,
+        *,
+        view: str = "front",
+        dim_type: str = "linear",
+        value_mm: Optional[float] = None,
+        tolerance: str = "",
+        count_prefix: str = "",
+        notes: str = "",
+    ) -> None:
+        cleaned = str(label or "").strip()
+        if not cleaned:
+            return
+        key = f"{view}|{dim_type}|{count_prefix}|{cleaned}|{tolerance}".lower()
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        items.append(
+            DrawingDimensionItem(
+                label=cleaned,
+                view=view,
+                dim_type=dim_type,
+                value_mm=value_mm,
+                tolerance=tolerance,
+                count_prefix=count_prefix,
+                notes=notes,
+            )
+        )
+
+    dx, dy, dz = (
+        float(bbox_mm[0]) if bbox_mm and len(bbox_mm) >= 1 and math.isfinite(bbox_mm[0]) else 0.0,
+        float(bbox_mm[1]) if bbox_mm and len(bbox_mm) >= 2 and math.isfinite(bbox_mm[1]) else 0.0,
+        float(bbox_mm[2]) if bbox_mm and len(bbox_mm) >= 3 and math.isfinite(bbox_mm[2]) else 0.0,
+    )
+
+    if spec.category == "plate_with_holes" and spec.plate is not None:
+        p = spec.plate
+        _add(f"{p.length_mm:g}", view="front", dim_type="linear", value_mm=p.length_mm, notes="总长")
+        _add(f"{p.width_mm:g}", view="front", dim_type="linear", value_mm=p.width_mm, notes="总宽")
+        _add(f"t={p.thickness_mm:g}", view="right", dim_type="linear", value_mm=p.thickness_mm, notes="板厚")
+        if p.corner_chamfer_mm > 0.01:
+            _add(f"C{p.corner_chamfer_mm:g}", view="front", dim_type="chamfer", value_mm=p.corner_chamfer_mm, notes="倒角")
+        if p.corner_fillet_mm > 0.01:
+            _add(f"R{p.corner_fillet_mm:g}", view="front", dim_type="radius", value_mm=p.corner_fillet_mm, notes="圆角")
+        hole_groups: Dict[Tuple[float, bool, float], int] = {}
+        for h in p.holes:
+            d_val = round(float(h.diameter_mm), 3)
+            thru = bool(h.through_all or not h.depth_mm)
+            dep = 0.0 if thru else round(float(h.depth_mm or 0.0), 3)
+            hole_groups[(d_val, thru, dep)] = hole_groups.get((d_val, thru, dep), 0) + 1
+        for (d_val, thru, dep), cnt in hole_groups.items():
+            prefix = f"{cnt}×" if cnt > 1 else ""
+            dep_note = "贯穿" if thru else f"深{dep:g}"
+            _add(f"Φ{d_val:g}", view="front", dim_type="diameter", value_mm=d_val, count_prefix=prefix, notes=dep_note)
+        for sl in p.slots:
+            slen = math.hypot(sl.x2_mm - sl.x1_mm, sl.y2_mm - sl.y1_mm)
+            _add(f"槽{slen:g}×{sl.width_mm:g}", view="front", dim_type="linear", value_mm=sl.width_mm)
+
+    elif spec.category == "shaft_or_bolt" and spec.shaft_or_bolt is not None:
+        s = spec.shaft_or_bolt
+        total_l = sum(st.length_mm for st in s.steps) or s.total_length_mm
+        if total_l > 0:
+            _add(f"L={total_l:g}", view="front", dim_type="linear", value_mm=total_l, notes="总长")
+        if s.bore_diameter_mm > 0.05:
+            _add(f"通孔Φ{s.bore_diameter_mm:g}", view="front", dim_type="diameter", value_mm=s.bore_diameter_mm)
+        for idx, st in enumerate(s.steps, start=1):
+            if st.is_threaded:
+                lbl = st.thread_spec or f"M{st.diameter_mm:g}"
+                _add(lbl, view="front", dim_type="thread", value_mm=st.diameter_mm, tolerance=st.tolerance or "")
+            else:
+                _add(f"Φ{st.diameter_mm:g}", view="front", dim_type="diameter", value_mm=st.diameter_mm, tolerance=st.tolerance or "")
+            _add(f"{st.length_mm:g}", view="front", dim_type="linear", value_mm=st.length_mm, notes=f"段{idx}长")
+            if st.left_chamfer_mm > 0.01:
+                _add(f"C{st.left_chamfer_mm:g}", view="front", dim_type="chamfer", value_mm=st.left_chamfer_mm)
+            if st.right_chamfer_mm > 0.01:
+                _add(f"C{st.right_chamfer_mm:g}", view="front", dim_type="chamfer", value_mm=st.right_chamfer_mm)
+        for wf in s.wrench_flats:
+            if wf.across_flats_mm > 0:
+                _add(f"S{wf.across_flats_mm:g}", view="front", dim_type="linear", value_mm=wf.across_flats_mm, notes="扳手扁方")
+        for eh in s.end_bolt_holes:
+            if eh.count > 0 and eh.diameter_mm > 0:
+                prefix = f"{eh.count}×" if eh.count > 1 else ""
+                lbl = eh.thread_spec or f"Φ{eh.diameter_mm:g}"
+                note = f"深{eh.depth_mm:g}" + (f" PCD Φ{eh.pcd_mm:g}" if eh.pcd_mm > 0.1 else "")
+                _add(lbl, view="right", dim_type="thread" if eh.thread_spec else "diameter", value_mm=eh.diameter_mm, count_prefix=prefix, notes=note)
+        for rh in s.radial_holes:
+            if rh.diameter_mm > 0:
+                dep_note = "贯穿" if (rh.through_all or not rh.depth_mm) else f"深{rh.depth_mm:g}"
+                _add(f"径向Φ{rh.diameter_mm:g}", view="front", dim_type="diameter", value_mm=rh.diameter_mm, notes=dep_note)
+
+    elif spec.category == "v_pulley" and spec.v_pulley is not None:
+        vp = spec.v_pulley
+        _add(f"Φ{vp.outer_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=vp.outer_diameter_mm, notes="外径da")
+        _add(f"Φ{vp.pitch_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=vp.pitch_diameter_mm, notes="基准径dd")
+        _add(f"Φ{vp.root_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=vp.root_diameter_mm, notes="槽底径df")
+        if vp.hub_diameter_mm > 0:
+            _add(f"Φ{vp.hub_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=vp.hub_diameter_mm, notes="轮毂径")
+        _add(f"Φ{vp.bore_diameter_mm:g}", view="end", dim_type="diameter", value_mm=vp.bore_diameter_mm, tolerance=vp.bore_tolerance, notes="内孔")
+        _add(f"{vp.total_width_mm:g}", view="section_aa", dim_type="linear", value_mm=vp.total_width_mm, notes="总宽")
+        _add(f"{vp.rim_width_mm:g}", view="section_aa", dim_type="linear", value_mm=vp.rim_width_mm, notes="轮缘宽")
+        _add(f"{vp.groove_count}槽 {vp.groove_angle_deg:g}°", view="section_aa", dim_type="angle", tolerance=vp.groove_angle_tol)
+        _add(f"槽距{vp.groove_pitch_mm:g}", view="section_aa", dim_type="linear", value_mm=vp.groove_pitch_mm, tolerance=vp.groove_pitch_tol)
+        _add(f"槽宽bd={vp.datum_width_mm:g}", view="section_aa", dim_type="linear", value_mm=vp.datum_width_mm)
+        if vp.keyway_width_mm > 0.1:
+            _add(f"键槽宽{vp.keyway_width_mm:g}", view="end", dim_type="linear", value_mm=vp.keyway_width_mm, tolerance=vp.keyway_width_tol)
+        if vp.keyway_total_height_mm > vp.bore_diameter_mm:
+            _add(f"键槽总高{vp.keyway_total_height_mm:g}", view="end", dim_type="linear", value_mm=vp.keyway_total_height_mm, tolerance=vp.keyway_height_tol)
+
+    elif spec.category == "bushing_or_flange" and spec.bushing_or_flange is not None:
+        bf = spec.bushing_or_flange
+        _add(f"Φ{bf.outer_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=bf.outer_diameter_mm, notes="外径")
+        if bf.bore_diameter_mm > 0.1:
+            _add(f"Φ{bf.bore_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=bf.bore_diameter_mm, notes="内孔")
+        _add(f"{bf.total_length_mm:g}", view="section_aa", dim_type="linear", value_mm=bf.total_length_mm, notes="总长")
+        if bf.hub_diameter_mm > 0.1 and bf.hub_length_mm > 0.1:
+            _add(f"Φ{bf.hub_diameter_mm:g}", view="section_aa", dim_type="diameter", value_mm=bf.hub_diameter_mm, notes="凸台径")
+            _add(f"{bf.hub_length_mm:g}", view="section_aa", dim_type="linear", value_mm=bf.hub_length_mm, notes="凸台长")
+        if bf.bolt_hole_count > 0 and bf.bolt_hole_diameter_mm > 0:
+            _add(
+                f"Φ{bf.bolt_hole_diameter_mm:g}",
+                view="end",
+                dim_type="diameter",
+                value_mm=bf.bolt_hole_diameter_mm,
+                count_prefix=f"{bf.bolt_hole_count}×" if bf.bolt_hole_count > 1 else "",
+                notes=f"PCD Φ{bf.bolt_circle_diameter_mm:g}" if bf.bolt_circle_diameter_mm > 0 else "",
+            )
+        if bf.chamfer_mm > 0.01:
+            _add(f"C{bf.chamfer_mm:g}", view="section_aa", dim_type="chamfer", value_mm=bf.chamfer_mm)
+        if bf.bore_fillet_mm > 0.01:
+            _add(f"R{bf.bore_fillet_mm:g}", view="section_aa", dim_type="radius", value_mm=bf.bore_fillet_mm, notes="内孔圆角")
+        if bf.step_fillet_mm > 0.01:
+            _add(f"R{bf.step_fillet_mm:g}", view="section_aa", dim_type="radius", value_mm=bf.step_fillet_mm, notes="台阶圆角")
+
+    elif spec.category == "profile_tube" and spec.profile_tube is not None:
+        pt = spec.profile_tube
+        _add(f"{pt.width_mm:g}", view="right", dim_type="linear", value_mm=pt.width_mm, notes="截面宽")
+        if pt.profile_type != "round_pipe":
+            _add(f"{pt.height_mm:g}", view="right", dim_type="linear", value_mm=pt.height_mm, notes="截面高")
+        _add(f"t={pt.wall_thickness_mm:g}", view="right", dim_type="linear", value_mm=pt.wall_thickness_mm, notes="壁厚")
+        _add(f"L={pt.length_mm:g}", view="front", dim_type="linear", value_mm=pt.length_mm, notes="总长")
+        if pt.holes:
+            hole_groups_pt: Dict[float, int] = {}
+            for h in pt.holes:
+                dv = round(float(h.diameter_mm), 3)
+                hole_groups_pt[dv] = hole_groups_pt.get(dv, 0) + 1
+            for dv, cnt in hole_groups_pt.items():
+                _add(f"Φ{dv:g}", view="front", dim_type="diameter", value_mm=dv, count_prefix=f"{cnt}×" if cnt > 1 else "")
+
+    else:
+        if dx > 0.05:
+            _add(f"{dx:g}", view="front", dim_type="linear", value_mm=dx, notes="外形长X")
+        if dy > 0.05:
+            _add(f"{dy:g}", view="front", dim_type="linear", value_mm=dy, notes="外形高Y")
+        if dz > 0.05:
+            _add(f"{dz:g}", view="right", dim_type="linear", value_mm=dz, notes="外形深Z")
+        summary_txt = str(spec.custom_geometry_summary or "")
+        for token in _SUMMARY_CALLOUT_RE.findall(summary_txt)[:16]:
+            tok = sanitize_sw_note_text(token.strip())
+            if not tok:
+                continue
+            low_t = tok.upper()
+            if "M" in low_t and not low_t.startswith(("Φ", "R", "C")):
+                dt = "thread"
+            elif low_t.startswith("R"):
+                dt = "radius"
+            elif low_t.startswith("C"):
+                dt = "chamfer"
+            elif "Φ" in tok:
+                dt = "diameter"
+            else:
+                dt = "linear"
+            _add(tok, view="front", dim_type=dt)
+
+    # Always append envelope dimensions if parametric branch omitted any non-zero bbox axis
+    if spec.category != "custom_script" and not items:
+        if dx > 0.05:
+            _add(f"{dx:g}", view="front", dim_type="linear", value_mm=dx, notes="外形X")
+        if dy > 0.05:
+            _add(f"{dy:g}", view="front", dim_type="linear", value_mm=dy, notes="外形Y")
+        if dz > 0.05:
+            _add(f"{dz:g}", view="right", dim_type="linear", value_mm=dz, notes="外形Z")
+
+    safe_ra = normalize_roughness_to_gb(spec.default_roughness)
+    _add(safe_ra, view="front", dim_type="roughness", notes="表面粗糙度")
+    if spec.heat_treatment and spec.heat_treatment.strip():
+        _add(sanitize_sw_note_text(spec.heat_treatment.strip()), view="front", dim_type="note")
+
+    return items
+
+
+class _DimensionSlotAllocator:
+    """Tracks occupied sheet rectangles and allocates non-overlapping annotation slots in sheet mm.
+
+    Returned coordinates `(x_mm, y_mm)` use SolidWorks note top-left anchor semantics:
+    a box of `(width_mm, height_mm)` spans `[x_mm, x_mm + width_mm] x [y_mm - height_mm, y_mm]`.
+    """
+
+    def __init__(
+        self,
+        sheet_w_mm: float,
+        sheet_h_mm: float,
+        *,
+        margin_left_mm: float = 25.0,
+        margin_right_mm: float = 10.0,
+        margin_top_mm: float = 10.0,
+        margin_bottom_mm: float = 10.0,
+        reserved_rects: Optional[List[Tuple[float, float, float, float]]] = None,
+    ) -> None:
+        self.sheet_w_mm = float(sheet_w_mm)
+        self.sheet_h_mm = float(sheet_h_mm)
+        self.min_x = float(margin_left_mm)
+        self.max_x = max(self.min_x + 1.0, self.sheet_w_mm - float(margin_right_mm))
+        self.min_y = float(margin_bottom_mm)
+        self.max_y = max(self.min_y + 1.0, self.sheet_h_mm - float(margin_top_mm))
+        self._occupied: List[Tuple[float, float, float, float]] = []
+        if reserved_rects:
+            for r in reserved_rects:
+                self.reserve(r)
+
+    @property
+    def occupied_rects(self) -> List[Tuple[float, float, float, float]]:
+        return list(self._occupied)
+
+    def reserve(self, rect: Tuple[float, float, float, float]) -> None:
+        if len(rect) != 4:
+            return
+        x0, y0, x1, y1 = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+            return
+        if x1 <= x0 or y1 <= y0:
+            return
+        self._occupied.append((x0, y0, x1, y1))
+
+    @staticmethod
+    def estimate_box(text: str, font_mm: float = 3.0) -> Tuple[float, float]:
+        lines = (str(text or "").splitlines()) or [""]
+        max_cols = max((_visual_str_cols(ln) for ln in lines), default=2.0)
+        w = max(8.0, max_cols * font_mm * 0.85 + 2.5)
+        h = max(font_mm * 1.4, len(lines) * font_mm * 1.55 + 1.8)
+        return (w, h)
+
+    def _in_bounds(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+        return (
+            x0 >= self.min_x - 1e-6
+            and y0 >= self.min_y - 1e-6
+            and x1 <= self.max_x + 1e-6
+            and y1 <= self.max_y + 1e-6
+        )
+
+    @staticmethod
+    def _overlap_area(
+        a: Tuple[float, float, float, float],
+        b: Tuple[float, float, float, float],
+    ) -> float:
+        ox = min(a[2], b[2]) - max(a[0], b[0])
+        oy = min(a[3], b[3]) - max(a[1], b[1])
+        if ox <= 0.0 or oy <= 0.0:
+            return 0.0
+        return ox * oy
+
+    def _total_overlap(self, rect: Tuple[float, float, float, float]) -> float:
+        return sum(self._overlap_area(rect, occ) for occ in self._occupied)
+
+    def _clamp_anchor(self, x: float, y: float, w: float, h: float) -> Tuple[float, float]:
+        max_ax = max(self.min_x, self.max_x - w)
+        min_ay = min(self.max_y, self.min_y + h)
+        cx = max(self.min_x, min(max_ax, x))
+        cy = max(min_ay, min(self.max_y, y))
+        return (cx, cy)
+
+    def _side_candidates(
+        self,
+        view_rect: Tuple[float, float, float, float],
+        side: str,
+        w: float,
+        h: float,
+        gap_mm: float,
+        lane_step_mm: float,
+        max_lanes: int,
+    ) -> List[Tuple[float, float]]:
+        vx0, vy0, vx1, vy1 = view_rect
+        vxc = (vx0 + vx1) / 2.0
+        vyc = (vy0 + vy1) / 2.0
+        cands: List[Tuple[float, float]] = []
+        side_low = (side or "top").strip().lower()
+        for lane in range(max(1, max_lanes)):
+            off = gap_mm + lane * lane_step_mm
+            if side_low == "top":
+                ay = vy1 + off + h
+                for fx in (0.0, -0.45, 0.45, -0.9, 0.9):
+                    cands.append((vxc - w / 2.0 + fx * max(w, (vx1 - vx0) * 0.45), ay))
+            elif side_low == "bottom":
+                ay = vy0 - off
+                for fx in (0.0, -0.45, 0.45, -0.9, 0.9):
+                    cands.append((vxc - w / 2.0 + fx * max(w, (vx1 - vx0) * 0.45), ay))
+            elif side_low == "right":
+                ax = vx1 + off
+                for fy in (0.0, 0.45, -0.45, 0.9, -0.9):
+                    cands.append((ax, vyc + h / 2.0 + fy * max(h, (vy1 - vy0) * 0.45)))
+            else:  # left
+                ax = vx0 - off - w
+                for fy in (0.0, 0.45, -0.45, 0.9, -0.9):
+                    cands.append((ax, vyc + h / 2.0 + fy * max(h, (vy1 - vy0) * 0.45)))
+        return cands
+
+    def allocate(
+        self,
+        view_rect_mm: Tuple[float, float, float, float],
+        side: str,
+        width_mm: float,
+        height_mm: float,
+        *,
+        gap_mm: float = 4.0,
+        lane_step_mm: float = 6.5,
+        pad_mm: float = 1.5,
+        max_lanes: int = 8,
+    ) -> Tuple[float, float]:
+        w = max(1.0, float(width_mm))
+        h = max(1.0, float(height_mm))
+        pref = (side or "top").strip().lower()
+        side_order = [pref] + [s for s in ("top", "bottom", "right", "left") if s != pref]
+
+        best_anchor: Optional[Tuple[float, float]] = None
+        best_score = float("inf")
+
+        for s_name in side_order:
+            for ax, ay in self._side_candidates(view_rect_mm, s_name, w, h, gap_mm, lane_step_mm, max_lanes):
+                x0, y0, x1, y1 = ax, ay - h, ax + w, ay
+                if not self._in_bounds(x0, y0, x1, y1):
+                    continue
+                padded = (x0 - pad_mm, y0 - pad_mm, x1 + pad_mm, y1 + pad_mm)
+                ov = self._total_overlap(padded)
+                if ov <= 1e-6:
+                    self.reserve(padded)
+                    return (ax, ay)
+                raw_ov = self._total_overlap((x0, y0, x1, y1))
+                if raw_ov < best_score:
+                    best_score = raw_ov
+                    best_anchor = (ax, ay)
+
+        # Fallback sweep across the printable interior to find a collision-free slot
+        step_x = max(8.0, min(20.0, w * 0.5))
+        step_y = max(5.0, min(12.0, h * 0.7))
+        ay = self.max_y
+        while ay >= self.min_y + h - 1e-6:
+            ax = self.min_x
+            while ax <= self.max_x - w + 1e-6:
+                x0, y0, x1, y1 = ax, ay - h, ax + w, ay
+                padded = (x0 - pad_mm, y0 - pad_mm, x1 + pad_mm, y1 + pad_mm)
+                if self._total_overlap(padded) <= 1e-6:
+                    self.reserve(padded)
+                    return (ax, ay)
+                raw_ov = self._total_overlap((x0, y0, x1, y1))
+                if raw_ov < best_score:
+                    best_score = raw_ov
+                    best_anchor = (ax, ay)
+                ax += step_x
+            ay -= step_y
+
+        if best_anchor is None:
+            vx0, vy0, vx1, vy1 = view_rect_mm
+            best_anchor = self._clamp_anchor((vx0 + vx1 - w) / 2.0, vy1 + gap_mm + h, w, h)
+        else:
+            best_anchor = self._clamp_anchor(best_anchor[0], best_anchor[1], w, h)
+        ax, ay = best_anchor
+        self.reserve((ax - pad_mm, ay - h - pad_mm, ax + w + pad_mm, ay + pad_mm))
+        return (ax, ay)
+
+
+def _build_assoc_dim_reserved_rects(
+    resolved_view_rects: Dict[str, Tuple[float, float, float, float]],
+    assoc_dim_count: int,
+) -> List[Tuple[float, float, float, float]]:
+    """Build exclusion strips around views that host live associative dimensions."""
+    if assoc_dim_count <= 0:
+        return []
+    strips: List[Tuple[float, float, float, float]] = []
+    front_rect = resolved_view_rects.get("front")
+    if front_rect is not None:
+        vx0, vy0, vx1, vy1 = front_rect
+        # Bottom horizontal envelope dim & witness lines (e.g. X width)
+        strips.append((vx0 - 4.0, vy0 - 22.0, vx1 + 4.0, vy0))
+        # Right vertical envelope dim & witness lines (e.g. Y height)
+        strips.append((vx1, vy0 - 4.0, vx1 + 22.0, vy1 + 4.0))
+    for vk in ("right", "section_aa", "top"):
+        sec_rect = resolved_view_rects.get(vk)
+        if sec_rect is not None:
+            rx0, ry0, rx1, ry1 = sec_rect
+            strips.append((rx0 - 2.0, ry0 - 10.0, rx1 + 2.0, ry0))
+            strips.append((rx1, ry0 - 2.0, rx1 + 10.0, ry1 + 2.0))
+    return strips
+
+
+def _should_skip_redundant_assoc_callout(
+    item: DrawingDimensionItem,
+    assoc_dim_count: int,
+    bbox_mm: Tuple[float, float, float],
+) -> bool:
+    """Return True when a fallback front X/Y envelope note duplicates live associative dims."""
+    if assoc_dim_count < 2:
+        return False
+    note_stripped = (item.notes or "").strip()
+    if note_stripped in ("外形长X", "外形高Y"):
+        return True
+    if (item.dim_type or "linear").strip().lower() != "linear":
+        return False
+    if (item.view or "front").strip().lower() != "front":
+        return False
+    if (item.count_prefix or "").strip() or (item.tolerance or "").strip():
+        return False
+    if note_stripped not in ("", "外形X", "外形Y"):
+        return False
+    lbl = (item.label or "").strip()
+    if not lbl:
+        return False
+    dx, dy = float(bbox_mm[0]), float(bbox_mm[1])
+    env_labels = {f"{v:g}" for v in (dx, dy) if math.isfinite(v) and v > 0.05}
+    return lbl in env_labels
 
 
 def find_sldworks_executable() -> Optional[str]:
@@ -732,6 +1195,9 @@ class BuildOutput:
     log_lines: List[str]
     step_path: str = ""
     dwg_path: str = ""
+    failed_cut_count: int = 0
+    unconsumed_sketch_count: int = 0
+    drawing_only: bool = False
 
 
 class SolidWorksEngine:
@@ -753,6 +1219,10 @@ class SolidWorksEngine:
         self._isolated_spawn: bool = False
         self._spawned_proc: Optional[subprocess.Popen] = None
         self._coinitialized: bool = False
+        self._active_logs: List[str] = []
+        self._failed_cut_count: int = 0
+        self._in_build: bool = False
+        self._active_assoc_dim_count: int = 0
 
     @property
     def is_headless(self) -> bool:
@@ -1660,10 +2130,17 @@ class SolidWorksEngine:
             )
         return feat
 
-    def _extrude_cut_blind(self, doc, sk_name: str, depth_mm: float, flip_dir: bool = False):
+    def _extrude_cut_blind(
+        self,
+        doc,
+        sk_name: str,
+        depth_mm: float,
+        flip_dir: bool = False,
+        allow_auto_flip: bool = True,
+    ):
         doc.ClearSelection2(True)
         doc.Extension.SelectByID2(sk_name, "SKETCH", 0, 0, 0, False, 0, self._empty, 0)
-        return doc.FeatureManager.FeatureCut3(
+        feat = doc.FeatureManager.FeatureCut3(
             True, False, flip_dir, 0, 0, depth_mm / 1000.0, 0.0,
             False, False, False, False, 0.0, 0.0,
             False, False, False, False,
@@ -1671,6 +2148,28 @@ class SolidWorksEngine:
             False, False, False,
             0, 0.0, False,
         )
+        if feat is None and allow_auto_flip:
+            doc.ClearSelection2(True)
+            doc.Extension.SelectByID2(sk_name, "SKETCH", 0, 0, 0, False, 0, self._empty, 0)
+            feat = doc.FeatureManager.FeatureCut3(
+                True, False, not flip_dir, 0, 0, depth_mm / 1000.0, 0.0,
+                False, False, False, False, 0.0, 0.0,
+                False, False, False, False,
+                False, True, True,
+                False, False, False,
+                0, 0.0, False,
+            )
+            if feat is not None:
+                self._active_logs.append(
+                    f"盲孔切除方向自动翻转重试成功: {sk_name} (flip_dir={not flip_dir}, depth={depth_mm:g}mm)"
+                )
+        if feat is None:
+            self._failed_cut_count += 1
+            dir_desc = "双向" if allow_auto_flip else f"单向(flip_dir={flip_dir})"
+            self._active_logs.append(
+                f"警告：盲孔切除失败 {sk_name} (depth={depth_mm:g}mm, {dir_desc})，FeatureCut3 返回 None。"
+            )
+        return feat
 
     def _revolve_boss(self, doc, sk_name: str, angle_deg: float = 360.0):
         doc.ClearSelection2(True)
@@ -2426,6 +2925,9 @@ class SolidWorksEngine:
 
     def _run_custom_script(self, doc, code: str, logs: List[str], source_dxf_path: str = ""):
         _validate_custom_script_ast(code)
+        if not self._in_build:
+            self._active_logs = logs
+            self._failed_cut_count = 0
 
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "math" and level == 0:
@@ -2509,6 +3011,11 @@ class SolidWorksEngine:
             }
             exec(code, env)
             logs.append("自定义 SolidWorks 建模脚本执行完成")
+            unconsumed = self._count_unconsumed_sketches(doc)
+            if unconsumed > 0:
+                logs.append(
+                    f"警告：检测到 {unconsumed} 个未消耗草图（可能有切除/拉伸未切入实体）"
+                )
         finally:
             sm.AddToDB = False
 
@@ -2570,6 +3077,147 @@ class SolidWorksEngine:
             except Exception:
                 pass
         return False
+
+    @staticmethod
+    def _hide_sketches(doc) -> None:
+        """Hide sketch display globally (swViewSketches = 198) so faint sketch lines never pollute renders/drawings."""
+        try:
+            doc.SetUserPreferenceToggle(_SW_VIEW_SKETCHES, False)
+        except Exception as exc:
+            logger.debug("SetUserPreferenceToggle(%d, False) skipped: %s", _SW_VIEW_SKETCHES, exc)
+
+    @staticmethod
+    def _safe_call_zero_arg(raw):
+        """Unwrap a 0-arg COM getter/method, also invoking Python mocks that synthesize `_oleobj_`."""
+        if callable(raw):
+            d = getattr(raw, "__dict__", None)
+            if not (isinstance(d, dict) and "_oleobj_" in d):
+                return raw()
+        return raw
+
+    @classmethod
+    def _read_feature_type_name(cls, feat) -> str:
+        for attr in ("GetTypeName2", "GetTypeName"):
+            raw = getattr(feat, attr, None)
+            if raw is None:
+                continue
+            try:
+                val = cls._safe_call_zero_arg(raw)
+            except Exception:
+                continue
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    @classmethod
+    def _read_feature_name(cls, feat) -> str:
+        raw = getattr(feat, "Name", None)
+        if raw is None:
+            return ""
+        try:
+            val = cls._safe_call_zero_arg(raw)
+        except Exception:
+            return ""
+        return val.strip() if isinstance(val, str) else ""
+
+    def _count_unconsumed_sketches(self, doc, max_iters: int = 500) -> int:
+        """Count top-level ProfileFeature sketches that are not absorbed/consumed under a solid feature."""
+        if doc is None:
+            return 0
+        try:
+            first_raw = getattr(doc, "FirstFeature", None)
+            f = unwrap(first_raw) if first_raw is not None else None
+        except Exception:
+            return 0
+
+        visited: Set[int] = set()
+        sketches: List[Tuple[object, str]] = []
+        consumed_ids: Set[int] = set()
+        consumed_names: Set[str] = set()
+
+        def _mark_consumed(child_feat) -> None:
+            if child_feat is None:
+                return
+            consumed_ids.add(id(child_feat))
+            cname = self._read_feature_name(child_feat)
+            if cname:
+                consumed_names.add(cname)
+
+        iters = 0
+        while f is not None and iters < max_iters:
+            fid = id(f)
+            if fid in visited:
+                break
+            visited.add(fid)
+            iters += 1
+
+            ft = self._read_feature_type_name(f)
+            fname = self._read_feature_name(f)
+            if ft == "ProfileFeature":
+                sketches.append((f, fname))
+            elif ft and ft not in _NON_SOLID_FEATURE_TYPES:
+                # Check GetChildren() (real SW COM and list/tuple mocks)
+                gc_attr = getattr(f, "GetChildren", None)
+                if gc_attr is not None:
+                    try:
+                        children = self._safe_call_zero_arg(gc_attr)
+                    except Exception:
+                        children = None
+                    if isinstance(children, (list, tuple)):
+                        for ch in children:
+                            if ch is not None and self._read_feature_type_name(ch) in ("ProfileFeature", ""):
+                                _mark_consumed(ch)
+                # Check GetFirstSubFeature -> GetNextSubFeature chain
+                sub_attr = getattr(f, "GetFirstSubFeature", None)
+                if sub_attr is not None:
+                    try:
+                        sub = unwrap(sub_attr)
+                    except Exception:
+                        sub = None
+                    sub_visited: Set[int] = set()
+                    sub_iters = 0
+                    while sub is not None and sub_iters < 100:
+                        if id(sub) in sub_visited:
+                            break
+                        sub_visited.add(id(sub))
+                        sub_iters += 1
+                        sub_t = self._read_feature_type_name(sub)
+                        if not sub_t:
+                            break
+                        if sub_t == "ProfileFeature":
+                            _mark_consumed(sub)
+                        nxt_sub_attr = getattr(sub, "GetNextSubFeature", None)
+                        if nxt_sub_attr is None:
+                            break
+                        try:
+                            sub = unwrap(nxt_sub_attr)
+                        except Exception:
+                            break
+
+            nxt_attr = getattr(f, "GetNextFeature", None)
+            if nxt_attr is None:
+                break
+            try:
+                f = unwrap(nxt_attr)
+            except Exception:
+                break
+
+        unconsumed = 0
+        for sk_obj, sk_name in sketches:
+            if id(sk_obj) in consumed_ids or (sk_name and sk_name in consumed_names):
+                continue
+            owner_attr = getattr(sk_obj, "GetOwnerFeature", None)
+            if owner_attr is not None:
+                try:
+                    owner = unwrap(owner_attr)
+                except Exception:
+                    owner = None
+                if owner is not None and owner is not sk_obj:
+                    owner_t = self._read_feature_type_name(owner)
+                    if owner_t and owner_t != "ProfileFeature" and owner_t not in _NON_SOLID_FEATURE_TYPES:
+                        continue
+            unconsumed += 1
+        return unconsumed
 
     @staticmethod
     def _hide_reference_planes(doc) -> None:
@@ -2706,6 +3354,7 @@ class SolidWorksEngine:
                         dd.SetText(2, sanitize_sw_note_text(suffix))
             except Exception:
                 pass
+            self._active_assoc_dim_count += 1
         return dd
 
     @staticmethod
@@ -2761,6 +3410,7 @@ class SolidWorksEngine:
         drw = self.sw.NewDocument(tpl, 0, 0, 0)
         assert drw is not None, f"无法打开工程图模板: {tpl}"
         drw_title = self._safe_get_doc_title(drw)
+        self._active_assoc_dim_count = 0
         try:
             try:
                 # swDetailingDimensionTrailingZero = 28, swRemoveTrailingZeroes = 2
@@ -2774,6 +3424,20 @@ class SolidWorksEngine:
             is_landscape_a4 = (not use_a3) and (sh_w_mm >= 250.0)
             bottom_left_occupied = False
             custom_non_rev_outlines: Dict[str, Optional[Tuple[float, float, float, float]]] = {}
+            view_plan: Optional[DrawingViewPlan] = getattr(spec, "drawing_views", None)
+            tracked_views: Dict[str, object] = {}
+            view_fallback_rects: Dict[str, Tuple[float, float, float, float]] = {}
+            v_front = None
+            v_right = None
+            v_top = None
+            v_end = None
+            v_sec = None
+            v_iso = None
+
+            def _fallback_view_rect(cx_mm: float, cy_mm: float, half_w: float, half_h: float) -> Tuple[float, float, float, float]:
+                hw = max(12.0, min(sh_w_mm * 0.24, half_w))
+                hh = max(12.0, min(sh_h_mm * 0.24, half_h))
+                return (cx_mm - hw, cy_mm - hh, cx_mm + hw, cy_mm + hh)
 
             num, den = parse_scale(spec.recommended_scale)
             scale_dec = num / den
@@ -3635,29 +4299,73 @@ class SolidWorksEngine:
                     top_x_frac, top_y_frac = (0.26, 0.44) if is_landscape_a4 else (0.28, 0.35)
                     iso_x_frac, iso_y_frac = (0.84, 0.75) if is_landscape_a4 else (0.84, 0.72)
 
+                    want_side = True if view_plan is None else bool(view_plan.need_side_view)
+                    want_top = True if view_plan is None else bool(view_plan.need_top_view)
+                    want_sec = False if view_plan is None else bool(view_plan.need_section_aa)
+
                     v_front = drw.CreateDrawViewFromModelView3(part_path, view_names["front"], (sh_w_mm * front_x_frac) / 1000.0, (sh_h_mm * front_y_frac) / 1000.0, 0.0)
                     sheet.SetScale(num, den, False, False)
                     if v_front:
                         v_front.UseSheetScale = 1
+                        tracked_views["front"] = v_front
                     _ = unwrap(drw.EditRebuild3)
-                    v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * right_x_frac) / 1000.0, (sh_h_mm * right_y_frac) / 1000.0, 0.0, False)
-                    if v_right:
-                        v_right.UseSheetScale = 1
+                    v_right = None
+                    if want_side:
+                        v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * right_x_frac) / 1000.0, (sh_h_mm * right_y_frac) / 1000.0, 0.0, False)
+                        if v_right:
+                            v_right.UseSheetScale = 1
+                            tracked_views["right"] = v_right
+                            try:
+                                v_right.SetDisplayMode4(False, 1, False, True, False)
+                            except Exception as exc:
+                                logger.debug("v_right hidden lines toggle skipped: %s", exc)
+                    v_top = None
+                    if want_top:
+                        v_top = drw.CreateUnfoldedViewAt3((sh_w_mm * top_x_frac) / 1000.0, (sh_h_mm * top_y_frac) / 1000.0, 0.0, False)
+                        if v_top:
+                            v_top.UseSheetScale = 1
+                            tracked_views["top"] = v_top
+                    v_sec_custom = None
+                    if want_sec and v_front:
                         try:
-                            v_right.SetDisplayMode4(False, 1, False, True, False)
+                            drw.ActivateView(v_front.Name)
+                            sec_axis = (view_plan.section_axis if view_plan else "vertical").lower()
+                            sec_off_m = (view_plan.section_offset_mm if view_plan else 0.0) / 1000.0
+                            span_m = (max(bbox) / 2.0 + 8.0) / 1000.0 if bbox else 0.04
+                            if "horiz" in sec_axis:
+                                drw.SketchManager.CreateLine(-span_m, sec_off_m, 0.0, span_m, sec_off_m, 0.0)
+                                sec_pos_x = sh_w_mm * front_x_frac
+                                sec_pos_y = sh_h_mm * (0.42 if not want_top else 0.24)
+                            else:
+                                drw.SketchManager.CreateLine(sec_off_m, -span_m, 0.0, sec_off_m, span_m, 0.0)
+                                sec_pos_x = sh_w_mm * (0.60 if not want_side else 0.60)
+                                sec_pos_y = sh_h_mm * (0.44 if want_side else front_y_frac)
+                            v_sec_custom = drw.CreateSectionViewAt5(sec_pos_x / 1000.0, sec_pos_y / 1000.0, 0.0, "A", 0, None, 0.0)
+                            if v_sec_custom:
+                                v_sec_custom.UseSheetScale = 1
+                                tracked_views["section_aa"] = v_sec_custom
+                                logs.append(f"已按视图规划创建 A-A 剖视图 ({sec_axis})")
                         except Exception as exc:
-                            logger.debug("v_right hidden lines toggle skipped: %s", exc)
-                    v_top = drw.CreateUnfoldedViewAt3((sh_w_mm * top_x_frac) / 1000.0, (sh_h_mm * top_y_frac) / 1000.0, 0.0, False)
-                    if v_top:
-                        v_top.UseSheetScale = 1
+                            logger.debug("Optional custom section A-A skipped: %s", exc)
+                            logs.append(f"提示：A-A 剖视图自动创建跳过 ({exc})")
                     v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                     if v_iso:
                         v_iso.ScaleDecimal = min(0.55, scale_dec * 0.75)
                         v_iso.SetDisplayMode4(False, 3, False, True, False)
+                        tracked_views["iso"] = v_iso
                     _ = unwrap(drw.EditRebuild3)
                     custom_non_rev_outlines["front"] = self._get_view_outline_mm(v_front)
                     custom_non_rev_outlines["right"] = self._get_view_outline_mm(v_right)
                     custom_non_rev_outlines["top"] = self._get_view_outline_mm(v_top)
+                    if bbox:
+                        dx_f, dy_f, dz_f = bbox
+                        view_fallback_rects["front"] = _fallback_view_rect(sh_w_mm * front_x_frac, sh_h_mm * front_y_frac, dx_f * scale_dec / 2.0, dy_f * scale_dec / 2.0)
+                        if v_right:
+                            view_fallback_rects["right"] = _fallback_view_rect(sh_w_mm * right_x_frac, sh_h_mm * right_y_frac, dz_f * scale_dec / 2.0, dy_f * scale_dec / 2.0)
+                        if v_top:
+                            view_fallback_rects["top"] = _fallback_view_rect(sh_w_mm * top_x_frac, sh_h_mm * top_y_frac, dx_f * scale_dec / 2.0, dz_f * scale_dec / 2.0)
+                    else:
+                        view_fallback_rects["front"] = _fallback_view_rect(sh_w_mm * front_x_frac, sh_h_mm * front_y_frac, 26.0, 22.0)
 
                     if bbox_raw and bbox:
                         xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
@@ -3802,6 +4510,146 @@ class SolidWorksEngine:
             corner_note = f"其余 {safe_roughness}" if has_chamfer_or_deburr else f"其余 {safe_roughness}\n锐边倒钝"
             self._add_note(drw, corner_note, sh_w_mm - 56.0, sh_h_mm - 14.0, font_mm=3.5)
 
+            # Complete-annotation pass via _DimensionSlotAllocator (zero omission, non-overlapping)
+            bbox_tuple_raw = view_names.get("_bbox_mm")
+            bbox_tuple: Tuple[float, float, float] = (
+                (float(bbox_tuple_raw[0]), float(bbox_tuple_raw[1]), float(bbox_tuple_raw[2]))
+                if isinstance(bbox_tuple_raw, (tuple, list)) and len(bbox_tuple_raw) >= 3
+                else (0.0, 0.0, 0.0)
+            )
+            ann_items: List[DrawingDimensionItem] = list(getattr(spec, "drawing_annotations", None) or [])
+            if not ann_items:
+                ann_items = _extract_fallback_drawing_annotations(spec, bbox_tuple)
+
+            reserved: List[Tuple[float, float, float, float]] = []
+            # GB title block
+            if is_landscape_a4 or use_a3:
+                reserved.append((max(25.0, sh_w_mm - 185.0), 5.0, sh_w_mm - 5.0, 61.0))
+            else:
+                reserved.append((25.0, 5.0, sh_w_mm - 5.0, 61.0))
+            # Corner roughness note
+            reserved.append((sh_w_mm - 60.0, sh_h_mm - 26.0, sh_w_mm - 5.0, sh_h_mm - 5.0))
+            # Tech notes block
+            tech_w_est, tech_h_est = _DimensionSlotAllocator.estimate_box("\n".join(wrapped_tech_lines), font_mm=font_mm)
+            reserved.append((tech_x - 2.0, tech_y - tech_h_est - 2.0, tech_x + tech_w_est + 2.0, tech_y + 2.0))
+
+            for vk, vobj in (
+                ("front", v_front),
+                ("right", v_right),
+                ("top", v_top),
+                ("end", v_end),
+                ("section_aa", v_sec),
+                ("iso", v_iso),
+            ):
+                if vobj is not None and vk not in tracked_views:
+                    tracked_views[vk] = vobj
+            resolved_view_rects: Dict[str, Tuple[float, float, float, float]] = {}
+            for vk, vobj in tracked_views.items():
+                rect = self._get_view_outline_mm(vobj)
+                if rect is None:
+                    rect = view_fallback_rects.get(vk)
+                if rect is not None:
+                    resolved_view_rects[vk] = rect
+                    reserved.append(rect)
+            for vk, vrect in custom_non_rev_outlines.items():
+                if vrect is not None and vk not in resolved_view_rects:
+                    resolved_view_rects[vk] = vrect
+                    reserved.append(vrect)
+
+            reserved.extend(
+                _build_assoc_dim_reserved_rects(resolved_view_rects, self._active_assoc_dim_count)
+            )
+
+            allocator = _DimensionSlotAllocator(
+                sh_w_mm,
+                sh_h_mm,
+                margin_left_mm=25.0,
+                margin_right_mm=10.0,
+                margin_top_mm=10.0,
+                margin_bottom_mm=10.0,
+                reserved_rects=reserved,
+            )
+
+            default_anchor_rect = (
+                resolved_view_rects.get("front")
+                or resolved_view_rects.get("section_aa")
+                or resolved_view_rects.get("right")
+                or (sh_w_mm * 0.20, sh_h_mm * 0.55, sh_w_mm * 0.52, sh_h_mm * 0.80)
+            )
+            callout_lines: List[Tuple[str, str, str]] = []
+            for item in ann_items:
+                if item.dim_type == "roughness":
+                    continue
+                if _should_skip_redundant_assoc_callout(item, self._active_assoc_dim_count, bbox_tuple):
+                    continue
+                lbl = sanitize_sw_note_text((item.label or "").strip())
+                if not lbl:
+                    continue
+                prefix = sanitize_sw_note_text((item.count_prefix or "").strip())
+                tol = sanitize_sw_note_text((item.tolerance or "").strip())
+                note_part = sanitize_sw_note_text((item.notes or "").strip())
+                full_lbl = lbl if (not prefix or lbl.startswith(prefix)) else f"{prefix}{lbl}"
+                if tol and tol not in full_lbl:
+                    full_lbl = f"{full_lbl} {tol}"
+                if note_part and note_part not in full_lbl:
+                    full_lbl = f"{full_lbl} ({note_part})"
+                callout_lines.append((item.view or "front", item.dim_type or "linear", full_lbl))
+
+            ann_font_mm = 2.6 if use_a3 else 2.4
+            placed_note_items = 0
+            # Emit up to 10 concise individual callout notes around matching views, then pack any overflow into a tidy block
+            if spec.category == "custom_script" and callout_lines:
+                indiv_limit = 10
+                preferred_sides = ("top", "right", "bottom", "left")
+                for idx_c, (vw_key, _dt, txt) in enumerate(callout_lines[:indiv_limit]):
+                    v_rect = resolved_view_rects.get(vw_key.lower(), default_anchor_rect)
+                    bw, bh = allocator.estimate_box(txt, font_mm=ann_font_mm)
+                    ax, ay = allocator.allocate(
+                        v_rect,
+                        preferred_sides[idx_c % len(preferred_sides)],
+                        bw,
+                        bh,
+                        gap_mm=4.0,
+                        lane_step_mm=6.0,
+                    )
+                    self._add_note(drw, txt, ax, ay, font_mm=ann_font_mm)
+                    placed_note_items += 1
+                overflow = callout_lines[indiv_limit:]
+                if overflow:
+                    ov_lines = ["补充标注："] + [f"- {txt}" for _, _, txt in overflow]
+                    ov_text = "\n".join(wrap_tech_notes_lines(ov_lines, max_cjk_cols=24, max_total_lines=16))
+                    bw, bh = allocator.estimate_box(ov_text, font_mm=ann_font_mm)
+                    ax, ay = allocator.allocate(
+                        default_anchor_rect,
+                        "right",
+                        bw,
+                        bh,
+                        gap_mm=6.0,
+                        lane_step_mm=6.0,
+                    )
+                    self._add_note(drw, ov_text, ax, ay, font_mm=ann_font_mm)
+                    placed_note_items += len(overflow)
+            elif callout_lines:
+                # For parametric views that already have live associative dimensions, place a compact checklist note only when explicit AI annotations were supplied
+                if getattr(spec, "drawing_annotations", None):
+                    ov_lines = ["标注清单："] + [f"- {txt}" for _, _, txt in callout_lines]
+                    ov_text = "\n".join(wrap_tech_notes_lines(ov_lines, max_cjk_cols=24, max_total_lines=14))
+                    bw, bh = allocator.estimate_box(ov_text, font_mm=ann_font_mm)
+                    ax, ay = allocator.allocate(
+                        default_anchor_rect,
+                        "right",
+                        bw,
+                        bh,
+                        gap_mm=6.0,
+                        lane_step_mm=6.0,
+                    )
+                    self._add_note(drw, ov_text, ax, ay, font_mm=ann_font_mm)
+                    placed_note_items += len(callout_lines)
+
+            logs.append(
+                f"工程图标注统计：目标 {len(ann_items)} 项（关联尺寸 {self._active_assoc_dim_count} 项 + 补充标注 {placed_note_items} 项）"
+            )
+
             _ = unwrap(drw.EditRebuild3)
             drw.ForceRebuild3(False)
             errs_act = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
@@ -3864,6 +4712,9 @@ class SolidWorksEngine:
             raise NonPartDrawingError(format_non_part_skip_reason(spec))
         self.ensure_connected()
         logs: List[str] = []
+        self._active_logs = logs
+        self._failed_cut_count = 0
+        self._in_build = True
 
         def emit(msg: str):
             logs.append(msg)
@@ -3905,140 +4756,147 @@ class SolidWorksEngine:
         prev_3d = str(prev_dir / f"{base_name}{prev_suffix}_3d.png")
         prev_drw = str(prev_dir / f"{base_name}{prev_suffix}_drw.png") if need_drw else ""
 
-        part_tpl = self._resolve_template(self.cfg.part_template, "part", logs=logs)
-        with self._headless_build_guard(logs):
-            doc = self.sw.NewDocument(part_tpl, 0, 0, 0)
-            assert doc is not None, f"无法使用零件模板创建文档: {part_tpl}"
-            doc_title = self._safe_get_doc_title(doc)
+        try:
+            part_tpl = self._resolve_template(self.cfg.part_template, "part", logs=logs)
+            with self._headless_build_guard(logs):
+                doc = self.sw.NewDocument(part_tpl, 0, 0, 0)
+                assert doc is not None, f"无法使用零件模板创建文档: {part_tpl}"
+                doc_title = self._safe_get_doc_title(doc)
 
-            try:
-                emit(f"正在构建 3D 模型: {base_name} (模板={spec.category})")
-                if spec.category == "plate_with_holes" and spec.plate:
-                    self._build_plate(doc, spec.plate, logs)
-                elif spec.category == "shaft_or_bolt" and spec.shaft_or_bolt:
-                    self._build_shaft_or_bolt(doc, spec.shaft_or_bolt, logs)
-                elif spec.category == "v_pulley" and spec.v_pulley:
-                    self._build_v_pulley(doc, spec.v_pulley, logs)
-                elif spec.category == "bushing_or_flange" and spec.bushing_or_flange:
-                    self._build_bushing_or_flange(doc, spec.bushing_or_flange, logs)
-                elif spec.category == "profile_tube" and spec.profile_tube:
-                    self._build_profile_tube(doc, spec.profile_tube, logs)
-                elif custom_script.strip():
-                    try:
-                        self._run_custom_script(doc, custom_script, logs, source_dxf_path=source_dxf_path)
-                    except CustomScriptExecutionError:
-                        raise
-                    except Exception as exc:
-                        raise CustomScriptExecutionError(f"自定义 3D 建模脚本执行失败: {exc}") from exc
-                else:
-                    raise ValueError(f"类别 '{spec.category}' 缺少对应参数或自定义 SolidWorks 脚本。")
-
-                self._apply_material(doc, spec.material)
-                _ = unwrap(doc.EditRebuild3)
-
-                # Calculate actual 3D mass
-                mass_kg = 0.0
                 try:
-                    mp = unwrap(doc.Extension.CreateMassProperty2)
-                    if mp:
-                        _ = unwrap(mp.Recalculate)
-                        mass_kg = float(mp.Mass)
-                except Exception as exc:
-                    logger.debug("CreateMassProperty2 failed: %s", exc)
-
-                if mass_kg <= 1e-6:
-                    zero_msg = "3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。"
-                    if spec.category == "custom_script":
-                        raise CustomScriptExecutionError(zero_msg)
-                    raise RuntimeError(zero_msg)
-
-                # Populate GB title block custom properties ($PRPSHEET)
-                wt_display = f"{spec.blueprint_weight_kg:g} kg" if spec.blueprint_weight_kg else f"{mass_kg:.2f} kg"
-                dno_prop = dn or sanitize_sw_note_text((preview_tag or "").strip()).strip()
-                mat_prop = sanitize_sw_note_text((spec.material or "").strip()).strip()
-                model_prop = sanitize_sw_note_text((spec.machine_model or self.cfg.machine_model_default or "").strip()).strip()
-                cpm = doc.Extension.CustomPropertyManager("")
-                for k, v in {
-                    "代号": dno_prop,
-                    "名称": pn,
-                    "材料": mat_prop,
-                    "零件号": model_prop,
-                    "质量": wt_display,
-                    "第X张": "1",
-                    "共X张": "1",
-                    "版本": "A",
-                }.items():
-                    cpm.Add3(k, 30, sanitize_sw_note_text(str(v)), 1)
-
-                view_names = self._resolve_model_view_names(doc)
-
-                # Save part & 3D preview (re-activate doc before PNG export so concurrent UI clicks never hijack snapshot)
-                errs_p = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                act_title = self._safe_get_doc_title(doc, fallback=doc_title)
-                if act_title:
-                    try:
-                        self.sw.ActivateDoc3(act_title, False, 0, errs_p)
-                    except Exception as exc:
-                        logger.debug("ActivateDoc3 on part skipped: %s", exc)
-                if self.cfg.sw_headless_mode:
-                    if self.cfg.sw_export_previews_in_headless:
+                    emit(f"正在构建 3D 模型: {base_name} (模板={spec.category})")
+                    if spec.category == "plate_with_holes" and spec.plate:
+                        self._build_plate(doc, spec.plate, logs)
+                    elif spec.category == "shaft_or_bolt" and spec.shaft_or_bolt:
+                        self._build_shaft_or_bolt(doc, spec.shaft_or_bolt, logs)
+                    elif spec.category == "v_pulley" and spec.v_pulley:
+                        self._build_v_pulley(doc, spec.v_pulley, logs)
+                    elif spec.category == "bushing_or_flange" and spec.bushing_or_flange:
+                        self._build_bushing_or_flange(doc, spec.bushing_or_flange, logs)
+                    elif spec.category == "profile_tube" and spec.profile_tube:
+                        self._build_profile_tube(doc, spec.profile_tube, logs)
+                    elif custom_script.strip():
                         try:
-                            doc.ShowNamedView2(view_names["iso"], 7)
-                            _ = unwrap(doc.ViewZoomtofit2)
+                            self._run_custom_script(doc, custom_script, logs, source_dxf_path=source_dxf_path)
+                        except CustomScriptExecutionError:
+                            raise
                         except Exception as exc:
-                            logger.debug("Headless viewport orient skipped: %s", exc)
-                else:
-                    doc.ShowNamedView2(view_names["iso"], 7)
-                    _ = unwrap(doc.ViewZoomtofit2)
+                            raise CustomScriptExecutionError(f"自定义 3D 建模脚本执行失败: {exc}") from exc
+                    else:
+                        raise ValueError(f"类别 '{spec.category}' 缺少对应参数或自定义 SolidWorks 脚本。")
 
-                self._hide_reference_planes(doc)
-                self._save_doc_silent(doc, actual_part_path, logs)
-                doc_title = self._safe_get_doc_title(doc, fallback=doc_title)
-                prev_3d = self._export_preview_png(doc, prev_3d, "3D 模型", logs)
-                if step_path:
-                    self._save_doc_silent(doc, step_path, logs)
-                    emit(f"已导出 3D STEP: {Path(step_path).name}")
-                if need_keep_prt:
-                    emit(f"已保存 3D 零件: {Path(actual_part_path).name} (计算质量 {mass_kg:.3f} kg)")
-                else:
-                    emit(f"已完成 3D 建模计算 (质量 {mass_kg:.3f} kg，按配置未保留 .SLDPRT)")
+                    self._apply_material(doc, spec.material)
+                    _ = unwrap(doc.EditRebuild3)
 
-                # Collect feature list & bounding box before closing part
-                feats = []
-                f = unwrap(doc.FirstFeature)
-                while f is not None:
-                    ft = unwrap(f.GetTypeName2)
-                    if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
-                        feats.append(f"{f.Name}({ft})")
-                    f = unwrap(f.GetNextFeature)
-                view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
-                try:
-                    pb = doc.GetPartBox(True)
-                    if pb and len(pb) >= 6:
-                        view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
-                        view_names["_bbox_mm"] = (
-                            abs(pb[3] - pb[0]) * 1000.0,
-                            abs(pb[4] - pb[1]) * 1000.0,
-                            abs(pb[5] - pb[2]) * 1000.0,
-                        )
-                except Exception as exc:
-                    logger.debug("GetPartBox skipped: %s", exc)
-
-                # Create GB drawing only if at least one drawing output (.SLDDRW / .pdf / .dwg) is enabled!
-                if need_drw:
-                    emit(f"正在生成国标工程图 ({spec.recommended_sheet_size}, {spec.recommended_scale})...")
-                    prev_drw = self._create_gb_drawing(
-                        actual_part_path, view_names, spec, drw_path, pdf_path, dwg_path, prev_drw, logs
-                    )
-                else:
-                    emit("按导出类型配置跳过工程图生成（仅输出 3D 模型）。")
-            finally:
-                self._safe_close_doc(doc, doc_title)
-                if not need_keep_prt:
+                    # Calculate actual 3D mass
+                    mass_kg = 0.0
                     try:
-                        os.remove(actual_part_path)
-                    except OSError:
-                        pass
+                        mp = unwrap(doc.Extension.CreateMassProperty2)
+                        if mp:
+                            _ = unwrap(mp.Recalculate)
+                            mass_kg = float(mp.Mass)
+                    except Exception as exc:
+                        logger.debug("CreateMassProperty2 failed: %s", exc)
+
+                    if mass_kg <= 1e-6:
+                        zero_msg = "3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。"
+                        if spec.category == "custom_script":
+                            raise CustomScriptExecutionError(zero_msg)
+                        raise RuntimeError(zero_msg)
+
+                    # Populate GB title block custom properties ($PRPSHEET)
+                    wt_display = f"{spec.blueprint_weight_kg:g} kg" if spec.blueprint_weight_kg else f"{mass_kg:.2f} kg"
+                    dno_prop = dn or sanitize_sw_note_text((preview_tag or "").strip()).strip()
+                    mat_prop = sanitize_sw_note_text((spec.material or "").strip()).strip()
+                    model_prop = sanitize_sw_note_text((spec.machine_model or self.cfg.machine_model_default or "").strip()).strip()
+                    cpm = doc.Extension.CustomPropertyManager("")
+                    for k, v in {
+                        "代号": dno_prop,
+                        "名称": pn,
+                        "材料": mat_prop,
+                        "零件号": model_prop,
+                        "质量": wt_display,
+                        "第X张": "1",
+                        "共X张": "1",
+                        "版本": "A",
+                    }.items():
+                        cpm.Add3(k, 30, sanitize_sw_note_text(str(v)), 1)
+
+                    view_names = self._resolve_model_view_names(doc)
+
+                    # Save part & 3D preview (re-activate doc before PNG export so concurrent UI clicks never hijack snapshot)
+                    errs_p = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                    act_title = self._safe_get_doc_title(doc, fallback=doc_title)
+                    if act_title:
+                        try:
+                            self.sw.ActivateDoc3(act_title, False, 0, errs_p)
+                        except Exception as exc:
+                            logger.debug("ActivateDoc3 on part skipped: %s", exc)
+                    if self.cfg.sw_headless_mode:
+                        if self.cfg.sw_export_previews_in_headless:
+                            try:
+                                doc.ShowNamedView2(view_names["iso"], 7)
+                                _ = unwrap(doc.ViewZoomtofit2)
+                            except Exception as exc:
+                                logger.debug("Headless viewport orient skipped: %s", exc)
+                    else:
+                        doc.ShowNamedView2(view_names["iso"], 7)
+                        _ = unwrap(doc.ViewZoomtofit2)
+
+                    self._hide_reference_planes(doc)
+                    self._hide_sketches(doc)
+                    unconsumed_sketches = self._count_unconsumed_sketches(doc)
+                    if unconsumed_sketches > 0 and not any("未消耗草图" in ln for ln in logs):
+                        emit(f"警告：检测到 {unconsumed_sketches} 个未消耗草图（可能有切除/拉伸未切入实体）")
+                    self._save_doc_silent(doc, actual_part_path, logs)
+                    doc_title = self._safe_get_doc_title(doc, fallback=doc_title)
+                    prev_3d = self._export_preview_png(doc, prev_3d, "3D 模型", logs)
+                    if step_path:
+                        self._save_doc_silent(doc, step_path, logs)
+                        emit(f"已导出 3D STEP: {Path(step_path).name}")
+                    if need_keep_prt:
+                        emit(f"已保存 3D 零件: {Path(actual_part_path).name} (计算质量 {mass_kg:.3f} kg)")
+                    else:
+                        emit(f"已完成 3D 建模计算 (质量 {mass_kg:.3f} kg，按配置未保留 .SLDPRT)")
+
+                    # Collect feature list & bounding box before closing part
+                    feats = []
+                    f = unwrap(doc.FirstFeature)
+                    while f is not None:
+                        ft = unwrap(f.GetTypeName2)
+                        if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
+                            feats.append(f"{f.Name}({ft})")
+                        f = unwrap(f.GetNextFeature)
+                    view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
+                    try:
+                        pb = doc.GetPartBox(True)
+                        if pb and len(pb) >= 6:
+                            view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
+                            view_names["_bbox_mm"] = (
+                                abs(pb[3] - pb[0]) * 1000.0,
+                                abs(pb[4] - pb[1]) * 1000.0,
+                                abs(pb[5] - pb[2]) * 1000.0,
+                            )
+                    except Exception as exc:
+                        logger.debug("GetPartBox skipped: %s", exc)
+
+                    # Create GB drawing only if at least one drawing output (.SLDDRW / .pdf / .dwg) is enabled!
+                    if need_drw:
+                        emit(f"正在生成国标工程图 ({spec.recommended_sheet_size}, {spec.recommended_scale})...")
+                        prev_drw = self._create_gb_drawing(
+                            actual_part_path, view_names, spec, drw_path, pdf_path, dwg_path, prev_drw, logs
+                        )
+                    else:
+                        emit("按导出类型配置跳过工程图生成（仅输出 3D 模型）。")
+                finally:
+                    self._safe_close_doc(doc, doc_title)
+                    if not need_keep_prt:
+                        try:
+                            os.remove(actual_part_path)
+                        except OSError:
+                            pass
+        finally:
+            self._in_build = False
 
         return BuildOutput(
             part_path=actual_part_path if need_keep_prt else "",
@@ -4051,4 +4909,162 @@ class SolidWorksEngine:
             calculated_mass_kg=mass_kg,
             features=feats,
             log_lines=logs,
+            failed_cut_count=self._failed_cut_count,
+            unconsumed_sketch_count=unconsumed_sketches,
+        )
+
+    def rebuild_drawing_only(
+        self,
+        part_path: str | Path,
+        spec: BlueprintSpec,
+        out_drw: str | Path,
+        out_pdf: str | Path,
+        out_dwg: str | Path,
+        prev_drw: str | Path,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> BuildOutput:
+        """Open an existing .SLDPRT directly and regenerate its 2D engineering drawing without rebuilding 3D."""
+        part_path_str = str(part_path or "").strip()
+        if not part_path_str or not os.path.isfile(part_path_str):
+            raise FileNotFoundError(f"未找到已有 3D 零件文件，无法仅重出 2D 工程图: {part_path_str}")
+
+        drw_str = str(out_drw or "").strip()
+        pdf_str = str(out_pdf or "").strip()
+        dwg_str = str(out_dwg or "").strip()
+        prev_drw_str = str(prev_drw or "").strip()
+        for out_file in (drw_str, pdf_str, dwg_str, prev_drw_str):
+            if out_file:
+                Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+
+        self.ensure_connected()
+        logs: List[str] = []
+        self._active_logs = logs
+        self._failed_cut_count = 0
+        self._in_build = True
+
+        def emit(msg: str) -> None:
+            logs.append(msg)
+            if progress_cb:
+                progress_cb(msg)
+
+        norm_target = os.path.normcase(os.path.abspath(part_path_str))
+        was_already_open = False
+        try:
+            docs_raw = getattr(self.sw, "GetDocuments", None)
+            existing_docs = self._safe_call_zero_arg(docs_raw) if docs_raw is not None else None
+            if isinstance(existing_docs, (list, tuple)):
+                for d_item in existing_docs:
+                    try:
+                        p_raw = getattr(d_item, "GetPathName", None)
+                        p_val = str(self._safe_call_zero_arg(p_raw) or "") if p_raw is not None else ""
+                        if p_val and os.path.normcase(os.path.abspath(p_val)) == norm_target:
+                            was_already_open = True
+                            break
+                    except Exception:
+                        continue
+        except Exception:
+            was_already_open = False
+
+        mass_kg = 0.0
+        feats: List[str] = []
+        unconsumed_sketches = 0
+        actual_drw_png = ""
+
+        try:
+            with self._headless_build_guard(logs):
+                errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                emit(f"正在打开已有 3D 零件重出 2D 工程图: {Path(part_path_str).name}")
+                doc = self.sw.OpenDoc6(part_path_str, 1, 0, "", errs, warns)
+                if doc is None:
+                    raise RuntimeError(
+                        f"SolidWorks 未能打开已有零件文件 (err={getattr(errs, 'value', errs)}): {part_path_str}"
+                    )
+                doc_title = self._safe_get_doc_title(doc, fallback=Path(part_path_str).name)
+                try:
+                    self._hide_reference_planes(doc)
+                    self._hide_sketches(doc)
+                    unconsumed_sketches = self._count_unconsumed_sketches(doc)
+
+                    try:
+                        mp = unwrap(doc.Extension.CreateMassProperty2)
+                        if mp:
+                            _ = unwrap(mp.Recalculate)
+                            mass_kg = float(mp.Mass)
+                    except Exception as exc:
+                        logger.debug("CreateMassProperty2 skipped in rebuild_drawing_only: %s", exc)
+
+                    try:
+                        f = unwrap(doc.FirstFeature)
+                        visited_f: Set[int] = set()
+                        iters_f = 0
+                        while f is not None and iters_f < 500:
+                            if id(f) in visited_f:
+                                break
+                            visited_f.add(id(f))
+                            iters_f += 1
+                            ft = self._read_feature_type_name(f)
+                            if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
+                                feats.append(f"{self._read_feature_name(f)}({ft})")
+                            nxt_attr = getattr(f, "GetNextFeature", None)
+                            if nxt_attr is None:
+                                break
+                            f = unwrap(nxt_attr)
+                    except Exception as exc:
+                        logger.debug("Feature walk skipped in rebuild_drawing_only: %s", exc)
+
+                    try:
+                        view_names = self._resolve_model_view_names(doc)
+                    except Exception:
+                        view_names = {
+                            "front": "*前视",
+                            "left": "*左视",
+                            "right": "*右视",
+                            "top": "*上视",
+                            "iso": "*等轴测",
+                        }
+                    view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
+                    try:
+                        pb = doc.GetPartBox(True)
+                        if pb and len(pb) >= 6:
+                            view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
+                            view_names["_bbox_mm"] = (
+                                abs(pb[3] - pb[0]) * 1000.0,
+                                abs(pb[4] - pb[1]) * 1000.0,
+                                abs(pb[5] - pb[2]) * 1000.0,
+                            )
+                    except Exception as exc:
+                        logger.debug("GetPartBox skipped in rebuild_drawing_only: %s", exc)
+
+                    emit(f"正在重新生成国标 2D 工程图 ({spec.recommended_sheet_size}, {spec.recommended_scale})...")
+                    actual_drw_png = self._create_gb_drawing(
+                        part_path_str,
+                        view_names,
+                        spec,
+                        drw_str,
+                        pdf_str,
+                        dwg_str,
+                        prev_drw_str,
+                        logs,
+                    )
+                finally:
+                    if not was_already_open:
+                        self._safe_close_doc(doc, doc_title)
+        finally:
+            self._in_build = False
+
+        return BuildOutput(
+            part_path=part_path_str,
+            step_path="",
+            drawing_path=drw_str if self.cfg.export_slddrw else "",
+            pdf_path=pdf_str if self.cfg.export_pdf else "",
+            dwg_path=dwg_str if self.cfg.export_dwg else "",
+            preview_3d_path="",
+            preview_drw_path=actual_drw_png,
+            calculated_mass_kg=mass_kg,
+            features=feats,
+            log_lines=logs,
+            failed_cut_count=0,
+            unconsumed_sketch_count=unconsumed_sketches,
+            drawing_only=True,
         )

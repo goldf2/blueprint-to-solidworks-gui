@@ -98,6 +98,8 @@ AVAILABLE_CODEX_MODELS: List[str] = [
     "o4-mini",
 ]
 
+DEFAULT_AGY_MODEL: str = "gemini-helium-medium"
+
 AVAILABLE_AGY_MODELS: List[str] = [
     "gemini-helium-medium",
     "gemini-helium-low",
@@ -444,6 +446,14 @@ class AppConfig:
         if self.export_dwg:
             types.append("DWG")
         return "+".join(types) if types else "仅预览"
+
+    def resolve_agy_model(self, *, for_script: bool = False) -> str:
+        """Resolve effective Antigravity CLI model; never falls back to empty CLI default."""
+        if for_script and (self.agy_script_model or "").strip():
+            return self.agy_script_model.strip()
+        if (self.agy_model or "").strip():
+            return self.agy_model.strip()
+        return DEFAULT_AGY_MODEL
 
     def resolve_api_key(self) -> str:
         return (

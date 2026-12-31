@@ -375,7 +375,12 @@ def _build_script_user_prompt(
                 "请结合上述视觉QA复核意见，生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。"
             )
     else:
-        text_parts.append("\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。")
+        text_parts.append(
+            "\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本，"
+            "注意 `extrude_boss(..., mid_plane=False)` 沿 `+Normal` 而盲孔切除默认沿 `-Normal`，"
+            "通孔/通窗优先使用 `extrude_cut_through_all`，`extrude_cut_blind` 已内置 `allow_auto_flip=True` 自动翻转重试；"
+            "并同步输出完整的 `drawing_annotations`（匹配原蓝图标注总数）与 `drawing_views`。"
+        )
 
     if has_full_img and has_crop:
         text_parts.append("\n附图1为完整图纸，附图2为放大后的去图框零件主体视图，请对照核准几何细节。")
@@ -406,6 +411,9 @@ def _build_qa_composite_prompt(*, has_drw: bool, has_3d: bool, spec: Optional[Bl
         "同时核对 3D 实体几何造型与 2D 国标工程图精度：\n"
         + "\n".join(panel_descs)
         + ctx
+        + "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+        "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
+        "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
     )
     return prompt + _schema_instruction(QAReport)
 
@@ -436,6 +444,9 @@ def _build_qa_multi_image_prompt(
         "请对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
         + "\n".join(f"- {d}" for d in img_descs)
         + ctx
+        + "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+        "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
+        "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
     )
     return prompt + _schema_instruction(QAReport)
 

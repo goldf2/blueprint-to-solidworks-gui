@@ -8,6 +8,7 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -99,8 +100,14 @@ from ..excel_tracker import (
 )
 from ..folder_scanner import is_ignored_dir_name, is_ignored_file_name, scan_folders
 from ..openai_agent import CodexCLIAgent
-from ..physics_validator import ValidationResult, needs_qa_repair, validate_blueprint_spec
+from ..physics_validator import (
+    ValidationResult,
+    classify_qa_repair_action,
+    needs_qa_repair,
+    validate_blueprint_spec,
+)
 from ..presets import get_demo_presets
+from ..quality_score import compute_task_quality_score
 from ..quote_bridge import resolve_quote_workspace_dir, task_records_to_part_items
 from ..project_store import (
     BackupInfo,
@@ -155,6 +162,7 @@ from .project_panel import (
     task_is_sw_complete,
     task_matches_panel_filter,
 )
+from .qa_detail_dialog import QADetailDialog
 from .settings_dialog import SettingsDialog
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette, get_theme_qss
 from .update_dialog import UpdateCheckThread, UpdateDialog
@@ -777,6 +785,8 @@ class MainWindow(QMainWindow):
         # Active background job tracker: key=(kind, tid) -> (stage_text, start_epoch)
         self._running_jobs: Dict[Tuple[str, str], Tuple[str, float]] = {}
         self._populating_table = False
+        self._sort_column: Optional[int] = None
+        self._sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
         self._log_expanded = True
         self._last_log_height = 125
         self._theme_palette: ThemePalette = get_theme_palette(self.cfg.theme)
@@ -1048,6 +1058,10 @@ class MainWindow(QMainWindow):
         act_quarantine.triggered.connect(self._open_or_restore_quarantine)
         m_tools.addAction(act_quarantine)
 
+        self.act_sync_excluded = QAction("整理同步屏蔽与非零件目录", self)
+        self.act_sync_excluded.triggered.connect(self._sync_excluded_package_dir)
+        m_tools.addAction(self.act_sync_excluded)
+
         act_open_bridge = QAction("打开 Antigravity 桥接目录", self)
         act_open_bridge.triggered.connect(self._open_bridge_folder)
         m_tools.addAction(act_open_bridge)
@@ -1302,10 +1316,12 @@ class MainWindow(QMainWindow):
         self.project_panel.pack_to_package_requested.connect(self._ui_pack_current_to_package)
         self.project_panel.backup_now_requested.connect(self._ui_backup_package_now)
         self.project_panel.switch_to_folder_mode_requested.connect(self._ui_switch_to_folder_mode)
+        self.project_panel.setMinimumWidth(200)
         h_split.addWidget(self.project_panel)
 
         # === PANE 1: Task Queue Table ===
         left_panel = QWidget()
+        left_panel.setMinimumWidth(220)
         left_vbox = QVBoxLayout(left_panel)
         left_vbox.setContentsMargins(0, 0, 0, 0)
         left_vbox.setSpacing(6)
@@ -1352,8 +1368,10 @@ class MainWindow(QMainWindow):
         self.group_filter_bar.setVisible(False)
         left_vbox.addWidget(self.group_filter_bar)
 
-        self.tbl = QTableWidget(0, 8)
-        self.tbl.setHorizontalHeaderLabels(["选", "图号", "名称", "识图", "SW建模", "质检", "重量偏差", "分组/标记"])
+        self.tbl = QTableWidget(0, 9)
+        self.tbl.setHorizontalHeaderLabels(
+            ["选", "图号", "名称", "识图", "SW建模", "质检", "质量评分", "重量偏差", "分组/标记"]
+        )
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1362,18 +1380,25 @@ class MainWindow(QMainWindow):
         self.tbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tbl.customContextMenuRequested.connect(self._show_table_context_menu)
         hdr = self.tbl.horizontalHeader()
+        hdr.setSectionsClickable(True)
+        hdr.sectionClicked.connect(self._on_table_header_clicked)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl.setColumnWidth(0, 30)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.tbl.setColumnWidth(1, 74)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        for col, w in [(3, 78), (4, 58), (5, 56), (6, 62)]:
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+        for col, w in (
+            (1, 78),
+            (2, 118),
+            (3, 78),
+            (4, 62),
+            (5, 58),
+            (6, 118),
+            (7, 66),
+            (8, 108),
+        ):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tbl.setColumnWidth(col, w)
-        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
-        self.tbl.setColumnWidth(7, 108)
         self.tbl.itemSelectionChanged.connect(self._on_row_selected)
         self.tbl.itemChanged.connect(self._on_table_item_changed)
+        self.tbl.cellDoubleClicked.connect(self._on_table_cell_double_clicked)
         self._del_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.tbl)
         self._del_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._del_shortcut.activated.connect(self._remove_selected_task)
@@ -1443,6 +1468,12 @@ class MainWindow(QMainWindow):
         self.btn_mark_qa_pass.setEnabled(False)
         self.btn_mark_qa_pass.setToolTip("人工复核确认无误后，手动将该图纸标记为通过")
         self.btn_mark_qa_pass.clicked.connect(self._mark_qa_passed_manually)
+        self.btn_qa_detail = QPushButton("展开评分详情...")
+        self.btn_qa_detail.setFixedHeight(26)
+        self.btn_qa_detail.setEnabled(False)
+        self.btn_qa_detail.setToolTip("打开视觉质检与 3D/2D 质量评分详情窗口")
+        self.btn_qa_detail.clicked.connect(self._open_current_qa_detail_dialog)
+        rework_bar.addWidget(self.btn_qa_detail)
         rework_bar.addWidget(self.btn_rework_one)
         rework_bar.addWidget(self.btn_mark_qa_pass)
         vcmp.addLayout(rework_bar)
@@ -1454,10 +1485,12 @@ class MainWindow(QMainWindow):
         self.center_tabs.addTab(tab_cmp, "对照与质检")
         self.center_tabs.currentChanged.connect(self._on_center_tab_changed)
 
+        self.center_tabs.setMinimumWidth(240)
         h_split.addWidget(self.center_tabs)
 
         # === RIGHT PANE: Structured Spec Inspector & Single-Item Actions ===
         right_panel = QWidget()
+        right_panel.setMinimumWidth(220)
         right_vbox = QVBoxLayout(right_panel)
         right_vbox.setContentsMargins(0, 0, 0, 0)
         right_vbox.setSpacing(6)
@@ -1471,8 +1504,8 @@ class MainWindow(QMainWindow):
         self.lbl_summary.setWordWrap(True)
         info_v.addWidget(self.lbl_summary)
 
-        chip_row = QHBoxLayout()
-        chip_row.setSpacing(5)
+        chip_row_files = QHBoxLayout()
+        chip_row_files.setSpacing(5)
         self.artifact_chips: Dict[str, QPushButton] = {}
         for key, label in (
             ("sldprt", "SLDPRT"),
@@ -1487,7 +1520,7 @@ class MainWindow(QMainWindow):
             chip.setEnabled(False)
             chip.clicked.connect(lambda _checked=False, k=key: self._open_current_artifact(k))
             self.artifact_chips[key] = chip
-            chip_row.addWidget(chip)
+            chip_row_files.addWidget(chip)
 
         self.btn_chip_dir = QPushButton("目录")
         self.btn_chip_dir.setObjectName("artifactChip")
@@ -1495,15 +1528,19 @@ class MainWindow(QMainWindow):
         self.btn_chip_dir.setFixedHeight(24)
         self.btn_chip_dir.setToolTip("打开输出目录")
         self.btn_chip_dir.clicked.connect(self._open_output_folder)
-        chip_row.addWidget(self.btn_chip_dir)
+        chip_row_files.addWidget(self.btn_chip_dir)
+        chip_row_files.addStretch(1)
+        info_v.addLayout(chip_row_files)
 
+        chip_row_meta = QHBoxLayout()
+        chip_row_meta.setSpacing(5)
         self.btn_quick_group = QPushButton("设分组")
         self.btn_quick_group.setObjectName("artifactChip")
         self.btn_quick_group.setFixedHeight(24)
         self.btn_quick_group.setEnabled(False)
         self.btn_quick_group.setToolTip("设置当前零件的自定义分组")
         self.btn_quick_group.clicked.connect(self._prompt_set_custom_group_for_current)
-        chip_row.addWidget(self.btn_quick_group)
+        chip_row_meta.addWidget(self.btn_quick_group)
 
         self.btn_quick_tags = QPushButton("改标签")
         self.btn_quick_tags.setObjectName("artifactChip")
@@ -1511,10 +1548,20 @@ class MainWindow(QMainWindow):
         self.btn_quick_tags.setEnabled(False)
         self.btn_quick_tags.setToolTip("管理当前零件的文档标记 / 标签")
         self.btn_quick_tags.clicked.connect(self._prompt_edit_tags_for_current)
-        chip_row.addWidget(self.btn_quick_tags)
+        chip_row_meta.addWidget(self.btn_quick_tags)
 
-        chip_row.addStretch(1)
-        info_v.addLayout(chip_row)
+        self.btn_quick_qa_detail = QPushButton("质检详情")
+        self.btn_quick_qa_detail.setObjectName("artifactChip")
+        self.btn_quick_qa_detail.setFixedHeight(24)
+        self.btn_quick_qa_detail.setEnabled(False)
+        self.btn_quick_qa_detail.setToolTip("打开视觉质检与 3D/2D 质量评分详情窗口")
+        self.btn_quick_qa_detail.clicked.connect(self._open_current_qa_detail_dialog)
+        chip_row_meta.addWidget(self.btn_quick_qa_detail)
+
+        chip_row_meta.addStretch(1)
+        info_v.addLayout(chip_row_meta)
+        self.chip_row_files = chip_row_files
+        self.chip_row_meta = chip_row_meta
         right_vbox.addWidget(grp_info)
 
         lbl_single_cap = QLabel("当前选中零件操作")
@@ -2796,6 +2843,7 @@ class MainWindow(QMainWindow):
         self.current_task_id = None
         self._panel_filter_kind = "all"
         self._panel_filter_value = ""
+        self._reset_table_sort_state()
         new_pkg.save_tasks(self.tasks)
         self._rebuild_table()
         self._refresh_project_mode_ui(refresh_panel=False)
@@ -2845,6 +2893,7 @@ class MainWindow(QMainWindow):
         self.current_task_id = None
         self._panel_filter_kind = "all"
         self._panel_filter_value = ""
+        self._reset_table_sort_state()
 
         for t in loaded:
             _normalize_loaded_task_statuses(t)
@@ -2982,6 +3031,7 @@ class MainWindow(QMainWindow):
         self._close_active_package(save_first=False)
         self._active_package = new_pkg
         self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
+        self._reset_table_sort_state()
         self._rebuild_table()
         self._refresh_project_mode_ui(refresh_panel=False)
         self.log(
@@ -3008,6 +3058,7 @@ class MainWindow(QMainWindow):
         self.current_task_id = None
         self._panel_filter_kind = "all"
         self._panel_filter_value = ""
+        self._reset_table_sort_state()
         self._refresh_project_mode_ui(refresh_panel=False)
         self._load_folder_mode_state()
         if not self.tasks:
@@ -3269,6 +3320,7 @@ class MainWindow(QMainWindow):
                 self._last_bom_path = str(bom_p)
             except Exception as exc:
                 self.log(f"[项目包BOM加载警告] {bom_p.name}: {exc}")
+        self._reset_table_sort_state()
         self._rebuild_table()
         msg = (
             f"合并完成：新增 {report.added} 项 | 更新 {report.updated} 项 | "
@@ -3333,6 +3385,7 @@ class MainWindow(QMainWindow):
                 self._last_bom_path = str(bom_p)
             except Exception as exc:
                 self.log(f"[项目包BOM加载警告] {bom_p.name}: {exc}")
+        self._reset_table_sort_state()
         self._rebuild_table()
         self.log(f"[备份恢复] 已从 {chosen.filename} 恢复项目数据库（恢复前安全备份：{safety.name}）。")
         QMessageBox.information(
@@ -4724,6 +4777,7 @@ class MainWindow(QMainWindow):
             if r >= 0:
                 prev_blk = self.tbl.blockSignals(True)
                 try:
+                    self.tbl.setCurrentCell(r, 1)
                     self.tbl.selectRow(r)
                 finally:
                     self.tbl.blockSignals(prev_blk)
@@ -4734,6 +4788,85 @@ class MainWindow(QMainWindow):
         if not restored:
             self.current_task_id = None
             self._clear_task_details()
+
+    def _reset_table_sort_state(self) -> None:
+        """Clear table sort column/order and header sort indicator on project switch or reload."""
+        self._sort_column = None
+        self._sort_order = Qt.SortOrder.AscendingOrder
+        if hasattr(self, "tbl"):
+            hdr = self.tbl.horizontalHeader()
+            hdr.setSortIndicatorShown(False)
+            hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+
+    def _on_table_header_clicked(self, col: int) -> None:
+        """Sort `self.tasks` in-place when clicking sortable column headers (1=图号, 6=质量评分, 7=重量偏差)."""
+        if col not in (1, 6, 7):
+            return
+        if self._sort_column == col:
+            order = (
+                Qt.SortOrder.DescendingOrder
+                if self._sort_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
+            )
+        else:
+            order = Qt.SortOrder.AscendingOrder
+        self._sort_column = col
+        self._sort_order = order
+
+        reverse = order == Qt.SortOrder.DescendingOrder
+        if col == 1:
+            keyed = [((t.drawing_number or "").strip(), idx, t) for idx, t in enumerate(self.tasks)]
+            valid = [x for x in keyed if x[0]]
+            unscored = [x for x in keyed if not x[0]]
+            valid.sort(key=lambda x: (x[0].lower(), x[1] if not reverse else -x[1]), reverse=reverse)
+            self.tasks = [x[2] for x in valid] + [x[2] for x in unscored]
+        elif col == 6:
+            scored = [(compute_task_quality_score(t).sort_key, idx, t) for idx, t in enumerate(self.tasks)]
+            valid = [x for x in scored if x[0] >= 0]
+            unscored = [x for x in scored if x[0] < 0]
+            valid.sort(key=lambda x: (x[0], x[1] if not reverse else -x[1]), reverse=reverse)
+            self.tasks = [x[2] for x in valid] + [x[2] for x in unscored]
+        elif col == 7:
+            measured = [
+                (
+                    abs(float(t.mass_diff_pct))
+                    if (t.mass_diff_pct is not None and math.isfinite(t.mass_diff_pct))
+                    else None,
+                    idx,
+                    t,
+                )
+                for idx, t in enumerate(self.tasks)
+            ]
+            valid = [x for x in measured if x[0] is not None]
+            unscored = [x for x in measured if x[0] is None]
+            valid.sort(key=lambda x: (x[0], x[1] if not reverse else -x[1]), reverse=reverse)
+            self.tasks = [x[2] for x in valid] + [x[2] for x in unscored]
+
+        hdr = self.tbl.horizontalHeader()
+        hdr.setSortIndicatorShown(True)
+        hdr.setSortIndicator(col, order)
+        self._rebuild_table(refresh_fs=False)
+
+    def _on_table_cell_double_clicked(self, row: int, col: int) -> None:
+        if col not in (5, 6):
+            return
+        if row < 0 or row >= len(self.tasks) or self.tbl.isRowHidden(row):
+            return
+        t = self.tasks[row]
+        self.current_task_id = t.task_id
+        self._open_qa_detail_dialog(t)
+
+    def _style_for_quality_tier(self, tier: str) -> Optional[Tuple[QColor, QColor]]:
+        p = self._theme_palette
+        if tier == "ok":
+            return QColor(p.badge_ok_bg), QColor(p.badge_ok_fg)
+        if tier == "info":
+            return QColor(p.badge_run_bg), QColor(p.badge_run_fg)
+        if tier == "warn":
+            return QColor(p.badge_warn_bg), QColor(p.badge_warn_fg)
+        if tier == "err":
+            return QColor(p.badge_err_bg), QColor(p.badge_err_fg)
+        return None
 
     def _style_for_status(self, text: str) -> Optional[Tuple[QColor, QColor]]:
         p = self._theme_palette
@@ -4798,18 +4931,20 @@ class MainWindow(QMainWindow):
             else:
                 tip_lines.append("存储: 外部原目录（临时模式）")
             row_tip = "\n".join(tip_lines)
+            qres = compute_task_quality_score(t)
             vals = [
                 t.drawing_number,
                 t.part_name or (Path(t.image_path).stem if t.image_path else "-"),
                 t.analyze_status,
                 t.sw_status,
                 t.qa_status,
+                qres.short_label,
                 diff_str,
                 grp_tag_str,
             ]
             for c_off, val in enumerate(vals, start=1):
                 it = QTableWidgetItem(str(val))
-                if c_off in (1, 2, 7) and row_tip:
+                if c_off in (1, 2, 8) and row_tip:
                     it.setToolTip(row_tip)
                 if c_off in (3, 4, 5):
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -4819,6 +4954,15 @@ class MainWindow(QMainWindow):
                         it.setBackground(QBrush(bg))
                         it.setForeground(QBrush(fg))
                 elif c_off == 6:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if qres.tooltip:
+                        it.setToolTip(qres.tooltip)
+                    q_style = self._style_for_quality_tier(qres.tier)
+                    if q_style is not None:
+                        bg, fg = q_style
+                        it.setBackground(QBrush(bg))
+                        it.setForeground(QBrush(fg))
+                elif c_off == 7:
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     if t.mass_diff_pct is not None and abs(t.mass_diff_pct) > 25:
                         it.setBackground(QBrush(QColor(p.badge_warn_bg)))
@@ -5665,8 +5809,42 @@ class MainWindow(QMainWindow):
             self.log(f"[文档标记] 已更新 {updated} 项图纸的文档标签（模式={mode}）。")
         return updated
 
+    def _sync_excluded_package_dir(self) -> Optional[Dict[str, object]]:
+        """Reconcile excluded/non-part task files with the package excluded directory."""
+        if self._active_package is None or not self._active_package.is_package_mode():
+            msg = "当前为普通目录模式，未启用项目包屏蔽与非零件归档目录（文件保留原位不移动）。"
+            self.log(f"[屏蔽目录同步] {msg}")
+            QMessageBox.information(self, "整理同步屏蔽与非零件目录", msg)
+            return None
+        res = self._active_package.sync_excluded_package_files(self.tasks)
+        self._refresh_project_panel(apply_if_changed=False, refresh_fs=True)
+        self._apply_table_filter()
+        if self.current_task_id and self.current_task_id in self.task_map:
+            self._show_task_details(self.task_map[self.current_task_id])
+        self._save_state()
+        summary = (
+            f"同步完成：归档 {res.get('moved_count', 0)} 项 | "
+            f"恢复 {res.get('restored_count', 0)} 项 | "
+            f"共享保护 {res.get('protected_count', 0)} 项 | "
+            f"冲突跳过 {res.get('collision_count', 0)} 项 | "
+            f"错误 {res.get('error_count', 0)} 项"
+        )
+        self.log(f"[屏蔽目录同步] {summary}")
+        if int(res.get("error_count", 0) or 0) > 0 or int(res.get("collision_count", 0) or 0) > 0:
+            QMessageBox.warning(self, "整理同步屏蔽与非零件目录", summary)
+        else:
+            QMessageBox.information(self, "整理同步屏蔽与非零件目录", summary)
+        return res
+
     def _set_tasks_manual_non_part(self, task_list: Sequence[TaskRecord], is_non_part: bool) -> int:
         changed = 0
+        pkg_mode = self._active_package is not None and self._active_package.is_package_mode()
+        fs_touched = False
+        moved_cnt = 0
+        restored_cnt = 0
+        protected_cnt = 0
+        collision_cnt = 0
+        err_cnt = 0
         for t in task_list:
             self._auto_filename_skipped_ids.discard(t.task_id)
             if is_non_part:
@@ -5680,6 +5858,14 @@ class MainWindow(QMainWindow):
                     if "非零件图" not in (t.notes or ""):
                         t.notes = "已人工标记为非零件图（跳过识图与 3D 建模）"
                     changed += 1
+                if pkg_mode and self._active_package is not None:
+                    res = self._active_package.move_task_to_excluded(t, self.tasks)
+                    m_n = len(res.get("moved") or [])
+                    moved_cnt += m_n
+                    protected_cnt += len(res.get("protected") or [])
+                    err_cnt += len(res.get("errors") or [])
+                    if m_n:
+                        fs_touched = True
                 r = self._find_task_row(t.task_id)
                 if r >= 0:
                     self._populate_row(r, t, keep_checked=False, chk_state=Qt.CheckState.Unchecked)
@@ -5707,10 +5893,19 @@ class MainWindow(QMainWindow):
                         if "文件名预筛" in (t.notes or "") or "人工标记为非零件图" in (t.notes or ""):
                             t.notes = "已人工恢复按零件处理"
                     changed += 1
+                if pkg_mode and self._active_package is not None:
+                    res = self._active_package.restore_task_from_excluded(t, self.tasks)
+                    r_n = len(res.get("restored") or [])
+                    restored_cnt += r_n
+                    collision_cnt += len(res.get("collisions") or [])
+                    protected_cnt += len(res.get("protected") or [])
+                    err_cnt += len(res.get("errors") or [])
+                    if r_n:
+                        fs_touched = True
                 r = self._find_task_row(t.task_id)
                 if r >= 0:
                     self._populate_row(r, t, keep_checked=True)
-        self._refresh_project_panel(apply_if_changed=False, refresh_fs=False)
+        self._refresh_project_panel(apply_if_changed=False, refresh_fs=fs_touched)
         self._apply_table_filter()
         self._update_stats()
         if self.current_task_id and self.current_task_id in self.task_map:
@@ -5718,7 +5913,13 @@ class MainWindow(QMainWindow):
         self._save_state()
         if changed:
             action_txt = "标记为非零件图（跳过建模）" if is_non_part else "恢复按零件处理"
-            self.log(f"[分类调整] 已将 {changed} 项图纸{action_txt}。")
+            extra = ""
+            if pkg_mode:
+                if is_non_part and (moved_cnt or protected_cnt or err_cnt):
+                    extra = f"（已归档 {moved_cnt} 份，共享保护 {protected_cnt} 份，错误 {err_cnt} 项）"
+                elif (not is_non_part) and (restored_cnt or collision_cnt or err_cnt):
+                    extra = f"（已恢复 {restored_cnt} 份，冲突跳过 {collision_cnt} 份，错误 {err_cnt} 项）"
+            self.log(f"[分类调整] 已将 {changed} 项图纸{action_txt}{extra}。")
         return changed
 
     def _prompt_set_custom_group(self, task_list: Sequence[TaskRecord]) -> None:
@@ -5937,6 +6138,10 @@ class MainWindow(QMainWindow):
                 and bool(t.image_path) and os.path.exists(t.image_path)
                 and not is_task_non_part(t)
             )
+            menu.addAction(
+                "查看视觉质检评分详情...",
+                lambda _c=False, task=t: self._open_qa_detail_dialog(task),
+            )
             act_rework = menu.addAction("返工修正并重建", self._run_single_rework)
             act_rework.setEnabled(self._can_rework_task(t))
             act_mark_pass = menu.addAction("标记质检通过", self._mark_qa_passed_manually)
@@ -6067,8 +6272,12 @@ class MainWindow(QMainWindow):
             self.btn_quick_group.setEnabled(False)
         if hasattr(self, "btn_quick_tags"):
             self.btn_quick_tags.setEnabled(False)
+        if hasattr(self, "btn_quick_qa_detail"):
+            self.btn_quick_qa_detail.setEnabled(False)
         if hasattr(self, "lbl_rework_info"):
             self.lbl_rework_info.setText("未选择任务")
+            if hasattr(self, "btn_qa_detail"):
+                self.btn_qa_detail.setEnabled(False)
             self.btn_rework_one.setEnabled(False)
             self.btn_mark_qa_pass.setEnabled(False)
 
@@ -6181,6 +6390,8 @@ class MainWindow(QMainWindow):
             self.btn_quick_group.setEnabled(True)
         if hasattr(self, "btn_quick_tags"):
             self.btn_quick_tags.setEnabled(True)
+        if hasattr(self, "btn_quick_qa_detail"):
+            self.btn_quick_qa_detail.setEnabled(True)
 
         self.btn_one_ai.setEnabled(not is_np)
         self.btn_one_sw.setEnabled(not is_np)
@@ -6190,6 +6401,8 @@ class MainWindow(QMainWindow):
             self.lbl_rework_info.setText(
                 f"质检状态：{t.qa_status or '未质检'} | 已返工 {rw_cnt} 轮"
             )
+            if hasattr(self, "btn_qa_detail"):
+                self.btn_qa_detail.setEnabled(True)
             self.btn_rework_one.setEnabled(self._can_rework_task(t))
             self.btn_mark_qa_pass.setEnabled(
                 (not is_np) and (bool(t.preview_drw_path) or is_qa_failed(t.qa_status))
@@ -6947,10 +7160,40 @@ class MainWindow(QMainWindow):
         if skipped_active and not dispatched:
             self.log(f"[返工跳过] 选中的 {skipped_active} 项任务当前正在执行或排队中，请稍后再试。")
 
-    def _mark_qa_passed_manually(self) -> None:
-        if not self.current_task_id or self.current_task_id not in self.task_map:
+    def _open_current_qa_detail_dialog(self) -> None:
+        if self.current_task_id and self.current_task_id in self.task_map:
+            self._open_qa_detail_dialog(self.task_map[self.current_task_id])
+
+    def _open_qa_detail_dialog(self, task: TaskRecord) -> None:
+        dlg = QADetailDialog(task, parent=self, palette=self._theme_palette)
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+            action = dlg.selected_action
+        finally:
+            dlg.deleteLater()
+        if not accepted:
             return
-        t = self.task_map[self.current_task_id]
+        fresh = self.task_map.get(task.task_id)
+        if fresh is None:
+            return
+        if action == "run_qa":
+            self._dispatch_qa([fresh], interactive=True)
+        elif action == "rework_3d":
+            self._rework_tasks([fresh])
+        elif action == "reannotate_2d":
+            self._queues_cancelled = False
+            AntigravityCLIAgent.reset_cancel()
+            CodexCLIAgent.reset_cancel()
+            fresh.qa_repair_round = 0
+            fresh.rework_pending = False
+            self._qa_repair_pending_build.discard(fresh.task_id)
+            self._dispatch_sw([fresh], high_priority=True, repair_mode="reannotate_2d")
+        elif action == "mark_pass":
+            self._mark_task_qa_passed_manually(fresh)
+        elif action == "open_pdf":
+            self._open_path_external(fresh.pdf_path, "PDF")
+
+    def _mark_task_qa_passed_manually(self, t: TaskRecord) -> None:
         t.qa_status = "通过(人工)"
         t.qa_last_issues = ""
         t.rework_pending = False
@@ -6961,6 +7204,11 @@ class MainWindow(QMainWindow):
             t.qa_summary = f"{cur_sum}\n{marker}".strip() if cur_sum else marker
         self._refresh_task_row(t.task_id)
         self.log(f"[质检人工通过] {t.drawing_number} 已手动标记为通过。")
+
+    def _mark_qa_passed_manually(self) -> None:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        self._mark_task_qa_passed_manually(self.task_map[self.current_task_id])
 
     def _dispatch_qa_repair_analyze(self, task: TaskRecord, feedback: str) -> None:
         """Dispatch an autonomous QA closed-loop re-analyze + forced SW rebuild pass."""
@@ -7000,13 +7248,31 @@ class MainWindow(QMainWindow):
         if not t:
             return
         t.qa_score = report.score
+        t.qa_3d_score = report.geometry_3d_score
+        t.qa_2d_score = report.drawing_2d_score
+        t.qa_orig_dim_count = report.orig_dim_count
+        t.qa_gen_dim_count = report.gen_dim_count
+        t.qa_issues_json = json.dumps(
+            [iss.model_dump() for iss in report.issues],
+            ensure_ascii=False,
+        )
         t.qa_status = f"通过({report.score})" if report.passed else f"未通过({report.score})"
         if report.passed:
             t.qa_last_issues = ""
             t.rework_pending = False
         else:
             t.qa_last_issues = format_qa_rework_feedback(report)
-        lines = [f"评分：{report.score}/100 | 结论：{'通过' if report.passed else '需修改'}", f"摘要：{report.summary}"]
+        header_parts = [f"评分：{report.score}/100"]
+        if report.geometry_3d_score is not None or report.drawing_2d_score is not None:
+            s3 = str(report.geometry_3d_score) if report.geometry_3d_score is not None else "-"
+            s2 = str(report.drawing_2d_score) if report.drawing_2d_score is not None else "-"
+            header_parts.append(f"3D:{s3} / 2D:{s2}")
+        if report.orig_dim_count is not None or report.gen_dim_count is not None:
+            g_cnt = str(report.gen_dim_count) if report.gen_dim_count is not None else "-"
+            o_cnt = str(report.orig_dim_count) if report.orig_dim_count is not None else "-"
+            header_parts.append(f"标注覆盖：{g_cnt}/{o_cnt}")
+        header_parts.append(f"结论：{'通过' if report.passed else '需修改'}")
+        lines = [" | ".join(header_parts), f"摘要：{report.summary}"]
         for iss in report.issues:
             lines.append(f"- [{iss.severity.upper()}] {iss.description}" + (f" -> 建议：{iss.suggested_fix}" if iss.suggested_fix else ""))
         t.qa_summary = "\n".join(lines)
@@ -7026,18 +7292,29 @@ class MainWindow(QMainWindow):
             and os.path.exists(t.image_path)
             and self._check_engine_ready(interactive=False)
         ):
-            need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
-            if need_repair:
-                self._snapshot_task_if_recoverable(t)
+            repair_action = classify_qa_repair_action(report, threshold=self.cfg.qa_pass_score_threshold)
+            if repair_action == "reannotate_2d":
                 t.qa_repair_round += 1
-                t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
-                t.analyze_status = "排队中"
-                self._qa_repair_pending_build.add(tid)
+                t.qa_status = f"重出2D({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
                 self._refresh_task_row(tid)
+                s3_txt = str(report.geometry_3d_score) if report.geometry_3d_score is not None else "-"
                 self.log(
-                    f"[{t.drawing_number}] 视觉质检第 {t.qa_repair_round} 轮未达标 ({report.score}分)，自动回灌缺陷重新识图并重建..."
+                    f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，仅对 2D 工程图执行第 {t.qa_repair_round} 轮重标注/重出图（跳过 3D 重建）。"
                 )
-                self._dispatch_qa_repair_analyze(t, feedback)
+                self._dispatch_sw([t], high_priority=True, repair_mode="reannotate_2d")
+            elif repair_action == "rebuild_3d":
+                need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
+                if need_repair:
+                    self._snapshot_task_if_recoverable(t)
+                    t.qa_repair_round += 1
+                    t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
+                    t.analyze_status = "排队中"
+                    self._qa_repair_pending_build.add(tid)
+                    self._refresh_task_row(tid)
+                    self.log(
+                        f"[{t.drawing_number}] 视觉质检第 {t.qa_repair_round} 轮未达标 ({report.score}分)，自动回灌缺陷重新识图并重建..."
+                    )
+                    self._dispatch_qa_repair_analyze(t, feedback)
 
     def _on_qa_failed(self, tid: str, err: str):
         if self._closing or not shiboken6.isValid(self):
@@ -7064,7 +7341,13 @@ class MainWindow(QMainWindow):
             and bool(self.sw_worker.is_busy_with_builds())
         ) or any(kind == "sw" for kind, _ in self._running_jobs)
 
-    def _dispatch_sw(self, task_list: List[TaskRecord], *, high_priority: bool = False):
+    def _dispatch_sw(
+        self,
+        task_list: List[TaskRecord],
+        *,
+        high_priority: bool = False,
+        repair_mode: str = "rebuild_3d",
+    ):
         non_parts = [t for t in task_list if is_task_non_part(t)]
         if non_parts:
             for np_t in non_parts:
@@ -7100,7 +7383,11 @@ class MainWindow(QMainWindow):
         any_row_updated = False
         for t in to_queue:
             was_pending = t.sw_status == "排队中"
-            if high_priority:
+            if repair_mode == "reannotate_2d":
+                queued = self.sw_worker.enqueue_build(
+                    t, high_priority=high_priority, repair_mode="reannotate_2d"
+                )
+            elif high_priority:
                 queued = self.sw_worker.enqueue_build(t, high_priority=True)
             else:
                 queued = self.sw_worker.enqueue_build(t)
@@ -7223,15 +7510,18 @@ class MainWindow(QMainWindow):
             self._qa_repair_pending_build.discard(t.task_id)
         self._dispatch_sw(ready)
 
+    def _run_single_sw_for_task(self, t: TaskRecord) -> None:
+        self._queues_cancelled = False
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+        t.qa_repair_round = 0
+        t.rework_pending = False
+        self._qa_repair_pending_build.discard(t.task_id)
+        self._dispatch_sw([t], high_priority=True)
+
     def _run_single_sw(self):
         if self.current_task_id and self.current_task_id in self.task_map:
-            self._queues_cancelled = False
-            AntigravityCLIAgent.reset_cancel()
-            CodexCLIAgent.reset_cancel()
-            t = self.task_map[self.current_task_id]
-            t.qa_repair_round = 0
-            self._qa_repair_pending_build.discard(t.task_id)
-            self._dispatch_sw([t], high_priority=True)
+            self._run_single_sw_for_task(self.task_map[self.current_task_id])
 
     def _update_sw_status_tooltip(self):
         pool_hint = ""
@@ -7338,30 +7628,50 @@ class MainWindow(QMainWindow):
             return
         t.sw_status = "完成"
         t.rework_pending = False
-        t.part_path = out.part_path
-        t.step_path = out.step_path
-        t.drawing_path = out.drawing_path
-        t.pdf_path = out.pdf_path
-        t.dwg_path = out.dwg_path
-        t.preview_3d_path = out.preview_3d_path
-        t.preview_drw_path = out.preview_drw_path
-        t.calculated_mass_kg = out.calculated_mass_kg
+        is_drawing_only = bool(getattr(out, "drawing_only", False))
+        if is_drawing_only:
+            if out.part_path:
+                t.part_path = out.part_path
+            t.drawing_path = out.drawing_path
+            t.pdf_path = out.pdf_path
+            t.dwg_path = out.dwg_path
+            t.preview_drw_path = out.preview_drw_path
+            if out.calculated_mass_kg > 0.0 or not (t.calculated_mass_kg and t.calculated_mass_kg > 0.0):
+                t.calculated_mass_kg = out.calculated_mass_kg
+                if t.bom_weight_kg and t.bom_weight_kg > 0:
+                    t.mass_diff_pct = round(
+                        (out.calculated_mass_kg - t.bom_weight_kg) / t.bom_weight_kg * 100.0, 1
+                    )
+            if out.features:
+                t.notes = f"特征: {', '.join(out.features)}"
+        else:
+            t.part_path = out.part_path
+            t.step_path = out.step_path
+            t.drawing_path = out.drawing_path
+            t.pdf_path = out.pdf_path
+            t.dwg_path = out.dwg_path
+            t.preview_3d_path = out.preview_3d_path
+            t.preview_drw_path = out.preview_drw_path
+            t.calculated_mass_kg = out.calculated_mass_kg
+            if t.bom_weight_kg and t.bom_weight_kg > 0:
+                t.mass_diff_pct = round((out.calculated_mass_kg - t.bom_weight_kg) / t.bom_weight_kg * 100.0, 1)
+            t.notes = f"特征: {', '.join(out.features)}"
         if final_script:
             t.custom_script = final_script
-        if t.bom_weight_kg and t.bom_weight_kg > 0:
-            t.mass_diff_pct = round((out.calculated_mass_kg - t.bom_weight_kg) / t.bom_weight_kg * 100.0, 1)
-        t.notes = f"特征: {', '.join(out.features)}"
         self._refresh_task_row(tid, refresh_fs=True)
         exported_labels = [
             lbl for lbl, p in (
-                (".SLDPRT", out.part_path),
-                (".STEP", out.step_path),
+                (".SLDPRT", t.part_path if is_drawing_only else out.part_path),
+                (".STEP", t.step_path if is_drawing_only else out.step_path),
                 (".SLDDRW", out.drawing_path),
                 (".pdf", out.pdf_path),
                 (".dwg", out.dwg_path),
             ) if p
         ]
-        self.log(f"[SW完成] {t.drawing_number} {t.part_name} -> {' / '.join(exported_labels)} (实际3D重 {out.calculated_mass_kg:.3f} kg)")
+        if is_drawing_only:
+            self.log(f"[2D重出完成] {t.drawing_number} {t.part_name} -> {' / '.join(exported_labels)}")
+        else:
+            self.log(f"[SW完成] {t.drawing_number} {t.part_name} -> {' / '.join(exported_labels)} (实际3D重 {out.calculated_mass_kg:.3f} kg)")
 
         if self.cfg.export_progress_xlsx:
             self._schedule_excel_export()
@@ -7381,7 +7691,7 @@ class MainWindow(QMainWindow):
             ):
                 self._dispatch_qa([t], interactive=False)
                 qa_dispatched = True
-        if not qa_dispatched and "自愈纠错" in t.qa_status:
+        if not qa_dispatched and ("自愈纠错" in t.qa_status or "重出2D" in t.qa_status):
             t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
             self._refresh_task_row(tid)
 
@@ -7395,7 +7705,7 @@ class MainWindow(QMainWindow):
             return
         t.sw_status = "失败"
         t.rework_pending = False
-        if "自愈纠错" in t.qa_status:
+        if "自愈纠错" in t.qa_status or "重出2D" in t.qa_status:
             t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
         t.notes = err[:180]
         self._refresh_task_row(tid)

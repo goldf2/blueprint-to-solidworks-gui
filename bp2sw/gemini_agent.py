@@ -54,6 +54,10 @@ BLUEPRINT_SYSTEM_PROMPT = """你是一位精通中国机械制图国家标准（
    - `non_part_drawing`：多零件装配图、布置图、电气原理图、气动/液压回路图、示意图等非单一加工零件图（无单件制造尺寸）。若选此项，请在 `non_part_reason` 中简明说明图纸类型与跳过原因，勿强行套用零件建模模板。
 6. **只填图纸上真实可见或可严格推算出的尺寸**，看不清的尺寸必须在 `warnings` 中明确指出，绝不编造。
 7. **繁体中文转写**：若原图零件名称、材料或技术要求使用繁体中文，请统一转写为简体中文输出。
+8. **完整 2D 工程图标注清单与视图规划（重要）**：
+   - 请务必输出 `drawing_annotations` 数组，完整列出原蓝图上的每一项关键标注（外形尺寸、孔径/孔数、螺纹、PCD 分度圆、倒角、圆角、槽宽/槽深、台阶长度、公差、粗糙度），力求与原蓝图标注总数一致，切勿遗漏；
+   - 每条标注含 `label`、`view`（`front`/`top`/`right`/`left`/`end`/`section_aa`）、`dim_type`（`linear`/`diameter`/`radius`/`thread`/`chamfer`/`angle`/`roughness`/`note`），以及可选的 `value_mm`、`tolerance`、`count_prefix`、`anchor_mm`、`notes`；
+   - 请同步输出 `drawing_views`（`need_top_view`、`need_side_view`、`need_section_aa`、`section_axis`、`section_offset_mm`），按零件内部孔槽与结构复杂度推荐最清晰的国标视图组合。
 """
 
 CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin32）建模专家。
@@ -69,17 +73,19 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin3
 - `unwrap(v)`: 安全读取 SW 2025/2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
 - `select_plane(doc, ["前视基准面", "Front Plane"])`: 选中基准面（支持 `前视基准面`/`上视基准面`/`右视基准面`）
 - `find_last_sketch(doc)`: 获取特征树中最后一个草图名称
-- `extrude_boss(doc, sk_name, depth_mm, mid_plane=False)`: 拉伸凸台（单位 mm）
+- `extrude_boss(doc, sk_name, depth_mm, mid_plane=False)`: 拉伸凸台（单位 mm；`mid_plane=False` 沿草图法向 `+Normal` 拉伸）
 - `extrude_cut_through_all(doc, sk_name)`: 双向完全贯穿拉伸切除
-- `extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False)`: 给定深度拉伸切除（单位 mm）
+- `extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False, allow_auto_flip=True)`: 给定深度拉伸切除（单位 mm；SolidWorks 盲孔切除默认沿 `-Normal`，未切入实体时 `allow_auto_flip=True` 会自动翻转方向重试）
 - `revolve_boss(doc, sk_name, angle_deg=360.0)`: 绕草图中心线旋转凸台
 
 CRITICAL SolidWorks 2025/2026 COM 规则：
 1. 所有草图绘制坐标单位均为 **米（mm / 1000.0）**！
 2. 严禁直接调用无参 COM 属性加括号（如 `doc.EditRebuild3()` 会报 `'bool' object is not callable`），必须用 `unwrap(doc.EditRebuild3)`！
 3. 草图绘制完必须调用 `sm.InsertSketch(True)` 退出草图，再调用 `extrude_boss` / `revolve_boss` / `extrude_cut_through_all`。
-4. 旋转特征必须在草图内用 `sm.CreateCenterLine(...)` 画一条中心线作为旋转轴，且轮廓严格位于中心线一侧不自交。
-5. 只输出纯 Python 代码到 `python_code` 字段，不要包含 markdown 代码块标记。
+4. **拉伸与切除方向陷阱**：`extrude_boss(..., mid_plane=False)` 沿草图法向 `+Normal` 拉伸，而 SolidWorks 盲孔切除（`FeatureCut3`）默认沿 `-Normal`（反方向）切除！对于通孔、通窗、贯穿开口请**优先使用 `extrude_cut_through_all`**；仅对盲孔/盲槽使用 `extrude_cut_blind`（已内置 `allow_auto_flip=True` 在未切入时自动翻转重试）。
+5. 旋转特征必须在草图内用 `sm.CreateCenterLine(...)` 画一条中心线作为旋转轴，且轮廓严格位于中心线一侧不自交。
+6. 请同步在返回 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。
+7. 只输出纯 Python 代码到 `python_code` 字段，不要包含 markdown 代码块标记。
 """
 
 QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
@@ -90,6 +96,13 @@ QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
 2. 关键尺寸、公差（如 H7、js9、±0.40）、螺纹规格、板厚是否准确且无遗漏；
 3. 视图排布、标注文字与视图标题之间是否存在明显遮挡/重叠；
 4. 标题栏（图号、名称、材料、重量、比例）和技术要求是否完整。
+
+分项评分与标注计数要求（务必同步填写）：
+- `geometry_3d_score` (0-100)：仅评判 3D 实体几何造型还原度（形状、孔槽、台阶、比例是否与原蓝图一致），不受 2D 漏标干扰；
+- `drawing_2d_score` (0-100)：仅评判 2D 国标工程图的视图完整性、尺寸标注覆盖度、公差/粗糙度、排版遮挡与标题栏；
+- `orig_dim_count`：估算原始蓝图上可见的标注总数（含尺寸、孔标、粗糙度、倒角）；
+- `gen_dim_count`：清点 SW 生成 2D 工程图上实际已标出的标注总数（重点核对是否存在大量漏标）；
+- `issues[].category`：每条缺陷必须归类为 `"geometry_3d"`（3D 几何缺陷）、`"drawing_2d"`（2D 工程图/标注缺陷）或 `"title_block"`（标题栏/技术要求缺陷）。
 
 若存在致命几何错误（如漏孔、尺寸数量级错误、槽数不对、3D 实体造型明显不符），`passed` 必须为 `false`，并在 `issues` 中给出明确、可执行的修复建议。
 """
@@ -367,7 +380,11 @@ class GeminiBlueprintAgent:
                     "请结合上述视觉QA复核意见，生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。"
                 )
         else:
-            text_parts.append("\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。")
+            text_parts.append(
+                "\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本，"
+                "并同步输出完整的 `drawing_annotations`（覆盖原蓝图全部尺寸/孔标/螺纹/倒角/圆角/PCD/公差）"
+                "与 `drawing_views`（视图与剖视规划）。"
+            )
 
         crop_pair = None
         if image_path and os.path.exists(image_path):
@@ -482,6 +499,9 @@ class GeminiBlueprintAgent:
             "请对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
             + "\n".join(f"- {d}" for d in img_descs)
             + ctx
+            + "\n请分别填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+            "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（生成工程图已标出总数），"
+            "并为每条 `issues` 注明 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
         )
 
         qa_model = self.cfg.qa_model or self.cfg.gemini_model

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import errno
 import hashlib
 import json
 import logging
@@ -29,7 +30,7 @@ from pydantic import ValidationError
 from .cad_ingest import ingest_source_file
 from .config import atomic_write_text
 from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
-from .schemas import BlueprintSpec, TaskRecord, normalize_task_tags
+from .schemas import BlueprintSpec, TaskRecord, is_task_non_part, normalize_task_tags
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,10 @@ BOM_DIR_NAME: str = "00_BOM"
 PARTS_DIR_NAME: str = "01_零件_Parts"
 DRAWINGS_DIR_NAME: str = "03_工程图_Drawings"
 COST_DIR_NAME: str = "04_工艺与报价_Cost"
+EXCLUDED_DIR_NAME: str = "98_非零件与屏蔽图纸_Excluded"
+EXCLUDED_SOURCES_SUBDIR: str = "00_原始图纸_Sources"
+EXCLUDED_ARTIFACTS_SUBDIR: str = "01_已停用模型与工程图_Artifacts"
+EXCLUDED_MANIFEST_NAME: str = "excluded_manifest.json"
 QUARANTINE_DIR_NAME: str = "99_重复隔离区_Quarantine"
 
 STANDARD_PACKAGE_SUBDIRS: Tuple[str, ...] = (
@@ -113,19 +118,55 @@ REQUIRED_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
 }
 
 _REL_COL_ALLOWED_SUBDIRS: Dict[str, Tuple[str, ...]] = {
-    "source_rel_path": (SOURCES_DIR_NAME,),
-    "image_rel_path": (SOURCES_DIR_NAME, "_cad_cache"),
-    "dxf_rel_path": (SOURCES_DIR_NAME, "_cad_cache"),
+    "source_rel_path": (SOURCES_DIR_NAME, EXCLUDED_DIR_NAME),
+    "image_rel_path": (SOURCES_DIR_NAME, "_cad_cache", EXCLUDED_DIR_NAME),
+    "dxf_rel_path": (SOURCES_DIR_NAME, "_cad_cache", EXCLUDED_DIR_NAME),
     "spec_rel_path": (SPECS_DIR_NAME,),
     "bom_rel_path": (BOM_DIR_NAME,),
-    "part_rel_path": (PARTS_DIR_NAME,),
-    "step_rel_path": (PARTS_DIR_NAME,),
-    "drawing_rel_path": (DRAWINGS_DIR_NAME,),
-    "pdf_rel_path": (DRAWINGS_DIR_NAME,),
-    "dwg_rel_path": (DRAWINGS_DIR_NAME,),
+    "part_rel_path": (PARTS_DIR_NAME, EXCLUDED_DIR_NAME),
+    "step_rel_path": (PARTS_DIR_NAME, EXCLUDED_DIR_NAME),
+    "drawing_rel_path": (DRAWINGS_DIR_NAME, EXCLUDED_DIR_NAME),
+    "pdf_rel_path": (DRAWINGS_DIR_NAME, EXCLUDED_DIR_NAME),
+    "dwg_rel_path": (DRAWINGS_DIR_NAME, EXCLUDED_DIR_NAME),
     "preview_3d_rel_path": ("_previews",),
     "preview_drw_rel_path": ("_previews",),
 }
+
+_EXCLUDED_COL_REQUIRED_SUBDIR: Dict[str, str] = {
+    "source_rel_path": EXCLUDED_SOURCES_SUBDIR,
+    "image_rel_path": EXCLUDED_SOURCES_SUBDIR,
+    "dxf_rel_path": EXCLUDED_SOURCES_SUBDIR,
+    "part_rel_path": EXCLUDED_ARTIFACTS_SUBDIR,
+    "step_rel_path": EXCLUDED_ARTIFACTS_SUBDIR,
+    "drawing_rel_path": EXCLUDED_ARTIFACTS_SUBDIR,
+    "pdf_rel_path": EXCLUDED_ARTIFACTS_SUBDIR,
+    "dwg_rel_path": EXCLUDED_ARTIFACTS_SUBDIR,
+}
+
+_EXCLUDED_SOURCE_ATTRS: Tuple[str, ...] = ("source_path", "image_path", "dxf_path")
+_EXCLUDED_ARTIFACT_ATTRS: Tuple[str, ...] = (
+    "part_path",
+    "step_path",
+    "drawing_path",
+    "pdf_path",
+    "dwg_path",
+)
+_ALLOWED_EXCLUDED_RESTORE_ATTRS: FrozenSet[str] = frozenset(
+    (*_EXCLUDED_SOURCE_ATTRS, *_EXCLUDED_ARTIFACT_ATTRS)
+)
+_ALL_TASK_PATH_ATTRS: Tuple[str, ...] = (
+    "source_path",
+    "image_path",
+    "dxf_path",
+    "part_crop_path",
+    "part_path",
+    "step_path",
+    "drawing_path",
+    "pdf_path",
+    "dwg_path",
+    "preview_3d_path",
+    "preview_drw_path",
+)
 
 _FORBIDDEN_INTERNAL_FILENAMES: FrozenSet[str] = frozenset(
     {
@@ -136,6 +177,7 @@ _FORBIDDEN_INTERNAL_FILENAMES: FrozenSet[str] = frozenset(
         f"{PROJECT_DB_NAME}-shm".lower(),
         f"{PROJECT_DB_NAME}-journal".lower(),
         FOLDER_MANIFEST_NAME.lower(),
+        EXCLUDED_MANIFEST_NAME.lower(),
     }
 )
 
@@ -146,6 +188,7 @@ INTERNAL_CACHE_DIR_NAMES: FrozenSet[str] = frozenset(
         "_previews",
         "_antigravity_bridge",
         ".bp2sw_backups",
+        EXCLUDED_DIR_NAME.lower(),
         QUARANTINE_DIR_NAME.lower(),
         "_重复隔离区_quarantine",
     }
@@ -432,6 +475,12 @@ def _validate_rel_path_for_column(base_root: Path, rel_path: str, col_name: str)
         raise ProjectStoreError(
             f"路径 {raw} 不在列 {col_name} 允许的子目录范围内 ({', '.join(allowed_dirs)})"
         )
+    if rel_parts[0].lower() == EXCLUDED_DIR_NAME.lower():
+        expected_sub = _EXCLUDED_COL_REQUIRED_SUBDIR.get(col_name)
+        if not expected_sub or len(rel_parts) < 3 or rel_parts[1].lower() != expected_sub.lower():
+            raise ProjectStoreError(
+                f"路径 {raw} 不在屏蔽目录允许的子目录范围内 ({col_name})"
+            )
 
     if any(part.lower() in _FORBIDDEN_INTERNAL_FILENAMES for part in rel_parts):
         raise ProjectStoreError(f"拒绝读写项目包内部受保护文件 ({col_name})：{raw}")
@@ -759,8 +808,28 @@ class EquipmentProjectPackage:
         return self.root / COST_DIR_NAME
 
     @property
+    def excluded_dir(self) -> Path:
+        return self.root / EXCLUDED_DIR_NAME
+
+    @property
+    def excluded_sources_dir(self) -> Path:
+        return self.excluded_dir / EXCLUDED_SOURCES_SUBDIR
+
+    @property
+    def excluded_artifacts_dir(self) -> Path:
+        return self.excluded_dir / EXCLUDED_ARTIFACTS_SUBDIR
+
+    @property
+    def excluded_manifest_path(self) -> Path:
+        return self.excluded_dir / EXCLUDED_MANIFEST_NAME
+
+    @property
     def quarantine_dir(self) -> Path:
         return self.root / QUARANTINE_DIR_NAME
+
+    def is_package_mode(self) -> bool:
+        """Return True when this store points to an open, valid `.bp2sw` package directory."""
+        return bool(not self._closed and is_project_package_dir(self.root))
 
     @property
     def package_name(self) -> str:
@@ -2049,6 +2118,628 @@ class EquipmentProjectPackage:
                 backup_path=backup_path,
             )
 
+    # ------------------------------------------------------------------
+    # Reversible Excluded / Non-Part Directory Sync (Package Mode Only)
+    # ------------------------------------------------------------------
+    def _has_link_component_in_pkg(self, target: Path) -> bool:
+        """Check every path segment from `target` upward to `self.root` for symlinks/junctions."""
+        base_res = self.root.resolve()
+        cur = target
+        while True:
+            if _is_link_or_reparse_point(cur):
+                return True
+            try:
+                if cur.resolve() == base_res:
+                    return False
+            except OSError:
+                return True
+            parent = cur.parent
+            if parent == cur:
+                return True
+            cur = parent
+
+    def _safe_move_within_package(self, src: Path, dst: Path) -> None:
+        """Atomically move a regular file strictly inside `self.root`, rejecting symlinks/escapes."""
+        if self._has_link_component_in_pkg(src) or self._has_link_component_in_pkg(dst):
+            raise ProjectStoreError(f"拒绝通过符号链接或联接点移动文件：{src} -> {dst}")
+        base_res = self.root.resolve()
+        src_res = src.resolve()
+        if not src_res.is_relative_to(base_res) or src_res == base_res:
+            raise ProjectStoreError(f"拒绝移动项目包之外的文件：{src}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if self._has_link_component_in_pkg(dst.parent):
+            raise ProjectStoreError(f"目标目录含符号链接或联接点，拒绝写入：{dst.parent}")
+        dst_res = dst.resolve()
+        if not dst_res.is_relative_to(base_res) or dst_res == base_res:
+            raise ProjectStoreError(f"拒绝移动到项目包之外：{dst}")
+        try:
+            os.replace(src_res, dst_res)
+            return
+        except OSError as exc:
+            is_cross_dev = exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+            if not is_cross_dev:
+                raise
+        src_md5, src_size, _ = compute_file_md5(src_res)
+        tmp_dst = (
+            dst_res.parent
+            / f".{dst_res.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+        )
+        try:
+            with open(src_res, "rb") as rfh, open(tmp_dst, "wb") as wfh:
+                shutil.copyfileobj(rfh, wfh, length=MD5_CHUNK_SIZE)
+                wfh.flush()
+                os.fsync(wfh.fileno())
+            tmp_md5, tmp_size, _ = compute_file_md5(tmp_dst)
+            if tmp_size != src_size or tmp_md5 != src_md5:
+                raise OSError(
+                    f"跨盘移动校验不一致 ({src_res.name}: size {tmp_size}!={src_size}, md5 {tmp_md5}!={src_md5})"
+                )
+            os.replace(tmp_dst, dst_res)
+        except Exception:
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink()
+            except OSError:
+                pass
+            raise
+        src_res.unlink()
+
+    def _allocate_unique_in_pkg(self, candidate: Path) -> Path:
+        """Return `candidate` if free, otherwise append `_2`, `_3`, ... to avoid overwriting."""
+        if not candidate.exists() and not _is_link_or_reparse_point(candidate):
+            return candidate
+        stem, ext = os.path.splitext(candidate.name)
+        for idx in range(2, 1000):
+            alt = candidate.parent / f"{stem}_{idx}{ext}"
+            if not alt.exists() and not _is_link_or_reparse_point(alt):
+                return alt
+        return candidate.parent / f"{stem}_{uuid.uuid4().hex[:8]}{ext}"
+
+    def _load_excluded_manifest(self) -> Dict[str, Any]:
+        mf_path = self.excluded_manifest_path
+        if not mf_path.is_file() or _is_link_or_reparse_point(mf_path):
+            return {"schema_version": "1.0", "updated_at": "", "tasks": {}}
+        try:
+            data = json.loads(mf_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("读取屏蔽目录清单失败 (%s): %s", mf_path, exc)
+            return {"schema_version": "1.0", "updated_at": "", "tasks": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+            return {"schema_version": "1.0", "updated_at": "", "tasks": {}}
+        return data
+
+    def _save_excluded_manifest(self, manifest: Dict[str, Any]) -> None:
+        tasks_map = manifest.get("tasks")
+        if not isinstance(tasks_map, dict):
+            tasks_map = {}
+            manifest["tasks"] = tasks_map
+        if not tasks_map:
+            if self.excluded_manifest_path.is_file() and not _is_link_or_reparse_point(
+                self.excluded_manifest_path
+            ):
+                try:
+                    self.excluded_manifest_path.unlink()
+                except OSError:
+                    pass
+            return
+        self.excluded_dir.mkdir(parents=True, exist_ok=True)
+        if self._has_link_component_in_pkg(self.excluded_dir):
+            raise ProjectStoreError("屏蔽目录存在符号链接或联接点，拒绝写入清单。")
+        manifest["schema_version"] = "1.0"
+        manifest["updated_at"] = _now_iso()
+        atomic_write_text(
+            self.excluded_manifest_path,
+            json.dumps(manifest, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _prune_empty_excluded_dirs(self) -> None:
+        if not self.excluded_dir.is_dir() or self._has_link_component_in_pkg(self.excluded_dir):
+            return
+        for cur_dir, _dirnames, _filenames in os.walk(self.excluded_dir, topdown=False, followlinks=False):
+            cur_p = Path(cur_dir)
+            if _is_link_or_reparse_point(cur_p):
+                continue
+            try:
+                if not any(cur_p.iterdir()):
+                    cur_p.rmdir()
+            except OSError:
+                continue
+
+    def _collect_active_protected_paths(
+        self,
+        target_task_id: str,
+        all_tasks: Sequence[TaskRecord],
+    ) -> Set[str]:
+        protected: Set[str] = set()
+        for other in all_tasks:
+            if other.task_id == target_task_id or is_task_non_part(other):
+                continue
+            for attr in _ALL_TASK_PATH_ATTRS:
+                raw = (getattr(other, attr, "") or "").strip()
+                if not raw:
+                    continue
+                try:
+                    protected.add(_norm_path_key(raw))
+                    res = Path(raw).resolve()
+                    protected.add(os.path.normcase(str(res)))
+                except OSError:
+                    continue
+        return protected
+
+    def _derive_original_rel_from_excluded(self, excluded_rel: str) -> str:
+        """Fallback mapping when a file lives inside EXCLUDED_DIR_NAME without a manifest record."""
+        rel_obj = Path(excluded_rel.replace("\\", "/"))
+        parts = rel_obj.parts
+        if len(parts) < 3 or parts[0].lower() != EXCLUDED_DIR_NAME.lower():
+            return ""
+        sub = parts[1].lower()
+        rest = parts[2:]
+        if sub == EXCLUDED_SOURCES_SUBDIR.lower():
+            return Path(SOURCES_DIR_NAME, *rest).as_posix()
+        if sub == EXCLUDED_ARTIFACTS_SUBDIR.lower():
+            if rest[0].lower() in (PARTS_DIR_NAME.lower(), DRAWINGS_DIR_NAME.lower()):
+                return Path(*rest).as_posix()
+        return ""
+
+    def move_task_to_excluded(
+        self,
+        task: TaskRecord,
+        all_tasks: Sequence[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Move package-internal source/artifact files of an excluded task into `98_非零件与屏蔽图纸_Excluded`."""
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "reason": "",
+            "task_id": task.task_id,
+            "moved": [],
+            "skipped": [],
+            "skipped_external": [],
+            "protected": [],
+            "errors": [],
+        }
+        if not self.is_package_mode():
+            result["status"] = "skipped"
+            result["reason"] = "not_package_mode"
+            return result
+
+        with self._file_io_lock:
+            base_res = self.root.resolve()
+            sources_res = self.sources_dir.resolve()
+            parts_res = self.parts_dir.resolve()
+            drawings_res = self.drawings_dir.resolve()
+            excluded_res = self.excluded_dir.resolve()
+            protected = self._collect_active_protected_paths(task.task_id, all_tasks)
+
+            # Group attributes by normalized physical source path so shared aliases move once
+            groups: Dict[str, Dict[str, Any]] = {}
+            ordered_keys: List[str] = []
+
+            candidates: List[Tuple[str, str]] = [
+                *((a, "source") for a in _EXCLUDED_SOURCE_ATTRS),
+                *((a, "artifact") for a in _EXCLUDED_ARTIFACT_ATTRS),
+            ]
+            for attr, cat in candidates:
+                raw = (getattr(task, attr, "") or "").strip()
+                if not raw:
+                    continue
+                norm_k = _norm_path_key(raw)
+                if norm_k not in groups:
+                    groups[norm_k] = {"raw": raw, "category": cat, "attrs": [attr]}
+                    ordered_keys.append(norm_k)
+                else:
+                    if attr not in groups[norm_k]["attrs"]:
+                        groups[norm_k]["attrs"].append(attr)
+
+            manifest = self._load_excluded_manifest()
+            tasks_map: Dict[str, Any] = manifest.setdefault("tasks", {})
+            task_entry = tasks_map.get(task.task_id)
+            if not isinstance(task_entry, dict):
+                task_entry = {
+                    "drawing_number": task.drawing_number,
+                    "part_name": task.part_name,
+                    "moved_at": _now_iso(),
+                    "files": [],
+                }
+            manifest_files: List[Dict[str, Any]] = list(task_entry.get("files") or [])
+            existing_ex_rels: Set[str] = {
+                str(f.get("excluded_rel_path") or "").lower()
+                for f in manifest_files
+                if isinstance(f, dict)
+            }
+            manifest_dirty = False
+
+            for key in ordered_keys:
+                info = groups[key]
+                raw = info["raw"]
+                cat = info["category"]
+                attrs: List[str] = info["attrs"]
+                src_path = Path(raw)
+
+                lex_inside = os.path.normcase(os.path.abspath(raw)).startswith(self._root_prefix_norm)
+                if lex_inside and self._has_link_component_in_pkg(src_path):
+                    result["errors"].append({"path": raw, "error": "拒绝移动符号链接或联接点"})
+                    continue
+
+                try:
+                    src_res = src_path.resolve()
+                except OSError as exc:
+                    result["errors"].append({"path": raw, "error": str(exc)})
+                    continue
+
+                if not src_res.is_relative_to(base_res):
+                    result["skipped_external"].append(raw)
+                    continue
+
+                if _is_link_or_reparse_point(src_path) or self._has_link_component_in_pkg(src_path):
+                    result["errors"].append({"path": raw, "error": "拒绝移动符号链接或联接点"})
+                    continue
+
+                if src_res.is_relative_to(excluded_res):
+                    result["skipped"].append(raw)
+                    continue
+
+                # Leave derived cache/preview directories intact
+                if cat == "source" and not src_res.is_relative_to(sources_res):
+                    result["skipped"].append(raw)
+                    continue
+                if cat == "artifact" and not (
+                    src_res.is_relative_to(parts_res) or src_res.is_relative_to(drawings_res)
+                ):
+                    result["skipped"].append(raw)
+                    continue
+
+                src_res_key = os.path.normcase(str(src_res))
+                if key in protected or src_res_key in protected:
+                    result["protected"].append(str(src_res))
+                    continue
+
+                if not src_res.is_file():
+                    result["skipped"].append(raw)
+                    continue
+
+                orig_rel = src_res.relative_to(base_res).as_posix()
+                if cat == "source":
+                    rel_under_sources = src_res.relative_to(sources_res)
+                    dst_rel_cand = Path(EXCLUDED_DIR_NAME) / EXCLUDED_SOURCES_SUBDIR / rel_under_sources
+                else:
+                    dst_rel_cand = Path(EXCLUDED_DIR_NAME) / EXCLUDED_ARTIFACTS_SUBDIR / Path(orig_rel)
+
+                try:
+                    dst_cand = _safe_target_in_dir(self.root, dst_rel_cand)
+                    dst_path = self._allocate_unique_in_pkg(dst_cand)
+                    file_md5, file_size, _mtime = compute_file_md5(src_res)
+                    self._safe_move_within_package(src_res, dst_path)
+                except (ProjectStoreError, OSError) as exc:
+                    result["errors"].append({"path": str(src_res), "error": str(exc)})
+                    continue
+
+                dst_rel = dst_path.resolve().relative_to(base_res).as_posix()
+                dst_str = str(dst_path.resolve())
+                for attr in attrs:
+                    setattr(task, attr, dst_str)
+
+                result["moved"].append(
+                    {
+                        "from": str(src_res),
+                        "to": dst_str,
+                        "category": cat,
+                        "attrs": list(attrs),
+                    }
+                )
+                if dst_rel.lower() not in existing_ex_rels:
+                    manifest_files.append(
+                        {
+                            "category": cat,
+                            "attrs": list(attrs),
+                            "original_rel_path": orig_rel,
+                            "excluded_rel_path": dst_rel,
+                            "file_size": file_size,
+                            "file_md5": file_md5,
+                        }
+                    )
+                    existing_ex_rels.add(dst_rel.lower())
+                    manifest_dirty = True
+
+            if manifest_dirty:
+                task_entry["drawing_number"] = task.drawing_number
+                task_entry["part_name"] = task.part_name
+                task_entry["moved_at"] = _now_iso()
+                task_entry["files"] = manifest_files
+                tasks_map[task.task_id] = task_entry
+                try:
+                    self._save_excluded_manifest(manifest)
+                except (ProjectStoreError, OSError) as exc:
+                    result["errors"].append({"path": str(self.excluded_manifest_path), "error": str(exc)})
+
+            if result["errors"]:
+                result["status"] = "partial" if result["moved"] else "error"
+            elif not result["moved"]:
+                result["status"] = "skipped"
+                if not result["protected"] and not result["skipped_external"]:
+                    result["reason"] = "no_files"
+            return result
+
+    def restore_task_from_excluded(
+        self,
+        task: TaskRecord,
+        all_tasks: Sequence[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Restore a task's files from `98_非零件与屏蔽图纸_Excluded` back to original package paths."""
+        del all_tasks  # Reserved for API symmetry with move_task_to_excluded
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "reason": "",
+            "task_id": task.task_id,
+            "restored": [],
+            "skipped": [],
+            "collisions": [],
+            "protected": [],
+            "errors": [],
+        }
+        if not self.is_package_mode():
+            result["status"] = "skipped"
+            result["reason"] = "not_package_mode"
+            return result
+
+        with self._file_io_lock:
+            base_res = self.root.resolve()
+            excluded_res = self.excluded_dir.resolve()
+            manifest = self._load_excluded_manifest()
+            tasks_map: Dict[str, Any] = manifest.setdefault("tasks", {})
+            task_entry = tasks_map.get(task.task_id)
+            manifest_files: List[Dict[str, Any]] = (
+                [dict(f) for f in (task_entry.get("files") or []) if isinstance(f, dict)]
+                if isinstance(task_entry, dict)
+                else []
+            )
+
+            # Collect fallback entries for any task path currently pointing inside excluded_dir
+            known_ex_rels: Set[str] = {
+                str(f.get("excluded_rel_path") or "").replace("\\", "/").lower()
+                for f in manifest_files
+            }
+            fallback_by_rel: Dict[str, Dict[str, Any]] = {}
+            for attr, cat in (
+                *((a, "source") for a in _EXCLUDED_SOURCE_ATTRS),
+                *((a, "artifact") for a in _EXCLUDED_ARTIFACT_ATTRS),
+            ):
+                raw = (getattr(task, attr, "") or "").strip()
+                if not raw:
+                    continue
+                try:
+                    p_res = Path(raw).resolve()
+                except OSError:
+                    continue
+                if not p_res.is_relative_to(excluded_res):
+                    continue
+                ex_rel = p_res.relative_to(base_res).as_posix()
+                ex_key = ex_rel.lower()
+                if ex_key in known_ex_rels:
+                    continue
+                orig_rel = self._derive_original_rel_from_excluded(ex_rel)
+                if not orig_rel:
+                    result["skipped"].append(raw)
+                    continue
+                if ex_key not in fallback_by_rel:
+                    fallback_by_rel[ex_key] = {
+                        "category": cat,
+                        "attrs": [attr],
+                        "original_rel_path": orig_rel,
+                        "excluded_rel_path": ex_rel,
+                    }
+                elif attr not in fallback_by_rel[ex_key]["attrs"]:
+                    fallback_by_rel[ex_key]["attrs"].append(attr)
+
+            all_entries = manifest_files + list(fallback_by_rel.values())
+            if not all_entries:
+                result["status"] = "skipped"
+                result["reason"] = "no_entries"
+                return result
+
+            remaining_manifest_files: List[Dict[str, Any]] = []
+            manifest_dirty = False
+
+            for entry in all_entries:
+                ex_rel = str(entry.get("excluded_rel_path") or "").strip().replace("\\", "/")
+                orig_rel = str(entry.get("original_rel_path") or "").strip().replace("\\", "/")
+                cat = str(entry.get("category") or "artifact")
+                raw_attrs = [str(a) for a in (entry.get("attrs") or []) if isinstance(a, str)]
+                attrs = [a for a in raw_attrs if a in _ALLOWED_EXCLUDED_RESTORE_ATTRS]
+                is_from_manifest = ex_rel.lower() in known_ex_rels
+
+                if not ex_rel or not orig_rel:
+                    continue
+
+                if raw_attrs and not attrs:
+                    result["errors"].append({"path": orig_rel, "error": "拒绝非法或不受允许的任务字段名"})
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                orig_parts = Path(orig_rel).parts
+                allowed_top = (
+                    (SOURCES_DIR_NAME.lower(),)
+                    if cat == "source"
+                    else (PARTS_DIR_NAME.lower(), DRAWINGS_DIR_NAME.lower())
+                )
+                if (
+                    len(orig_parts) < 2
+                    or any(p in ("", ".", "..") for p in orig_parts)
+                    or any(p.lower() in _FORBIDDEN_INTERNAL_FILENAMES for p in orig_parts)
+                    or orig_parts[0].lower() not in allowed_top
+                ):
+                    result["errors"].append(
+                        {"path": orig_rel, "error": f"非法还原目标路径（不在允许目录 {allowed_top} 内或命中受保护文件名）"}
+                    )
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                try:
+                    src_path = _safe_target_in_dir(self.root, ex_rel)
+                    dst_path = _safe_target_in_dir(self.root, orig_rel)
+                except ProjectStoreError as exc:
+                    result["errors"].append({"path": ex_rel, "error": str(exc)})
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                if not src_path.resolve().is_relative_to(excluded_res):
+                    result["errors"].append({"path": ex_rel, "error": "源路径不在屏蔽目录内"})
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                if dst_path.resolve().is_relative_to(excluded_res):
+                    result["errors"].append({"path": orig_rel, "error": "还原目标不能仍在屏蔽目录内"})
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                if self._has_link_component_in_pkg(src_path) or self._has_link_component_in_pkg(dst_path):
+                    result["errors"].append({"path": str(src_path), "error": "拒绝通过符号链接或联接点还原"})
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                if not src_path.is_file():
+                    result["skipped"].append(str(src_path))
+                    if is_from_manifest:
+                        manifest_dirty = True
+                    continue
+
+                if dst_path.exists() or _is_link_or_reparse_point(dst_path):
+                    result["collisions"].append(
+                        {"from": str(src_path), "to": str(dst_path), "reason": "target_exists"}
+                    )
+                    result["skipped"].append(str(src_path))
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                try:
+                    self._safe_move_within_package(src_path, dst_path)
+                except (ProjectStoreError, OSError) as exc:
+                    result["errors"].append({"path": str(src_path), "error": str(exc)})
+                    if is_from_manifest:
+                        remaining_manifest_files.append(entry)
+                    continue
+
+                dst_str = str(dst_path.resolve())
+                src_norm = _norm_path_key(str(src_path))
+                for attr in attrs:
+                    cur_val = (getattr(task, attr, "") or "").strip()
+                    if not cur_val or _norm_path_key(cur_val) == src_norm:
+                        setattr(task, attr, dst_str)
+
+                result["restored"].append(
+                    {
+                        "from": str(src_path),
+                        "to": dst_str,
+                        "category": cat,
+                        "attrs": list(attrs),
+                    }
+                )
+                if is_from_manifest:
+                    manifest_dirty = True
+
+            if manifest_dirty:
+                if remaining_manifest_files:
+                    task_entry = dict(task_entry or {})
+                    task_entry["files"] = remaining_manifest_files
+                    tasks_map[task.task_id] = task_entry
+                else:
+                    tasks_map.pop(task.task_id, None)
+                try:
+                    self._save_excluded_manifest(manifest)
+                except (ProjectStoreError, OSError) as exc:
+                    result["errors"].append({"path": str(self.excluded_manifest_path), "error": str(exc)})
+
+            self._prune_empty_excluded_dirs()
+
+            if result["errors"]:
+                result["status"] = "partial" if result["restored"] else "error"
+            elif result["collisions"]:
+                result["status"] = "partial"
+            elif not result["restored"]:
+                result["status"] = "skipped"
+                result["reason"] = "no_entries"
+            return result
+
+    def sync_excluded_package_files(
+        self,
+        tasks: Sequence[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Reconcile all tasks with `98_非零件与屏蔽图纸_Excluded` (move non-parts, restore reactivated parts)."""
+        summary: Dict[str, Any] = {
+            "status": "ok",
+            "reason": "",
+            "moved_count": 0,
+            "restored_count": 0,
+            "protected_count": 0,
+            "collision_count": 0,
+            "error_count": 0,
+            "moved_tasks": [],
+            "restored_tasks": [],
+            "protected": [],
+            "collisions": [],
+            "errors": [],
+            "results": [],
+        }
+        if not self.is_package_mode():
+            summary["status"] = "skipped"
+            summary["reason"] = "not_package_mode"
+            return summary
+
+        manifest_tasks = set((self._load_excluded_manifest().get("tasks") or {}).keys())
+        excluded_res = self.excluded_dir.resolve()
+
+        for task in tasks:
+            if is_task_non_part(task):
+                res = self.move_task_to_excluded(task, tasks)
+                if res["moved"] or res["protected"] or res["errors"]:
+                    summary["results"].append(res)
+                if res["moved"]:
+                    summary["moved_count"] += len(res["moved"])
+                    summary["moved_tasks"].append(task.task_id)
+                if res["protected"]:
+                    summary["protected_count"] += len(res["protected"])
+                    summary["protected"].extend(res["protected"])
+                if res["errors"]:
+                    summary["error_count"] += len(res["errors"])
+                    summary["errors"].extend(res["errors"])
+            else:
+                has_excluded_ref = task.task_id in manifest_tasks
+                if not has_excluded_ref:
+                    for attr in (*_EXCLUDED_SOURCE_ATTRS, *_EXCLUDED_ARTIFACT_ATTRS):
+                        raw = (getattr(task, attr, "") or "").strip()
+                        if not raw:
+                            continue
+                        try:
+                            if Path(raw).resolve().is_relative_to(excluded_res):
+                                has_excluded_ref = True
+                                break
+                        except OSError:
+                            continue
+                if has_excluded_ref:
+                    res = self.restore_task_from_excluded(task, tasks)
+                    if res["restored"] or res["collisions"] or res["errors"]:
+                        summary["results"].append(res)
+                    if res["restored"]:
+                        summary["restored_count"] += len(res["restored"])
+                        summary["restored_tasks"].append(task.task_id)
+                    if res["collisions"]:
+                        summary["collision_count"] += len(res["collisions"])
+                        summary["collisions"].extend(res["collisions"])
+                    if res["errors"]:
+                        summary["error_count"] += len(res["errors"])
+                        summary["errors"].extend(res["errors"])
+
+        if summary["error_count"] or summary["collision_count"]:
+            summary["status"] = "partial" if (summary["moved_count"] or summary["restored_count"]) else "error"
+        return summary
+
 
 # ======================================================================
 # Mode 2: Per-Folder Manifest (`.bp2sw_folder.json`)
@@ -2077,6 +2768,11 @@ def _task_to_manifest_entry(task: TaskRecord, updated_at: str) -> Dict[str, Any]
         "pdf_path": task.pdf_path,
         "dwg_path": task.dwg_path,
         "qa_score": task.qa_score,
+        "qa_3d_score": task.qa_3d_score,
+        "qa_2d_score": task.qa_2d_score,
+        "qa_orig_dim_count": task.qa_orig_dim_count,
+        "qa_gen_dim_count": task.qa_gen_dim_count,
+        "qa_issues_json": task.qa_issues_json,
         "qa_summary": task.qa_summary,
         "notes": task.notes,
         "custom_group": task.custom_group,

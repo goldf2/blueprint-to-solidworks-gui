@@ -283,6 +283,109 @@ class ProfileTubeSpec(BaseModel):
     holes: List[HoleSpec] = Field(default_factory=list, description="Optional holes along the front face (origin bottom_left).")
 
 
+class DrawingDimensionItem(BaseModel):
+    """Structured 2D engineering drawing dimension/callout annotation item."""
+
+    label: str
+    view: str = "front"
+    dim_type: str = "linear"
+    value_mm: Optional[float] = None
+    tolerance: str = ""
+    count_prefix: str = ""
+    anchor_mm: Optional[Tuple[float, float, float]] = None
+    notes: str = ""
+
+
+class DrawingViewPlan(BaseModel):
+    """Recommended orthographic/section view plan for a 2D engineering drawing."""
+
+    need_top_view: bool = False
+    need_side_view: bool = True
+    need_section_aa: bool = False
+    section_axis: str = "vertical"
+    section_offset_mm: float = 0.0
+
+
+def _coerce_drawing_annotations(raw: object) -> List[DrawingDimensionItem]:
+    """Defensively parse drawing_annotations, dropping malformed items instead of failing validation."""
+    if not isinstance(raw, list):
+        return []
+    out: List[DrawingDimensionItem] = []
+    for item in raw:
+        if isinstance(item, DrawingDimensionItem):
+            if item.label.strip():
+                out.append(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        label_val = item.get("label")
+        if not isinstance(label_val, str) or not label_val.strip():
+            continue
+        cleaned = dict(item)
+        cleaned["label"] = label_val.strip()
+        anchor = cleaned.get("anchor_mm")
+        if anchor is not None:
+            if (
+                isinstance(anchor, (list, tuple))
+                and len(anchor) == 3
+                and all(
+                    isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(float(c))
+                    for c in anchor
+                )
+            ):
+                cleaned["anchor_mm"] = (float(anchor[0]), float(anchor[1]), float(anchor[2]))
+            else:
+                cleaned["anchor_mm"] = None
+        val_mm = cleaned.get("value_mm")
+        if val_mm is not None and (
+            isinstance(val_mm, bool)
+            or not isinstance(val_mm, (int, float))
+            or not math.isfinite(float(val_mm))
+        ):
+            cleaned["value_mm"] = None
+        for str_key, default_val in (
+            ("view", "front"),
+            ("dim_type", "linear"),
+            ("tolerance", ""),
+            ("count_prefix", ""),
+            ("notes", ""),
+        ):
+            v = cleaned.get(str_key)
+            cleaned[str_key] = v.strip() if isinstance(v, str) else default_val
+        try:
+            out.append(DrawingDimensionItem.model_validate(cleaned))
+        except Exception:
+            continue
+    return out
+
+
+def _coerce_drawing_views(raw: object) -> Optional[DrawingViewPlan]:
+    """Defensively parse drawing_views, returning None if absent or malformed."""
+    if raw is None:
+        return None
+    if isinstance(raw, DrawingViewPlan):
+        return raw
+    if not isinstance(raw, dict):
+        return None
+    cleaned = dict(raw)
+    offset = cleaned.get("section_offset_mm")
+    if offset is not None and (
+        isinstance(offset, bool)
+        or not isinstance(offset, (int, float))
+        or not math.isfinite(float(offset))
+    ):
+        cleaned["section_offset_mm"] = 0.0
+    axis = cleaned.get("section_axis")
+    if not isinstance(axis, str) or not axis.strip():
+        cleaned["section_axis"] = "vertical"
+    else:
+        cleaned["section_axis"] = axis.strip().lower()
+    try:
+        return DrawingViewPlan.model_validate(cleaned)
+    except Exception:
+        return None
+
+
 class BlueprintSpec(BaseModel):
     """Complete structured mechanical specification extracted from a blueprint image."""
 
@@ -327,6 +430,24 @@ class BlueprintSpec(BaseModel):
             "(e.g., '多零件总装配图，无单一加工尺寸' or '电气控制原理图')."
         ),
     )
+    drawing_annotations: List[DrawingDimensionItem] = Field(
+        default_factory=list,
+        description="Complete list of 2D engineering drawing dimension/hole/thread/chamfer/tolerance annotations extracted from the original blueprint.",
+    )
+    drawing_views: Optional[DrawingViewPlan] = Field(
+        default=None,
+        description="Recommended 2D engineering drawing view plan (top view, side view, section A-A).",
+    )
+
+    @field_validator("drawing_annotations", mode="before")
+    @classmethod
+    def _validate_drawing_annotations(cls, v: object) -> List[DrawingDimensionItem]:
+        return _coerce_drawing_annotations(v)
+
+    @field_validator("drawing_views", mode="before")
+    @classmethod
+    def _validate_drawing_views(cls, v: object) -> Optional[DrawingViewPlan]:
+        return _coerce_drawing_views(v)
 
 
 def is_non_part_spec(spec: Optional[BlueprintSpec]) -> bool:
@@ -347,10 +468,81 @@ def format_non_part_skip_reason(spec: BlueprintSpec) -> str:
     return "非单一加工零件图（装配图/原理图/示意图），已跳过 3D 建模"
 
 
+_VALID_QA_ISSUE_CATEGORIES = frozenset({"geometry_3d", "drawing_2d", "title_block", ""})
+
+
+def _coerce_optional_score(val: object) -> Optional[int]:
+    """Coerce an untrusted score value to int in [0, 100], or None if absent/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return max(0, min(100, val))
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        return max(0, min(100, int(round(val))))
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(f):
+            return None
+        return max(0, min(100, int(round(f))))
+    return None
+
+
+def _coerce_optional_non_neg_int(val: object) -> Optional[int]:
+    """Coerce an untrusted count value to a non-negative int, or None if absent/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        return max(0, int(round(val)))
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(f):
+            return None
+        return max(0, int(round(f)))
+    return None
+
+
 class QAIssue(BaseModel):
     severity: Literal["critical", "warning", "info"]
     description: str
     suggested_fix: str = ""
+    category: str = Field(
+        default="",
+        description="Optional defect category: 'geometry_3d', 'drawing_2d', 'title_block', or ''.",
+    )
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _validate_category(cls, v: object) -> str:
+        if not isinstance(v, str):
+            return ""
+        cleaned = v.strip().lower()
+        if cleaned in _VALID_QA_ISSUE_CATEGORIES:
+            return cleaned
+        if any(k in cleaned for k in ("3d", "geom", "solid", "model", "几何", "实体")):
+            return "geometry_3d"
+        if any(k in cleaned for k in ("title", "标题栏")):
+            return "title_block"
+        if any(k in cleaned for k in ("2d", "draw", "dim", "annot", "工程图", "标注")):
+            return "drawing_2d"
+        return ""
 
 
 class QAReport(BaseModel):
@@ -358,8 +550,40 @@ class QAReport(BaseModel):
 
     passed: bool = Field(description="True if geometry, key dimensions, and title block match the original blueprint cleanly.")
     score: int = Field(ge=0, le=100, description="Overall quality score 0-100.")
+    geometry_3d_score: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="3D 实体几何造型还原度评分 (0-100)",
+    )
+    drawing_2d_score: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="2D 国标工程图标注完整性与排版评分 (0-100)",
+    )
+    orig_dim_count: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="原始蓝图上的标注总数估算（含尺寸、孔标、粗糙度、倒角）",
+    )
+    gen_dim_count: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="SW 生成工程图上已标出的标注总数",
+    )
     summary: str = Field(description="Concise Chinese summary of comparison findings.")
     issues: List[QAIssue] = Field(default_factory=list, description="Specific discrepancies or layout overlaps found.")
+
+    @field_validator("geometry_3d_score", "drawing_2d_score", mode="before")
+    @classmethod
+    def _validate_opt_score(cls, v: object) -> Optional[int]:
+        return _coerce_optional_score(v)
+
+    @field_validator("orig_dim_count", "gen_dim_count", mode="before")
+    @classmethod
+    def _validate_opt_count(cls, v: object) -> Optional[int]:
+        return _coerce_optional_non_neg_int(v)
 
 
 _QA_FAILED_KEYWORDS = ("未通过", "待返工", "返工失败", "质检失败", "QA失败")
@@ -464,6 +688,24 @@ class CustomScriptResponse(BaseModel):
             "provided variables: sw, doc, sm, fm, empty, unwrap, select_plane, find_last_sketch, math."
         )
     )
+    drawing_annotations: List[DrawingDimensionItem] = Field(
+        default_factory=list,
+        description="Complete list of 2D engineering drawing annotations matching every key callout on the original blueprint.",
+    )
+    drawing_views: Optional[DrawingViewPlan] = Field(
+        default=None,
+        description="Recommended 2D engineering drawing view plan (top view, side view, section A-A).",
+    )
+
+    @field_validator("drawing_annotations", mode="before")
+    @classmethod
+    def _validate_script_drawing_annotations(cls, v: object) -> List[DrawingDimensionItem]:
+        return _coerce_drawing_annotations(v)
+
+    @field_validator("drawing_views", mode="before")
+    @classmethod
+    def _validate_script_drawing_views(cls, v: object) -> Optional[DrawingViewPlan]:
+        return _coerce_drawing_views(v)
 
 
 def coerce_non_neg_int(val: object) -> int:
@@ -608,6 +850,11 @@ class TaskRecord(BaseModel):
     preview_3d_path: str = ""
     preview_drw_path: str = ""
     qa_score: Optional[int] = None
+    qa_3d_score: Optional[int] = None
+    qa_2d_score: Optional[int] = None
+    qa_orig_dim_count: Optional[int] = None
+    qa_gen_dim_count: Optional[int] = None
+    qa_issues_json: str = ""
     qa_summary: str = ""
     qa_repair_round: int = 0
     qa_last_issues: str = ""
@@ -659,6 +906,21 @@ class TaskRecord(BaseModel):
     @classmethod
     def _validate_tags(cls, v: object) -> List[str]:
         return normalize_task_tags(v, max_tags=20)
+
+    @field_validator("qa_3d_score", "qa_2d_score", mode="before")
+    @classmethod
+    def _validate_task_opt_score(cls, v: object) -> Optional[int]:
+        return _coerce_optional_score(v)
+
+    @field_validator("qa_orig_dim_count", "qa_gen_dim_count", mode="before")
+    @classmethod
+    def _validate_task_opt_count(cls, v: object) -> Optional[int]:
+        return _coerce_optional_non_neg_int(v)
+
+    @field_validator("qa_issues_json", mode="before")
+    @classmethod
+    def _validate_qa_issues_json(cls, v: object) -> str:
+        return v if isinstance(v, str) else ""
 
     @field_validator("manual_non_part", mode="before")
     @classmethod
@@ -714,3 +976,16 @@ class TaskRecord(BaseModel):
 def is_task_non_part(task: TaskRecord) -> bool:
     """Return True when task is manually marked non-part or its spec is non_part_drawing."""
     return bool(task.manual_non_part) or is_non_part_spec(task.get_spec())
+
+
+def task_has_completed_sw_artifacts(task: TaskRecord) -> bool:
+    """Return True when at least one exported SolidWorks/drawing artifact exists on disk."""
+    return any(
+        bool(p) and os.path.exists(p)
+        for p in (task.part_path, task.step_path, task.drawing_path, task.pdf_path, task.dwg_path)
+    )
+
+
+def task_is_sw_complete(task: TaskRecord) -> bool:
+    """Return True when a task finished SolidWorks modeling and still has artifacts on disk."""
+    return task.sw_status == "完成" and task_has_completed_sw_artifacts(task)

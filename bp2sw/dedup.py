@@ -23,6 +23,7 @@ from .excel_tracker import (
     is_placeholder_drawing_no,
     normalize_drawing_no,
 )
+from .project_store import EXCLUDED_DIR_NAME
 from .schemas import TaskRecord, is_qa_passed, normalize_task_tags
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,7 @@ _DISK_SCAN_SKIP_DIRS: FrozenSet[str] = frozenset(
     {
         PACKAGE_QUARANTINE_DIR_NAME.lower(),
         FOLDER_QUARANTINE_DIR_NAME.lower(),
+        EXCLUDED_DIR_NAME.lower(),
         "00_原始图纸_sources",
         "00_图纸解析规格_specs",
         "00_bom",

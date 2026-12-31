@@ -26,8 +26,21 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import canonicalize_path
-from ..project_store import EquipmentProjectPackage, ProjectStoreError, is_project_package_dir
-from ..schemas import TaskRecord, is_qa_failed, is_task_non_part
+from ..project_store import (
+    EXCLUDED_ARTIFACTS_SUBDIR,
+    EXCLUDED_MANIFEST_NAME,
+    EXCLUDED_SOURCES_SUBDIR,
+    EquipmentProjectPackage,
+    ProjectStoreError,
+    is_project_package_dir,
+)
+from ..schemas import (
+    TaskRecord,
+    is_qa_failed,
+    is_task_non_part,
+    task_has_completed_sw_artifacts,
+    task_is_sw_complete,
+)
 from .icons import make_icon
 from .styles import ThemePalette, get_theme_palette
 
@@ -70,19 +83,6 @@ def task_is_analyzed_complete(task: TaskRecord) -> bool:
         or "已核对" in task.analyze_status
         or "已缓存" in task.analyze_status
     )
-
-
-def task_has_completed_sw_artifacts(task: TaskRecord) -> bool:
-    """Return True when at least one exported SolidWorks/drawing artifact exists on disk."""
-    return any(
-        bool(p) and os.path.exists(p)
-        for p in (task.part_path, task.step_path, task.drawing_path, task.pdf_path, task.dwg_path)
-    )
-
-
-def task_is_sw_complete(task: TaskRecord) -> bool:
-    """Return True when a task finished SolidWorks modeling and still has artifacts on disk."""
-    return task.sw_status == "完成" and task_has_completed_sw_artifacts(task)
 
 
 def task_is_md5_modified(task: TaskRecord) -> bool:
@@ -155,10 +155,16 @@ def task_matches_panel_filter(
     return True
 
 
-def _count_non_hidden_files(dir_path: Path, max_entries: int = _MAX_FILE_COUNT_SCAN) -> Tuple[int, bool]:
+def _count_non_hidden_files(
+    dir_path: Path,
+    max_entries: int = _MAX_FILE_COUNT_SCAN,
+    *,
+    exclude_names: Optional[Set[str]] = None,
+) -> Tuple[int, bool]:
     """Count non-hidden files under `dir_path` iteratively without following symlinks."""
     if not dir_path.is_dir():
         return 0, False
+    excl_low = {n.lower() for n in exclude_names} if exclude_names else set()
     count = 0
     stack: List[Path] = [dir_path]
     while stack:
@@ -173,6 +179,8 @@ def _count_non_hidden_files(dir_path: Path, max_entries: int = _MAX_FILE_COUNT_S
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
                         elif entry.is_file(follow_symlinks=False):
+                            if excl_low and name.lower() in excl_low:
+                                continue
                             count += 1
                             if count >= max_entries:
                                 return max_entries, True
@@ -186,9 +194,15 @@ def _count_non_hidden_files(dir_path: Path, max_entries: int = _MAX_FILE_COUNT_S
 def _compute_fs_snapshot(
     active_package: Optional[EquipmentProjectPackage],
     recent_packages: Sequence[str],
-) -> Tuple[List[Tuple[str, str, str, str]], int, List[str]]:
-    """Compute package subdir counts, backup count, and valid other recent packages."""
+) -> Tuple[
+    List[Tuple[str, str, str, str]],
+    Dict[str, List[Tuple[str, str, str, str]]],
+    int,
+    List[str],
+]:
+    """Compute package subdir counts, nested excluded subdirs, backup count, and valid other recent packages."""
     cached_subdirs: List[Tuple[str, str, str, str]] = []
+    nested_subdirs: Dict[str, List[Tuple[str, str, str, str]]] = {}
     backup_cnt = 0
     if active_package is not None:
         subdir_specs: Tuple[Tuple[Path, str, str], ...] = (
@@ -202,6 +216,32 @@ def _compute_fs_snapshot(
             cnt, truncated = _count_non_hidden_files(sub_path)
             cnt_str = f"{cnt}+" if truncated else str(cnt)
             cached_subdirs.append((str(sub_path), sub_label, ico_name, cnt_str))
+        if active_package.excluded_dir.is_dir():
+            ex_path_str = str(active_package.excluded_dir)
+            ex_cnt, ex_truncated = _count_non_hidden_files(
+                active_package.excluded_dir,
+                exclude_names={EXCLUDED_MANIFEST_NAME},
+            )
+            ex_cnt_str = f"{ex_cnt}+" if ex_truncated else str(ex_cnt)
+            cached_subdirs.append(
+                (
+                    ex_path_str,
+                    active_package.excluded_dir.name,
+                    "ban",
+                    ex_cnt_str,
+                )
+            )
+            ex_children: List[Tuple[str, str, str, str]] = []
+            for child_path, child_label, child_ico in (
+                (active_package.excluded_sources_dir, EXCLUDED_SOURCES_SUBDIR, "folder"),
+                (active_package.excluded_artifacts_dir, EXCLUDED_ARTIFACTS_SUBDIR, "cube"),
+            ):
+                if child_path.is_dir():
+                    c_cnt, c_trunc = _count_non_hidden_files(child_path)
+                    c_str = f"{c_cnt}+" if c_trunc else str(c_cnt)
+                    ex_children.append((str(child_path), child_label, child_ico, c_str))
+            if ex_children:
+                nested_subdirs[ex_path_str] = ex_children
         if active_package.quarantine_dir.is_dir():
             q_cnt, q_truncated = _count_non_hidden_files(active_package.quarantine_dir)
             q_cnt_str = f"{q_cnt}+" if q_truncated else str(q_cnt)
@@ -239,7 +279,7 @@ def _compute_fs_snapshot(
         seen_recent.add(key)
         other_recent.append(canon)
 
-    return cached_subdirs, backup_cnt, other_recent
+    return cached_subdirs, nested_subdirs, backup_cnt, other_recent
 
 
 class ProjectExplorerPanel(QWidget):
@@ -254,7 +294,7 @@ class ProjectExplorerPanel(QWidget):
     pack_to_package_requested = Signal()
     backup_now_requested = Signal()
     switch_to_folder_mode_requested = Signal()
-    _fs_scan_finished = Signal(int, object, object, int, object)
+    _fs_scan_finished = Signal(int, object, object, object, int, object)
 
     def __init__(
         self,
@@ -272,6 +312,7 @@ class ProjectExplorerPanel(QWidget):
         self._fs_cache_key: Optional[Tuple[str, Tuple[str, ...]]] = None
         self._expected_async_fs_key: Optional[Tuple[str, Tuple[str, ...]]] = None
         self._cached_subdir_counts: List[Tuple[str, str, str, str]] = []
+        self._cached_nested_subdirs: Dict[str, List[Tuple[str, str, str, str]]] = {}
         self._cached_backup_count: int = 0
         self._cached_other_recent: List[str] = []
         self._last_tree_signature: Optional[Tuple[object, ...]] = None
@@ -465,7 +506,7 @@ class ProjectExplorerPanel(QWidget):
 
         def _worker() -> None:
             try:
-                subdirs, backup_cnt, other_recent = _compute_fs_snapshot(
+                subdirs, nested, backup_cnt, other_recent = _compute_fs_snapshot(
                     active_package,
                     recent_tuple,
                 )
@@ -476,7 +517,7 @@ class ProjectExplorerPanel(QWidget):
                 return
             if shiboken6.isValid(self):
                 try:
-                    self._fs_scan_finished.emit(seq, fs_key, subdirs, backup_cnt, other_recent)
+                    self._fs_scan_finished.emit(seq, fs_key, subdirs, nested, backup_cnt, other_recent)
                     return
                 except RuntimeError:
                     pass
@@ -493,6 +534,7 @@ class ProjectExplorerPanel(QWidget):
         seq: int,
         fs_key: object,
         subdirs: object,
+        nested_subdirs: object,
         backup_cnt: int,
         other_recent: object,
     ) -> None:
@@ -509,14 +551,17 @@ class ProjectExplorerPanel(QWidget):
             return
 
         new_subdirs = list(subdirs) if isinstance(subdirs, list) else []
+        new_nested = dict(nested_subdirs) if isinstance(nested_subdirs, dict) else {}
         new_recent = list(other_recent) if isinstance(other_recent, list) else []
         changed = (
             new_subdirs != self._cached_subdir_counts
+            or new_nested != self._cached_nested_subdirs
             or int(backup_cnt) != self._cached_backup_count
             or new_recent != self._cached_other_recent
             or self._fs_cache_key != fs_key
         )
         self._cached_subdir_counts = new_subdirs
+        self._cached_nested_subdirs = new_nested
         self._cached_backup_count = int(backup_cnt)
         self._cached_other_recent = new_recent
         self._fs_cache_key = fs_key
@@ -550,7 +595,7 @@ class ProjectExplorerPanel(QWidget):
                         self.tree.addTopLevelItem(sec_dirs)
                 sec_dirs.takeChildren()
                 for sub_path_str, sub_label, ico_name, cnt_str in self._cached_subdir_counts:
-                    self._make_child_item(
+                    dir_item = self._make_child_item(
                         sec_dirs,
                         f"{sub_label} ({cnt_str})",
                         "dir",
@@ -558,6 +603,18 @@ class ProjectExplorerPanel(QWidget):
                         icon_name=ico_name,
                         tooltip=sub_path_str,
                     )
+                    nested_children = self._cached_nested_subdirs.get(sub_path_str)
+                    if nested_children:
+                        for c_path, c_label, c_ico, c_cnt in nested_children:
+                            self._make_child_item(
+                                dir_item,
+                                f"{c_label} ({c_cnt})",
+                                "dir",
+                                (c_path, c_label),
+                                icon_name=c_ico,
+                                tooltip=c_path,
+                            )
+                        dir_item.setExpanded(False)
                 if self._active_pkg_backup_dir:
                     self._make_child_item(
                         sec_dirs,
@@ -676,11 +733,12 @@ class ProjectExplorerPanel(QWidget):
             if async_fs:
                 self.request_async_fs_refresh(active_package, recent_packages)
             else:
-                cached_subdirs, backup_cnt, other_recent = _compute_fs_snapshot(
+                cached_subdirs, nested_subdirs, backup_cnt, other_recent = _compute_fs_snapshot(
                     active_package,
                     recent_packages,
                 )
                 self._cached_subdir_counts = cached_subdirs
+                self._cached_nested_subdirs = nested_subdirs
                 self._cached_backup_count = backup_cnt
                 self._cached_other_recent = other_recent
                 self._fs_cache_key = fs_key
@@ -795,6 +853,7 @@ class ProjectExplorerPanel(QWidget):
             group_items_sig,
             tag_items_sig,
             tuple(self._cached_subdir_counts),
+            tuple((k, tuple(v)) for k, v in sorted(self._cached_nested_subdirs.items())),
             self._cached_backup_count,
             tuple(self._cached_other_recent),
             effective_filter,
@@ -884,7 +943,7 @@ class ProjectExplorerPanel(QWidget):
                 sec_dirs = self._make_section_item("项目包目录（双击打开）", "pkg_dirs")
                 self.tree.addTopLevelItem(sec_dirs)
                 for sub_path_str, sub_label, ico_name, cnt_str in self._cached_subdir_counts:
-                    self._make_child_item(
+                    dir_item = self._make_child_item(
                         sec_dirs,
                         f"{sub_label} ({cnt_str})",
                         "dir",
@@ -892,6 +951,18 @@ class ProjectExplorerPanel(QWidget):
                         icon_name=ico_name,
                         tooltip=sub_path_str,
                     )
+                    nested_children = self._cached_nested_subdirs.get(sub_path_str)
+                    if nested_children:
+                        for c_path, c_label, c_ico, c_cnt in nested_children:
+                            self._make_child_item(
+                                dir_item,
+                                f"{c_label} ({c_cnt})",
+                                "dir",
+                                (c_path, c_label),
+                                icon_name=c_ico,
+                                tooltip=c_path,
+                            )
+                        dir_item.setExpanded(False)
                 self._make_child_item(
                     sec_dirs,
                     f"数据库备份 (.bp2sw_backups · {self._cached_backup_count})",
@@ -945,14 +1016,18 @@ class ProjectExplorerPanel(QWidget):
         self.btn_pack_to_pkg.setIcon(make_icon("package", white, disabled_color=dis, size=14))
         self._repolish(self.lbl_mode_pill)
 
-        # Refresh existing tree item icons without rebuilding tree state
-        for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                child = top.child(j)
+        # Refresh existing tree item icons recursively without rebuilding tree state
+        def _refresh_icons(item: QTreeWidgetItem) -> None:
+            for j in range(item.childCount()):
+                child = item.child(j)
                 ico_key = child.data(0, _ICON_KEY_ROLE)
                 if isinstance(ico_key, str) and ico_key:
                     child.setIcon(0, make_icon(ico_key, fg, disabled_color=dis, size=14))
+                if child.childCount() > 0:
+                    _refresh_icons(child)
+
+        for i in range(self.tree.topLevelItemCount()):
+            _refresh_icons(self.tree.topLevelItem(i))
 
     def _on_open_pkg_dir_clicked(self) -> None:
         if self._active_pkg_root:
