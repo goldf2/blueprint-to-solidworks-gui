@@ -2423,6 +2423,7 @@ class PartItem(BaseModel):
     tags: List[str] = Field(default_factory=list)
     has_3d_model: bool = False
     blueprint_path: Optional[str] = None
+    included_in_cost: bool = True
 
     @model_validator(mode="after")
     def _sync_blueprint_image_paths(self) -> "PartItem":
@@ -2536,6 +2537,59 @@ class WorkcenterLoad(BaseModel):
     total_cost_rmb: float = 0.0
 
 
+class CostingScheme(BaseModel):
+    """Named costing scheme specifying which parts are excluded from total cost and schedule."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    scheme_id: str = Field(description="Unique non-empty scheme identifier (e.g. 'default', 'sch_<hex>').")
+    name: str = Field(description="Display name of the costing scheme.")
+    excluded_drawing_nos: List[str] = Field(
+        default_factory=list,
+        description="Drawing numbers excluded from total cost, schedule, and batch-minimum pooling.",
+    )
+    notes: str = Field(default="", description="Optional engineering or commercial notes.")
+
+    @field_validator("scheme_id", mode="before")
+    @classmethod
+    def _validate_scheme_id(cls, value: object) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("核算方案ID不能为空")
+        return text
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, value: object) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("核算方案名称不能为空")
+        return text
+
+    @field_validator("excluded_drawing_nos", mode="before")
+    @classmethod
+    def _normalize_excluded_drawing_nos(cls, value: object) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            items: List[object] = [value]
+        else:
+            items = list(value)  # type: ignore[arg-type]
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for raw in items:
+            dno = str(raw or "").strip()
+            if dno and dno not in seen:
+                seen.add(dno)
+                cleaned.append(dno)
+        return cleaned
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _normalize_notes(cls, value: object) -> str:
+        return str(value or "").strip()
+
+
 class ProjectAnalysisResult(BaseModel):
     """Complete end-to-end process planning, cost quote, review, validation, and schedule snapshot."""
 
@@ -2551,7 +2605,11 @@ class ProjectAnalysisResult(BaseModel):
     schedule_stages: List[ScheduleStage] = Field(default_factory=list)
 
     # Summary KPIs (reflecting rates.batch_sets)
+    active_scheme_id: str = "default"
+    active_scheme_name: str = "默认全套方案"
     total_part_types: int = 0
+    included_part_types: int = 0
+    excluded_part_types: int = 0
     total_piece_count: int = 0
     specs_verified_count: int = 0
     reviewed_part_count: int = 0

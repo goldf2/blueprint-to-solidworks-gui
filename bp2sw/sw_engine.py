@@ -29,8 +29,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
-import pythoncom
-import win32com.client
+try:
+    import pythoncom
+    import win32com.client
+except ImportError:
+    pythoncom = None  # type: ignore[assignment]
+    win32com = None  # type: ignore[assignment]
+
+_COM_UNAVAILABLE_MSG = (
+    "当前系统不支持本地 SolidWorks COM 接口（仅支持 Windows），"
+    "请在设置中切换为「远程 SW 建模机」或「无 SW 模式」。"
+)
+
+
+def _require_sw_com() -> None:
+    if pythoncom is None or win32com is None:
+        raise RuntimeError(_COM_UNAVAILABLE_MSG)
 
 try:
     import winreg
@@ -1290,6 +1304,7 @@ class SolidWorksEngine:
     @classmethod
     def _bind_rot_moniker_for_pid(cls, pid: int) -> Tuple[Optional[object], bool]:
         """Look up SolidWorks ROT moniker strictly for `pid`, preferring LaunchComplete."""
+        _require_sw_com()
         rot = None
         ctx = None
         enum = None
@@ -1616,6 +1631,7 @@ class SolidWorksEngine:
         spawn_timeout_s: float = 60.0,
         keep_minimized_visible: bool = False,
     ) -> Tuple[bool, str]:
+        _require_sw_com()
         if self._manage_com and not self._coinitialized:
             pythoncom.CoInitialize()
             self._coinitialized = True
@@ -1761,7 +1777,8 @@ class SolidWorksEngine:
         self.connected_pid = None
         if self._coinitialized:
             try:
-                pythoncom.CoUninitialize()
+                if pythoncom is not None:
+                    pythoncom.CoUninitialize()
             except Exception as exc:
                 logger.debug("CoUninitialize failed during SolidWorksEngine.shutdown: %s", exc)
             finally:

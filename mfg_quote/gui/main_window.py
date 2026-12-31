@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List, Optional, Tuple
 
 import openpyxl
 import shiboken6
@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
     QKeySequence,
 )
 from PySide6.QtWidgets import (
@@ -81,6 +82,7 @@ from mfg_quote.exporters import (
 )
 from mfg_quote.gui.all_steps_table import AllStepsTableWidget
 from mfg_quote.gui.charts import CostAnalysisChartsWidget, ScheduleChartsWidget
+from mfg_quote.gui.costing_scheme_dialog import CostingSchemeCompareDialog, make_scheme_id
 from mfg_quote.gui.icons import make_icon
 from mfg_quote.gui.part_review_panel import PartReviewPanel
 from mfg_quote.gui.project_library_dialog import ProjectLibraryDialog
@@ -105,6 +107,7 @@ from mfg_quote.ingestor import (
 )
 from mfg_quote.models import (
     AuditFinding,
+    CostingScheme,
     PartItem,
     PartReviewOverride,
     ProcessStep,
@@ -121,6 +124,39 @@ from mfg_quote.workspace_docs import (
     resolve_drawing_root_dir,
     sync_companion_docs,
 )
+
+try:
+    from bp2sw.platform_utils import open_path_in_os
+except ImportError:
+    import subprocess as _subprocess
+    import sys as _sys
+
+    def open_path_in_os(path: Path | str) -> None:
+        """Fallback OS opener when mfg_quote runs standalone without bp2sw."""
+        if isinstance(path, str) and not path.strip():
+            raise ValueError("Path must not be empty or whitespace.")
+        raw = str(path)
+        if not raw or "\x00" in raw:
+            raise ValueError("Path must not be empty or contain NUL characters.")
+        target = Path(path)
+        if "\x00" in str(target):
+            raise ValueError("Path must not contain NUL characters.")
+        if _sys.platform == "win32":
+            os.startfile(str(target))
+        elif _sys.platform == "darwin":
+            _subprocess.Popen(
+                ["open", str(target)],
+                stdin=_subprocess.DEVNULL,
+                stdout=_subprocess.DEVNULL,
+                stderr=_subprocess.DEVNULL,
+            )
+        else:
+            _subprocess.Popen(
+                ["xdg-open", str(target)],
+                stdin=_subprocess.DEVNULL,
+                stdout=_subprocess.DEVNULL,
+                stderr=_subprocess.DEVNULL,
+            )
 
 
 _RATE_PROFILE_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -329,6 +365,9 @@ class ExportWorker(QThread):
 class MainWindow(QMainWindow):
     """Manufacturing Process Review, Cost Quotation & Production Scheduling Workbench."""
 
+    shell_section_requested = Signal(str)
+    shell_status_text_changed = Signal(str)
+
     def __init__(
         self,
         config_dir: Optional[Path] = None,
@@ -337,6 +376,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self._embedded: bool = bool(embedded)
+        self._shell_chrome_compact: bool = False
+        self._shell_section: str = "process"
         self._external_mode: bool = False
         self._external_source_label: str = ""
         self._shutdown_done: bool = False
@@ -392,6 +433,11 @@ class MainWindow(QMainWindow):
 
         self._selected_drawing_no: Optional[str] = None
         self._checked_drawing_nos: set[str] = set()
+        self._costing_schemes: List[CostingScheme] = [
+            CostingScheme(scheme_id="default", name="默认全套方案")
+        ]
+        self._active_scheme_id: str = "default"
+        self._syncing_cost_scheme: bool = False
         self._process_only_mode: bool = False
         self._skipped_unanalyzed_count: int = 0
         self._updating_parts_table = False
@@ -573,7 +619,7 @@ class MainWindow(QMainWindow):
         # Tool actions
         self.act_preset_center = QAction("基础参数预置中心", self)
         self.act_preset_center.setShortcut(QKeySequence("Ctrl+,"))
-        self.act_preset_center.triggered.connect(lambda: self.tabs.setCurrentIndex(2))
+        self.act_preset_center.triggered.connect(lambda: self._navigate_to_tab(2))
 
         self.act_recalc = QAction("重新计算", self)
         self.act_recalc.setShortcut(QKeySequence("F5"))
@@ -766,7 +812,44 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         tb.addWidget(spacer)
 
-        # Group 3 (Right): Rate Profile Combo + Presets + Theme Quick Menu
+        # Group 3 (Right): Costing Scheme Switcher + Rate Profile Combo + Presets + Theme Quick Menu
+        self.cb_cost_scheme = QComboBox(tb)
+        self.cb_cost_scheme.setFixedHeight(32)
+        self.cb_cost_scheme.setFixedWidth(212)
+        self.cb_cost_scheme.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cb_cost_scheme.setToolTip("切换当前项目核算方案（按不同零件计入范围实时重算）")
+        self.cb_cost_scheme.addItem("默认全套方案 (0/0)", "default")
+        self.cb_cost_scheme.currentIndexChanged.connect(self._on_cost_scheme_combo_changed)
+        self._act_cb_cost_scheme = tb.addWidget(self.cb_cost_scheme)
+
+        scheme_menu = QMenu(tb)
+        self._act_scheme_new = scheme_menu.addAction("新建全套方案...")
+        self._act_scheme_new.triggered.connect(self._on_scheme_new_full)
+        self._act_scheme_dup = scheme_menu.addAction("复制当前方案...")
+        self._act_scheme_dup.triggered.connect(self._on_scheme_duplicate_current)
+        self._act_scheme_from_checked = scheme_menu.addAction("按当前勾选零件新建方案...")
+        self._act_scheme_from_checked.triggered.connect(self._on_scheme_new_from_checked)
+        self._act_scheme_rename = scheme_menu.addAction("重命名当前方案...")
+        self._act_scheme_rename.triggered.connect(self._on_scheme_rename_current)
+        self._act_scheme_delete = scheme_menu.addAction("删除当前方案")
+        self._act_scheme_delete.setEnabled(False)
+        self._act_scheme_delete.triggered.connect(self._on_scheme_delete_current)
+        scheme_menu.addSeparator()
+        self._act_scheme_compare = scheme_menu.addAction("方案对比与管理...")
+        self._act_scheme_compare.triggered.connect(self._open_costing_scheme_dialog)
+
+        self.btn_cost_schemes = QToolButton(tb)
+        self.btn_cost_schemes.setText("方案")
+        self.btn_cost_schemes.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_cost_schemes.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_cost_schemes.setIconSize(QSize(15, 15))
+        self.btn_cost_schemes.setFixedHeight(32)
+        self.btn_cost_schemes.setMenu(scheme_menu)
+        self.btn_cost_schemes.setToolTip("新建、复制、重命名、删除或对比项目核算方案")
+        self._act_btn_cost_schemes = tb.addWidget(self.btn_cost_schemes)
+
         self.cb_rate_profile = QComboBox(tb)
         self.cb_rate_profile.setFixedHeight(32)
         self.cb_rate_profile.setFixedWidth(174)
@@ -774,14 +857,14 @@ class MainWindow(QMainWindow):
         for label, key in _RATE_PROFILE_OPTIONS:
             self.cb_rate_profile.addItem(label, key)
         self.cb_rate_profile.currentIndexChanged.connect(self._on_toolbar_rate_profile_changed)
-        tb.addWidget(self.cb_rate_profile)
+        self._act_cb_rate_profile = tb.addWidget(self.cb_rate_profile)
 
         self.btn_presets = QPushButton("基础参数", tb)
         self.btn_presets.setIconSize(QSize(15, 15))
         self.btn_presets.setFixedHeight(32)
         self.btn_presets.setToolTip("跳转到「3. 基础参数预置中心」(Ctrl+,)")
         self.btn_presets.clicked.connect(self.act_preset_center.trigger)
-        tb.addWidget(self.btn_presets)
+        self._act_btn_presets = tb.addWidget(self.btn_presets)
 
         theme_tb_menu = QMenu(tb)
         for tid in THEME_ORDER:
@@ -794,7 +877,7 @@ class MainWindow(QMainWindow):
         self.btn_theme_menu.setFixedHeight(32)
         self.btn_theme_menu.setMenu(theme_tb_menu)
         self.btn_theme_menu.setToolTip("快速切换 4 套工业 CAD 界面主题")
-        tb.addWidget(self.btn_theme_menu)
+        self._act_btn_theme_menu = tb.addWidget(self.btn_theme_menu)
 
     # ------------------------------------------------------------------
     # Central UI, Compact KPI Strip, Tabs & Collapsible Log Drawer
@@ -858,11 +941,37 @@ class MainWindow(QMainWindow):
             kpi_row.addWidget(card, 1)
         main_lay.addWidget(self.kpi_strip)
 
+        # Compact Summary Bar (shown only in shell-compact "process" section)
+        self.compact_summary_bar = QFrame()
+        self.compact_summary_bar.setObjectName("compactSummaryBar")
+        self.compact_summary_bar.setFixedHeight(30)
+        cs_lay = QHBoxLayout(self.compact_summary_bar)
+        cs_lay.setContentsMargins(10, 2, 8, 2)
+        cs_lay.setSpacing(8)
+        self.lbl_compact_summary = QLabel("总工时 0.0 h · 材料 ¥0 · 加工 ¥0 · 复审 0/0")
+        self.lbl_compact_summary.setObjectName("mutedLabel")
+        self.lbl_compact_summary.setMinimumWidth(0)
+        self.lbl_compact_summary.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        cs_lay.addWidget(self.lbl_compact_summary, 1)
+        self.btn_goto_cost_analysis = QPushButton("查看成本与排程")
+        self.btn_goto_cost_analysis.setProperty("compact", "true")
+        self.btn_goto_cost_analysis.setFixedHeight(22)
+        self.btn_goto_cost_analysis.clicked.connect(
+            lambda: self.shell_section_requested.emit("cost")
+        )
+        cs_lay.addWidget(self.btn_goto_cost_analysis, 0)
+        self.compact_summary_bar.setVisible(False)
+        main_lay.addWidget(self.compact_summary_bar)
+
         # Vertical Splitter: Main 6-Tab Workspace (Top) + Collapsible Log Drawer (Bottom)
         self.main_v_splitter = QSplitter(Qt.Orientation.Vertical)
 
         self.tabs = QTabWidget()
         self.tabs.setIconSize(QSize(15, 15))
+        self.tabs.tabBar().setUsesScrollButtons(False)
+        self.tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         self.tabs.addTab(self._build_tab_parts_review(), "1. 零件复审工作台")
 
         self.all_steps_widget = AllStepsTableWidget(palette=self._theme_palette)
@@ -962,7 +1071,15 @@ class MainWindow(QMainWindow):
         f_row2.addWidget(self.cat_filter, 1)
 
         self.review_status_filter = QComboBox()
-        self.review_status_filter.addItems(["全部复审状态", "仅待复审", "仅存疑待核", "仅已调整", "仅已复审"])
+        self.review_status_filter.addItems([
+            "全部复审状态",
+            "仅待复审",
+            "仅存疑待核",
+            "仅已调整",
+            "仅已复审",
+            "仅计入总成本",
+            "仅不计入总成本",
+        ])
         self.review_status_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.review_status_filter.setMinimumContentsLength(6)
         self.review_status_filter.setMinimumWidth(0)
@@ -986,6 +1103,29 @@ class MainWindow(QMainWindow):
         self.btn_select_none.clicked.connect(self._on_deselect_all_parts)
         f_row3.addWidget(self.btn_select_none)
 
+        inclusion_menu = QMenu(self)
+        act_inc_excl_checked = inclusion_menu.addAction("将勾选零件不计入总成本")
+        act_inc_excl_checked.triggered.connect(self._on_batch_exclude_checked)
+        act_inc_incl_checked = inclusion_menu.addAction("将勾选零件恢复计入总成本")
+        act_inc_incl_checked.triggered.connect(self._on_batch_include_checked)
+        act_inc_only_checked = inclusion_menu.addAction("仅计入勾选零件（其余排除）")
+        act_inc_only_checked.triggered.connect(self._on_batch_only_include_checked)
+        act_inc_restore_all = inclusion_menu.addAction("全部恢复计入总成本")
+        act_inc_restore_all.triggered.connect(self._include_all_parts)
+        inclusion_menu.addSeparator()
+        act_inc_new_scheme = inclusion_menu.addAction("按勾选零件新建核算方案...")
+        act_inc_new_scheme.triggered.connect(self._on_scheme_new_from_checked)
+
+        self.btn_inclusion_menu = QToolButton(self)
+        self.btn_inclusion_menu.setText("计入")
+        self.btn_inclusion_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_inclusion_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.btn_inclusion_menu.setProperty("compact", "true")
+        self.btn_inclusion_menu.setFixedHeight(25)
+        self.btn_inclusion_menu.setMenu(inclusion_menu)
+        self.btn_inclusion_menu.setToolTip("批量控制零件是否计入当前核算方案总成本")
+        f_row3.addWidget(self.btn_inclusion_menu)
+
         self.btn_process_only_mode = QPushButton("仅看加工工艺")
         self.btn_process_only_mode.setCheckable(True)
         self.btn_process_only_mode.setProperty("compact", "true")
@@ -1008,7 +1148,7 @@ class MainWindow(QMainWindow):
         self.empty_parts_banner.setVisible(False)
         left_lay.addWidget(self.empty_parts_banner)
 
-        self.parts_table = QTableWidget(0, 17)
+        self.parts_table = QTableWidget(0, 18)
         self.parts_table.setHorizontalHeaderLabels([
             "选",
             "复审状态",
@@ -1027,6 +1167,7 @@ class MainWindow(QMainWindow):
             "模块",
             "净重(kg)",
             "毛坯重(kg)",
+            "计入成本",
         ])
         self.parts_table.setAlternatingRowColors(True)
         self.parts_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -1059,10 +1200,13 @@ class MainWindow(QMainWindow):
             14: 80,
             15: 68,
             16: 74,
+            17: 64,
         }
         for col, width in initial_widths.items():
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             hdr.resizeSection(col, width)
+        # Keep logical indices 0..16 untouched while visually placing "计入成本" (17) beside "选" (0).
+        hdr.moveSection(17, 1)
         left_lay.addWidget(self.parts_table, 1)
         self.tab1_splitter.addWidget(left_pane)
 
@@ -1076,6 +1220,7 @@ class MainWindow(QMainWindow):
         self.review_panel.export_part_requested.connect(self._on_export_single_part)
         self.review_panel.import_part_requested.connect(self._on_import_single_part)
         self.review_panel.print_card_requested.connect(self._on_print_single_part_card)
+        self.review_panel.cost_inclusion_toggled.connect(self._set_part_cost_inclusion)
         self.tab1_splitter.addWidget(self.review_panel)
 
         self.tab1_splitter.setStretchFactor(0, 3)
@@ -1319,13 +1464,135 @@ class MainWindow(QMainWindow):
     def set_kpi_strip_visible(self, visible: bool, *, save: bool = True) -> None:
         """Show or hide the top KPI summary strip and optionally persist preference."""
         flag = bool(visible)
-        self.kpi_strip.setVisible(flag)
+        if self._shell_chrome_compact:
+            self.kpi_strip.setVisible(self._shell_section == "cost")
+        else:
+            self.kpi_strip.setVisible(flag)
         self._ui_prefs.show_kpi_strip = flag
         self.act_toggle_kpi.blockSignals(True)
         self.act_toggle_kpi.setChecked(flag)
         self.act_toggle_kpi.blockSignals(False)
         if save:
             self._persist_ui_prefs()
+
+    @staticmethod
+    def _section_for_tab_index(tab_index: int) -> str:
+        if tab_index in (0, 1):
+            return "process"
+        if tab_index == 2:
+            return "master"
+        return "cost"
+
+    def _navigate_to_tab(self, tab_index: int) -> None:
+        if self._shell_chrome_compact:
+            target_section = self._section_for_tab_index(tab_index)
+            if target_section != self._shell_section:
+                self.set_shell_section(target_section)
+                self.shell_section_requested.emit(target_section)
+        self.tabs.setCurrentIndex(tab_index)
+
+    def set_shell_chrome_compact(self, enabled: bool) -> None:
+        """Toggle compact chrome when hosted inside MultiProjectShellWindow's activity rail."""
+        flag = bool(enabled)
+        self._shell_chrome_compact = flag
+        if flag:
+            self.statusBar().setVisible(False)
+            self._act_btn_theme_menu.setVisible(False)
+            self._act_btn_presets.setVisible(False)
+            self.btn_save_reviews.setObjectName("primaryBtn")
+            self.btn_export_menu.setObjectName("")
+            for btn in (self.btn_save_reviews, self.btn_export_menu):
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+            self._refresh_theme_icons()
+            self.set_shell_section(self._shell_section)
+        else:
+            self.statusBar().setVisible(True)
+            self._act_btn_theme_menu.setVisible(True)
+            self._act_btn_presets.setVisible(True)
+            self.btn_save_reviews.setObjectName("accentBtn")
+            self.btn_export_menu.setObjectName("successBtn")
+            for btn in (self.btn_save_reviews, self.btn_export_menu):
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+            self.compact_summary_bar.setVisible(False)
+            self.main_toolbar.setVisible(True)
+            self._act_cb_cost_scheme.setVisible(True)
+            self._act_btn_cost_schemes.setVisible(True)
+            self._act_cb_rate_profile.setVisible(True)
+            self.tabs.tabBar().setVisible(True)
+            for i in range(self.tabs.count()):
+                self.tabs.setTabVisible(i, True)
+            for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
+                card.setVisible(not self._process_only_mode)
+            self.kpi_strip.setVisible(self._ui_prefs.show_kpi_strip)
+            self._refresh_theme_icons()
+
+    def set_shell_section(self, section: str) -> None:
+        """Switch visible tabs and chrome for shell sections: process, cost, or master."""
+        sec = section if section in ("process", "cost", "master") else "process"
+        self._shell_section = sec
+        if sec == "process":
+            visible_indices = (0, 1)
+            default_idx = 0
+            self.main_toolbar.setVisible(True)
+            self._act_cb_cost_scheme.setVisible(True)
+            self._act_btn_cost_schemes.setVisible(True)
+            self._act_cb_rate_profile.setVisible(False)
+            for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
+                card.setVisible(not self._process_only_mode)
+            self.kpi_strip.setVisible(False)
+            self.compact_summary_bar.setVisible(self._shell_chrome_compact)
+            for i in visible_indices:
+                if i < self.tabs.count():
+                    self.tabs.setTabVisible(i, True)
+            if self.tabs.currentIndex() not in visible_indices:
+                self.tabs.setCurrentIndex(default_idx)
+            for i in range(self.tabs.count()):
+                if i not in visible_indices:
+                    self.tabs.setTabVisible(i, False)
+            self.tabs.tabBar().setVisible(True)
+        elif sec == "cost":
+            visible_indices = (3, 4, 5)
+            default_idx = 3
+            self.main_toolbar.setVisible(True)
+            self._act_cb_cost_scheme.setVisible(True)
+            self._act_btn_cost_schemes.setVisible(True)
+            self._act_cb_rate_profile.setVisible(True)
+            for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
+                card.setVisible(True)
+            self.kpi_strip.setVisible(True)
+            self.compact_summary_bar.setVisible(False)
+            for i in visible_indices:
+                if i < self.tabs.count():
+                    self.tabs.setTabVisible(i, True)
+            if self.tabs.currentIndex() not in visible_indices:
+                self.tabs.setCurrentIndex(default_idx)
+            for i in range(self.tabs.count()):
+                if i not in visible_indices:
+                    self.tabs.setTabVisible(i, False)
+            self.tabs.tabBar().setVisible(True)
+        else:
+            self.main_toolbar.setVisible(False)
+            self._act_cb_cost_scheme.setVisible(False)
+            self._act_btn_cost_schemes.setVisible(False)
+            self.kpi_strip.setVisible(False)
+            self.compact_summary_bar.setVisible(False)
+            if 2 < self.tabs.count():
+                self.tabs.setTabVisible(2, True)
+                self.tabs.setCurrentIndex(2)
+            for i in range(self.tabs.count()):
+                if i != 2:
+                    self.tabs.setTabVisible(i, False)
+            self.tabs.tabBar().setVisible(False)
+
+    def apply_shared_rates(self, cfg: ShopRatesConfig) -> None:
+        """Apply rates broadcast from another shell tab without re-emitting rates_changed."""
+        self._rates = cfg.model_copy(deep=True)
+        self.rate_settings.load_rates(self._rates)
+        self.review_panel.set_rates(self._rates)
+        self._sync_rate_profile_combo(self._rates.preset_name)
+        self.recalculate()
 
     def set_log_drawer_visible(self, visible: bool, *, save: bool = True) -> None:
         """Expand or collapse the bottom activity log drawer and optionally persist preference."""
@@ -1364,7 +1631,9 @@ class MainWindow(QMainWindow):
         self.btn_project_library.setIcon(make_icon("database", fg, disabled_color=dis, size=15))
         self.btn_save_reviews.setIcon(make_icon("save", white, disabled_color=dis, size=15))
         self.btn_recalc.setIcon(make_icon("refresh", fg, disabled_color=dis, size=15))
-        self.btn_export_menu.setIcon(make_icon("export", white, disabled_color=dis, size=15))
+        export_icon_fg = fg if self._shell_chrome_compact else white
+        self.btn_export_menu.setIcon(make_icon("export", export_icon_fg, disabled_color=dis, size=15))
+        self.btn_cost_schemes.setIcon(make_icon("layers", fg, disabled_color=dis, size=15))
         self.btn_presets.setIcon(make_icon("sliders", fg, disabled_color=dis, size=15))
         self.btn_theme_menu.setIcon(make_icon("palette", fg, disabled_color=dis, size=15))
 
@@ -1432,6 +1701,9 @@ class MainWindow(QMainWindow):
 
         self._refresh_theme_icons()
         self._refresh_status_pills()
+        if self._shell_chrome_compact:
+            self.statusBar().setVisible(False)
+            self.set_shell_section(self._shell_section)
 
         if self.result is not None:
             self._restyle_parts_table()
@@ -1472,6 +1744,25 @@ class MainWindow(QMainWindow):
 
         short_theme = self._theme_palette.label.split(" (", 1)[0]
         self.btn_status_theme.setText(f"主题: {short_theme}")
+
+        if self.result is not None:
+            res = self.result
+            self.lbl_compact_summary.setText(
+                f"方案：{res.active_scheme_name} ({res.included_part_types}/{res.total_part_types}) · "
+                f"总工时 {res.total_hours:,.1f} h · "
+                f"材料 ¥{res.total_material_cost:,.0f} · "
+                f"加工 ¥{res.total_machining_cost + res.total_welding_cost:,.0f} · "
+                f"复审 {res.reviewed_part_count}/{res.total_part_types}"
+            )
+            status_text = (
+                f"方案: {res.active_scheme_name} ({res.included_part_types}/{res.total_part_types})"
+                f" | 复审: {res.reviewed_part_count}/{res.total_part_types}"
+                f" | 工艺库: {self.db.db_path.name}"
+            )
+        else:
+            self.lbl_compact_summary.setText("方案：默认全套方案 (0/0) · 总工时 0.0 h · 材料 ¥0 · 加工 ¥0 · 复审 0/0")
+            status_text = f"复审: 0/0 | 工艺库: {self.db.db_path.name}"
+        self.shell_status_text_changed.emit(status_text)
 
     def set_sync_companion_docs(self, enabled: bool, *, save: bool = True) -> None:
         """Toggle automatic saving of companion docs into `<drawing_root>/_工艺文档`."""
@@ -1678,6 +1969,8 @@ class MainWindow(QMainWindow):
                 )
         saved_presets = self._rates.save_all_presets(self.config_dir)
         self.db.save_presets_snapshot(self._rates)
+        if self.project_key:
+            self._save_costing_schemes()
 
         if self.result is not None and self.project_key and (self.result.parts or not self._external_mode):
             self.last_project_id = self.db.save_project_state(
@@ -1889,6 +2182,13 @@ class MainWindow(QMainWindow):
             next_project_name = bom_path.stem
 
         next_findings = audit_bom(next_parts, xlsx_path=bom_path)
+        next_schemes, next_active_scheme_id = self._load_costing_schemes_for_project(
+            next_project_key
+        )
+        active_scheme = next(
+            (s for s in next_schemes if s.scheme_id == next_active_scheme_id),
+            next_schemes[0],
+        )
         next_result = analyze_project(
             next_parts,
             next_purchased,
@@ -1898,6 +2198,9 @@ class MainWindow(QMainWindow):
             bom_path=str(bom_path),
             specs_dir=str(specs_dir or ""),
             review_overrides=resolved_reviews,
+            excluded_drawing_nos=active_scheme.excluded_drawing_nos,
+            scheme_id=active_scheme.scheme_id,
+            scheme_name=active_scheme.name,
         )
 
         # Commit project state transactionally only after parsing & analysis succeed
@@ -1914,7 +2217,10 @@ class MainWindow(QMainWindow):
         self._audit_findings = next_findings
         self._part_reviews = resolved_reviews
         self._reviews_dirty = False
+        self._costing_schemes = next_schemes
+        self._active_scheme_id = next_active_scheme_id
         self.result = next_result
+        self._checked_drawing_nos.intersection_update({p.drawing_no for p in next_parts})
         if used_legacy_migration:
             self._legacy_reviews_migrated = True
 
@@ -2020,6 +2326,21 @@ class MainWindow(QMainWindow):
         )
         next_bom_path = Path(bom_path) if (bom_path and str(bom_path).strip()) else None
 
+        if same_external_project:
+            next_schemes = [s.model_copy(deep=True) for s in self._costing_schemes]
+            next_active_scheme_id = self._active_scheme_id
+        else:
+            next_schemes, next_active_scheme_id = self._load_costing_schemes_for_project(
+                next_project_key
+            )
+        if not next_schemes:
+            next_schemes = [CostingScheme(scheme_id="default", name="默认全套方案")]
+            next_active_scheme_id = "default"
+        active_scheme = next(
+            (s for s in next_schemes if s.scheme_id == next_active_scheme_id),
+            next_schemes[0],
+        )
+
         next_result = analyze_project(
             next_parts,
             next_purchased,
@@ -2029,6 +2350,9 @@ class MainWindow(QMainWindow):
             bom_path=str(next_bom_path or ""),
             specs_dir="",
             review_overrides=loaded_reviews,
+            excluded_drawing_nos=active_scheme.excluded_drawing_nos,
+            scheme_id=active_scheme.scheme_id,
+            scheme_name=active_scheme.name,
         )
 
         self.export_dir = exp_dir
@@ -2046,6 +2370,8 @@ class MainWindow(QMainWindow):
         self._audit_findings = []
         self._part_reviews = loaded_reviews
         self._reviews_dirty = next_reviews_dirty
+        self._costing_schemes = next_schemes
+        self._active_scheme_id = next_active_scheme_id
         self.result = next_result
 
         valid_dnos = {p.drawing_no for p in next_parts}
@@ -2082,11 +2408,15 @@ class MainWindow(QMainWindow):
             )
         self.statusBar().showMessage(msg)
         self.append_log(msg)
+        if self._shell_chrome_compact:
+            self.statusBar().setVisible(False)
+            self.set_shell_section(self._shell_section)
         return next_result
 
     def recalculate(self) -> None:
         if not self._raw_parts and not self._external_mode:
             return
+        active_scheme = self._active_costing_scheme()
         self.result = analyze_project(
             self._raw_parts,
             self._purchased_items,
@@ -2096,19 +2426,302 @@ class MainWindow(QMainWindow):
             bom_path=str(self.bom_path or ""),
             specs_dir=str(self.specs_dir or ""),
             review_overrides=self._part_reviews,
+            excluded_drawing_nos=active_scheme.excluded_drawing_nos,
+            scheme_id=active_scheme.scheme_id,
+            scheme_name=active_scheme.name,
         )
         self._refresh_all_views()
+
+    # ------------------------------------------------------------------
+    # Costing Scheme Management & Per-Part Cost Exclusion
+    # ------------------------------------------------------------------
+    def _active_costing_scheme(self) -> CostingScheme:
+        for sch in self._costing_schemes:
+            if sch.scheme_id == self._active_scheme_id:
+                return sch
+        if not self._costing_schemes:
+            self._costing_schemes = [CostingScheme(scheme_id="default", name="默认全套方案")]
+        self._active_scheme_id = self._costing_schemes[0].scheme_id
+        return self._costing_schemes[0]
+
+    def _load_costing_schemes_for_project(
+        self, project_key: str
+    ) -> Tuple[List[CostingScheme], str]:
+        if not project_key:
+            return [CostingScheme(scheme_id="default", name="默认全套方案")], "default"
+        try:
+            schemes, active_id = self.db.load_project_costing_schemes(project_key)
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            logger.warning("Failed loading costing schemes for %r: %s", project_key, exc)
+            return [CostingScheme(scheme_id="default", name="默认全套方案")], "default"
+        if not schemes:
+            return [CostingScheme(scheme_id="default", name="默认全套方案")], "default"
+        valid_ids = {s.scheme_id for s in schemes}
+        if active_id not in valid_ids:
+            active_id = schemes[0].scheme_id
+        return schemes, active_id
+
+    def _save_costing_schemes(self) -> None:
+        if not self.project_key:
+            return
+        try:
+            self.db.save_project_costing_schemes(
+                self.project_key,
+                self._costing_schemes,
+                self._active_scheme_id,
+            )
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            logger.warning("Failed saving costing schemes for %r: %s", self.project_key, exc)
+            self.append_log(f"[警告] 保存核算方案失败：{exc}")
+
+    def _sync_cost_scheme_combo(self) -> None:
+        if not hasattr(self, "cb_cost_scheme"):
+            return
+        total_parts = len(self._raw_parts)
+        valid_dnos = {p.drawing_no for p in self._raw_parts}
+        self._syncing_cost_scheme = True
+        try:
+            self.cb_cost_scheme.clear()
+            selected_idx = 0
+            for idx, sch in enumerate(self._costing_schemes):
+                excl_in_proj = sum(1 for d in sch.excluded_drawing_nos if d in valid_dnos)
+                inc_cnt = max(0, total_parts - excl_in_proj)
+                self.cb_cost_scheme.addItem(f"{sch.name} ({inc_cnt}/{total_parts})", sch.scheme_id)
+                if sch.scheme_id == self._active_scheme_id:
+                    selected_idx = idx
+            self.cb_cost_scheme.setCurrentIndex(selected_idx)
+            active = self._active_costing_scheme()
+            excl_active = sum(1 for d in active.excluded_drawing_nos if d in valid_dnos)
+            self.cb_cost_scheme.setToolTip(
+                f"当前核算方案：{active.name}\n计入 {max(0, total_parts - excl_active)} / {total_parts} 种零件，排除 {excl_active} 种"
+            )
+            self._act_scheme_delete.setEnabled(len(self._costing_schemes) > 1)
+        finally:
+            self._syncing_cost_scheme = False
+
+    def _on_cost_scheme_combo_changed(self, idx: int) -> None:
+        if self._syncing_cost_scheme or idx < 0:
+            return
+        sid = str(self.cb_cost_scheme.itemData(idx) or "").strip()
+        if not sid or sid == self._active_scheme_id:
+            return
+        if not any(s.scheme_id == sid for s in self._costing_schemes):
+            return
+        self._active_scheme_id = sid
+        self._save_costing_schemes()
+        self.recalculate()
+        active = self._active_costing_scheme()
+        self.append_log(f"已切换核算方案：{active.name}")
+
+    def _set_part_cost_inclusion(self, drawing_no: str, included: bool) -> None:
+        dno = str(drawing_no or "").strip()
+        if not dno:
+            return
+        active = self._active_costing_scheme()
+        excl = set(active.excluded_drawing_nos)
+        changed = False
+        if included:
+            if dno in excl:
+                excl.discard(dno)
+                changed = True
+        else:
+            if dno not in excl:
+                excl.add(dno)
+                changed = True
+        if not changed:
+            return
+        active.excluded_drawing_nos = sorted(excl)
+        self._save_costing_schemes()
+        self.recalculate()
+        state_lbl = "恢复计入总成本" if included else "不计入总成本"
+        self.append_log(f"方案「{active.name}」：{dno} 已设置为{state_lbl}。")
+
+    def _batch_set_cost_inclusion(self, drawing_nos: Collection[str], included: bool) -> None:
+        targets = {str(d or "").strip() for d in drawing_nos if str(d or "").strip()}
+        if not targets:
+            QMessageBox.information(self, "未勾选零件", "请先在左侧列表「选」列勾选需要操作的零件。")
+            return
+        active = self._active_costing_scheme()
+        excl = set(active.excluded_drawing_nos)
+        if included:
+            excl -= targets
+        else:
+            excl |= targets
+        active.excluded_drawing_nos = sorted(excl)
+        self._save_costing_schemes()
+        self.recalculate()
+        action_lbl = "恢复计入" if included else "不计入"
+        self.append_log(f"方案「{active.name}」：已批量将 {len(targets)} 种零件设为{action_lbl}总成本。")
+
+    def _only_include_drawings(self, keep_drawing_nos: Collection[str]) -> None:
+        valid_dnos = {p.drawing_no for p in self._raw_parts}
+        keep = {
+            str(d or "").strip()
+            for d in keep_drawing_nos
+            if str(d or "").strip() in valid_dnos
+        }
+        if not keep:
+            QMessageBox.information(self, "未勾选零件", "请先勾选要保留计入总成本的零件。")
+            return
+        active = self._active_costing_scheme()
+        active.excluded_drawing_nos = [p.drawing_no for p in self._raw_parts if p.drawing_no not in keep]
+        self._save_costing_schemes()
+        self.recalculate()
+        self.append_log(f"方案「{active.name}」：已设置为仅计入 {len(keep)} 种勾选零件。")
+
+    def _include_all_parts(self) -> None:
+        active = self._active_costing_scheme()
+        if not active.excluded_drawing_nos:
+            return
+        active.excluded_drawing_nos = []
+        self._save_costing_schemes()
+        self.recalculate()
+        self.append_log(f"方案「{active.name}」：已恢复全部零件计入总成本。")
+
+    def _on_batch_exclude_checked(self) -> None:
+        self._batch_set_cost_inclusion(self._checked_drawing_nos, included=False)
+
+    def _on_batch_include_checked(self) -> None:
+        self._batch_set_cost_inclusion(self._checked_drawing_nos, included=True)
+
+    def _on_batch_only_include_checked(self) -> None:
+        self._only_include_drawings(self._checked_drawing_nos)
+
+    def _create_scheme(
+        self, name: str, excluded_drawing_nos: List[str], notes: str = ""
+    ) -> CostingScheme:
+        sch = CostingScheme(
+            scheme_id=make_scheme_id(),
+            name=name.strip(),
+            excluded_drawing_nos=excluded_drawing_nos,
+            notes=notes,
+        )
+        self._costing_schemes.append(sch)
+        self._active_scheme_id = sch.scheme_id
+        self._save_costing_schemes()
+        self.recalculate()
+        self.append_log(
+            f"已新建并切换到核算方案「{sch.name}」（排除 {len(sch.excluded_drawing_nos)} 种零件）。"
+        )
+        return sch
+
+    def _on_scheme_new_full(self) -> None:
+        name, ok = QInputDialog.getText(
+            self, "新建全套核算方案", "请输入方案名称（默认计入全部零件）：", text="新全套方案"
+        )
+        if not ok or not name.strip():
+            return
+        self._create_scheme(name.strip(), [])
+
+    def _on_scheme_duplicate_current(self) -> None:
+        cur = self._active_costing_scheme()
+        name, ok = QInputDialog.getText(
+            self, "复制当前核算方案", "请输入副本方案名称：", text=f"{cur.name} 副本"
+        )
+        if not ok or not name.strip():
+            return
+        self._create_scheme(name.strip(), list(cur.excluded_drawing_nos), notes=cur.notes)
+
+    def _on_scheme_new_from_checked(self) -> None:
+        valid_dnos = {p.drawing_no for p in self._raw_parts}
+        checked_valid = {d for d in self._checked_drawing_nos if d in valid_dnos}
+        if not checked_valid:
+            QMessageBox.information(
+                self, "未勾选零件", "请先在左侧列表「选」列勾选要计入新方案的零件。"
+            )
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            "按勾选零件新建方案",
+            f"将仅计入已勾选的 {len(checked_valid)} 种零件，请输入新方案名称：",
+            text="勾选子集方案",
+        )
+        if not ok or not name.strip():
+            return
+        excluded = [
+            p.drawing_no
+            for p in self._raw_parts
+            if p.drawing_no not in checked_valid
+        ]
+        self._create_scheme(name.strip(), excluded, notes="按勾选零件新建")
+
+    def _on_scheme_rename_current(self) -> None:
+        cur = self._active_costing_scheme()
+        name, ok = QInputDialog.getText(
+            self, "重命名当前方案", "请输入新的方案名称：", text=cur.name
+        )
+        if not ok or not name.strip():
+            return
+        cur.name = name.strip()
+        self._save_costing_schemes()
+        self.recalculate()
+        self.append_log(f"当前核算方案已重命名为「{cur.name}」。")
+
+    def _on_scheme_delete_current(self) -> None:
+        if len(self._costing_schemes) <= 1:
+            return
+        cur = self._active_costing_scheme()
+        ans = QMessageBox.question(
+            self,
+            "删除当前核算方案",
+            f"确认删除核算方案「{cur.name}」吗？（不会删除任何零件数据）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._costing_schemes = [
+            s for s in self._costing_schemes if s.scheme_id != cur.scheme_id
+        ]
+        self._active_scheme_id = self._costing_schemes[0].scheme_id
+        self._save_costing_schemes()
+        self.recalculate()
+        self.append_log(f"已删除核算方案「{cur.name}」，当前切换至「{self._active_costing_scheme().name}」。")
+
+    def _on_schemes_dialog_changed(
+        self, schemes: List[CostingScheme], active_scheme_id: str
+    ) -> None:
+        if not schemes:
+            return
+        self._costing_schemes = [s.model_copy(deep=True) for s in schemes]
+        valid_ids = {s.scheme_id for s in self._costing_schemes}
+        self._active_scheme_id = (
+            active_scheme_id if active_scheme_id in valid_ids else self._costing_schemes[0].scheme_id
+        )
+        self._save_costing_schemes()
+        self.recalculate()
+
+    def _open_costing_scheme_dialog(self) -> None:
+        dlg = CostingSchemeCompareDialog(
+            parts=self._raw_parts,
+            purchased_items=self._purchased_items,
+            rates=self._rates,
+            audit_findings=self._audit_findings,
+            review_overrides=self._part_reviews,
+            project_name=self.project_name,
+            schemes=self._costing_schemes,
+            active_scheme_id=self._active_scheme_id,
+            palette=self._theme_palette,
+            parent=self,
+        )
+        dlg.schemes_changed.connect(self._on_schemes_dialog_changed)
+        dlg.exec()
+        dlg.deleteLater()
 
     def import_reviewed_excel(self, xlsx_path: Path) -> int:
         """Import a user-edited Master Excel workbook (including Sheet 7 equipment catalog), persist, and recalculate."""
         if not self._raw_parts:
             raise RuntimeError("请先载入项目后再导入已复审 Excel。")
+        active_scheme = self._active_costing_scheme()
         baseline = analyze_project(
             self._raw_parts,
             self._purchased_items,
             self._rates,
             audit_findings=self._audit_findings,
             project_name=self.project_name,
+            excluded_drawing_nos=active_scheme.excluded_drawing_nos,
+            scheme_id=active_scheme.scheme_id,
+            scheme_name=active_scheme.name,
         )
         imported, imported_catalog = import_reviewed_workbook_with_catalog(
             xlsx_path, base_parts=baseline.parts, rates=self._rates
@@ -2150,18 +2763,29 @@ class MainWindow(QMainWindow):
         vat_tag = "含税" if res.rates.include_vat else "未税"
         self.kpi_quote_title.setText(f"最终{vat_tag}总报价")
         self.kpi_quote_val.setText(f"¥{res.grand_total_quote:,.2f}")
-        quote_sub = f"单台 ¥{res.unit_machine_quote:,.0f} | 直接成本 ¥{res.direct_cost_subtotal:,.0f}"
+        quote_sub = (
+            f"{res.active_scheme_name} ({res.included_part_types}/{res.total_part_types}) | "
+            f"单台 ¥{res.unit_machine_quote:,.0f}"
+        )
         self.kpi_quote_sub.setText(quote_sub)
-        self.kpi_quote_sub.setToolTip(quote_sub)
+        self.kpi_quote_sub.setToolTip(
+            f"核算方案：{res.active_scheme_name}（计入 {res.included_part_types} / 排除 {res.excluded_part_types} 种）\n"
+            f"单台 ¥{res.unit_machine_quote:,.2f} | 直接成本 ¥{res.direct_cost_subtotal:,.2f}"
+        )
 
         self.kpi_self_val.setText(f"¥{res.self_made_cost:,.2f}")
         self_sub = (
+            f"计入{res.included_part_types}/排{res.excluded_part_types} | "
             f"材料 ¥{res.total_material_cost:,.0f} | "
-            f"加工/焊 ¥{res.total_machining_cost + res.total_welding_cost:,.0f} | "
-            f"热/表 ¥{res.total_heat_treat_cost + res.total_surface_treat_cost:,.0f}"
+            f"加工/焊 ¥{res.total_machining_cost + res.total_welding_cost:,.0f}"
         )
         self.kpi_self_sub.setText(self_sub)
-        self.kpi_self_sub.setToolTip(self_sub)
+        self.kpi_self_sub.setToolTip(
+            f"核算方案：{res.active_scheme_name}（计入 {res.included_part_types} / 排除 {res.excluded_part_types} 种）\n"
+            f"材料 ¥{res.total_material_cost:,.2f} | "
+            f"加工/焊 ¥{res.total_machining_cost + res.total_welding_cost:,.2f} | "
+            f"热/表 ¥{res.total_heat_treat_cost + res.total_surface_treat_cost:,.2f}"
+        )
 
         self.kpi_pur_val.setText(f"¥{res.purchased_cost:,.2f}")
         pur_sub = f"共 {len(res.purchased_items)} 项外购/标准件 | 整机装配 ¥{res.final_assembly_cost:,.0f}"
@@ -2191,6 +2815,7 @@ class MainWindow(QMainWindow):
         self.kpi_audit_sub.setText(audit_sub)
         self.kpi_audit_sub.setToolTip(audit_sub)
 
+        self._sync_cost_scheme_combo()
         self._refresh_status_pills()
         self._refresh_empty_banner(res)
         self._populate_parts_table()
@@ -2234,22 +2859,27 @@ class MainWindow(QMainWindow):
         for col_i in (8, 9, 10, 11, 12, 13):
             self.parts_table.setColumnHidden(col_i, flag)
 
-        # Hide cost KPI cards while preserving hours/review/audit cards
+        # Hide cost KPI cards while preserving hours/review/audit cards (keep visible in shell cost section)
+        show_cost_cards = (not flag) or (self._shell_chrome_compact and self._shell_section == "cost")
         for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
-            card.setVisible(not flag)
+            card.setVisible(show_cost_cards)
 
         self.review_panel.set_process_only_mode(flag)
 
     def _on_parts_table_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._updating_parts_table or item.column() != 0:
+        if self._updating_parts_table:
             return
+        col = item.column()
         dno = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
         if not dno:
             return
-        if item.checkState() == Qt.CheckState.Checked:
-            self._checked_drawing_nos.add(dno)
-        else:
-            self._checked_drawing_nos.discard(dno)
+        if col == 0:
+            if item.checkState() == Qt.CheckState.Checked:
+                self._checked_drawing_nos.add(dno)
+            else:
+                self._checked_drawing_nos.discard(dno)
+        elif col == 17:
+            self._set_part_cost_inclusion(dno, item.checkState() == Qt.CheckState.Checked)
 
     def _on_select_all_parts(self) -> None:
         self._updating_parts_table = True
@@ -2317,14 +2947,42 @@ class MainWindow(QMainWindow):
             item.setBackground(QBrush())
             item.setForeground(QColor(p.text_muted))
 
+    def _apply_excluded_row_style(self, row: int, included: bool) -> None:
+        pal = self._theme_palette
+        for c in range(self.parts_table.columnCount()):
+            if c in (0, 17):
+                continue
+            cell = self.parts_table.item(row, c)
+            if cell is None:
+                continue
+            font = QFont(cell.font())
+            if not included:
+                font.setStrikeOut(8 <= c <= 13)
+                cell.setFont(font)
+                cell.setForeground(QColor(pal.text_disabled))
+                cell.setToolTip("当前方案不计入总成本（仍保留独立工艺与参考成本）")
+            else:
+                font.setStrikeOut(False)
+                cell.setFont(font)
+                cell.setToolTip("")
+                if c != 1:
+                    cell.setForeground(QBrush())
+
     def _restyle_parts_table(self) -> None:
-        """Update theme-dependent status cell colors in-place without disturbing active edits."""
+        """Update theme-dependent status cell colors and excluded-row styles in-place."""
         self._updating_parts_table = True
         try:
             for r in range(self.parts_table.rowCount()):
                 st_item = self.parts_table.item(r, 1)
                 if st_item is not None:
                     self._apply_parts_status_cell(st_item, st_item.text())
+                inc_item = self.parts_table.item(r, 17)
+                included = (
+                    inc_item.checkState() == Qt.CheckState.Checked
+                    if inc_item is not None
+                    else True
+                )
+                self._apply_excluded_row_style(r, included)
         finally:
             self._updating_parts_table = False
 
@@ -2351,6 +3009,10 @@ class MainWindow(QMainWindow):
             if verified_only and not p.has_json_spec:
                 continue
             if want_status and p.review_status != want_status:
+                continue
+            if rev_mode == "仅计入总成本" and not p.included_in_cost:
+                continue
+            if rev_mode == "仅不计入总成本" and p.included_in_cost:
                 continue
             if cat_mode == "仅焊接父件" and not p.is_weldment_parent:
                 continue
@@ -2405,6 +3067,25 @@ class MainWindow(QMainWindow):
                 self.parts_table.setItem(r, 14, QTableWidgetItem(p.module))
                 self.parts_table.setItem(r, 15, _NumericItem(f"{p.effective_weight_kg:.2f}", p.effective_weight_kg))
                 self.parts_table.setItem(r, 16, _NumericItem(f"{p.blank_weight_kg:.2f}", p.blank_weight_kg))
+
+                inc_item = QTableWidgetItem()
+                inc_item.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                )
+                inc_item.setCheckState(
+                    Qt.CheckState.Checked if p.included_in_cost else Qt.CheckState.Unchecked
+                )
+                inc_item.setData(Qt.ItemDataRole.UserRole, p.drawing_no)
+                inc_item.setToolTip(
+                    "已计入当前核算方案总成本"
+                    if p.included_in_cost
+                    else "当前方案不计入总成本（仍保留独立工艺与参考成本）"
+                )
+                self.parts_table.setItem(r, 17, inc_item)
+                if not p.included_in_cost:
+                    self._apply_excluded_row_style(r, False)
 
             self.parts_table.setSortingEnabled(True)
             self.filter_count_lbl.setText(f"{len(filtered)} / {len(res.parts)} 项")
@@ -2462,6 +3143,27 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
+        sub_inc = menu.addMenu("核算方案计入控制")
+        if part.included_in_cost:
+            act_toggle_one = sub_inc.addAction("本件不计入当前方案总成本")
+            act_toggle_one.triggered.connect(
+                lambda _c=False, dno=part.drawing_no: self._set_part_cost_inclusion(dno, False)
+            )
+        else:
+            act_toggle_one = sub_inc.addAction("本件恢复计入当前方案总成本")
+            act_toggle_one.triggered.connect(
+                lambda _c=False, dno=part.drawing_no: self._set_part_cost_inclusion(dno, True)
+            )
+        sub_inc.addSeparator()
+        sub_inc.addAction("将勾选零件不计入总成本").triggered.connect(self._on_batch_exclude_checked)
+        sub_inc.addAction("将勾选零件恢复计入总成本").triggered.connect(self._on_batch_include_checked)
+        sub_inc.addAction("仅计入勾选零件（其余排除）").triggered.connect(self._on_batch_only_include_checked)
+        sub_inc.addAction("全部恢复计入总成本").triggered.connect(self._include_all_parts)
+        sub_inc.addSeparator()
+        sub_inc.addAction("按勾选零件新建核算方案...").triggered.connect(self._on_scheme_new_from_checked)
+
+        menu.addSeparator()
+
         act_steps = menu.addAction(
             make_icon("layers", fg, disabled_color=dis, size=14),
             "在全工序明细中查看该零件",
@@ -2508,14 +3210,14 @@ class MainWindow(QMainWindow):
         self.append_log(f"零件 {drawing_no} 已标记为「{status}」。")
 
     def _jump_to_tab2_for_part(self, drawing_no: str) -> None:
-        self.tabs.setCurrentIndex(1)
+        self._navigate_to_tab(1)
         self.all_steps_widget.wc_filter.setCurrentIndex(0)
         self.all_steps_widget.equip_filter.setCurrentIndex(0)
         self.all_steps_widget.status_filter.setCurrentIndex(0)
         self.all_steps_widget.search_edit.setText(drawing_no)
 
     def _on_jump_to_part_from_tab2(self, drawing_no: str) -> None:
-        self.tabs.setCurrentIndex(0)
+        self._navigate_to_tab(0)
         if not self.select_part_by_drawing_no(drawing_no):
             # Clear Tab 1 filters if target part was hidden
             self.search_edit.blockSignals(True)
@@ -2549,7 +3251,7 @@ class MainWindow(QMainWindow):
         """Switch to Tab 1 and select the next unreviewed or flagged part."""
         if self.result is None:
             return
-        self.tabs.setCurrentIndex(0)
+        self._navigate_to_tab(0)
         cur = self._selected_drawing_no or ""
         self._on_advance_next_unreviewed(cur)
 
@@ -2600,6 +3302,10 @@ class MainWindow(QMainWindow):
             )
 
     def _on_tab_changed(self, tab_index: int) -> None:
+        if self._shell_chrome_compact and not self.tabs.isTabVisible(tab_index):
+            target_sec = self._section_for_tab_index(tab_index)
+            self.set_shell_section(target_sec)
+            self.shell_section_requested.emit(target_sec)
         if self.result is None:
             return
         if tab_index != 0:
@@ -2725,15 +3431,15 @@ class MainWindow(QMainWindow):
     # Review & Inline Editing Handlers
     # ------------------------------------------------------------------
     def _on_menu_confirm_next(self) -> None:
-        self.tabs.setCurrentIndex(0)
+        self._navigate_to_tab(0)
         self.review_panel.confirm_and_next()
 
     def _on_menu_flag_current(self) -> None:
-        self.tabs.setCurrentIndex(0)
+        self._navigate_to_tab(0)
         self.review_panel.mark_flagged()
 
     def _on_menu_reset_current(self) -> None:
-        self.tabs.setCurrentIndex(0)
+        self._navigate_to_tab(0)
         self.review_panel.reset_part_override()
 
     def _on_part_override_updated(self, drawing_no: str, override: PartReviewOverride) -> None:
@@ -2929,7 +3635,7 @@ class MainWindow(QMainWindow):
             return False
         resolved = str(Path(bp_path).resolve())
         try:
-            os.startfile(resolved)
+            open_path_in_os(resolved)
             return True
         except OSError as exc:
             self.append_log(f"[打开失败] 原蓝图文件 ({resolved}): {exc}")
@@ -2946,7 +3652,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "目录不存在", f"{label}不存在：\n{target_dir}")
             return False
         try:
-            os.startfile(str(target_dir.resolve()))
+            open_path_in_os(target_dir.resolve())
             return True
         except OSError as exc:
             self.append_log(f"[打开失败] {label} ({target_dir}): {exc}")
@@ -3363,6 +4069,8 @@ class MainWindow(QMainWindow):
     def export_database_file(self, path: Path) -> Path:
         """Flush active presets snapshot and atomically export the active database to .db/.sqlite or .json."""
         self.db.save_presets_snapshot(self._rates)
+        if self.project_key:
+            self._save_costing_schemes()
         self.db.checkpoint()
         out = self.db.export_database(path)
         self.append_log(f"已导出设备零件数据库备份：{out}")

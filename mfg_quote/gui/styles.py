@@ -18,17 +18,44 @@ _CHECK_WHITE_SVG = (
 )
 
 
-def _ensure_checkmark_svg_path() -> str:
-    """Return a local SVG path for crisp QSS checkbox checkmarks across Qt backends."""
-    asset_path = Path(tempfile.gettempdir()) / "mfg_quote_ui_assets" / "check_white.svg"
+def _ensure_ui_svg_path(filename: str, svg_markup: str) -> str:
+    """Materialize a small local SVG asset for crisp QSS rendering across Qt backends."""
+    asset_path = Path(tempfile.gettempdir()) / "mfg_quote_ui_assets" / filename
     try:
-        if not asset_path.is_file() or asset_path.read_text(encoding="utf-8") != _CHECK_WHITE_SVG:
+        if not asset_path.is_file() or asset_path.read_text(encoding="utf-8") != svg_markup:
             asset_path.parent.mkdir(parents=True, exist_ok=True)
-            asset_path.write_text(_CHECK_WHITE_SVG, encoding="utf-8")
+            asset_path.write_text(svg_markup, encoding="utf-8")
         return asset_path.as_posix()
     except OSError as exc:
-        logger.warning("Failed to materialize checkbox checkmark SVG asset: %s", exc)
+        logger.warning("Failed to materialize UI SVG asset %s: %s", filename, exc)
         return ""
+
+
+def _ensure_checkmark_svg_path() -> str:
+    """Return a local SVG path for crisp QSS checkbox checkmarks across Qt backends."""
+    return _ensure_ui_svg_path("check_white.svg", _CHECK_WHITE_SVG)
+
+
+def _ensure_chevron_svg_path(direction: str, color: str) -> str:
+    """Return a local SVG path for crisp spinbox up/down chevron arrows keyed by color."""
+    if direction == "up":
+        path_d = "M2 6.8L5 3.4L8 6.8"
+    elif direction == "down":
+        path_d = "M2 3.2L5 6.6L8 3.2"
+    else:
+        raise ValueError(f"Unsupported chevron direction: {direction!r}")
+    color_slug = "".join(ch for ch in color.lower() if ch.isalnum()) or "default"
+    svg_markup = (
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+        f"<path d='{path_d}' fill='none' stroke='{color}' "
+        "stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>"
+    )
+    return _ensure_ui_svg_path(f"chevron_{direction}_{color_slug}.svg", svg_markup)
+
+
+def _qss_image_rule(svg_path: str) -> str:
+    return f'image: url("{svg_path}");' if svg_path else "image: none;"
 
 
 @dataclass(frozen=True)
@@ -471,6 +498,12 @@ def get_theme_qss(theme_id: str) -> str:
     p = get_theme_palette(theme_id)
     check_svg_url = _ensure_checkmark_svg_path()
     check_img_rule = f'\n    image: url("{check_svg_url}");' if check_svg_url else ""
+    spin_up_img = _qss_image_rule(_ensure_chevron_svg_path("up", p.text_secondary))
+    spin_down_img = _qss_image_rule(_ensure_chevron_svg_path("down", p.text_secondary))
+    spin_up_hover_img = _qss_image_rule(_ensure_chevron_svg_path("up", p.text))
+    spin_down_hover_img = _qss_image_rule(_ensure_chevron_svg_path("down", p.text))
+    spin_up_disabled_img = _qss_image_rule(_ensure_chevron_svg_path("up", p.text_disabled))
+    spin_down_disabled_img = _qss_image_rule(_ensure_chevron_svg_path("down", p.text_disabled))
     if p.is_light:
         chk_bg = "#ffffff"
         chk_border = "#64748b"
@@ -485,6 +518,19 @@ def get_theme_qss(theme_id: str) -> str:
         chk_checked_bg = "#3b82f6"
         chk_checked_border = "#60a5fa"
         chk_checked_hover_bg = "#2563eb"
+    muted_danger_hover_bg = "rgba(220, 38, 38, 0.10)" if p.is_light else "rgba(239, 68, 68, 0.16)"
+    muted_danger_hover_fg = p.danger if p.is_light else p.danger_border
+    soft_accent_bg = "rgba(29, 78, 216, 0.10)" if p.is_light else "rgba(59, 130, 246, 0.16)"
+    soft_accent_hover_bg = "rgba(29, 78, 216, 0.18)" if p.is_light else "rgba(59, 130, 246, 0.25)"
+    soft_accent_fg = "#1d4ed8" if p.is_light else "#93c5fd"
+    preset_active_bg = "rgba(29, 78, 216, 0.12)" if p.is_light else "rgba(59, 130, 246, 0.18)"
+    preset_active_fg = "#1e3a8a" if p.is_light else "#dbeafe"
+    success_btn_bg = "#0f766e" if p.is_light else "#166558"
+    success_btn_hover = "#0d5f59" if p.is_light else "#115247"
+    success_btn_border = "#0f766e" if p.is_light else "#1f7a6b"
+    accent_btn_bg = "#334155" if p.is_light else "#3f4f78"
+    accent_btn_hover = "#1e293b" if p.is_light else "#344266"
+    accent_btn_border = "#475569" if p.is_light else "#516494"
     return f"""
 QMainWindow, QDialog {{
     background-color: {p.window_bg};
@@ -636,19 +682,19 @@ QPushButton#primaryBtn:disabled, QToolButton#primaryBtn:disabled {{
 }}
 
 QPushButton#successBtn, QToolButton#successBtn {{
-    background-color: {p.success};
-    border-color: {p.success_border};
+    background-color: {success_btn_bg};
+    border-color: {success_btn_border};
     color: #ffffff;
     font-weight: 600;
 }}
 QPushButton#successBtn:hover, QToolButton#successBtn:hover {{
-    background-color: {p.success_hover};
+    background-color: {success_btn_hover};
 }}
 QToolButton#successBtn::menu-button {{
-    border-left: 1px solid {p.success_border};
+    border-left: 1px solid {success_btn_border};
 }}
 QToolButton#successBtn::menu-button:hover {{
-    background-color: {p.success_hover};
+    background-color: {success_btn_hover};
 }}
 QPushButton#successBtn:disabled, QToolButton#successBtn:disabled {{
     background-color: {p.btn_disabled_bg};
@@ -673,13 +719,66 @@ QPushButton#dangerBtn:disabled {{
 }}
 
 QPushButton#accentBtn, QToolButton#accentBtn {{
-    background-color: {p.accent};
-    border-color: {p.accent_border};
+    background-color: {accent_btn_bg};
+    border-color: {accent_btn_border};
     color: #ffffff;
     font-weight: 600;
 }}
 QPushButton#accentBtn:hover, QToolButton#accentBtn:hover {{
-    background-color: {p.accent_hover};
+    background-color: {accent_btn_hover};
+}}
+
+QPushButton#mutedDangerBtn {{
+    background-color: {p.btn_bg};
+    border-color: {p.border_strong};
+    color: {p.text_secondary};
+    font-weight: 500;
+}}
+QPushButton#mutedDangerBtn:hover {{
+    background-color: {muted_danger_hover_bg};
+    border-color: {p.danger_border};
+    color: {muted_danger_hover_fg};
+}}
+QPushButton#mutedDangerBtn:disabled {{
+    background-color: {p.btn_disabled_bg};
+    border-color: {p.btn_disabled_border};
+    color: {p.text_disabled};
+}}
+
+QPushButton#softAccentBtn {{
+    background-color: {soft_accent_bg};
+    border-color: {p.primary_border};
+    color: {soft_accent_fg};
+    font-weight: 600;
+}}
+QPushButton#softAccentBtn:hover {{
+    background-color: {soft_accent_hover_bg};
+    border-color: {p.primary_border};
+    color: {soft_accent_fg};
+}}
+QPushButton#softAccentBtn:disabled {{
+    background-color: {p.btn_disabled_bg};
+    border-color: {p.btn_disabled_border};
+    color: {p.text_disabled};
+    font-weight: 500;
+}}
+
+QPushButton[presetBtn="true"] {{
+    background-color: {p.btn_bg};
+    border-color: {p.border_strong};
+    color: {p.text_secondary};
+    font-weight: 500;
+}}
+QPushButton[presetBtn="true"]:hover {{
+    background-color: {p.btn_hover};
+    border-color: {p.primary_border};
+    color: {p.text};
+}}
+QPushButton[presetBtn="true"][presetActive="true"] {{
+    background-color: {preset_active_bg};
+    border-color: {p.primary_border};
+    color: {preset_active_fg};
+    font-weight: 600;
 }}
 
 QPushButton#artifactChip {{
@@ -799,6 +898,107 @@ QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBo
     border-color: {p.primary_border};
 }}
 
+QSpinBox, QDoubleSpinBox {{
+    padding-right: 22px;
+}}
+
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    width: 20px;
+    background-color: {p.btn_bg};
+    border-left: 1px solid {p.border_strong};
+}}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-position: top right;
+    top: 1px;
+    right: 1px;
+    border-top-right-radius: 4px;
+    border-bottom: 1px solid {p.border};
+}}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-position: bottom right;
+    bottom: 1px;
+    right: 1px;
+    border-bottom-right-radius: 4px;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {p.btn_hover};
+    border-left-color: {p.primary_border};
+}}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed {{
+    background-color: {p.btn_pressed};
+}}
+
+QSpinBox::up-button:disabled, QSpinBox::down-button:disabled,
+QDoubleSpinBox::up-button:disabled, QDoubleSpinBox::down-button:disabled {{
+    background-color: {p.btn_disabled_bg};
+    border-left-color: {p.btn_disabled_border};
+}}
+
+QSpinBox::up-arrow, QSpinBox::down-arrow,
+QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {{
+    background: transparent;
+    border: none;
+    width: 10px;
+    height: 10px;
+}}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    {spin_up_img}
+}}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    {spin_down_img}
+}}
+
+QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{
+    {spin_up_hover_img}
+}}
+
+QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{
+    {spin_down_hover_img}
+}}
+
+QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off,
+QDoubleSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:off {{
+    {spin_up_disabled_img}
+}}
+
+QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off,
+QDoubleSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:off {{
+    {spin_down_disabled_img}
+}}
+
+QSpinBox[inTable="true"], QDoubleSpinBox[inTable="true"] {{
+    border: 1px solid {p.border};
+    padding: 1px 4px;
+    padding-right: 4px;
+}}
+
+QSpinBox[inTable="true"]:focus, QDoubleSpinBox[inTable="true"]:focus {{
+    border-color: {p.primary_border};
+}}
+
+QSpinBox[inTable="true"]::up-button, QSpinBox[inTable="true"]::down-button,
+QDoubleSpinBox[inTable="true"]::up-button, QDoubleSpinBox[inTable="true"]::down-button {{
+    width: 0;
+    border: none;
+}}
+
+QSpinBox[inTable="true"]::up-arrow, QSpinBox[inTable="true"]::down-arrow,
+QDoubleSpinBox[inTable="true"]::up-arrow, QDoubleSpinBox[inTable="true"]::down-arrow {{
+    image: none;
+    width: 0;
+    height: 0;
+}}
+
 QComboBox QAbstractItemView {{
     background-color: {p.surface_bg};
     color: {p.text};
@@ -817,6 +1017,10 @@ QTableWidget, QTableView, QTreeWidget {{
     color: {p.text};
     selection-background-color: {p.selection_bg};
     selection-color: {p.selection_fg};
+}}
+
+QTableWidget::item, QTableView::item, QTreeWidget::item {{
+    border-bottom: 1px solid {p.divider};
 }}
 
 QTableWidget::item:selected, QTableView::item:selected, QTreeWidget::item:selected {{
@@ -917,6 +1121,12 @@ QFrame#summaryCard, QFrame#stepEquipStrip {{
     background-color: {p.surface_alt_bg};
     border: 1px solid {p.border};
     border-radius: 6px;
+}}
+
+QFrame#compactSummaryBar {{
+    background-color: {p.surface_alt_bg};
+    border: none;
+    border-bottom: 1px solid {p.border};
 }}
 
 QWidget#logDrawer {{

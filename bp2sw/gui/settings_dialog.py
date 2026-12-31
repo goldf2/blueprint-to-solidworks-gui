@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
 from typing import Optional
 
 import shiboken6
@@ -452,6 +453,16 @@ class SettingsDialog(QDialog):
         )
         self.cb_sw_execution_mode.setCurrentIndex(m_idx)
         mode_form.addRow("SW 执行模式:", self.cb_sw_execution_mode)
+
+        if sys.platform != "win32":
+            os_mode_hint = QLabel(
+                "提示：当前系统（macOS/Linux）不支持本地 SolidWorks COM 接口。"
+                "建议切换为「远程 SW 建模机」（连接局域网或云端 Windows 建模机），"
+                "或选择「无 SW 模式（仅识图与工艺模式）」。"
+            )
+            os_mode_hint.setObjectName("mutedLabel")
+            os_mode_hint.setWordWrap(True)
+            mode_form.addRow(os_mode_hint)
 
         self.chk_sw_connect_on_startup = QCheckBox(
             "启动软件时自动连接 SolidWorks（默认关闭，推荐按需连接）"

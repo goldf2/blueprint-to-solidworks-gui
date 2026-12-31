@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import datetime as _dt
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -14,11 +15,18 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from pydantic import BaseModel, Field, ValidationError
 
 from mfg_quote.models import (
+    CostingScheme,
     PartReviewOverride,
     ProcessStep,
     ProjectAnalysisResult,
     ShopRatesConfig,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _default_costing_schemes() -> List[CostingScheme]:
+    return [CostingScheme(scheme_id="default", name="默认全套方案")]
 
 SCHEMA_VERSION = 1
 _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -495,6 +503,16 @@ class ProcessDatabase:
                         """
                     )
                     conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS project_costing_schemes (
+                            project_key TEXT PRIMARY KEY,
+                            active_scheme_id TEXT NOT NULL,
+                            schemes_json TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
                         "INSERT OR IGNORE INTO schema_meta(version) VALUES (?)",
                         (SCHEMA_VERSION,),
                     )
@@ -542,6 +560,117 @@ class ProcessDatabase:
             raise ValueError(f"数据库设备与基础参数快照损坏 ({self.db_path.name}): {exc}") from exc
         cfg.sync_catalogs()
         return cfg
+
+    # ------------------------------------------------------------------
+    # Per-Project Costing Schemes (project_costing_schemes)
+    # ------------------------------------------------------------------
+    def load_project_costing_schemes(
+        self, project_key: str
+    ) -> Tuple[List[CostingScheme], str]:
+        """Load persisted costing schemes for project_key, falling back cleanly to default."""
+        key = str(project_key or "").strip()
+        if not key:
+            return _default_costing_schemes(), "default"
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT active_scheme_id, schemes_json FROM project_costing_schemes WHERE project_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return _default_costing_schemes(), "default"
+
+        raw_json = str(row["schemes_json"] or "")
+        raw_active = str(row["active_scheme_id"] or "").strip()
+        try:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, list) or not parsed:
+                raise ValueError("schemes_json 必须为非空数组")
+            loaded: List[CostingScheme] = []
+            seen_ids: set[str] = set()
+            for item in parsed:
+                sch = CostingScheme.model_validate(item)
+                if sch.scheme_id in seen_ids:
+                    logger.warning(
+                        "Duplicate costing scheme_id %r ignored for project %r",
+                        sch.scheme_id,
+                        key,
+                    )
+                    continue
+                seen_ids.add(sch.scheme_id)
+                loaded.append(sch)
+            if not loaded:
+                raise ValueError("schemes_json 不包含任何有效核算方案")
+        except (TypeError, json.JSONDecodeError, ValidationError, ValueError) as exc:
+            logger.warning(
+                "Corrupt project_costing_schemes for project %r; falling back to default: %s",
+                key,
+                exc,
+            )
+            return _default_costing_schemes(), "default"
+
+        valid_ids = {s.scheme_id for s in loaded}
+        if raw_active not in valid_ids:
+            logger.warning(
+                "Active costing scheme_id %r not found for project %r; falling back to %r",
+                raw_active,
+                key,
+                loaded[0].scheme_id,
+            )
+            return loaded, loaded[0].scheme_id
+        return loaded, raw_active
+
+    def save_project_costing_schemes(
+        self,
+        project_key: str,
+        schemes: List[CostingScheme],
+        active_scheme_id: str,
+    ) -> None:
+        """Validate, deduplicate, and atomically persist costing schemes for project_key."""
+        key = str(project_key or "").strip()
+        if not key:
+            raise ValueError("project_key 不能为空")
+        if not schemes:
+            raise ValueError("核算方案列表不能为空")
+
+        deduped: List[CostingScheme] = []
+        seen_ids: set[str] = set()
+        for item in schemes:
+            sch = CostingScheme.model_validate(item)
+            if sch.scheme_id in seen_ids:
+                logger.warning(
+                    "Duplicate costing scheme_id %r skipped on save for project %r",
+                    sch.scheme_id,
+                    key,
+                )
+                continue
+            seen_ids.add(sch.scheme_id)
+            deduped.append(sch)
+        if not deduped:
+            raise ValueError("核算方案列表去重后为空")
+
+        clean_active = str(active_scheme_id or "").strip()
+        if clean_active not in seen_ids:
+            raise ValueError(f"当前激活的核算方案 ID 不存在于方案列表中: {active_scheme_id!r}")
+
+        payload_json = json.dumps(
+            [s.model_dump() for s in deduped],
+            ensure_ascii=False,
+        )
+        now_iso = _utc_now_iso()
+        with self._connect() as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO project_costing_schemes (
+                        project_key, active_scheme_id, schemes_json, updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(project_key) DO UPDATE SET
+                        active_scheme_id = excluded.active_scheme_id,
+                        schemes_json = excluded.schemes_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, clean_active, payload_json, now_iso),
+                )
 
     # ------------------------------------------------------------------
     # Projects, Part Process Records & Quote Snapshots

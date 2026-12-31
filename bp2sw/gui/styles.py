@@ -403,6 +403,18 @@ def get_theme_palette(theme_id: str) -> ThemePalette:
 def get_theme_qss(theme_id: str) -> str:
     """Build complete PySide6 QSS stylesheet dynamically from ThemePalette."""
     p = get_theme_palette(theme_id)
+    muted_danger_hover_bg = "rgba(220, 38, 38, 0.10)" if p.is_light else "rgba(239, 68, 68, 0.16)"
+    muted_danger_hover_fg = p.danger if p.is_light else p.danger_border
+    soft_accent_bg = "rgba(29, 78, 216, 0.10)" if p.is_light else "rgba(59, 130, 246, 0.16)"
+    soft_accent_hover_bg = "rgba(29, 78, 216, 0.18)" if p.is_light else "rgba(59, 130, 246, 0.25)"
+    soft_accent_fg = "#1d4ed8" if p.is_light else "#93c5fd"
+    preset_active_bg = "rgba(29, 78, 216, 0.12)" if p.is_light else "rgba(59, 130, 246, 0.18)"
+    preset_active_fg = "#1e3a8a" if p.is_light else "#dbeafe"
+    rail_checked_bg = p.surface_bg if p.is_light else p.btn_bg
+    rail_hover_bg = p.surface_alt_bg if p.is_light else p.btn_hover
+    global_badge_bg = "rgba(59, 130, 246, 0.12)" if p.is_light else "rgba(59, 130, 246, 0.18)"
+    global_badge_fg = "#1d4ed8" if p.is_light else "#93c5fd"
+    global_badge_border = "rgba(59, 130, 246, 0.35)"
     return f"""
 QMainWindow, QDialog {{
     background-color: {p.window_bg};
@@ -623,6 +635,59 @@ QPushButton#accentBtn:hover {{
     background-color: {p.accent_hover};
 }}
 
+QPushButton#mutedDangerBtn {{
+    background-color: {p.btn_bg};
+    border-color: {p.border_strong};
+    color: {p.text_secondary};
+    font-weight: 500;
+}}
+QPushButton#mutedDangerBtn:hover {{
+    background-color: {muted_danger_hover_bg};
+    border-color: {p.danger_border};
+    color: {muted_danger_hover_fg};
+}}
+QPushButton#mutedDangerBtn:disabled {{
+    background-color: {p.btn_disabled_bg};
+    border-color: {p.btn_disabled_border};
+    color: {p.text_disabled};
+}}
+
+QPushButton#softAccentBtn {{
+    background-color: {soft_accent_bg};
+    border-color: {p.primary_border};
+    color: {soft_accent_fg};
+    font-weight: 600;
+}}
+QPushButton#softAccentBtn:hover {{
+    background-color: {soft_accent_hover_bg};
+    border-color: {p.primary_border};
+    color: {soft_accent_fg};
+}}
+QPushButton#softAccentBtn:disabled {{
+    background-color: {p.btn_disabled_bg};
+    border-color: {p.btn_disabled_border};
+    color: {p.text_disabled};
+    font-weight: 500;
+}}
+
+QPushButton[presetBtn="true"] {{
+    background-color: {p.btn_bg};
+    border-color: {p.border_strong};
+    color: {p.text_secondary};
+    font-weight: 500;
+}}
+QPushButton[presetBtn="true"]:hover {{
+    background-color: {p.btn_hover};
+    border-color: {p.primary_border};
+    color: {p.text};
+}}
+QPushButton[presetBtn="true"][presetActive="true"] {{
+    background-color: {preset_active_bg};
+    border-color: {p.primary_border};
+    color: {preset_active_fg};
+    font-weight: 600;
+}}
+
 QPushButton#artifactChip {{
     background-color: {p.chip_bg};
     color: {p.chip_fg};
@@ -828,6 +893,10 @@ QTableWidget, QTreeWidget {{
     color: {p.text};
     selection-background-color: {p.selection_bg};
     selection-color: {p.selection_fg};
+}}
+
+QTableWidget::item, QTreeWidget::item {{
+    border-bottom: 1px solid {p.divider};
 }}
 
 QTableWidget::item:selected, QTreeWidget::item:selected {{
@@ -1263,6 +1332,69 @@ QFrame#quoteSyncBar QLabel#quoteSyncStatus {{
     font-size: 12px;
     font-weight: 600;
     background-color: transparent;
+}}
+
+QFrame#compactSummaryBar {{
+    background-color: {p.surface_alt_bg};
+    border: none;
+    border-bottom: 1px solid {p.border};
+}}
+
+QFrame#activityRail {{
+    background-color: {p.menubar_bg};
+    border-right: 1px solid {p.border};
+}}
+
+QLabel#railSectionCaption {{
+    color: {p.text_muted};
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 0px 0px 0px;
+}}
+
+QToolButton#railBtn {{
+    background-color: transparent;
+    color: {p.text_secondary};
+    border: none;
+    border-left: 2px solid transparent;
+    border-radius: 0px;
+    padding: 6px 2px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+QToolButton#railBtn:hover {{
+    background-color: {rail_hover_bg};
+    color: {p.text};
+}}
+QToolButton#railBtn:checked {{
+    background-color: {rail_checked_bg};
+    color: {p.text};
+    border-left: 2px solid #3b82f6;
+    font-weight: 600;
+}}
+
+QLabel#globalScopeBadge {{
+    background-color: {global_badge_bg};
+    color: {global_badge_fg};
+    border: 1px solid {global_badge_border};
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QToolButton#allProjectsBtn {{
+    background-color: {p.btn_bg};
+    color: {p.text};
+    border: 1px solid {p.border_strong};
+    border-radius: 5px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QToolButton#allProjectsBtn:hover {{
+    background-color: {p.btn_hover};
+    border-color: {p.primary_border};
 }}
 """
 

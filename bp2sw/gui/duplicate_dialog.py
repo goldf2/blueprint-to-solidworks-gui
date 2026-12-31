@@ -46,6 +46,7 @@ from ..dedup import (
     list_quarantine_batches,
     restore_quarantine_batch,
 )
+from ..platform_utils import open_path_in_os
 from ..quality_score import compute_task_quality_score
 from ..schemas import TaskRecord
 from .icons import make_icon
@@ -726,7 +727,7 @@ class QuarantineRestoreDialog(QDialog):
             self._open_folder_cb(str(self._quarantine_root))
         else:
             try:
-                os.startfile(str(self._quarantine_root))
+                open_path_in_os(self._quarantine_root)
             except OSError as exc:
                 QMessageBox.warning(self, "无法打开目录", f"无法打开隔离区目录：\n{self._quarantine_root}\n\n{exc}")
 
@@ -1799,7 +1800,7 @@ class DuplicateCheckDialog(QDialog):
             self._open_folder_cb(str(self._quarantine_root))
         else:
             try:
-                os.startfile(str(self._quarantine_root))
+                open_path_in_os(self._quarantine_root)
             except OSError as exc:
                 QMessageBox.warning(
                     self,

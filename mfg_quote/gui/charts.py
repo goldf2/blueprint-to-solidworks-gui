@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Optional
 
 import matplotlib
+from matplotlib import font_manager as fm
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PySide6.QtWidgets import QVBoxLayout, QWidget
@@ -12,8 +15,76 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from mfg_quote.gui.styles import ThemePalette, get_theme_palette
 from mfg_quote.models import ProjectAnalysisResult
 
-matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
-matplotlib.rcParams["axes.unicode_minus"] = False
+logger = logging.getLogger(__name__)
+
+_CJK_FONT_CANDIDATES: tuple[str, ...] = (
+    "Microsoft YaHei",
+    "SimHei",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+)
+
+_CJK_FONT_FILE_CANDIDATES: tuple[str, ...] = (
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+)
+
+
+def _configure_matplotlib_cjk_font() -> str:
+    """Resolve and register an available CJK sans-serif font with DejaVu Sans fallback."""
+    chosen: Optional[str] = None
+
+    indexed_by_name: dict[str, list[str]] = {}
+    for entry in fm.fontManager.ttflist:
+        indexed_by_name.setdefault(entry.name, []).append(entry.fname)
+
+    for candidate in _CJK_FONT_CANDIDATES:
+        fnames = indexed_by_name.get(candidate)
+        if fnames and any(Path(fn).is_file() for fn in fnames):
+            chosen = candidate
+            break
+
+    if chosen is None:
+        for raw_path in _CJK_FONT_FILE_CANDIDATES:
+            fp = Path(raw_path)
+            if not fp.is_file():
+                continue
+            try:
+                fm.fontManager.addfont(str(fp))
+                font_name = fm.FontProperties(fname=str(fp)).get_name()
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning("Failed to register CJK font file %s: %s", fp, exc)
+                continue
+            if font_name:
+                chosen = font_name
+                break
+
+    if chosen is None:
+        logger.warning("No CJK font found for Matplotlib charts; falling back to DejaVu Sans.")
+        sans_serif = ["DejaVu Sans"]
+    elif chosen == "DejaVu Sans":
+        sans_serif = ["DejaVu Sans"]
+    else:
+        sans_serif = [chosen, "DejaVu Sans"]
+
+    matplotlib.rcParams["font.sans-serif"] = sans_serif
+    matplotlib.rcParams["axes.unicode_minus"] = False
+    return sans_serif[0]
+
+
+_ACTIVE_CHART_FONT = _configure_matplotlib_cjk_font()
 
 
 def _style_axes(ax, palette: ThemePalette) -> None:

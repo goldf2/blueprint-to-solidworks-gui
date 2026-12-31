@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -68,6 +69,13 @@ _TREAT_KIND_OPTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _configure_table_spinbox(sp: QAbstractSpinBox) -> None:
+    """Configure table-embedded spinboxes with hidden arrows, right alignment, and compact QSS hook."""
+    sp.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+    sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    sp.setProperty("inTable", True)
+
+
 class RateSettingsWidget(QWidget):
     """Tab 3: 5-subtab Foundation Preset Center with 3 factory profiles, bundle import/export, and live cost summary."""
 
@@ -97,18 +105,20 @@ class RateSettingsWidget(QWidget):
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
-        outer.setSpacing(8)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(6)
 
         # Top profile & action bar
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
         self.btn_workshop = QPushButton("车间实务基准（默认）")
-        self.btn_workshop.setObjectName("primaryBtn")
         self.btn_flat40 = QPushButton("工厂内部平价 ¥40/h")
         self.btn_high_tier = QPushButton("一线外协高配")
+        for preset_btn in (self.btn_workshop, self.btn_flat40, self.btn_high_tier):
+            preset_btn.setProperty("presetBtn", "true")
+            preset_btn.setProperty("presetActive", "false")
         self.btn_apply = QPushButton("应用并重算总成本")
-        self.btn_apply.setObjectName("successBtn")
+        self.btn_apply.setObjectName("softAccentBtn")
         self.btn_save = QPushButton("保存全部基础参数")
         self.btn_export_bundle = QPushButton("导出参数包")
         self.btn_import_bundle = QPushButton("导入参数包")
@@ -146,6 +156,10 @@ class RateSettingsWidget(QWidget):
         # 5 Clean Sub-Tabs (no cramped infinite scroll)
         self.sub_tabs = QTabWidget()
         self.sub_tabs.setIconSize(QSize(14, 14))
+        sub_bar = self.sub_tabs.tabBar()
+        sub_bar.setUsesScrollButtons(False)
+        sub_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        sub_bar.setExpanding(False)
         self.sub_tabs.addTab(self._build_subtab_equipment(), "设备与机时库")
         self.sub_tabs.addTab(self._build_subtab_materials(), "材料与基础加工库")
         self.sub_tabs.addTab(self._build_subtab_treatments(), "热处理与表面处理库")
@@ -163,10 +177,10 @@ class RateSettingsWidget(QWidget):
         self.btn_add_equip = QPushButton("新增设备")
         self.btn_add_equip.setObjectName("primaryBtn")
         self.btn_del_equip = QPushButton("删除选中设备")
-        self.btn_del_equip.setObjectName("dangerBtn")
+        self.btn_del_equip.setObjectName("mutedDangerBtn")
         self.btn_reset_equip = QPushButton("恢复默认设备库")
         self.btn_save_equip = QPushButton("保存设备库")
-        self.btn_save_equip.setObjectName("successBtn")
+        self.btn_save_equip.setObjectName("")
         self.btn_import_equip = QPushButton("导入设备库")
 
         self.btn_add_equip.clicked.connect(self.add_equipment_row)
@@ -206,6 +220,7 @@ class RateSettingsWidget(QWidget):
             "适用范围与参数说明",
         ])
         self.equip_table.setAlternatingRowColors(True)
+        self.equip_table.setShowGrid(False)
         self.equip_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.equip_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.equip_table.setIconSize(QSize(68, 50))
@@ -267,10 +282,10 @@ class RateSettingsWidget(QWidget):
         btn_grid.setSpacing(6)
         self.btn_zoom_equip_img = QPushButton("放大查看")
         self.btn_upload_equip_img = QPushButton("更换实拍图")
-        self.btn_upload_equip_img.setObjectName("primaryBtn")
+        self.btn_upload_equip_img.setObjectName("")
         self.btn_reset_equip_img = QPushButton("恢复默认图")
         self.btn_clear_equip_img = QPushButton("清除图片")
-        self.btn_clear_equip_img.setObjectName("dangerBtn")
+        self.btn_clear_equip_img.setObjectName("mutedDangerBtn")
 
         self.btn_zoom_equip_img.clicked.connect(self._on_zoom_equip_img_clicked)
         self.btn_upload_equip_img.clicked.connect(self._on_upload_equip_img_clicked)
@@ -309,10 +324,10 @@ class RateSettingsWidget(QWidget):
         self.btn_add_mat = QPushButton("新增材料")
         self.btn_add_mat.setObjectName("primaryBtn")
         self.btn_del_mat = QPushButton("删除选中材料")
-        self.btn_del_mat.setObjectName("dangerBtn")
+        self.btn_del_mat.setObjectName("mutedDangerBtn")
         self.btn_reset_mat = QPushButton("恢复默认材料库")
         self.btn_save_mat = QPushButton("保存材料库")
-        self.btn_save_mat.setObjectName("successBtn")
+        self.btn_save_mat.setObjectName("")
         self.btn_import_mat = QPushButton("导入材料库")
 
         self.btn_add_mat.clicked.connect(self.add_material_row)
@@ -355,6 +370,7 @@ class RateSettingsWidget(QWidget):
             "默认毛坯形式",
         ])
         self.mat_table.setAlternatingRowColors(True)
+        self.mat_table.setShowGrid(False)
         self.mat_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.mat_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.mat_table.verticalHeader().setDefaultSectionSize(32)
@@ -363,9 +379,8 @@ class RateSettingsWidget(QWidget):
         self.mat_table.itemChanged.connect(self._on_mat_table_item_changed)
 
         hdr = self.mat_table.horizontalHeader()
-        for c in (0, 2):
-            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        for c, w in ((1, 155), (3, 150), (4, 86), (5, 86), (6, 74), (7, 74)):
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        for c, w in ((0, 136), (1, 138), (3, 128), (4, 72), (5, 74), (6, 66), (7, 66)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
             hdr_item = self.mat_table.horizontalHeaderItem(c)
             hdr_need = (hdr.fontMetrics().horizontalAdvance(hdr_item.text()) + 16) if hdr_item else w
@@ -376,13 +391,14 @@ class RateSettingsWidget(QWidget):
         # Right base machining inspector card wrapped in QScrollArea
         self.mat_card_scroll = QScrollArea()
         self.mat_card_scroll.setWidgetResizable(True)
+        self.mat_card_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.mat_card_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.mat_card_scroll.setMinimumWidth(320)
+        self.mat_card_scroll.setMinimumWidth(280)
         self.mat_card_scroll.setMaximumWidth(400)
 
         self.mat_machining_card = QFrame()
         self.mat_machining_card.setObjectName("inspectorPanel")
-        self.mat_machining_card.setMinimumWidth(296)
+        self.mat_machining_card.setMinimumWidth(264)
         card_lay = QVBoxLayout(self.mat_machining_card)
         card_lay.setContentsMargins(10, 10, 10, 10)
         card_lay.setSpacing(8)
@@ -471,10 +487,10 @@ class RateSettingsWidget(QWidget):
         self.btn_add_treat = QPushButton("新增外协工艺")
         self.btn_add_treat.setObjectName("primaryBtn")
         self.btn_del_treat = QPushButton("删除选中工艺")
-        self.btn_del_treat.setObjectName("dangerBtn")
+        self.btn_del_treat.setObjectName("mutedDangerBtn")
         self.btn_reset_treat = QPushButton("恢复默认外协库")
         self.btn_save_treat = QPushButton("保存热/表处理库")
-        self.btn_save_treat.setObjectName("successBtn")
+        self.btn_save_treat.setObjectName("")
         self.btn_import_treat = QPushButton("导入热/表处理库")
 
         self.btn_add_treat.clicked.connect(self.add_treatment_row)
@@ -514,6 +530,7 @@ class RateSettingsWidget(QWidget):
             "说明",
         ])
         self.treat_table.setAlternatingRowColors(True)
+        self.treat_table.setShowGrid(False)
         self.treat_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.treat_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.treat_table.verticalHeader().setDefaultSectionSize(32)
@@ -540,10 +557,10 @@ class RateSettingsWidget(QWidget):
         self.btn_add_op = QPushButton("新增工序模板")
         self.btn_add_op.setObjectName("primaryBtn")
         self.btn_del_op = QPushButton("删除选中模板")
-        self.btn_del_op.setObjectName("dangerBtn")
+        self.btn_del_op.setObjectName("mutedDangerBtn")
         self.btn_reset_op = QPushButton("恢复默认工序库")
         self.btn_save_op = QPushButton("保存工序模板库")
-        self.btn_save_op.setObjectName("successBtn")
+        self.btn_save_op.setObjectName("")
         self.btn_import_op = QPushButton("导入工序模板库")
 
         self.btn_add_op.clicked.connect(self.add_operation_row)
@@ -583,6 +600,7 @@ class RateSettingsWidget(QWidget):
             "标准工序内容",
         ])
         self.op_table.setAlternatingRowColors(True)
+        self.op_table.setShowGrid(False)
         self.op_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.op_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.op_table.verticalHeader().setDefaultSectionSize(32)
@@ -616,6 +634,7 @@ class RateSettingsWidget(QWidget):
         self.summary_table = QTableWidget(0, 4)
         self.summary_table.setHorizontalHeaderLabels(["核算项目", "金额 (RMB)", "占直接成本比", "说明"])
         self.summary_table.setAlternatingRowColors(True)
+        self.summary_table.setShowGrid(False)
         self.summary_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.summary_table.setMaximumHeight(240)
         s_hdr = self.summary_table.horizontalHeader()
@@ -721,6 +740,7 @@ class RateSettingsWidget(QWidget):
             "默认设备型号说明",
         ])
         self.wc_table.setAlternatingRowColors(True)
+        self.wc_table.setShowGrid(False)
         hdr = self.wc_table.horizontalHeader()
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         for c in range(5):
@@ -948,14 +968,37 @@ class RateSettingsWidget(QWidget):
         )
         dlg.exec()
 
+    def _preset_key_for_name(self, preset_name: str) -> str:
+        name = str(preset_name or "").strip()
+        if name == "车间实务工种费率":
+            return "workshop"
+        if name == "工厂内部平价 ¥40/h":
+            return "flat40"
+        if name == "一线外协高配费率":
+            return "high_tier"
+        return ""
+
+    def _highlight_active_preset_btn(self, active_key: str) -> None:
+        preset_map = (
+            ("workshop", self.btn_workshop),
+            ("flat40", self.btn_flat40),
+            ("high_tier", self.btn_high_tier),
+        )
+        for key, btn in preset_map:
+            btn.setProperty("presetActive", "true" if key == active_key else "false")
+            st = btn.style()
+            st.unpolish(btn)
+            st.polish(btn)
+
     def apply_theme(self, palette: ThemePalette) -> None:
         """Apply active ThemePalette to all buttons, sub-tab SVG icons, and muted table cells."""
         self._palette = palette
         fg = palette.text_secondary
         dis = palette.text_disabled
         white = "#ffffff"
+        accent_fg = palette.kpi_accent_fg
 
-        self.btn_apply.setIcon(make_icon("check", white, disabled_color=dis, size=14))
+        self.btn_apply.setIcon(make_icon("check", accent_fg, disabled_color=dis, size=14))
         self.btn_save.setIcon(make_icon("save", fg, disabled_color=dis, size=14))
         self.btn_export_bundle.setIcon(make_icon("package", fg, disabled_color=dis, size=14))
         self.btn_import_bundle.setIcon(make_icon("folder", fg, disabled_color=dis, size=14))
@@ -966,18 +1009,18 @@ class RateSettingsWidget(QWidget):
         for btn in (self.btn_add_equip, self.btn_add_mat, self.btn_add_treat, self.btn_add_op):
             btn.setIcon(make_icon("plus", white, disabled_color=dis, size=14))
         for btn in (self.btn_del_equip, self.btn_del_mat, self.btn_del_treat, self.btn_del_op):
-            btn.setIcon(make_icon("trash", white, disabled_color=dis, size=14))
+            btn.setIcon(make_icon("trash", fg, disabled_color=dis, size=14))
         for btn in (self.btn_reset_equip, self.btn_reset_mat, self.btn_reset_treat, self.btn_reset_op):
             btn.setIcon(make_icon("reset", fg, disabled_color=dis, size=14))
         for btn in (self.btn_save_equip, self.btn_save_mat, self.btn_save_treat, self.btn_save_op):
-            btn.setIcon(make_icon("save", white, disabled_color=dis, size=14))
+            btn.setIcon(make_icon("save", fg, disabled_color=dis, size=14))
         for btn in (self.btn_import_equip, self.btn_import_mat, self.btn_import_treat, self.btn_import_op):
             btn.setIcon(make_icon("folder", fg, disabled_color=dis, size=14))
 
         self.btn_zoom_equip_img.setIcon(make_icon("zoom-in", fg, disabled_color=dis, size=13))
-        self.btn_upload_equip_img.setIcon(make_icon("import", white, disabled_color=dis, size=13))
+        self.btn_upload_equip_img.setIcon(make_icon("import", fg, disabled_color=dis, size=13))
         self.btn_reset_equip_img.setIcon(make_icon("reset", fg, disabled_color=dis, size=13))
-        self.btn_clear_equip_img.setIcon(make_icon("trash", white, disabled_color=dis, size=13))
+        self.btn_clear_equip_img.setIcon(make_icon("trash", fg, disabled_color=dis, size=13))
 
         prev = self._loading
         self._loading = True
@@ -1077,6 +1120,7 @@ class RateSettingsWidget(QWidget):
         rate_sp.setDecimals(1)
         rate_sp.setSingleStep(5.0)
         rate_sp.setKeyboardTracking(False)
+        _configure_table_spinbox(rate_sp)
         rate_sp.setValue(eq.hourly_rate)
         rate_sp.valueChanged.connect(
             lambda _val: self._refresh_equip_preview_card() if not self._loading else None
@@ -1384,7 +1428,7 @@ class RateSettingsWidget(QWidget):
         dens_sp.setDecimals(2)
         dens_sp.setSingleStep(0.05)
         dens_sp.setKeyboardTracking(False)
-        dens_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        _configure_table_spinbox(dens_sp)
         dens_sp.setMinimumWidth(62)
         dens_sp.setValue(mat.density_g_cm3)
         self.mat_table.setCellWidget(row, 4, dens_sp)
@@ -1394,7 +1438,7 @@ class RateSettingsWidget(QWidget):
         price_sp.setDecimals(2)
         price_sp.setSingleStep(0.5)
         price_sp.setKeyboardTracking(False)
-        price_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        _configure_table_spinbox(price_sp)
         price_sp.setMinimumWidth(62)
         price_sp.setValue(mat.price_per_kg)
         self.mat_table.setCellWidget(row, 5, price_sp)
@@ -1404,7 +1448,7 @@ class RateSettingsWidget(QWidget):
         ratio_sp.setDecimals(2)
         ratio_sp.setSingleStep(0.05)
         ratio_sp.setKeyboardTracking(False)
-        ratio_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        _configure_table_spinbox(ratio_sp)
         ratio_sp.setMinimumWidth(62)
         ratio_sp.setValue(mat.blank_ratio)
         self.mat_table.setCellWidget(row, 6, ratio_sp)
@@ -1414,7 +1458,7 @@ class RateSettingsWidget(QWidget):
         factor_sp.setDecimals(2)
         factor_sp.setSingleStep(0.05)
         factor_sp.setKeyboardTracking(False)
-        factor_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        _configure_table_spinbox(factor_sp)
         factor_sp.setMinimumWidth(62)
         factor_sp.setValue(mat.machinability_factor)
         factor_sp.valueChanged.connect(self._on_mat_factor_changed)
@@ -1511,6 +1555,7 @@ class RateSettingsWidget(QWidget):
         price_sp.setDecimals(2)
         price_sp.setSingleStep(0.5)
         price_sp.setKeyboardTracking(False)
+        _configure_table_spinbox(price_sp)
         price_sp.setValue(tr.price_per_kg)
         self.treat_table.setCellWidget(row, 4, price_sp)
 
@@ -1519,6 +1564,7 @@ class RateSettingsWidget(QWidget):
         min_sp.setDecimals(1)
         min_sp.setSingleStep(10.0)
         min_sp.setKeyboardTracking(False)
+        _configure_table_spinbox(min_sp)
         min_sp.setValue(tr.batch_min_rmb)
         self.treat_table.setCellWidget(row, 5, min_sp)
 
@@ -1527,6 +1573,7 @@ class RateSettingsWidget(QWidget):
         lead_sp.setDecimals(1)
         lead_sp.setSingleStep(0.5)
         lead_sp.setKeyboardTracking(False)
+        _configure_table_spinbox(lead_sp)
         lead_sp.setValue(tr.lead_days)
         self.treat_table.setCellWidget(row, 6, lead_sp)
 
@@ -1720,6 +1767,7 @@ class RateSettingsWidget(QWidget):
         setup_sp.setDecimals(1)
         setup_sp.setSingleStep(5.0)
         setup_sp.setKeyboardTracking(False)
+        _configure_table_spinbox(setup_sp)
         setup_sp.setValue(op.default_setup_min)
         self.op_table.setCellWidget(row, 5, setup_sp)
 
@@ -1728,6 +1776,7 @@ class RateSettingsWidget(QWidget):
         run_sp.setDecimals(1)
         run_sp.setSingleStep(5.0)
         run_sp.setKeyboardTracking(False)
+        _configure_table_spinbox(run_sp)
         run_sp.setValue(op.default_run_min)
         self.op_table.setCellWidget(row, 6, run_sp)
 
@@ -1810,6 +1859,7 @@ class RateSettingsWidget(QWidget):
             cfg.sync_catalogs()
             self._current_preset_name = cfg.preset_name
             self.preset_label.setText(f"当前方案：{cfg.preset_name}")
+            self._highlight_active_preset_btn(self._preset_key_for_name(cfg.preset_name))
 
             self._populate_equip_table(cfg.equipment_catalog)
             self._populate_treatment_table(cfg.treatment_catalog)
@@ -1839,12 +1889,14 @@ class RateSettingsWidget(QWidget):
                 rate_sp.setRange(0.0, 2000.0)
                 rate_sp.setDecimals(1)
                 rate_sp.setKeyboardTracking(False)
+                _configure_table_spinbox(rate_sp)
                 rate_sp.setValue(wc.hourly_rate)
                 self.wc_table.setCellWidget(row, 1, rate_sp)
 
                 cnt_sp = QSpinBox()
                 cnt_sp.setRange(1, 50)
                 cnt_sp.setKeyboardTracking(False)
+                _configure_table_spinbox(cnt_sp)
                 cnt_sp.setValue(wc.machine_count)
                 self.wc_table.setCellWidget(row, 2, cnt_sp)
 
@@ -1852,6 +1904,7 @@ class RateSettingsWidget(QWidget):
                 hrs_sp.setRange(1.0, 24.0)
                 hrs_sp.setDecimals(1)
                 hrs_sp.setKeyboardTracking(False)
+                _configure_table_spinbox(hrs_sp)
                 hrs_sp.setValue(wc.daily_hours)
                 self.wc_table.setCellWidget(row, 3, hrs_sp)
 
@@ -1860,6 +1913,7 @@ class RateSettingsWidget(QWidget):
                 eff_sp.setSingleStep(0.05)
                 eff_sp.setDecimals(2)
                 eff_sp.setKeyboardTracking(False)
+                _configure_table_spinbox(eff_sp)
                 eff_sp.setValue(wc.efficiency)
                 self.wc_table.setCellWidget(row, 4, eff_sp)
 
@@ -2173,6 +2227,7 @@ class RateSettingsWidget(QWidget):
     def apply_workshop_preset(self) -> None:
         cfg = ShopRatesConfig.workshop_standard_rates()
         self.load_rates(cfg)
+        self._highlight_active_preset_btn("workshop")
         self.rates_changed.emit(cfg)
 
     def apply_market_preset(self) -> None:
@@ -2182,11 +2237,13 @@ class RateSettingsWidget(QWidget):
     def apply_flat40_preset(self) -> None:
         cfg = ShopRatesConfig.factory_flat_40_rates()
         self.load_rates(cfg)
+        self._highlight_active_preset_btn("flat40")
         self.rates_changed.emit(cfg)
 
     def apply_high_tier_preset(self) -> None:
         cfg = ShopRatesConfig.high_tier_outsource_rates()
         self.load_rates(cfg)
+        self._highlight_active_preset_btn("high_tier")
         self.rates_changed.emit(cfg)
 
     # ------------------------------------------------------------------

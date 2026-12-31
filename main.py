@@ -91,9 +91,10 @@ def main() -> int:
             import openpyxl  # noqa: F401
             import pydantic  # noqa: F401
             import pymupdf  # noqa: F401
-            import pythoncom  # noqa: F401
             import shiboken6  # noqa: F401
-            import win32com.client  # noqa: F401
+            if sys.platform == "win32":
+                import pythoncom  # noqa: F401
+                import win32com.client  # noqa: F401
             from google import genai  # noqa: F401
             from PIL import Image  # noqa: F401
             import PySide6.QtSvg  # noqa: F401
@@ -101,6 +102,7 @@ def main() -> int:
             from PySide6.QtSvg import QSvgRenderer
             from PySide6.QtWidgets import QApplication  # noqa: F401
             from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS  # noqa: F401
+            from bp2sw.platform_utils import open_path_in_os  # noqa: F401
             from bp2sw.folder_scanner import scan_folders  # noqa: F401
             from bp2sw.gui.folder_import_dialog import MultiFolderImportDialog  # noqa: F401
             from bp2sw.gui.icons import ICONS  # noqa: F401

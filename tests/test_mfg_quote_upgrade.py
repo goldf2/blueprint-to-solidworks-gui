@@ -814,10 +814,12 @@ class TestQtGuiOffscreenSmoke(unittest.TestCase):
                 self.app.processEvents()
                 self.assertFalse(wb.empty_parts_banner.isHidden())
                 self.assertIn("已自动跳过 2 项", wb.empty_parts_banner.text())
-                self.assertEqual(wb.parts_table.columnCount(), 17)
+                self.assertEqual(wb.parts_table.columnCount(), 18)
                 self.assertEqual(wb.parts_table.horizontalHeaderItem(0).text(), "选")
                 self.assertEqual(wb.parts_table.horizontalHeaderItem(8).text(), "综合工单价(元/h)")
                 self.assertEqual(wb.parts_table.horizontalHeaderItem(13).text(), "小计总成本(元)")
+                self.assertEqual(wb.parts_table.horizontalHeaderItem(17).text(), "计入成本")
+                self.assertEqual(wb.parts_table.horizontalHeader().visualIndex(17), 1)
 
                 # 3. Select all / deselect all
                 wb._on_select_all_parts()
@@ -1504,7 +1506,7 @@ class TestUiOptRound4RateSettings(unittest.TestCase):
                 w.mat_splitter.setSizes([960, 320])
                 self.app.processEvents()
 
-                self.assertEqual(w.mat_machining_card.minimumWidth(), 296)
+                self.assertEqual(w.mat_machining_card.minimumWidth(), 264)
                 self.assertEqual(w.mat_card_scroll.horizontalScrollBar().maximum(), 0)
 
                 for tbl in (w.equip_table, w.mat_table, w.treat_table, w.op_table):
@@ -1548,8 +1550,8 @@ class TestUiOptRound4RateSettings(unittest.TestCase):
                     hdr.sectionResizeMode(8), QHeaderView.ResizeMode.Stretch
                 )
                 # Font-independent checks (fallback bitmap font widens col 0/4/5)
-                self.assertEqual(hdr.sectionSize(1), 155)
-                self.assertEqual(hdr.sectionSize(3), 150)
+                self.assertEqual(hdr.sectionSize(1), 138)
+                self.assertEqual(hdr.sectionSize(3), 128)
                 self.assertGreaterEqual(
                     hdr.sectionSize(8),
                     hdr.fontMetrics().horizontalAdvance(col8_txt) + 16,
@@ -1561,7 +1563,7 @@ class TestUiOptRound4RateSettings(unittest.TestCase):
                         hdr.fontMetrics().horizontalAdvance(txt) + 16,
                     )
                 for c in (6, 7):
-                    self.assertGreaterEqual(hdr.sectionSize(c), 74)
+                    self.assertGreaterEqual(hdr.sectionSize(c), 66)
                 sp = w.mat_table.cellWidget(0, 6)
                 self.assertEqual(sp.minimumWidth(), 62)
             finally:
@@ -1705,6 +1707,533 @@ class TestUiOptRound4RateSettings(unittest.TestCase):
             finally:
                 self.app.setStyleSheet(orig_qss)
                 cfg_mod.CONFIG_PATH = orig_cfg_path
+
+
+class TestPhase2BCostingSchemes(unittest.TestCase):
+    """Phase 2B: per-part cost exclusion, batch-min isolation, persistence, exporters, and GUI."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    @staticmethod
+    def _make_sample_parts() -> list[PartItem]:
+        return [
+            PartItem(
+                safe_id="SCH-A",
+                drawing_no="SCH-A",
+                name="导柱A",
+                module="模架",
+                category="钢件",
+                material="45",
+                qty=1,
+                nominal_weight_kg=2.0,
+                part_type="shaft_revolve",
+                surface_finish="发蓝",
+                geometry_dims={"outer_d": 30.0, "total_length": 120.0},
+            ),
+            PartItem(
+                safe_id="SCH-B",
+                drawing_no="SCH-B",
+                name="拉杆B",
+                module="传动",
+                category="钢件",
+                material="45",
+                qty=2,
+                nominal_weight_kg=20.0,
+                part_type="shaft_revolve",
+                surface_finish="发蓝",
+                geometry_dims={"outer_d": 50.0, "total_length": 500.0},
+            ),
+            PartItem(
+                safe_id="SCH-C",
+                drawing_no="SCH-C",
+                name="底板C",
+                module="机座",
+                category="钢件",
+                material="Q235-A",
+                qty=1,
+                nominal_weight_kg=10.0,
+                part_type="plate",
+                geometry_dims={"length_mm": 300.0, "width_mm": 200.0, "thickness_mm": 20.0},
+            ),
+        ]
+
+    def test_engine_exclusion_batch_min_isolation_and_empty_states(self) -> None:
+        from mfg_quote.models import CostingScheme
+
+        rates = ShopRatesConfig.workshop_standard_rates()
+        # Ensure surface finish '发蓝' batch min (60 RMB) clearly exceeds SCH-A's raw cost alone,
+        # while SCH-A + SCH-B together exceed 60 RMB.
+        sf_preset = next(t for t in rates.treatment_catalog if t.code == "发蓝")
+        sf_preset.price_per_kg = 2.0
+        sf_preset.batch_min_rmb = 60.0
+        parts = self._make_sample_parts()
+        purchased = [
+            PurchasedItem(code="P1", name="标准轴承", spec="6204", qty=2, unit_price_rmb=25.0)
+        ]
+
+        # All included: A (2kg * 2 = 4元) + B (40kg * 2 = 80元) = 84元 >= 60元 -> A gets 4元
+        res_all = analyze_project(parts, purchased, rates)
+        self.assertEqual(res_all.active_scheme_id, "default")
+        self.assertEqual(res_all.included_part_types, 3)
+        self.assertEqual(res_all.excluded_part_types, 0)
+        part_a_all = next(p for p in res_all.parts if p.drawing_no == "SCH-A")
+        self.assertAlmostEqual(part_a_all.surface_treat_cost, 4.0, places=2)
+
+        # Exclude SCH-B and SCH-C -> SCH-A alone must hit the 60 RMB lot minimum (NO pooling with excluded SCH-B!)
+        res_only_a = analyze_project(
+            parts,
+            purchased,
+            rates,
+            excluded_drawing_nos=["  SCH-B ", "SCH-C", "SCH-B"],
+            scheme_id="sch_only_a",
+            scheme_name="仅导柱方案",
+        )
+        self.assertEqual(res_only_a.active_scheme_id, "sch_only_a")
+        self.assertEqual(res_only_a.active_scheme_name, "仅导柱方案")
+        self.assertEqual(res_only_a.total_part_types, 3)
+        self.assertEqual(res_only_a.included_part_types, 1)
+        self.assertEqual(res_only_a.excluded_part_types, 2)
+        self.assertEqual(res_only_a.total_piece_count, 1)
+
+        by_dno = {p.drawing_no: p for p in res_only_a.parts}
+        self.assertTrue(by_dno["SCH-A"].included_in_cost)
+        self.assertFalse(by_dno["SCH-B"].included_in_cost)
+        self.assertFalse(by_dno["SCH-C"].included_in_cost)
+
+        # Batch-minimum isolation verified
+        self.assertAlmostEqual(by_dno["SCH-A"].surface_treat_cost, 60.0, places=2)
+        # Excluded parts still keep standalone routes & reference costs
+        self.assertGreater(len(by_dno["SCH-B"].process_steps), 0)
+        self.assertGreater(by_dno["SCH-B"].batch_cost, 0.0)
+        self.assertAlmostEqual(by_dno["SCH-B"].surface_treat_cost, 80.0, places=2)
+        self.assertGreater(by_dno["SCH-C"].batch_cost, 0.0)
+
+        # Totals strictly aggregate included parts + assembly + purchased
+        self.assertAlmostEqual(res_only_a.self_made_cost, by_dno["SCH-A"].batch_cost, places=2)
+        self.assertAlmostEqual(
+            res_only_a.total_hours,
+            round(sum(w.total_hours for w in res_only_a.workcenter_loads), 2),
+            places=2,
+        )
+        self.assertLess(res_only_a.total_hours, res_all.total_hours)
+        self.assertLess(res_only_a.grand_total_quote, res_all.grand_total_quote)
+        self.assertEqual(
+            round(sum(s.total_hours for s in by_dno["SCH-A"].process_steps if s.step_type == "inhouse") + res_only_a.final_assembly_hours, 2),
+            res_only_a.total_hours,
+        )
+
+        # Empty parts list preserves exact contract
+        res_empty = analyze_project([], [], rates)
+        self.assertEqual(res_empty.bottleneck_workcenter, "暂无待加工零件")
+        self.assertEqual(res_empty.total_hours, 0.0)
+        self.assertEqual(res_empty.final_assembly_cost, 0.0)
+
+        # All parts excluded with no purchased items yields "当前方案无计入零件"
+        res_all_excl = analyze_project(
+            parts,
+            [],
+            rates,
+            excluded_drawing_nos=[p.drawing_no for p in parts],
+            scheme_id="sch_none",
+            scheme_name="全排除方案",
+        )
+        self.assertEqual(res_all_excl.included_part_types, 0)
+        self.assertEqual(res_all_excl.excluded_part_types, 3)
+        self.assertEqual(res_all_excl.bottleneck_workcenter, "当前方案无计入零件")
+        self.assertEqual(res_all_excl.self_made_cost, 0.0)
+        self.assertEqual(res_all_excl.total_hours, 0.0)
+        self.assertEqual(res_all_excl.final_assembly_cost, 0.0)
+        self.assertEqual(res_all_excl.workcenter_loads, [])
+        self.assertEqual(res_all_excl.schedule_stages, [])
+        self.assertEqual(res_all_excl.total_calendar_days, 0)
+
+        # CostingScheme normalizes blanks and duplicates preserving order
+        sch = CostingScheme(
+            scheme_id="  sch_1 ",
+            name="  测试方案 ",
+            excluded_drawing_nos=[" SCH-B ", "", "SCH-A", "SCH-B", "   "],
+            notes="  备注  ",
+        )
+        self.assertEqual(sch.scheme_id, "sch_1")
+        self.assertEqual(sch.name, "测试方案")
+        self.assertEqual(sch.excluded_drawing_nos, ["SCH-B", "SCH-A"])
+        self.assertEqual(sch.notes, "备注")
+
+    def test_database_costing_schemes_roundtrip_legacy_and_corrupt(self) -> None:
+        import sqlite3
+        from mfg_quote.database import ProcessDatabase
+        from mfg_quote.models import CostingScheme
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "schemes.db"
+            db = ProcessDatabase(db_path)
+
+            # Default returned when missing or blank key
+            s0, a0 = db.load_project_costing_schemes("proj_a")
+            self.assertEqual(len(s0), 1)
+            self.assertEqual(s0[0].scheme_id, "default")
+            self.assertEqual(a0, "default")
+            sb, ab = db.load_project_costing_schemes("   ")
+            self.assertEqual((len(sb), ab), (1, "default"))
+
+            # Round-trip isolated per project_key + deduplication
+            schemes_a = [
+                CostingScheme(scheme_id="default", name="默认全套方案"),
+                CostingScheme(scheme_id="sch_sub", name="核心件报价", excluded_drawing_nos=["P-02"]),
+                CostingScheme(scheme_id="sch_sub", name="重复ID忽略", excluded_drawing_nos=["P-03"]),
+            ]
+            db.save_project_costing_schemes("proj_a", schemes_a, "sch_sub")
+            db.save_project_costing_schemes(
+                "proj_b",
+                [CostingScheme(scheme_id="default", name="项目B默认", excluded_drawing_nos=["B-09"])],
+                "default",
+            )
+
+            la, act_a = db.load_project_costing_schemes("proj_a")
+            self.assertEqual(act_a, "sch_sub")
+            self.assertEqual([s.scheme_id for s in la], ["default", "sch_sub"])
+            self.assertEqual(la[1].excluded_drawing_nos, ["P-02"])
+
+            lb, act_b = db.load_project_costing_schemes("proj_b")
+            self.assertEqual(act_b, "default")
+            self.assertEqual(lb[0].excluded_drawing_nos, ["B-09"])
+
+            # Invalid active_scheme_id on save raises ValueError
+            with self.assertRaises(ValueError):
+                db.save_project_costing_schemes("proj_a", schemes_a[:1], "missing_id")
+
+            # Corrupt JSON logs warning and falls back cleanly to default
+            from contextlib import closing
+
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute(
+                    "UPDATE project_costing_schemes SET schemes_json = ? WHERE project_key = ?",
+                    ("{broken json", "proj_a"),
+                )
+                conn.commit()
+            with self.assertLogs("mfg_quote.database", level="WARNING") as cm:
+                lc, act_c = db.load_project_costing_schemes("proj_a")
+            self.assertTrue(any("Corrupt project_costing_schemes" in m for m in cm.output))
+            self.assertEqual(lc[0].scheme_id, "default")
+            self.assertEqual(act_c, "default")
+
+            # Legacy DB without project_costing_schemes table opens cleanly
+            legacy_path = root / "legacy.db"
+            ProcessDatabase(legacy_path)
+            with closing(sqlite3.connect(str(legacy_path))) as conn:
+                conn.execute("DROP TABLE project_costing_schemes")
+                conn.commit()
+            legacy_db = ProcessDatabase.open_existing_database(legacy_path)
+            ll, act_l = legacy_db.load_project_costing_schemes("any_proj")
+            self.assertEqual((ll[0].scheme_id, act_l), ("default", "default"))
+
+    def test_exporters_exclude_parts_and_append_audit_sheet_only_when_needed(self) -> None:
+        from mfg_quote.exporters import export_customer_quote, export_master_workbook
+
+        rates = ShopRatesConfig.workshop_standard_rates()
+        parts = self._make_sample_parts()
+        res_full = analyze_project(parts, [], rates)
+        res_sub = analyze_project(
+            parts,
+            [],
+            rates,
+            excluded_drawing_nos=["SCH-B"],
+            scheme_id="sch_no_b",
+            scheme_name="不含拉杆方案",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Full scheme: 8 sheets, NO 未计入本方案零件清单
+            full_xlsx = export_master_workbook(res_full, root / "full.xlsx")
+            wb_f = openpyxl.load_workbook(full_xlsx, data_only=False)
+            self.assertNotIn("未计入本方案零件清单", wb_f.sheetnames)
+            self.assertEqual(wb_f["逐件工艺与成本明细"].max_row, 5)  # header + 3 parts + total
+            wb_f.close()
+
+            # Sub scheme: excludes SCH-B from Sheet 3 & Sheet 4, appends audit sheet
+            sub_xlsx = export_master_workbook(res_sub, root / "sub.xlsx")
+            wb_s = openpyxl.load_workbook(sub_xlsx, data_only=False)
+            self.assertIn("未计入本方案零件清单", wb_s.sheetnames)
+            self.assertIn("不含拉杆方案", str(wb_s["总成本与报价汇总"]["B2"].value))
+            self.assertIn("计入 2 / 排除 1 种", str(wb_s["总成本与报价汇总"]["B2"].value))
+
+            ws_p = wb_s["逐件工艺与成本明细"]
+            part_dnos = [ws_p.cell(r, 2).value for r in range(2, ws_p.max_row)]
+            self.assertEqual(part_dnos, ["SCH-A", "SCH-C"])
+
+            ws_st = wb_s["全工序明细表"]
+            step_dnos = {ws_st.cell(r, 2).value for r in range(2, ws_st.max_row)}
+            self.assertNotIn("SCH-B", step_dnos)
+            self.assertIn("SCH-A", step_dnos)
+            self.assertIn("SCH-C", step_dnos)
+
+            ws_ex = wb_s["未计入本方案零件清单"]
+            self.assertEqual(ws_ex.cell(2, 1).value, "SCH-B")
+            self.assertEqual(ws_ex.cell(2, 12).value, "当前方案不计入总成本")
+            self.assertGreater(ws_ex.cell(2, 11).value, 0.0)
+            wb_s.close()
+
+            # Customer quote HTML & Excel include scheme header and exclude SCH-B module
+            q_html, q_xlsx = export_customer_quote(res_sub, root / "quote.html", root / "quote.xlsx")
+            html_txt = q_html.read_text(encoding="utf-8")
+            self.assertIn("核算方案：不含拉杆方案（计入 2/3 种）", html_txt)
+            self.assertNotIn("<td>传动</td>", html_txt)
+            self.assertIn("<td>模架</td>", html_txt)
+            wb_q = openpyxl.load_workbook(q_xlsx, data_only=False)
+            self.assertIn("核算方案：不含拉杆方案（计入 2/3 种）", str(wb_q["客户报价单"]["A3"].value))
+            self.assertAlmostEqual(float(wb_q["客户报价单"]["E5"].value), res_sub.self_made_cost, places=2)
+            wb_q.close()
+
+    def test_gui_schemes_checkbox_review_panel_dialog_clipping_and_zero_emoji(self) -> None:
+        from PySide6.QtCore import Qt
+        from mfg_quote.gui.costing_scheme_dialog import CostingSchemeCompareDialog
+        from mfg_quote.gui.main_window import MainWindow
+
+        # Zero emoji check across all Phase 2B files
+        phase2b_files = (
+            "mfg_quote/models.py",
+            "mfg_quote/engine.py",
+            "mfg_quote/database.py",
+            "mfg_quote/exporters.py",
+            "mfg_quote/gui/costing_scheme_dialog.py",
+            "mfg_quote/gui/main_window.py",
+            "mfg_quote/gui/part_review_panel.py",
+            "mfg_quote/gui/all_steps_table.py",
+        )
+        for rel in phase2b_files:
+            text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+            m = _EMOJI_RE.search(text)
+            if m is not None:
+                self.fail(f"Forbidden emoji {m.group(0)!r} found in {rel}")
+
+        parts = self._make_sample_parts()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("process")
+                wb.resize(1280, 760)
+                wb.show()
+                wb.load_external_parts(parts, project_name="方案UI测试", export_dir=root / "exp")
+                self.app.processEvents()
+
+                # Initial state: 3/3 included
+                self.assertIsNotNone(wb.result)
+                full_quote = wb.result.grand_total_quote
+                self.assertIn("默认全套方案 (3/3)", wb.lbl_compact_summary.text())
+                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
+                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                self.assertEqual(wb.parts_table.columnCount(), 18)
+                self.assertEqual(wb.parts_table.horizontalHeader().visualIndex(17), 1)
+
+                # Zero horizontal clipping of f_row3 widgets at 1280x760
+                left_w = wb.tab1_splitter.sizes()[0]
+                for widget in (wb.btn_select_all, wb.btn_select_none, wb.btn_inclusion_menu, wb.btn_process_only_mode, wb.verified_only_chk):
+                    right_x = widget.mapTo(wb.tabs.widget(0), widget.rect().bottomRight()).x()
+                    self.assertLessEqual(
+                        right_x,
+                        left_w + 10,
+                        f"{widget.text()!r} clips horizontally at 1280x760 ({right_x} > {left_w + 10})",
+                    )
+
+                # Toggle column-17 checkbox on SCH-B to exclude it
+                row_b = -1
+                for r in range(wb.parts_table.rowCount()):
+                    if wb.parts_table.item(r, 2).text() == "SCH-B":
+                        row_b = r
+                        break
+                self.assertGreaterEqual(row_b, 0)
+                wb.parts_table.item(row_b, 17).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                self.assertEqual(wb.result.excluded_part_types, 1)
+                self.assertLess(wb.result.grand_total_quote, full_quote)
+                self.assertIn("(2/3)", wb.lbl_compact_summary.text())
+
+                # Tab 2 shows [不计入] prefix on SCH-B rows
+                dno_texts = [
+                    wb.all_steps_widget.table.item(r, 1).text()
+                    for r in range(wb.all_steps_widget.table.rowCount())
+                ]
+                self.assertTrue(any(t.startswith("[不计入] SCH-B") for t in dno_texts))
+                self.assertIn("不计入", wb.all_steps_widget.subtotal_label.text())
+
+                # Review panel sync & toggle restores SCH-B
+                wb.select_part_by_drawing_no("SCH-B")
+                self.app.processEvents()
+                self.assertFalse(wb.review_panel.chk_include_in_cost.isChecked())
+                self.assertIn("不计入总成本", wb.review_panel.cost_summary_label.text())
+                wb.review_panel.chk_include_in_cost.setChecked(True)
+                self.app.processEvents()
+                self.assertEqual(wb.result.excluded_part_types, 0)
+                self.assertAlmostEqual(wb.result.grand_total_quote, full_quote, places=2)
+
+                # Create a new scheme from checked parts (only SCH-A checked)
+                wb._checked_drawing_nos = {"SCH-A"}
+                sch_a = wb._create_scheme("仅A方案", ["SCH-B", "SCH-C"])
+                self.app.processEvents()
+                self.assertEqual(wb.result.active_scheme_id, sch_a.scheme_id)
+                self.assertEqual(wb.result.included_part_types, 1)
+
+                # Switch back via cb_cost_scheme combo
+                idx_def = wb.cb_cost_scheme.findData("default")
+                self.assertGreaterEqual(idx_def, 0)
+                wb.cb_cost_scheme.setCurrentIndex(idx_def)
+                self.app.processEvents()
+                self.assertEqual(wb.result.active_scheme_id, "default")
+                self.assertEqual(wb.result.included_part_types, 3)
+
+                # Master section hides toolbar scheme widgets
+                wb.set_shell_section("master")
+                self.app.processEvents()
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+
+                # Filter "仅不计入总成本"
+                wb.set_shell_section("process")
+                idx_a = wb.cb_cost_scheme.findData(sch_a.scheme_id)
+                wb.cb_cost_scheme.setCurrentIndex(idx_a)
+                wb.review_status_filter.setCurrentText("仅不计入总成本")
+                self.app.processEvents()
+                self.assertEqual(wb.parts_table.rowCount(), 2)
+
+                # CostingSchemeCompareDialog displays side-by-side totals & diffs
+                dlg = CostingSchemeCompareDialog(
+                    parts=wb._raw_parts,
+                    purchased_items=wb._purchased_items,
+                    rates=wb._rates,
+                    schemes=wb._costing_schemes,
+                    active_scheme_id=wb._active_scheme_id,
+                    palette=wb._theme_palette,
+                    parent=wb,
+                )
+                try:
+                    self.assertEqual(dlg.table.rowCount(), 2)
+                    self.assertEqual(dlg.table.columnCount(), 9)
+                    self.assertFalse(dlg.table.showGrid())
+                    self.assertTrue(dlg.btn_delete.isEnabled())
+                    # Verify diff between default (all 3) and active (仅A) is positive
+                    diff_default = dlg.table.item(0, 8).text()
+                    self.assertTrue(diff_default.startswith("+"))
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
+
+    def test_failed_project_load_keeps_active_schemes_and_clears_stale_checked(self) -> None:
+        from unittest.mock import patch
+        from mfg_quote.database import canonical_project_key
+        from mfg_quote.gui.main_window import MainWindow
+        from mfg_quote.models import CostingScheme
+
+        parts = self._make_sample_parts()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "cfg"
+            exp_a = root / "proj_a"
+            exp_b = root / "proj_b"
+            exp_a.mkdir()
+            exp_b.mkdir()
+            wb = MainWindow(config_dir=cfg_dir, auto_load_default=False, embedded=True)
+            try:
+                # Seed Project A with a custom active scheme
+                wb.load_external_parts(parts, project_name="项目A", export_dir=exp_a)
+                sch_a = wb._create_scheme("项目A专属方案", ["SCH-C"])
+                key_a = wb.project_key
+                key_b = canonical_project_key(None, exp_b)
+
+                # Persist a distinct scheme for Project B directly in DB
+                wb.db.save_project_costing_schemes(
+                    key_b,
+                    [CostingScheme(scheme_id="sch_b", name="项目B专属方案", excluded_drawing_nos=["SCH-A"])],
+                    "sch_b",
+                )
+
+                # Simulate analyze_project failure when switching to Project B via load_external_parts
+                with patch("mfg_quote.gui.main_window.analyze_project", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        wb.load_external_parts(parts, project_name="项目B", export_dir=exp_b)
+
+                # Project A state and costing schemes MUST remain untouched
+                self.assertEqual(wb.project_key, key_a)
+                self.assertEqual(wb._active_scheme_id, sch_a.scheme_id)
+                self.assertEqual([s.scheme_id for s in wb._costing_schemes], ["default", sch_a.scheme_id])
+
+                # Also verify load_project transactional rollback on analyze_project failure
+                bom_b = exp_b / "fake_b.xlsx"
+                bom_b.write_bytes(b"placeholder")
+                key_bom_b = canonical_project_key(bom_b, exp_b)
+                wb.db.save_project_costing_schemes(
+                    key_bom_b,
+                    [CostingScheme(scheme_id="sch_bom_b", name="BOM B方案", excluded_drawing_nos=["SCH-B"])],
+                    "sch_bom_b",
+                )
+                with (
+                    patch("mfg_quote.gui.main_window.load_z25_bom_excel", return_value=parts),
+                    patch("mfg_quote.gui.main_window.audit_bom", return_value=[]),
+                    patch("mfg_quote.gui.main_window.analyze_project", side_effect=RuntimeError("bom boom")),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        wb.load_project(bom_b)
+
+                self.assertEqual(wb.project_key, key_a)
+                self.assertEqual(wb._active_scheme_id, sch_a.scheme_id)
+                self.assertEqual([s.scheme_id for s in wb._costing_schemes], ["default", sch_a.scheme_id])
+
+                # Verify load_project clears stale _checked_drawing_nos from Project A
+                wb._checked_drawing_nos = {"STALE-OLD-PART"}
+                parts_b = [
+                    PartItem(
+                        safe_id="B-01",
+                        drawing_no="B-01",
+                        name="新项目零件",
+                        module="模块B",
+                        category="钢件",
+                        material="45",
+                        qty=1,
+                        nominal_weight_kg=5.0,
+                        part_type="plate",
+                        geometry_dims={"length_mm": 100.0, "width_mm": 80.0, "thickness_mm": 10.0},
+                    )
+                ]
+                with (
+                    patch("mfg_quote.gui.main_window.load_z25_bom_excel", return_value=parts_b),
+                    patch("mfg_quote.gui.main_window.audit_bom", return_value=[]),
+                ):
+                    wb.load_project(bom_b)
+                self.assertEqual(wb._checked_drawing_nos, set())
+
+                # Even if stale drawing_nos are somehow injected later, _only_include_drawings and
+                # _on_scheme_new_from_checked must ignore them and never create an all-excluded scheme.
+                wb._checked_drawing_nos = {"STALE-FROM-OTHER"}
+                scheme_count_before = len(wb._costing_schemes)
+                with (
+                    patch("mfg_quote.gui.main_window.QMessageBox.information") as mock_info,
+                    patch("mfg_quote.gui.main_window.QInputDialog.getText") as mock_input,
+                ):
+                    wb._only_include_drawings(wb._checked_drawing_nos)
+                    wb._on_scheme_new_from_checked()
+                self.assertEqual(mock_info.call_count, 2)
+                mock_input.assert_not_called()
+                self.assertEqual(len(wb._costing_schemes), scheme_count_before)
+                self.assertEqual(wb.result.included_part_types, 1)
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
 
 
 if __name__ == "__main__":

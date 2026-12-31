@@ -32,6 +32,7 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFontMetrics,
     QIcon,
     QKeySequence,
     QShortcut,
@@ -108,6 +109,7 @@ from ..physics_validator import (
     needs_qa_repair,
     validate_blueprint_spec,
 )
+from ..platform_utils import open_path_in_os
 from ..presets import get_demo_presets
 from ..quality_score import compute_task_quality_score
 from ..quote_bridge import (
@@ -480,7 +482,7 @@ class AntigravityBridgeDialog(QDialog):
     def _open_bridge_dir(self):
         target = str(self.batch_path.parent)
         try:
-            os.startfile(target)
+            open_path_in_os(target)
         except OSError as e:
             QMessageBox.warning(self, "无法打开目录", f"无法打开桥接目录：\n{target}\n\n{e}")
 
@@ -778,6 +780,7 @@ class MainWindow(QMainWindow):
     close_current_tab_requested = Signal()
     exit_application_requested = Signal()
     theme_changed = Signal(str)
+    shell_section_changed = Signal(str)
 
     def __init__(
         self,
@@ -876,6 +879,10 @@ class MainWindow(QMainWindow):
         self._rendered_tab_specs: Dict[int, Tuple[Tuple[int, str, int, int, int], ...]] = {}
         self.quote_workbench: Optional[MfgQuoteMainWindow] = None
         self._last_quote_sync_sig: Optional[Tuple[object, ...]] = None
+        self._shell_section: str = "blueprint"
+        self._last_quote_section: str = "process"
+        self._syncing_shell_section: bool = False
+        self._applying_shared_rates: bool = False
         self._preview_debounce_timer = QTimer(self)
         self._preview_debounce_timer.setSingleShot(True)
         self._preview_debounce_timer.setInterval(45)
@@ -1856,8 +1863,12 @@ class MainWindow(QMainWindow):
         self.quote_sync_bar = QFrame(self.quote_tab_host)
         self.quote_sync_bar.setObjectName("quoteSyncBar")
         sync_row = QHBoxLayout(self.quote_sync_bar)
-        sync_row.setContentsMargins(10, 6, 10, 6)
-        sync_row.setSpacing(8)
+        if self.embedded_in_shell:
+            sync_row.setContentsMargins(8, 3, 8, 3)
+            sync_row.setSpacing(6)
+        else:
+            sync_row.setContentsMargins(10, 6, 10, 6)
+            sync_row.setSpacing(8)
 
         self.lbl_quote_sync_status = QLabel("已关联工作区 | 报价归档：04_工艺与报价_Cost")
         self.lbl_quote_sync_status.setObjectName("quoteSyncStatus")
@@ -1874,8 +1885,8 @@ class MainWindow(QMainWindow):
         sync_row.addWidget(self.chk_auto_sync_quote)
 
         self.btn_sync_to_quote = QPushButton("同步已识图零件生成工艺 (0)")
-        self.btn_sync_to_quote.setObjectName("primaryBtn")
-        self.btn_sync_to_quote.setFixedHeight(28)
+        self.btn_sync_to_quote.setObjectName("" if self.embedded_in_shell else "primaryBtn")
+        self.btn_sync_to_quote.setFixedHeight(26 if self.embedded_in_shell else 28)
         self.btn_sync_to_quote.setIconSize(QSize(14, 14))
         self.btn_sync_to_quote.setToolTip("将蓝图转 SW 工作台中已识图完成的零件规格与实测质量同步到制造工艺与成本报价工作台")
         self.btn_sync_to_quote.clicked.connect(self.sync_tasks_to_quote_workspace)
@@ -1886,6 +1897,8 @@ class MainWindow(QMainWindow):
         self.btn_back_to_sw.setIconSize(QSize(14, 14))
         self.btn_back_to_sw.setToolTip("切换回 1. 蓝图识图与 SW 生成工作台 (Ctrl+1)")
         self.btn_back_to_sw.clicked.connect(lambda: self.workspace_tabs.setCurrentIndex(0))
+        if self.embedded_in_shell:
+            self.btn_back_to_sw.setVisible(False)
         sync_row.addWidget(self.btn_back_to_sw)
 
         quote_vbox.addWidget(self.quote_sync_bar)
@@ -1897,6 +1910,9 @@ class MainWindow(QMainWindow):
         quote_vbox.addWidget(self.quote_workbench_container, stretch=1)
 
         self.workspace_tabs.addTab(self.quote_tab_host, "2. 制造工艺与成本报价")
+        if self.embedded_in_shell:
+            self.workspace_tabs.tabBar().setVisible(False)
+            self.workspace_tabs.setDocumentMode(True)
         self.workspace_tabs.currentChanged.connect(self._on_workspace_tab_changed)
 
         # ---- Streamlined Honest Status Bar ----
@@ -1932,6 +1948,11 @@ class MainWindow(QMainWindow):
         self.lbl_stats = QLabel("总计 0 | 识图 0 | SW 0 | 质检 0")
         self.lbl_stats.setObjectName("mutedLabel")
 
+        self.lbl_quote_status_unified = QLabel("")
+        self.lbl_quote_status_unified.setObjectName("mutedLabel")
+        self.lbl_quote_status_unified.setMaximumWidth(360)
+        self.lbl_quote_status_unified.setVisible(False)
+
         self.btn_version = QPushButton(f"v{APP_VERSION}")
         self.btn_version.setObjectName("statusFlatBtn")
         self.btn_version.setIconSize(QSize(14, 14))
@@ -1945,6 +1966,7 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.lbl_bridge_status)
         sb.addWidget(self.btn_project_mode)
         sb.addWidget(self.btn_output_cfg)
+        sb.addPermanentWidget(self.lbl_quote_status_unified)
         sb.addPermanentWidget(self.lbl_token_stats)
         sb.addPermanentWidget(self.lbl_stats)
         sb.addPermanentWidget(self.btn_version)
@@ -1962,7 +1984,8 @@ class MainWindow(QMainWindow):
             self.workspace_tabs.setTabIcon(0, make_icon("cube", fg, disabled_color=dis, size=15))
             self.workspace_tabs.setTabIcon(1, make_icon("list-checks", fg, disabled_color=dis, size=15))
         if hasattr(self, "btn_sync_to_quote"):
-            self.btn_sync_to_quote.setIcon(make_icon("export", white, disabled_color=dis, size=14))
+            sync_icon_fg = fg if self.embedded_in_shell else white
+            self.btn_sync_to_quote.setIcon(make_icon("export", sync_icon_fg, disabled_color=dis, size=14))
         if hasattr(self, "btn_back_to_sw"):
             self.btn_back_to_sw.setIcon(make_icon("cube", fg, disabled_color=dis, size=14))
 
@@ -2097,7 +2120,7 @@ class MainWindow(QMainWindow):
 
     def _open_path_external(self, path: str, label: str):
         try:
-            os.startfile(path)
+            open_path_in_os(path)
         except OSError as e:
             self.log(f"[打开失败] {label} ({path}): {e}")
             QMessageBox.warning(self, "无法打开文件", f"无法打开 {label}：\n{path}\n\n{e}")
@@ -2658,6 +2681,23 @@ class MainWindow(QMainWindow):
         self.lbl_quote_sync_status.setText(text)
         self.lbl_quote_sync_status.setToolTip(str(export_dir))
 
+    def _on_child_rates_changed(self, rates: object) -> None:
+        if self._applying_shared_rates or not self.embedded_in_shell:
+            return
+        shell = self.window()
+        if shell is not None and shell is not self and hasattr(shell, "sync_shared_rates_config"):
+            shell.sync_shared_rates_config(rates, exclude_project_id=self.project_id)
+
+    def apply_shared_rates(self, rates: object) -> None:
+        """Update embedded quote workbench rates from another shell tab without looping."""
+        if self.quote_workbench is None or self._applying_shared_rates:
+            return
+        self._applying_shared_rates = True
+        try:
+            self.quote_workbench.apply_shared_rates(rates)
+        finally:
+            self._applying_shared_rates = False
+
     def ensure_quote_workbench(
         self,
         *,
@@ -2675,9 +2715,65 @@ class MainWindow(QMainWindow):
             self.quote_workbench_layout.addWidget(wb)
             wb.apply_embedded_theme(self._theme_palette.id)
             wb.set_process_only_mode(True)
+            if self.embedded_in_shell:
+                wb.set_shell_chrome_compact(True)
+                wb.rate_settings.rates_changed.connect(self._on_child_rates_changed)
+                wb.shell_section_requested.connect(self.set_shell_section)
+                wb.shell_status_text_changed.connect(self._set_unified_quote_status_text)
+                if wb.result is not None:
+                    init_status = (
+                        f"复审: {wb.result.reviewed_part_count}/{wb.result.total_part_types}"
+                        f" | 工艺库: {wb.db.db_path.name}"
+                    )
+                else:
+                    init_status = f"复审: 0/0 | 工艺库: {wb.db.db_path.name}"
+                self._set_unified_quote_status_text(init_status)
             self.quote_workbench = wb
             self._refresh_quote_sync_bar()
         return self.quote_workbench
+
+    def _set_unified_quote_status_text(self, text: str) -> None:
+        """Elide unified quote status text to keep 1280x760 status bar compact with full tooltip."""
+        if not hasattr(self, "lbl_quote_status_unified"):
+            return
+        full_text = str(text or "")
+        elided = QFontMetrics(self.lbl_quote_status_unified.font()).elidedText(
+            full_text,
+            Qt.TextElideMode.ElideRight,
+            348,
+        )
+        self.lbl_quote_status_unified.setText(elided)
+        self.lbl_quote_status_unified.setToolTip(full_text)
+
+    def set_shell_section(self, section: str) -> None:
+        """Switch active section when embedded in MultiProjectShellWindow's activity rail."""
+        if section not in ("blueprint", "process", "cost", "master"):
+            return
+        if self._syncing_shell_section:
+            return
+        self._syncing_shell_section = True
+        try:
+            if section == "blueprint":
+                self._shell_section = "blueprint"
+                if hasattr(self, "lbl_quote_status_unified"):
+                    self.lbl_quote_status_unified.setVisible(False)
+                if self.workspace_tabs.currentIndex() != 0:
+                    self.workspace_tabs.setCurrentIndex(0)
+            else:
+                self._shell_section = section
+                if section in ("process", "cost"):
+                    self._last_quote_section = section
+                wb = self.ensure_quote_workbench()
+                wb.set_shell_section(section)
+                if hasattr(self, "quote_sync_bar"):
+                    self.quote_sync_bar.setVisible(section != "master")
+                if hasattr(self, "lbl_quote_status_unified"):
+                    self.lbl_quote_status_unified.setVisible(True)
+                if self.workspace_tabs.currentIndex() != 1:
+                    self.workspace_tabs.setCurrentIndex(1)
+            self.shell_section_changed.emit(self._shell_section)
+        finally:
+            self._syncing_shell_section = False
 
     def sync_tasks_to_quote_workspace(self) -> Optional[ProjectAnalysisResult]:
         """Convert analyzed bp2sw part tasks and push them live into the embedded mfg_quote workbench."""
@@ -2712,9 +2808,23 @@ class MainWindow(QMainWindow):
 
     def _on_workspace_tab_changed(self, index: int) -> None:
         if index != 1:
+            if self.embedded_in_shell and not self._syncing_shell_section:
+                self._shell_section = "blueprint"
+                if hasattr(self, "lbl_quote_status_unified"):
+                    self.lbl_quote_status_unified.setVisible(False)
+                self.shell_section_changed.emit("blueprint")
             return
         wb = self.ensure_quote_workbench()
         wb.apply_embedded_theme(self._theme_palette.id)
+        if self.embedded_in_shell and not self._syncing_shell_section:
+            if self._shell_section == "blueprint":
+                self._shell_section = self._last_quote_section
+            wb.set_shell_section(self._shell_section)
+            if hasattr(self, "quote_sync_bar"):
+                self.quote_sync_bar.setVisible(self._shell_section != "master")
+            if hasattr(self, "lbl_quote_status_unified"):
+                self.lbl_quote_status_unified.setVisible(True)
+            self.shell_section_changed.emit(self._shell_section)
         self._refresh_quote_sync_bar()
 
         ready_tasks, skipped_cnt = partition_quote_ready_tasks(self.tasks, bom_data=self.bom_data)

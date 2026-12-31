@@ -44,6 +44,7 @@ class _StepRowRef:
     batch_qty: int
     step_index: int
     step: ProcessStep
+    included_in_cost: bool = True
 
 
 class AllStepsTableWidget(QWidget):
@@ -261,6 +262,7 @@ class AllStepsTableWidget(QWidget):
                         batch_qty=b_qty,
                         step_index=idx,
                         step=step,
+                        included_in_cost=bool(part.included_in_cost),
                     )
                 )
 
@@ -274,18 +276,23 @@ class AllStepsTableWidget(QWidget):
             self.table.setRowCount(len(refs))
             tot_h = 0.0
             tot_cost = 0.0
+            excl_step_cnt = 0
 
             for r, ref in enumerate(refs):
                 st = ref.step
                 is_inhouse = st.step_type == "inhouse"
                 eff_rate = st.effective_rate(rates)
-                tot_h += st.total_hours if is_inhouse else 0.0
-                tot_cost += st.cost_rmb
+                if ref.included_in_cost:
+                    tot_h += st.total_hours if is_inhouse else 0.0
+                    tot_cost += st.cost_rmb
+                else:
+                    excl_step_cnt += 1
                 eq_display = format_equipment_cell_text(st, rates)
+                dno_display = ref.drawing_no if ref.included_in_cost else f"[不计入] {ref.drawing_no}"
 
                 vals = [
                     ref.review_status,
-                    ref.drawing_no,
+                    dno_display,
                     ref.part_name,
                     str(ref.batch_qty),
                     str(st.step_no),
@@ -301,6 +308,8 @@ class AllStepsTableWidget(QWidget):
                 ]
                 for c, txt in enumerate(vals):
                     item = QTableWidgetItem(txt)
+                    if c == 1:
+                        item.setData(Qt.ItemDataRole.UserRole, ref.drawing_no)
                     if c in (3, 4, 9, 10, 11, 12, 13):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     elif c == 0:
@@ -328,6 +337,10 @@ class AllStepsTableWidget(QWidget):
                         if c not in (0, 1, 2):
                             item.setForeground(QColor(p.text_muted))
 
+                    if not ref.included_in_cost:
+                        item.setForeground(QColor(p.text_disabled))
+                        item.setToolTip("当前方案不计入总成本（仍保留独立工艺与参考成本）")
+
                     if c != 0 or ref.review_status == "待复审":
                         if st.step_type == "subcontract_ht":
                             item.setBackground(QColor(p.subcontract_ht_bg))
@@ -336,8 +349,10 @@ class AllStepsTableWidget(QWidget):
 
                     self.table.setItem(r, c, item)
 
+            excl_note = f"（另 {excl_step_cnt} 道不计入）" if excl_step_cnt > 0 else ""
+            inc_cnt = len(refs) - excl_step_cnt
             self.subtotal_label.setText(
-                f"当前筛选：{len(refs)} 道工序 | 合计 {tot_h:,.1f} h | 费用 ¥{tot_cost:,.2f}"
+                f"当前筛选：计入 {inc_cnt} 道工序{excl_note} | 合计 {tot_h:,.1f} h | 费用 ¥{tot_cost:,.2f}"
             )
             if 0 <= prev_row < len(refs):
                 self.table.selectRow(prev_row)

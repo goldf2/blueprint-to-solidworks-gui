@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Collection, Dict, List, Optional, Tuple
 
 from mfg_quote.models import (
     AuditFinding,
@@ -1796,6 +1796,9 @@ def analyze_project(
     bom_path: str = "",
     specs_dir: str = "",
     review_overrides: Optional[Dict[str, PartReviewOverride]] = None,
+    excluded_drawing_nos: Optional[Collection[str]] = None,
+    scheme_id: str = "default",
+    scheme_name: str = "默认全套方案",
 ) -> ProjectAnalysisResult:
     """Run complete process planning, costing, review reconciliation, scheduling, and quotation analysis."""
     rates.sync_catalogs()
@@ -1803,12 +1806,20 @@ def analyze_project(
     analyzed_parts: List[PartItem] = [p.model_copy(deep=True) for p in parts]
     analyzed_purchased: List[PurchasedItem] = [item.model_copy(deep=True) for item in purchased_items]
     overrides_map = review_overrides or {}
+    excluded_set: set[str] = {
+        str(d or "").strip()
+        for d in (excluded_drawing_nos or ())
+        if str(d or "").strip()
+    }
+    clean_scheme_id = str(scheme_id or "").strip() or "default"
+    clean_scheme_name = str(scheme_name or "").strip() or "默认全套方案"
 
     raw_ht_maps: List[Dict[str, float]] = []
     raw_sf_maps: List[Dict[str, float]] = []
     resolved_overrides: List[Optional[PartReviewOverride]] = []
 
     for part in analyzed_parts:
+        part.included_in_cost = part.drawing_no.strip() not in excluded_set
         total_qty = part.qty * batch_sets
         ov = overrides_map.get(part.drawing_no)
         resolved_overrides.append(ov)
@@ -1894,8 +1905,37 @@ def analyze_project(
 
     ht_min_map = {t.code: t.batch_min_rmb for t in rates.treatment_catalog if t.kind == "heat_treat"}
     sf_min_map = {t.code: t.batch_min_rmb for t in rates.treatment_catalog if t.kind == "surface_treat"}
-    ht_auto_totals = _apply_batch_minimums(raw_ht_maps, ht_min_map, default_batch_min=rates.heat_treat_batch_min_rmb)
-    sf_auto_totals = _apply_batch_minimums(raw_sf_maps, sf_min_map, default_batch_min=rates.surface_treat_batch_min_rmb)
+
+    # Isolate batch-minimum pooling: excluded parts never affect included parts' minimum allocation.
+    inc_indices = [i for i, p in enumerate(analyzed_parts) if p.included_in_cost]
+    ht_auto_totals: List[float] = [0.0] * len(analyzed_parts)
+    sf_auto_totals: List[float] = [0.0] * len(analyzed_parts)
+    if inc_indices:
+        inc_ht = _apply_batch_minimums(
+            [raw_ht_maps[i] for i in inc_indices],
+            ht_min_map,
+            default_batch_min=rates.heat_treat_batch_min_rmb,
+        )
+        inc_sf = _apply_batch_minimums(
+            [raw_sf_maps[i] for i in inc_indices],
+            sf_min_map,
+            default_batch_min=rates.surface_treat_batch_min_rmb,
+        )
+        for pos, idx in enumerate(inc_indices):
+            ht_auto_totals[idx] = inc_ht[pos]
+            sf_auto_totals[idx] = inc_sf[pos]
+    for idx, part in enumerate(analyzed_parts):
+        if not part.included_in_cost:
+            ht_auto_totals[idx] = _apply_batch_minimums(
+                [raw_ht_maps[idx]],
+                ht_min_map,
+                default_batch_min=rates.heat_treat_batch_min_rmb,
+            )[0]
+            sf_auto_totals[idx] = _apply_batch_minimums(
+                [raw_sf_maps[idx]],
+                sf_min_map,
+                default_batch_min=rates.surface_treat_batch_min_rmb,
+            )[0]
 
     for part, ov, ht_auto, sf_auto in zip(analyzed_parts, resolved_overrides, ht_auto_totals, sf_auto_totals):
         total_qty = part.qty * batch_sets
@@ -1963,7 +2003,10 @@ def analyze_project(
     purchased_per_set = round(sum(item.total_price_rmb for item in analyzed_purchased), 2)
     purchased_cost = round(purchased_per_set * batch_sets, 2)
 
-    # Final assembly hours & cost (zero when no parts and no purchased items exist)
+    # Costed parts strictly drive project totals, schedule, and quotation
+    costed_parts = [p for p in analyzed_parts if p.included_in_cost]
+
+    # Final assembly hours & cost (zero when no costed parts and no purchased items exist)
     if not analyzed_parts and not analyzed_purchased:
         final_asm_hours = 0.0
         final_asm_cost = 0.0
@@ -1973,34 +2016,43 @@ def analyze_project(
         work_days = 0.0
         cal_days = 0
         total_hours = 0.0
+    elif not costed_parts and not analyzed_purchased:
+        final_asm_hours = 0.0
+        final_asm_cost = 0.0
+        wc_loads = []
+        stages = []
+        bottleneck = "当前方案无计入零件"
+        work_days = 0.0
+        cal_days = 0
+        total_hours = 0.0
     else:
         final_asm_hours = round(rates.final_assembly_hours_per_set * batch_sets, 2)
         final_asm_cost = round(final_asm_hours * rates.effective_assembly_rate(), 2)
 
-        # Build 8-workcenter load & 5-stage Gantt schedule
+        # Build 8-workcenter load & 5-stage Gantt schedule strictly from costed_parts + purchased
         wc_loads, stages, bottleneck, work_days, cal_days = build_production_schedule(
-            analyzed_parts, analyzed_purchased, rates
+            costed_parts, analyzed_purchased, rates
         )
         total_hours = round(sum(w.total_hours for w in wc_loads), 2)
 
     # Totals (avoiding weldment parent weight double-counting in machine net/blank weight)
-    leaf_parts = [p for p in analyzed_parts if not p.is_weldment_parent]
+    leaf_parts = [p for p in costed_parts if not p.is_weldment_parent]
     total_net_weight = round(sum(p.effective_weight_kg * p.qty for p in leaf_parts), 2)
     total_blank_weight = round(sum(p.blank_weight_kg * p.qty for p in leaf_parts), 2)
 
-    total_mat_cost = round(sum(p.material_cost for p in analyzed_parts), 2)
-    total_mach_cost = round(sum(p.machining_cost for p in analyzed_parts), 2)
-    total_weld_cost = round(sum(p.welding_cost for p in analyzed_parts), 2)
-    total_ht_cost = round(sum(p.heat_treat_cost for p in analyzed_parts), 2)
-    total_sf_cost = round(sum(p.surface_treat_cost for p in analyzed_parts), 2)
-    total_extra_cost = round(sum(p.extra_cost_rmb for p in analyzed_parts), 2)
-    self_made_cost = round(sum(p.batch_cost for p in analyzed_parts), 2)
+    total_mat_cost = round(sum(p.material_cost for p in costed_parts), 2)
+    total_mach_cost = round(sum(p.machining_cost for p in costed_parts), 2)
+    total_weld_cost = round(sum(p.welding_cost for p in costed_parts), 2)
+    total_ht_cost = round(sum(p.heat_treat_cost for p in costed_parts), 2)
+    total_sf_cost = round(sum(p.surface_treat_cost for p in costed_parts), 2)
+    total_extra_cost = round(sum(p.extra_cost_rmb for p in costed_parts), 2)
+    self_made_cost = round(sum(p.batch_cost for p in costed_parts), 2)
 
     reviewed_cnt = sum(1 for p in analyzed_parts if p.review_status == "已复审")
     adjusted_cnt = sum(1 for p in analyzed_parts if p.review_status == "已调整")
     flagged_cnt = sum(1 for p in analyzed_parts if p.review_status == "存疑待核")
 
-    orig_reported = round(sum((p.orig_total_cost or 0.0) for p in analyzed_parts) * batch_sets, 2)
+    orig_reported = round(sum((p.orig_total_cost or 0.0) for p in costed_parts) * batch_sets, 2)
 
     # Commercial quote waterfall
     direct_subtotal = round(self_made_cost + final_asm_cost + purchased_cost, 2)
@@ -2024,8 +2076,12 @@ def analyze_project(
         audit_findings=findings,
         workcenter_loads=wc_loads,
         schedule_stages=stages,
+        active_scheme_id=clean_scheme_id,
+        active_scheme_name=clean_scheme_name,
         total_part_types=len(analyzed_parts),
-        total_piece_count=sum(p.qty for p in analyzed_parts) * batch_sets,
+        included_part_types=len(costed_parts),
+        excluded_part_types=len(analyzed_parts) - len(costed_parts),
+        total_piece_count=sum(p.qty for p in costed_parts) * batch_sets,
         specs_verified_count=sum(1 for p in analyzed_parts if p.has_json_spec),
         reviewed_part_count=reviewed_cnt,
         adjusted_part_count=adjusted_cnt,

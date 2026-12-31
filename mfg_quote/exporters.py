@@ -366,8 +366,11 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
     ws_base.freeze_panes = "A3"
     _auto_fit_columns(ws_base, max_w=54.0)
 
+    included_parts = [p for p in result.parts if p.included_in_cost]
+    excluded_parts = [p for p in result.parts if not p.included_in_cost]
+
     # =========================================================================
-    # Sheet 3: 逐件工艺与成本明细 (29 columns: A..AC)
+    # Sheet 3: 逐件工艺与成本明细 (29 columns: A..AC) — strictly included parts
     # =========================================================================
     parts_headers = [
         "复审状态", "图号", "名称", "所属模块", "类别", "材料",
@@ -381,7 +384,7 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
     _style_header_row(ws_parts, 1, len(parts_headers))
     ws_parts.freeze_panes = "D2"
 
-    for idx, p in enumerate(result.parts, start=2):
+    for idx, p in enumerate(included_parts, start=2):
         orig_scaled = round((p.orig_total_cost or 0.0) * batch_sets, 2)
         ws_parts.append([
             p.review_status,
@@ -430,11 +433,11 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
         elif p.review_status == "存疑待核":
             st_cell.fill = _WARN_FILL
 
-    parts_last_data = len(result.parts) + 1
+    parts_last_data = len(included_parts) + 1
     parts_tot_row = parts_last_data + 1
     ws_parts.cell(parts_tot_row, 2, "合计")
-    ws_parts.cell(parts_tot_row, 3, f"共 {len(result.parts)} 种零件")
-    if result.parts:
+    ws_parts.cell(parts_tot_row, 3, f"共 {len(included_parts)} 种零件")
+    if included_parts:
         ws_parts.cell(parts_tot_row, 7, f"=SUM(G2:G{parts_last_data})")
         ws_parts.cell(parts_tot_row, 8, f"=SUM(H2:H{parts_last_data})")
         for col_i, col_let in (
@@ -464,7 +467,7 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
     ws_steps.freeze_panes = "D2"
 
     step_row = 2
-    for p in result.parts:
+    for p in included_parts:
         tot_qty = p.qty * batch_sets
         for st in p.process_steps:
             is_inhouse = st.step_type == "inhouse"
@@ -710,7 +713,10 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
     ws_overview.row_dimensions[1].height = 30
 
     ws_overview["A2"] = "费率方案"
-    ws_overview["B2"] = _safe_excel_text(result.rates.preset_name)
+    ws_overview["B2"] = _safe_excel_text(
+        f"{result.rates.preset_name} | 核算方案：{result.active_scheme_name}"
+        f"（计入 {result.included_part_types} / 排除 {result.excluded_part_types} 种）"
+    )
     ws_overview["C2"] = f"核算批量：{batch_sets} 台/套"
     ws_overview["D2"] = (
         f"人工复审：{result.reviewed_part_count}/{result.total_part_types} 已复审"
@@ -729,7 +735,11 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
         (
             "一、自制件核算总成本",
             f"='逐件工艺与成本明细'!Z{parts_tot_row}",
-            f"共 {result.total_part_types} 种 / {result.total_piece_count} 件（已核验规格 {result.specs_verified_count} 种）",
+            (
+                f"计入 {result.included_part_types} / 排除 {result.excluded_part_types} 种，共 {result.total_piece_count} 件（已核验规格 {result.specs_verified_count} 种）"
+                if result.excluded_part_types > 0
+                else f"共 {result.included_part_types} 种 / {result.total_piece_count} 件（已核验规格 {result.specs_verified_count} 种）"
+            ),
             "=IF($B$14>0,B5/$B$14,0)",
             "逐件工艺与成本明细",
         ),
@@ -869,6 +879,57 @@ def export_master_workbook(result: ProjectAnalysisResult, out_xlsx: str | Path) 
             ws_overview.cell(highlight_row, c).font = _BOLD_FONT
     ws_overview.freeze_panes = "A5"
     _auto_fit_columns(ws_overview, max_w=54.0)
+
+    # =========================================================================
+    # Optional Sheet 9: 未计入本方案零件清单 (only appended when excluded > 0)
+    # =========================================================================
+    if excluded_parts:
+        ws_excl = wb.create_sheet("未计入本方案零件清单")
+        excl_headers = [
+            "图号", "名称", "材料", "单台件数", "批次件数",
+            "工序路线简览", "参考工时(h)", "参考材料费(元)",
+            "参考加工/焊费(元)", "参考热/表处理费(元)", "参考批次成本(元)", "未计入原因",
+        ]
+        ws_excl.append(excl_headers)
+        _style_header_row(ws_excl, 1, len(excl_headers))
+        ws_excl.freeze_panes = "C2"
+
+        for idx_e, p in enumerate(excluded_parts, start=2):
+            tot_qty = p.qty * batch_sets
+            mach_weld = round(p.machining_cost + p.welding_cost, 2)
+            ht_sf = round(p.heat_treat_cost + p.surface_treat_cost, 2)
+            ws_excl.append([
+                _safe_excel_text(p.drawing_no),
+                _safe_excel_text(p.name),
+                _safe_excel_text(p.material),
+                p.qty,
+                tot_qty,
+                _safe_excel_text(p.route_summary),
+                p.total_process_hours,
+                p.material_cost,
+                mach_weld,
+                ht_sf,
+                p.batch_cost,
+                "当前方案不计入总成本",
+            ])
+            ws_excl.cell(idx_e, 7).number_format = _DEC2_FMT
+            for col_i in (8, 9, 10, 11):
+                ws_excl.cell(idx_e, col_i).number_format = _RMB_FMT
+
+        excl_last = len(excluded_parts) + 1
+        excl_tot_row = excl_last + 1
+        ws_excl.cell(excl_tot_row, 1, "参考合计")
+        ws_excl.cell(excl_tot_row, 2, f"共 {len(excluded_parts)} 种未计入")
+        ws_excl.cell(excl_tot_row, 4, f"=SUM(D2:D{excl_last})")
+        ws_excl.cell(excl_tot_row, 5, f"=SUM(E2:E{excl_last})")
+        ws_excl.cell(excl_tot_row, 7, f"=SUM(G2:G{excl_last})").number_format = _DEC2_FMT
+        for col_i, col_let in ((8, "H"), (9, "I"), (10, "J"), (11, "K")):
+            ws_excl.cell(excl_tot_row, col_i, f"=SUM({col_let}2:{col_let}{excl_last})").number_format = _RMB_FMT
+        _style_data_range(ws_excl, 2, excl_tot_row, len(excl_headers))
+        for c in range(1, len(excl_headers) + 1):
+            ws_excl.cell(excl_tot_row, c).fill = _TOTAL_FILL
+            ws_excl.cell(excl_tot_row, c).font = _BOLD_FONT
+        _auto_fit_columns(ws_excl, max_w=50.0)
 
     wb.save(out_path)
     return out_path
@@ -1166,8 +1227,9 @@ def export_customer_quote(
     batch_sets = result.rates.batch_sets
     today_str = _dt.date.today().isoformat()
 
+    included_parts = [p for p in result.parts if p.included_in_cost]
     module_totals: Dict[str, Tuple[int, int, float]] = {}
-    for p in result.parts:
+    for p in included_parts:
         cnt, pcs, amt = module_totals.get(p.module, (0, 0, 0.0))
         module_totals[p.module] = (cnt + 1, pcs + p.qty * batch_sets, round(amt + p.batch_cost, 2))
 
@@ -1217,21 +1279,23 @@ def export_customer_quote(
     <h1>{_esc(result.project_name)} — 设备制造商务报价单</h1>
     <div class="hero-meta">
       报价日期：{today_str} &nbsp;|&nbsp; 报价批量：{batch_sets} 台/套 &nbsp;|&nbsp;
-      费率标准：{_esc(result.rates.preset_name)} &nbsp;|&nbsp; 预计交期：{result.total_working_days:.1f} 工作日（约 {result.total_calendar_days} 日历天）
+      费率标准：{_esc(result.rates.preset_name)} &nbsp;|&nbsp;
+      核算方案：{_esc(result.active_scheme_name)}（计入 {result.included_part_types}/{result.total_part_types} 种） &nbsp;|&nbsp;
+      预计交期：{result.total_working_days:.1f} 工作日（约 {result.total_calendar_days} 日历天）
     </div>
   </div>
   <div class="kpi-grid">
     <div class="kpi"><div class="lbl">{final_quote_title}</div><div class="val">¥{result.grand_total_quote:,.2f}</div></div>
     <div class="kpi"><div class="lbl">单台折合报价</div><div class="val">¥{result.unit_machine_quote:,.2f}</div></div>
     <div class="kpi"><div class="lbl">预计生产交期</div><div class="val">{result.total_calendar_days} 日历天</div></div>
-    <div class="kpi"><div class="lbl">自制/外购种数</div><div class="val">{result.total_part_types} / {len(result.purchased_items)} 项</div></div>
+    <div class="kpi"><div class="lbl">自制/外购种数</div><div class="val">{result.included_part_types} / {len(result.purchased_items)} 项</div></div>
   </div>
 
   <h2>一、报价汇总表</h2>
   <table>
     <thead><tr><th>序号</th><th>报价分项</th><th>说明</th><th class="num">金额 (RMB)</th></tr></thead>
     <tbody>
-      <tr><td class="center">1</td><td>自制件核算总成本</td><td>含原材料/焊辅、机加工、铆焊、外协热处理、表面处理及工装费（{result.total_part_types}种）</td><td class="num">¥{result.self_made_cost:,.2f}</td></tr>
+      <tr><td class="center">1</td><td>自制件核算总成本</td><td>含原材料/焊辅、机加工、铆焊、外协热处理、表面处理及工装费（计入 {result.included_part_types}/{result.total_part_types} 种）</td><td class="num">¥{result.self_made_cost:,.2f}</td></tr>
       <tr><td class="center">2</td><td>整机机械总装、试车与涂装</td><td>整机装配调试 {result.final_assembly_hours:.1f} 工时</td><td class="num">¥{result.final_assembly_cost:,.2f}</td></tr>
       <tr><td class="center">3</td><td>外购机电与标准件配套</td><td>电机、减速机、轴承、电控箱及GB紧固件（{len(result.purchased_items)}项）</td><td class="num">¥{result.purchased_cost:,.2f}</td></tr>
       <tr><td class="center">4</td><td>直接制造成本小计</td><td>分项 1 + 2 + 3</td><td class="num"><b>¥{result.direct_cost_subtotal:,.2f}</b></td></tr>
@@ -1280,6 +1344,11 @@ def export_customer_quote(
     ws["C2"] = "报价批量(台)"
     ws["D2"] = batch_sets
     ws["E2"] = f"预计交期：{result.total_calendar_days} 日历天"
+    ws.merge_cells("A3:E3")
+    ws["A3"] = _safe_excel_text(
+        f"核算方案：{result.active_scheme_name}（计入 {result.included_part_types}/{result.total_part_types} 种）"
+    )
+    ws["A3"].font = _BOLD_FONT
 
     headers = ["序号", "报价分项", "明细说明", "数量/比例", "金额 (RMB)"]
     for c_idx, h_text in enumerate(headers, start=1):
@@ -1287,7 +1356,7 @@ def export_customer_quote(
     _style_header_row(ws, 4, len(headers))
 
     q_rows = [
-        (1, "自制件核算总成本", f"{result.total_part_types}种自制件（含材料、机加、铆焊、热处理、表面处理）", f"{result.total_piece_count} 件", result.self_made_cost),
+        (1, "自制件核算总成本", f"{result.included_part_types}/{result.total_part_types}种自制件（含材料、机加、铆焊、热处理、表面处理）", f"{result.total_piece_count} 件", result.self_made_cost),
         (2, "整机总装、调试与涂装", "机械装配、试车检验及防锈涂装", f"{result.final_assembly_hours:.1f} h", result.final_assembly_cost),
         (3, "外购机电与标准件配套", f"电机、减速机、轴承、电控箱及紧固件（{len(result.purchased_items)}项）", f"{batch_sets} 套", result.purchased_cost),
         ("小计", "直接制造成本小计", "第 1 + 2 + 3 项汇总", "", "=SUM(E5:E7)"),
@@ -2792,27 +2861,28 @@ def _build_subset_result(
 ) -> ProjectAnalysisResult:
     """Re-aggregate ProjectAnalysisResult totals, schedule, and audit findings for an exported subset."""
     sub_parts = [p.model_copy(deep=True) for p in parts]
+    sub_included = [p for p in sub_parts if p.included_in_cost]
     rates = result.rates
     batch_sets = rates.batch_sets
     sub_dnos = {p.drawing_no for p in sub_parts}
     sub_findings = [f for f in result.audit_findings if f.drawing_no in sub_dnos]
     wc_loads, stages, bottleneck, work_days, cal_days = build_production_schedule(
-        sub_parts, [], rates
+        sub_included, [], rates
     )
 
-    leaf_parts = [p for p in sub_parts if not p.is_weldment_parent]
+    leaf_parts = [p for p in sub_included if not p.is_weldment_parent]
     total_net_weight = round(sum(p.effective_weight_kg * p.qty for p in leaf_parts), 2)
     total_blank_weight = round(sum(p.blank_weight_kg * p.qty for p in leaf_parts), 2)
 
-    total_mat_cost = round(sum(p.material_cost for p in sub_parts), 2)
-    total_mach_cost = round(sum(p.machining_cost for p in sub_parts), 2)
-    total_weld_cost = round(sum(p.welding_cost for p in sub_parts), 2)
-    total_ht_cost = round(sum(p.heat_treat_cost for p in sub_parts), 2)
-    total_sf_cost = round(sum(p.surface_treat_cost for p in sub_parts), 2)
-    total_extra_cost = round(sum(p.extra_cost_rmb for p in sub_parts), 2)
-    self_made_cost = round(sum(p.batch_cost for p in sub_parts), 2)
+    total_mat_cost = round(sum(p.material_cost for p in sub_included), 2)
+    total_mach_cost = round(sum(p.machining_cost for p in sub_included), 2)
+    total_weld_cost = round(sum(p.welding_cost for p in sub_included), 2)
+    total_ht_cost = round(sum(p.heat_treat_cost for p in sub_included), 2)
+    total_sf_cost = round(sum(p.surface_treat_cost for p in sub_included), 2)
+    total_extra_cost = round(sum(p.extra_cost_rmb for p in sub_included), 2)
+    self_made_cost = round(sum(p.batch_cost for p in sub_included), 2)
     total_hours = round(sum(w.total_hours for w in wc_loads), 2)
-    orig_reported = round(sum((p.orig_total_cost or 0.0) for p in sub_parts) * batch_sets, 2)
+    orig_reported = round(sum((p.orig_total_cost or 0.0) for p in sub_included) * batch_sets, 2)
 
     direct_subtotal = self_made_cost
     overhead_cost = round(direct_subtotal * (rates.overhead_pct / 100.0), 2)
@@ -2830,7 +2900,9 @@ def _build_subset_result(
             "workcenter_loads": wc_loads,
             "schedule_stages": stages,
             "total_part_types": len(sub_parts),
-            "total_piece_count": sum(p.qty for p in sub_parts) * batch_sets,
+            "included_part_types": len(sub_included),
+            "excluded_part_types": len(sub_parts) - len(sub_included),
+            "total_piece_count": sum(p.qty for p in sub_included) * batch_sets,
             "specs_verified_count": sum(1 for p in sub_parts if p.has_json_spec),
             "reviewed_part_count": sum(1 for p in sub_parts if p.review_status == "已复审"),
             "adjusted_part_count": sum(1 for p in sub_parts if p.review_status == "已调整"),

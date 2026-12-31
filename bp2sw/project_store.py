@@ -509,7 +509,7 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
 
 
 def _clear_win_hidden_system_ro(path: Path) -> None:
-    if sys.platform != "win32":
+    if sys.platform != "win32" or not hasattr(ctypes, "windll"):
         return
     try:
         ctypes.windll.kernel32.SetFileAttributesW(str(path), _FILE_ATTRIBUTE_NORMAL)
@@ -518,7 +518,7 @@ def _clear_win_hidden_system_ro(path: Path) -> None:
 
 
 def _set_win_attributes(path: Path, attrs: int) -> None:
-    if sys.platform != "win32":
+    if sys.platform != "win32" or not hasattr(ctypes, "windll"):
         return
     try:
         ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs)
@@ -527,7 +527,7 @@ def _set_win_attributes(path: Path, attrs: int) -> None:
 
 
 def _add_win_dir_readonly(path: Path) -> None:
-    if sys.platform != "win32":
+    if sys.platform != "win32" or not hasattr(ctypes, "windll"):
         return
     try:
         k32 = ctypes.windll.kernel32

@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .platform_utils import default_sw_execution_mode
+
 
 def canonicalize_path(path: str | os.PathLike[str]) -> str:
     """Canonicalize a filesystem path, resolving Windows 8.3 short names and relative segments."""
@@ -302,7 +304,7 @@ class AppConfig:
     export_dwg: bool = False
     export_progress_xlsx: bool = True
 
-    sw_execution_mode: str = "local"
+    sw_execution_mode: str = ""
     sw_connect_on_startup: bool = False
     sw_remote_url: str = ""
     sw_remote_token: str = ""
@@ -344,10 +346,10 @@ class AppConfig:
     active_project_tab_index: int = 0
 
     def __post_init__(self) -> None:
-        if self.sw_execution_mode not in SW_EXECUTION_MODES:
-            self.sw_execution_mode = "local"
-        self.sw_connect_on_startup = bool(self.sw_connect_on_startup)
         self.sw_remote_url = str(self.sw_remote_url or "").strip().rstrip("/")
+        if self.sw_execution_mode not in SW_EXECUTION_MODES:
+            self.sw_execution_mode = default_sw_execution_mode(self.sw_remote_url)
+        self.sw_connect_on_startup = bool(self.sw_connect_on_startup)
         self.sw_remote_token = str(self.sw_remote_token or "").strip()
         if self.sw_launch_policy not in SW_LAUNCH_POLICIES:
             self.sw_launch_policy = "attach_or_spawn"

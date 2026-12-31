@@ -20,6 +20,7 @@ datas += collect_data_files("ezdxf")
 
 hiddenimports = [
     "PySide6.QtSvg",
+    "bp2sw.platform_utils",
     "bp2sw.headless_runner",
     "bp2sw.sw_remote",
     "bp2sw.gui.sw_server_dialog",

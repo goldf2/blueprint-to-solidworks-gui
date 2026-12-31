@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import tempfile
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QTabBar, QToolButton
 
@@ -92,10 +94,12 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         AntigravityCLIAgent.reset_cancel()
         CodexCLIAgent.reset_cancel()
         cfg_mod.CONFIG_PATH = self._orig_cfg_path
+        gc.collect()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self._tmp.cleanup()
 
-    def test_version_bumped_to_rc2(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.2-rc.2")
+    def test_version_bumped_to_rc3(self) -> None:
+        self.assertEqual(APP_VERSION, "1.3.2-rc.3")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -394,6 +398,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 shell._persist_session_state()
             finally:
                 shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
             reloaded_cfg = AppConfig.load()
             self.assertEqual(len(reloaded_cfg.open_project_tabs), 2)
@@ -409,6 +415,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertIn("13b4s.bp2sw", shell2.project_tab_bar.tabText(1))
             finally:
                 shell2.close()
+                shell2.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_critical_1_per_build_cfg_snapshot_prevents_output_dir_leak(self) -> None:
         out_a = str(self.root / "pkg_a_out")
@@ -473,6 +481,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertIs(win_b._active_package, orig_pkg_b)
             finally:
                 shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_critical_3_embedded_cfg_save_preserves_shell_session(self) -> None:
         pkg_a = _make_package(
@@ -504,6 +514,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertTrue(reloaded.auto_build_sw_after_analyze)
             finally:
                 shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_important_1_cancel_project_calls_cancel_for_event_on_worker_procs(self) -> None:
         cfg = AppConfig(output_dir=str(self.root / "out"))
@@ -650,6 +662,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 except Exception:
                     pass
                 shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_project_tab_close_buttons_index_shift_accent_and_theme_refresh(self) -> None:
         pkg_a = _make_package(
@@ -729,6 +743,213 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertIn("TabB.bp2sw", bar.tabText(0))
             finally:
                 shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_zero_scrollbar_six_tabs_status_dots_and_all_projects_menu(self) -> None:
+        app = _get_app()
+        pkgs = [
+            _make_package(
+                self.root / f"LongProjectName_{i:02d}.bp2sw",
+                f"LongProjectName_{i:02d}",
+                [TaskRecord(task_id=f"p{i}_1", drawing_number=f"P{i}-01", image_path="")],
+            )
+            for i in range(6)
+        ]
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                shell.resize(1280, 760)
+                shell.show()
+                shell.open_project_tab(str(pkgs[0]))
+                shell.close_project_tab(0, confirm=False)
+                for p in pkgs[1:]:
+                    shell.open_project_tab(str(p))
+                app.processEvents()
+
+                bar = shell.project_tab_bar
+                self.assertEqual(bar.count(), 6)
+                self.assertFalse(bar.usesScrollButtons())
+                self.assertEqual(bar.elideMode(), Qt.TextElideMode.ElideRight)
+                self.assertLessEqual(bar.width(), shell.tab_strip.width())
+                self.assertLessEqual(
+                    bar.x() + bar.width(),
+                    shell.btn_add_project.x() + 2,
+                )
+
+                # All tabs have non-null status dot icons; close buttons tightened to 20px width
+                for i in range(bar.count()):
+                    self.assertFalse(bar.tabIcon(i).isNull())
+                    close_btn = bar.tabButton(i, QTabBar.ButtonPosition.RightSide)
+                    self.assertIsInstance(close_btn, QToolButton)
+                    assert isinstance(close_btn, QToolButton)
+                    self.assertEqual(close_btn.width(), 20)
+
+                # Theme switch refreshes status dot icons cleanly
+                shell._apply_shell_theme("dark_cad", sync_children=True)
+                dark_keys = [bar.tabIcon(i).cacheKey() for i in range(bar.count())]
+                shell._apply_shell_theme("solidworks_light", sync_children=True)
+                light_keys = [bar.tabIcon(i).cacheKey() for i in range(bar.count())]
+                self.assertEqual(len(dark_keys), 6)
+                self.assertEqual(len(light_keys), 6)
+                for i in range(bar.count()):
+                    self.assertFalse(bar.tabIcon(i).isNull())
+
+                # All-projects menu lists all 6 projects with checkable actions
+                self.assertEqual(shell.btn_all_projects.text(), "全部 (6)")
+                shell._rebuild_all_projects_menu()
+                proj_actions = [
+                    a for a in shell.btn_all_projects_menu.actions()
+                    if not a.isSeparator() and a.isCheckable()
+                ]
+                self.assertEqual(len(proj_actions), 6)
+                for i, act in enumerate(proj_actions):
+                    self.assertIn(f"LongProjectName_{i:02d}.bp2sw", act.text())
+                    self.assertFalse(act.icon().isNull())
+            finally:
+                shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_activity_rail_four_section_routing_and_global_exit(self) -> None:
+        pkg_a = _make_package(
+            self.root / "RailA.bp2sw",
+            "RailA",
+            [TaskRecord(task_id="ra1", drawing_number="RA-01", image_path="")],
+        )
+        pkg_b = _make_package(
+            self.root / "RailB.bp2sw",
+            "RailB",
+            [TaskRecord(task_id="rb1", drawing_number="RB-01", image_path="")],
+        )
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                win_a = shell.open_project_tab(str(pkg_a))
+                shell.close_project_tab(0, confirm=False)
+                shell.open_project_tab(str(pkg_b))
+                shell.project_tab_bar.setCurrentIndex(0)
+
+                # Switch to "process"
+                shell.set_active_section("process")
+                wb = win_a.quote_workbench
+                self.assertIsNotNone(wb)
+                assert wb is not None
+                self.assertTrue(wb.kpi_strip.isHidden())
+                self.assertFalse(wb.compact_summary_bar.isHidden())
+                self.assertTrue(wb.statusBar().isHidden())
+                self.assertTrue(wb.tabs.isTabVisible(0))
+                self.assertTrue(wb.tabs.isTabVisible(1))
+                for idx in (2, 3, 4, 5):
+                    self.assertFalse(wb.tabs.isTabVisible(idx))
+                self.assertTrue(shell.lbl_global_scope_badge.isHidden())
+
+                # Switch to "cost"
+                shell.set_active_section("cost")
+                self.assertFalse(wb.kpi_strip.isHidden())
+                self.assertTrue(wb.compact_summary_bar.isHidden())
+                for idx in (3, 4, 5):
+                    self.assertTrue(wb.tabs.isTabVisible(idx))
+                for idx in (0, 1, 2):
+                    self.assertFalse(wb.tabs.isTabVisible(idx))
+
+                # Switch to "master"
+                shell.set_active_section("master")
+                self.assertTrue(win_a.quote_sync_bar.isHidden())
+                self.assertTrue(wb.main_toolbar.isHidden())
+                self.assertTrue(wb.kpi_strip.isHidden())
+                self.assertTrue(wb.tabs.tabBar().isHidden())
+                self.assertTrue(wb.statusBar().isHidden())
+                self.assertFalse(shell.lbl_global_scope_badge.isHidden())
+                self.assertEqual(wb.tabs.currentIndex(), 2)
+
+                # Re-opening the already active package while in "master" exits back to _last_project_section ("cost")
+                reused = shell.open_project_tab(str(pkg_a))
+                self.assertIs(reused, win_a)
+                self.assertEqual(shell._current_section, "cost")
+                self.assertTrue(shell.lbl_global_scope_badge.isHidden())
+                self.assertFalse(win_a.quote_sync_bar.isHidden())
+
+                # Switching project tab while in "master" exits "master" and hides lbl_global_scope_badge
+                shell.set_active_section("master")
+                self.assertFalse(shell.lbl_global_scope_badge.isHidden())
+                shell.project_tab_bar.setCurrentIndex(1)
+                self.assertEqual(shell._current_section, "cost")
+                self.assertTrue(shell.lbl_global_scope_badge.isHidden())
+            finally:
+                shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_rate_settings_anti_rainbow_zero_scrollbars_and_hairline_tables(self) -> None:
+        from mfg_quote.gui.rate_settings import RateSettingsWidget
+
+        rs = RateSettingsWidget(config_dir=self.root / "rs_cfg")
+        try:
+            sub_bar = rs.sub_tabs.tabBar()
+            self.assertFalse(sub_bar.usesScrollButtons())
+            self.assertEqual(sub_bar.elideMode(), Qt.TextElideMode.ElideRight)
+            self.assertFalse(sub_bar.expanding())
+            self.assertEqual(
+                rs.mat_card_scroll.horizontalScrollBarPolicy(),
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+            )
+
+            # Top profile bar anti-rainbow
+            self.assertEqual(rs.btn_apply.objectName(), "softAccentBtn")
+            self.assertNotEqual(rs.btn_workshop.objectName(), "primaryBtn")
+            self.assertEqual(rs.btn_workshop.property("presetBtn"), "true")
+            self.assertEqual(rs.btn_flat40.property("presetBtn"), "true")
+            self.assertEqual(rs.btn_high_tier.property("presetBtn"), "true")
+            self.assertEqual(rs.btn_workshop.property("presetActive"), "true")
+            self.assertEqual(rs.btn_flat40.property("presetActive"), "false")
+
+            rs.apply_flat40_preset()
+            self.assertEqual(rs.btn_workshop.property("presetActive"), "false")
+            self.assertEqual(rs.btn_flat40.property("presetActive"), "true")
+            self.assertEqual(rs.btn_high_tier.property("presetActive"), "false")
+
+            # Sub-tab CRUD bars anti-rainbow
+            for add_btn in (rs.btn_add_equip, rs.btn_add_mat, rs.btn_add_treat, rs.btn_add_op):
+                self.assertEqual(add_btn.objectName(), "primaryBtn")
+            for del_btn in (rs.btn_del_equip, rs.btn_del_mat, rs.btn_del_treat, rs.btn_del_op):
+                self.assertEqual(del_btn.objectName(), "mutedDangerBtn")
+            for save_btn in (rs.btn_save_equip, rs.btn_save_mat, rs.btn_save_treat, rs.btn_save_op):
+                self.assertEqual(save_btn.objectName(), "")
+            self.assertEqual(rs.btn_upload_equip_img.objectName(), "")
+            self.assertEqual(rs.btn_clear_equip_img.objectName(), "mutedDangerBtn")
+
+            # Horizontal hairline tables (grid off)
+            for tbl in (rs.equip_table, rs.mat_table, rs.treat_table, rs.op_table):
+                self.assertFalse(tbl.showGrid())
+
+            # Stylesheet contains new restrained selectors across all themes
+            from mfg_quote.gui.styles import get_theme_qss as get_mfg_theme_qss
+
+            for tid in THEME_ORDER:
+                for mod_qss in (get_theme_qss(tid), get_mfg_theme_qss(tid)):
+                    self.assertIn("QPushButton#mutedDangerBtn", mod_qss)
+                    self.assertIn("QPushButton#softAccentBtn", mod_qss)
+                    self.assertIn('QPushButton[presetBtn="true"]', mod_qss)
+                    self.assertIn("QFrame#compactSummaryBar", mod_qss)
+        finally:
+            rs.close()
+            rs.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_zero_emojis_in_phase2a_gui_files(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel in (
+            "mfg_quote/gui/rate_settings.py",
+            "bp2sw/gui/styles.py",
+            "mfg_quote/gui/styles.py",
+            "bp2sw/gui/multi_project_window.py",
+            "bp2sw/gui/main_window.py",
+            "mfg_quote/gui/main_window.py",
+        ):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            m = _EMOJI_RE.search(text)
+            self.assertIsNone(m, f"Forbidden emoji {m.group(0) if m else None!r} in {rel}")
 
 
 if __name__ == "__main__":

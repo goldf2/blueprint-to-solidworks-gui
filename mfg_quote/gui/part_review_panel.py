@@ -8,6 +8,7 @@ from typing import Callable, List, Optional, Tuple
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QIcon
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -189,6 +190,7 @@ class PartReviewPanel(QFrame):
     export_part_requested = Signal(str)  # current drawing_no
     import_part_requested = Signal(str)  # current drawing_no
     print_card_requested = Signal(str)  # current drawing_no
+    cost_inclusion_toggled = Signal(str, bool)  # drawing_no, included_in_cost
 
     def __init__(
         self,
@@ -392,6 +394,13 @@ class PartReviewPanel(QFrame):
         self.status_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         hdr_row.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignTop)
         right_lay.addLayout(hdr_row)
+
+        self.chk_include_in_cost = QCheckBox("计入当前方案总成本")
+        self.chk_include_in_cost.setChecked(True)
+        self.chk_include_in_cost.setEnabled(False)
+        self.chk_include_in_cost.setToolTip("取消勾选后，本零件不计入当前核算方案的总成本、工时与排程（仍保留独立工艺与参考成本）")
+        self.chk_include_in_cost.toggled.connect(self._on_cost_inclusion_toggled)
+        right_lay.addWidget(self.chk_include_in_cost)
 
         # Part Summary GroupBox
         summary_box = QGroupBox("零件摘要")
@@ -630,6 +639,10 @@ class PartReviewPanel(QFrame):
             if part is None:
                 self.title_label.setText("请选择左侧零件进行人工复审与调参")
                 self._apply_status_badge("待复审")
+                self.chk_include_in_cost.blockSignals(True)
+                self.chk_include_in_cost.setChecked(True)
+                self.chk_include_in_cost.setEnabled(False)
+                self.chk_include_in_cost.blockSignals(False)
                 self.blueprint_viewer.set_image(None, title="", rotation_deg=0)
                 self.meta_label.setText("")
                 self.steps_table.setRowCount(0)
@@ -639,6 +652,10 @@ class PartReviewPanel(QFrame):
 
             self.title_label.setText(f"{part.drawing_no} — {part.name} ({part.category} / {part.material})")
             self._apply_status_badge(part.review_status)
+            self.chk_include_in_cost.blockSignals(True)
+            self.chk_include_in_cost.setChecked(bool(part.included_in_cost))
+            self.chk_include_in_cost.setEnabled(True)
+            self.chk_include_in_cost.blockSignals(False)
 
             # Update interactive blueprint viewer (preserve user rotation if staying on same part & image)
             new_img_path = str(part.upright_image or "").strip()
@@ -757,13 +774,20 @@ class PartReviewPanel(QFrame):
                 f"工序数量：{len(part.process_steps)} 道  |  工序总工时：{tot_h:.2f} h"
             )
             return
+        excl_prefix = "" if part.included_in_cost else "【当前方案不计入总成本 — 以下为独立参考成本】\n"
         self.cost_summary_label.setText(
+            f"{excl_prefix}"
             f"材料成本：¥{part.material_cost:,.2f}  |  工序总工时：{tot_h:.2f} h  |  "
             f"综合工单价：¥{blended_rate:,.2f}/h\n"
             f"加工工时价：¥{mach_weld:,.2f}  |  热/表外协：¥{ht_sf:,.2f}  |  "
             f"其他：¥{part.extra_cost_rmb:,.2f}\n"
             f"单件总成本：¥{part.unit_cost:,.2f}  |  小计总成本：¥{part.batch_cost:,.2f}"
         )
+
+    def _on_cost_inclusion_toggled(self, checked: bool) -> None:
+        if self._loading or self._part is None:
+            return
+        self.cost_inclusion_toggled.emit(self._part.drawing_no, bool(checked))
 
     def _apply_status_badge(self, status: str) -> None:
         obj_map = {
