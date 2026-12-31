@@ -98,8 +98,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self._tmp.cleanup()
 
-    def test_version_bumped_to_rc3(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.2-rc.3")
+    def test_version_bumped_to_rc4(self) -> None:
+        self.assertEqual(APP_VERSION, "1.3.2-rc.4")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -830,7 +830,13 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 shell.open_project_tab(str(pkg_b))
                 shell.project_tab_bar.setCurrentIndex(0)
 
-                # Switch to "process"
+                # Verify 3-module left activity rail (no btn_rail_cost)
+                self.assertEqual(shell.btn_rail_blueprint.text(), "蓝图SW")
+                self.assertEqual(shell.btn_rail_process.text(), "工艺报价")
+                self.assertEqual(shell.btn_rail_master.text(), "基础库")
+                self.assertFalse(hasattr(shell, "btn_rail_cost"))
+
+                # Switch to unified "process"
                 shell.set_active_section("process")
                 wb = win_a.quote_workbench
                 self.assertIsNotNone(wb)
@@ -838,19 +844,39 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertTrue(wb.kpi_strip.isHidden())
                 self.assertFalse(wb.compact_summary_bar.isHidden())
                 self.assertTrue(wb.statusBar().isHidden())
-                self.assertTrue(wb.tabs.isTabVisible(0))
-                self.assertTrue(wb.tabs.isTabVisible(1))
-                for idx in (2, 3, 4, 5):
+                self.assertEqual(wb.tabs.tabText(0), "1. 零件工艺与核算")
+                self.assertEqual(wb.tabs.tabText(1), "2. 全工序明细表")
+                self.assertEqual(wb.tabs.tabText(3), "3. BOM 组件打包报价")
+                self.assertEqual(wb.tabs.tabText(5), "4. 外购件与标准件")
+                for idx in (0, 1, 3, 5):
+                    self.assertTrue(wb.tabs.isTabVisible(idx))
+                for idx in (2, 4):
                     self.assertFalse(wb.tabs.isTabVisible(idx))
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
 
-                # Switch to "cost"
+                # Compact shell toolbar deduplication (no 项目库 or rate-profile combo; 报价方案 clearly labeled)
+                self.assertFalse(wb._act_btn_project_library.isVisible())
+                self.assertFalse(wb._act_cb_rate_profile.isVisible())
+                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
+                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
+
+                # Sync bar omits redundant project-package prefix in embedded shell mode
+                win_a._refresh_quote_sync_bar()
+                self.assertNotIn("已关联项目包：", win_a.lbl_quote_sync_status.text())
+                self.assertIn("可同步", win_a.lbl_quote_sync_status.text())
+
+                # Legacy "cost" alias routes to "process" on rail and lands on Tab 3 (BOM 组件打包报价)
                 shell.set_active_section("cost")
-                self.assertFalse(wb.kpi_strip.isHidden())
+                self.assertEqual(shell._current_section, "process")
+                self.assertTrue(shell.btn_rail_process.isChecked())
+                self.assertEqual(wb.tabs.currentIndex(), 3)
+                self.assertTrue(wb.kpi_strip.isHidden())
                 self.assertTrue(wb.compact_summary_bar.isHidden())
-                for idx in (3, 4, 5):
+                for idx in (0, 1, 3, 5):
                     self.assertTrue(wb.tabs.isTabVisible(idx))
-                for idx in (0, 1, 2):
+                for idx in (2, 4):
                     self.assertFalse(wb.tabs.isTabVisible(idx))
 
                 # Switch to "master"
@@ -858,15 +884,25 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertTrue(win_a.quote_sync_bar.isHidden())
                 self.assertTrue(wb.main_toolbar.isHidden())
                 self.assertTrue(wb.kpi_strip.isHidden())
+                self.assertFalse(wb._act_lbl_cost_scheme.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
                 self.assertTrue(wb.tabs.tabBar().isHidden())
                 self.assertTrue(wb.statusBar().isHidden())
                 self.assertFalse(shell.lbl_global_scope_badge.isHidden())
                 self.assertEqual(wb.tabs.currentIndex(), 2)
 
-                # Re-opening the already active package while in "master" exits back to _last_project_section ("cost")
+                # Clicking the already-selected project tab via tabBarClicked exits "master"
+                shell.project_tab_bar.tabBarClicked.emit(shell.project_tab_bar.currentIndex())
+                self.assertEqual(shell._current_section, "process")
+                self.assertTrue(shell.lbl_global_scope_badge.isHidden())
+                self.assertFalse(win_a.quote_sync_bar.isHidden())
+
+                # Re-opening the already active package while in "master" exits back to _last_project_section ("process")
+                shell.set_active_section("master")
                 reused = shell.open_project_tab(str(pkg_a))
                 self.assertIs(reused, win_a)
-                self.assertEqual(shell._current_section, "cost")
+                self.assertEqual(shell._current_section, "process")
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
                 self.assertFalse(win_a.quote_sync_bar.isHidden())
 
@@ -874,7 +910,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 shell.set_active_section("master")
                 self.assertFalse(shell.lbl_global_scope_badge.isHidden())
                 shell.project_tab_bar.setCurrentIndex(1)
-                self.assertEqual(shell._current_section, "cost")
+                self.assertEqual(shell._current_section, "process")
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
             finally:
                 shell.close()

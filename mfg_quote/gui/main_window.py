@@ -81,6 +81,7 @@ from mfg_quote.exporters import (
     parsed_record_to_override,
 )
 from mfg_quote.gui.all_steps_table import AllStepsTableWidget
+from mfg_quote.gui.bom_quote_panel import BomComponentQuotePanel
 from mfg_quote.gui.charts import CostAnalysisChartsWidget, ScheduleChartsWidget
 from mfg_quote.gui.costing_scheme_dialog import CostingSchemeCompareDialog, make_scheme_id
 from mfg_quote.gui.icons import make_icon
@@ -387,7 +388,7 @@ class MainWindow(QMainWindow):
             self.setWindowFlags(Qt.WindowType.Widget)
 
         self.setWindowTitle(
-            f"制造工艺复审、成本核算与生产排程工作台 v{__version__} — MfgProcessQuoteStudio"
+            f"制造工艺与 BOM 组件报价工作台 v{__version__} — MfgProcessQuoteStudio"
         )
         self.resize(1540, 920)
         self.setAcceptDrops(True)
@@ -765,7 +766,7 @@ class MainWindow(QMainWindow):
         self.btn_project_library.setFixedHeight(32)
         self.btn_project_library.setToolTip("打开设备零件数据库：多项目台账、报价快照、跨项目历史工艺复用及数据库导入/导出 (Ctrl+P)")
         self.btn_project_library.clicked.connect(self.act_project_library.trigger)
-        tb.addWidget(self.btn_project_library)
+        self._act_btn_project_library = tb.addWidget(self.btn_project_library)
 
         tb.addSeparator()
 
@@ -813,13 +814,18 @@ class MainWindow(QMainWindow):
         tb.addWidget(spacer)
 
         # Group 3 (Right): Costing Scheme Switcher + Rate Profile Combo + Presets + Theme Quick Menu
+        self.lbl_cost_scheme = QLabel("报价方案:", tb)
+        self.lbl_cost_scheme.setObjectName("mutedLabel")
+        self.lbl_cost_scheme.setContentsMargins(0, 0, 4, 0)
+        self._act_lbl_cost_scheme = tb.addWidget(self.lbl_cost_scheme)
+
         self.cb_cost_scheme = QComboBox(tb)
         self.cb_cost_scheme.setFixedHeight(32)
         self.cb_cost_scheme.setFixedWidth(212)
         self.cb_cost_scheme.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.cb_cost_scheme.setToolTip("切换当前项目核算方案（按不同零件计入范围实时重算）")
+        self.cb_cost_scheme.setToolTip("切换当前项目报价方案（按不同 BOM 组件/零件计入范围实时重算）")
         self.cb_cost_scheme.addItem("默认全套方案 (0/0)", "default")
         self.cb_cost_scheme.currentIndexChanged.connect(self._on_cost_scheme_combo_changed)
         self._act_cb_cost_scheme = tb.addWidget(self.cb_cost_scheme)
@@ -841,13 +847,13 @@ class MainWindow(QMainWindow):
         self._act_scheme_compare.triggered.connect(self._open_costing_scheme_dialog)
 
         self.btn_cost_schemes = QToolButton(tb)
-        self.btn_cost_schemes.setText("方案")
+        self.btn_cost_schemes.setText("方案管理")
         self.btn_cost_schemes.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_cost_schemes.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_cost_schemes.setIconSize(QSize(15, 15))
         self.btn_cost_schemes.setFixedHeight(32)
         self.btn_cost_schemes.setMenu(scheme_menu)
-        self.btn_cost_schemes.setToolTip("新建、复制、重命名、删除或对比项目核算方案")
+        self.btn_cost_schemes.setToolTip("新建、复制、重命名、删除或并排对比不同 BOM 组件/零件报价方案")
         self._act_btn_cost_schemes = tb.addWidget(self.btn_cost_schemes)
 
         self.cb_rate_profile = QComboBox(tb)
@@ -928,8 +934,8 @@ class MainWindow(QMainWindow):
         self._kpi_card_quote = c1
         self._kpi_card_self = c2
         self._kpi_card_pur = c3
-        c4, _, self.kpi_hours_val, self.kpi_hours_sub = self._make_kpi_card(
-            "总制造工时 / 瓶颈工种", "kpiValue"
+        c4, self.kpi_hours_title, self.kpi_hours_val, self.kpi_hours_sub = self._make_kpi_card(
+            "总制造工时", "kpiValue"
         )
         c5, _, self.kpi_review_val, self.kpi_review_sub = self._make_kpi_card(
             "人工复审进度", "kpiValueSuccess"
@@ -955,11 +961,11 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         cs_lay.addWidget(self.lbl_compact_summary, 1)
-        self.btn_goto_cost_analysis = QPushButton("查看成本与排程")
+        self.btn_goto_cost_analysis = QPushButton("BOM 组件报价")
         self.btn_goto_cost_analysis.setProperty("compact", "true")
         self.btn_goto_cost_analysis.setFixedHeight(22)
         self.btn_goto_cost_analysis.clicked.connect(
-            lambda: self.shell_section_requested.emit("cost")
+            lambda: self.tabs.setCurrentIndex(3)
         )
         cs_lay.addWidget(self.btn_goto_cost_analysis, 0)
         self.compact_summary_bar.setVisible(False)
@@ -972,7 +978,7 @@ class MainWindow(QMainWindow):
         self.tabs.setIconSize(QSize(15, 15))
         self.tabs.tabBar().setUsesScrollButtons(False)
         self.tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
-        self.tabs.addTab(self._build_tab_parts_review(), "1. 零件复审工作台")
+        self.tabs.addTab(self._build_tab_parts_review(), "1. 零件工艺与核算")
 
         self.all_steps_widget = AllStepsTableWidget(palette=self._theme_palette)
         self.all_steps_widget.step_edited.connect(self._on_flat_step_edited)
@@ -985,9 +991,11 @@ class MainWindow(QMainWindow):
         self.rate_settings.rates_changed.connect(self._on_rates_changed)
         self.tabs.addTab(self.rate_settings, "3. 基础参数预置中心")
 
-        self.tabs.addTab(self._build_tab_cost_validation(), "4. 成本分析与原表错漏校验")
+        self.tabs.addTab(self._build_tab_cost_validation(), "3. BOM 组件打包报价")
         self.tabs.addTab(self._build_tab_schedule(), "5. 生产排程与交期预测")
-        self.tabs.addTab(self._build_tab_purchased(), "6. 外购件与标准件明细")
+        self.tabs.addTab(self._build_tab_purchased(), "4. 外购件与标准件")
+        # MRP II production scheduling UI is permanently hidden from user-facing navigation.
+        self.tabs.setTabVisible(4, False)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.main_v_splitter.addWidget(self.tabs)
 
@@ -1230,18 +1238,11 @@ class MainWindow(QMainWindow):
         return tab
 
     def _build_tab_cost_validation(self) -> QWidget:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(8)
-
         self.cost_charts = CostAnalysisChartsWidget(palette=self._theme_palette)
-        self.cost_charts.setMinimumHeight(310)
-        lay.addWidget(self.cost_charts, 5)
+        self.cost_charts.setMinimumHeight(210)
 
         self.audit_summary_lbl = QLabel("原表错漏校验清单")
         self.audit_summary_lbl.setObjectName("warnLabel")
-        lay.addWidget(self.audit_summary_lbl)
 
         self.audit_table = QTableWidget(0, 5)
         self.audit_table.setHorizontalHeaderLabels([
@@ -1252,14 +1253,42 @@ class MainWindow(QMainWindow):
             "原表金额影响(元)",
         ])
         self.audit_table.setAlternatingRowColors(True)
+        self.audit_table.setShowGrid(False)
         self.audit_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.audit_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         hdr = self.audit_table.horizontalHeader()
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         for col in (0, 1, 2, 4):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        lay.addWidget(self.audit_table, 5)
-        return tab
+
+        self.bom_quote_panel = BomComponentQuotePanel(
+            cost_charts=self.cost_charts,
+            audit_summary_lbl=self.audit_summary_lbl,
+            audit_table=self.audit_table,
+            palette=self._theme_palette,
+        )
+        self.bom_quote_panel.component_inclusion_toggled.connect(
+            self._on_component_inclusion_toggled
+        )
+        self.bom_quote_panel.include_all_components_requested.connect(
+            self._include_all_parts
+        )
+        self.bom_quote_panel.part_inclusion_toggled.connect(
+            self._set_part_cost_inclusion
+        )
+        self.bom_quote_panel.jump_to_part_requested.connect(
+            self._on_jump_to_part_from_tab2
+        )
+        self.bom_quote_panel.new_scheme_from_components_requested.connect(
+            self._on_scheme_new_from_components
+        )
+        self.bom_quote_panel.open_scheme_compare_requested.connect(
+            self._open_costing_scheme_dialog
+        )
+        self.bom_quote_panel.export_customer_quote_requested.connect(
+            self.act_exp_quote.trigger
+        )
+        return self.bom_quote_panel
 
     def _build_tab_schedule(self) -> QWidget:
         tab = QWidget()
@@ -1465,7 +1494,7 @@ class MainWindow(QMainWindow):
         """Show or hide the top KPI summary strip and optionally persist preference."""
         flag = bool(visible)
         if self._shell_chrome_compact:
-            self.kpi_strip.setVisible(self._shell_section == "cost")
+            self.kpi_strip.setVisible(False)
         else:
             self.kpi_strip.setVisible(flag)
         self._ui_prefs.show_kpi_strip = flag
@@ -1477,13 +1506,13 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _section_for_tab_index(tab_index: int) -> str:
-        if tab_index in (0, 1):
-            return "process"
         if tab_index == 2:
             return "master"
-        return "cost"
+        return "process"
 
     def _navigate_to_tab(self, tab_index: int) -> None:
+        if tab_index == 4:
+            tab_index = 3
         if self._shell_chrome_compact:
             target_section = self._section_for_tab_index(tab_index)
             if target_section != self._shell_section:
@@ -1497,8 +1526,10 @@ class MainWindow(QMainWindow):
         self._shell_chrome_compact = flag
         if flag:
             self.statusBar().setVisible(False)
+            self._act_btn_project_library.setVisible(False)
             self._act_btn_theme_menu.setVisible(False)
             self._act_btn_presets.setVisible(False)
+            self._act_cb_rate_profile.setVisible(False)
             self.btn_save_reviews.setObjectName("primaryBtn")
             self.btn_export_menu.setObjectName("")
             for btn in (self.btn_save_reviews, self.btn_export_menu):
@@ -1508,6 +1539,7 @@ class MainWindow(QMainWindow):
             self.set_shell_section(self._shell_section)
         else:
             self.statusBar().setVisible(True)
+            self._act_btn_project_library.setVisible(True)
             self._act_btn_theme_menu.setVisible(True)
             self._act_btn_presets.setVisible(True)
             self.btn_save_reviews.setObjectName("accentBtn")
@@ -1517,63 +1549,53 @@ class MainWindow(QMainWindow):
                 btn.style().polish(btn)
             self.compact_summary_bar.setVisible(False)
             self.main_toolbar.setVisible(True)
+            self._act_lbl_cost_scheme.setVisible(True)
             self._act_cb_cost_scheme.setVisible(True)
             self._act_btn_cost_schemes.setVisible(True)
             self._act_cb_rate_profile.setVisible(True)
             self.tabs.tabBar().setVisible(True)
             for i in range(self.tabs.count()):
-                self.tabs.setTabVisible(i, True)
+                self.tabs.setTabVisible(i, i != 4)
+            if self.tabs.currentIndex() == 4:
+                self.tabs.setCurrentIndex(3)
             for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
                 card.setVisible(not self._process_only_mode)
             self.kpi_strip.setVisible(self._ui_prefs.show_kpi_strip)
             self._refresh_theme_icons()
 
     def set_shell_section(self, section: str) -> None:
-        """Switch visible tabs and chrome for shell sections: process, cost, or master."""
-        sec = section if section in ("process", "cost", "master") else "process"
-        self._shell_section = sec
-        if sec == "process":
-            visible_indices = (0, 1)
-            default_idx = 0
+        """Switch visible tabs and chrome for shell sections: unified process (or legacy cost alias) and master."""
+        raw_sec = section if section in ("process", "cost", "master") else "process"
+        if raw_sec in ("process", "cost"):
+            self._shell_section = "process"
+            visible_indices = (0, 1, 3, 5)
             self.main_toolbar.setVisible(True)
+            self._act_btn_project_library.setVisible(not self._shell_chrome_compact)
+            self._act_lbl_cost_scheme.setVisible(True)
             self._act_cb_cost_scheme.setVisible(True)
             self._act_btn_cost_schemes.setVisible(True)
-            self._act_cb_rate_profile.setVisible(False)
+            self._act_cb_rate_profile.setVisible(not self._shell_chrome_compact)
             for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
                 card.setVisible(not self._process_only_mode)
-            self.kpi_strip.setVisible(False)
-            self.compact_summary_bar.setVisible(self._shell_chrome_compact)
+            self.kpi_strip.setVisible(False if self._shell_chrome_compact else self._ui_prefs.show_kpi_strip)
             for i in visible_indices:
                 if i < self.tabs.count():
                     self.tabs.setTabVisible(i, True)
-            if self.tabs.currentIndex() not in visible_indices:
-                self.tabs.setCurrentIndex(default_idx)
+            if raw_sec == "cost" and 3 < self.tabs.count():
+                self.tabs.setCurrentIndex(3)
+            elif self.tabs.currentIndex() not in visible_indices:
+                self.tabs.setCurrentIndex(0)
             for i in range(self.tabs.count()):
                 if i not in visible_indices:
                     self.tabs.setTabVisible(i, False)
-            self.tabs.tabBar().setVisible(True)
-        elif sec == "cost":
-            visible_indices = (3, 4, 5)
-            default_idx = 3
-            self.main_toolbar.setVisible(True)
-            self._act_cb_cost_scheme.setVisible(True)
-            self._act_btn_cost_schemes.setVisible(True)
-            self._act_cb_rate_profile.setVisible(True)
-            for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
-                card.setVisible(True)
-            self.kpi_strip.setVisible(True)
-            self.compact_summary_bar.setVisible(False)
-            for i in visible_indices:
-                if i < self.tabs.count():
-                    self.tabs.setTabVisible(i, True)
-            if self.tabs.currentIndex() not in visible_indices:
-                self.tabs.setCurrentIndex(default_idx)
-            for i in range(self.tabs.count()):
-                if i not in visible_indices:
-                    self.tabs.setTabVisible(i, False)
+            self.compact_summary_bar.setVisible(
+                self._shell_chrome_compact and self.tabs.currentIndex() != 3
+            )
             self.tabs.tabBar().setVisible(True)
         else:
+            self._shell_section = "master"
             self.main_toolbar.setVisible(False)
+            self._act_lbl_cost_scheme.setVisible(False)
             self._act_cb_cost_scheme.setVisible(False)
             self._act_btn_cost_schemes.setVisible(False)
             self.kpi_strip.setVisible(False)
@@ -1694,6 +1716,7 @@ class MainWindow(QMainWindow):
         self.review_panel.apply_theme(palette)
         self.all_steps_widget.apply_theme(palette)
         self.rate_settings.apply_theme(palette)
+        self.bom_quote_panel.apply_theme(palette)
         self.cost_charts.apply_theme(palette)
         self.schedule_charts.apply_theme(palette)
         if self._project_library_dialog is not None:
@@ -1747,12 +1770,17 @@ class MainWindow(QMainWindow):
 
         if self.result is not None:
             res = self.result
+            all_mods = {(p.module or "未分组零件").strip() or "未分组零件" for p in res.parts}
+            inc_mods = {
+                (p.module or "未分组零件").strip() or "未分组零件"
+                for p in res.parts
+                if p.included_in_cost
+            }
             self.lbl_compact_summary.setText(
-                f"方案：{res.active_scheme_name} ({res.included_part_types}/{res.total_part_types}) · "
+                f"方案: {res.active_scheme_name} ({res.included_part_types}/{res.total_part_types}) · "
+                f"计入 {len(inc_mods)}/{len(all_mods)} 组件 · "
                 f"总工时 {res.total_hours:,.1f} h · "
-                f"材料 ¥{res.total_material_cost:,.0f} · "
-                f"加工 ¥{res.total_machining_cost + res.total_welding_cost:,.0f} · "
-                f"复审 {res.reviewed_part_count}/{res.total_part_types}"
+                f"整机报价 ¥{res.grand_total_quote:,.0f}"
             )
             status_text = (
                 f"方案: {res.active_scheme_name} ({res.included_part_types}/{res.total_part_types})"
@@ -1760,7 +1788,7 @@ class MainWindow(QMainWindow):
                 f" | 工艺库: {self.db.db_path.name}"
             )
         else:
-            self.lbl_compact_summary.setText("方案：默认全套方案 (0/0) · 总工时 0.0 h · 材料 ¥0 · 加工 ¥0 · 复审 0/0")
+            self.lbl_compact_summary.setText("方案: 默认全套方案 (0/0) · 计入 0/0 组件 · 总工时 0.0 h · 整机报价 ¥0")
             status_text = f"复审: 0/0 | 工艺库: {self.db.db_path.name}"
         self.shell_status_text_changed.emit(status_text)
 
@@ -2622,6 +2650,55 @@ class MainWindow(QMainWindow):
             return
         self._create_scheme(name.strip(), list(cur.excluded_drawing_nos), notes=cur.notes)
 
+    def _on_component_inclusion_toggled(self, module_name: str, include_all: bool) -> None:
+        mod_key = (module_name or "未分组零件").strip() or "未分组零件"
+        targets = {
+            p.drawing_no
+            for p in self._raw_parts
+            if ((p.module or "未分组零件").strip() or "未分组零件") == mod_key
+        }
+        if not targets:
+            return
+        active = self._active_costing_scheme()
+        excl = set(active.excluded_drawing_nos)
+        if include_all:
+            excl -= targets
+        else:
+            excl |= targets
+        active.excluded_drawing_nos = sorted(excl)
+        self._save_costing_schemes()
+        self.recalculate()
+        action_lbl = "全部计入" if include_all else "全部移出"
+        self.append_log(
+            f"方案「{active.name}」：组件「{mod_key}」（{len(targets)} 种零件）已设为{action_lbl}。"
+        )
+
+    def _on_scheme_new_from_components(self, included_module_names: List[str]) -> None:
+        mod_set = {(m or "").strip() for m in included_module_names if (m or "").strip()}
+        if not mod_set:
+            QMessageBox.information(self, "无计入组件", "当前方案没有计入任何 BOM 组件，请先勾选至少一个组件。")
+            return
+        active_excl = set(self._active_costing_scheme().excluded_drawing_nos)
+        keep_dnos = {
+            p.drawing_no
+            for p in self._raw_parts
+            if (((p.module or "未分组零件").strip() or "未分组零件") in mod_set)
+            and (p.drawing_no not in active_excl)
+        }
+        if not keep_dnos:
+            QMessageBox.information(self, "无计入零件", "当前所选组件下没有计入报价的零件。")
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            "按当前组件新建报价方案",
+            f"将仅计入当前 {len(mod_set)} 个组件中的 {len(keep_dnos)} 种已计入零件，请输入新方案名称：",
+            text="组件子集报价方案",
+        )
+        if not ok or not name.strip():
+            return
+        excluded = [p.drawing_no for p in self._raw_parts if p.drawing_no not in keep_dnos]
+        self._create_scheme(name.strip(), excluded, notes="按 BOM 组件打包新建")
+
     def _on_scheme_new_from_checked(self) -> None:
         valid_dnos = {p.drawing_no for p in self._raw_parts}
         checked_valid = {d for d in self._checked_drawing_nos if d in valid_dnos}
@@ -2792,13 +2869,14 @@ class MainWindow(QMainWindow):
         self.kpi_pur_sub.setText(pur_sub)
         self.kpi_pur_sub.setToolTip(pur_sub)
 
+        self.kpi_hours_title.setText("总制造工时")
         self.kpi_hours_val.setText(f"{res.total_hours:,.1f} h")
         if res.total_part_types == 0 and not res.purchased_items:
-            hours_sub = f"瓶颈：{res.bottleneck_workcenter} | 暂无排产交期"
+            hours_sub = "暂无待加工零件"
         else:
+            self_h = sum(p.total_process_hours for p in res.parts if p.included_in_cost)
             hours_sub = (
-                f"瓶颈：{res.bottleneck_workcenter} | "
-                f"交期 {res.total_working_days:.1f}天({res.total_calendar_days}日历天)"
+                f"自制加工 {self_h:.1f} h | 整机装配 {res.final_assembly_hours:.1f} h"
             )
         self.kpi_hours_sub.setText(hours_sub)
         self.kpi_hours_sub.setToolTip(hours_sub)
@@ -2821,6 +2899,7 @@ class MainWindow(QMainWindow):
         self._populate_parts_table()
         self.all_steps_widget.set_result(res)
         self.rate_settings.update_cost_summary(res)
+        self.bom_quote_panel.set_result(res)
         self._populate_audit_tab(res)
         self._populate_schedule_tab(res)
         self._populate_purchased_table(res.purchased_items)
@@ -2859,8 +2938,8 @@ class MainWindow(QMainWindow):
         for col_i in (8, 9, 10, 11, 12, 13):
             self.parts_table.setColumnHidden(col_i, flag)
 
-        # Hide cost KPI cards while preserving hours/review/audit cards (keep visible in shell cost section)
-        show_cost_cards = (not flag) or (self._shell_chrome_compact and self._shell_section == "cost")
+        # Hide cost KPI cards while preserving hours/review/audit cards
+        show_cost_cards = not flag
         for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
             card.setVisible(show_cost_cards)
 
@@ -3306,6 +3385,8 @@ class MainWindow(QMainWindow):
             target_sec = self._section_for_tab_index(tab_index)
             self.set_shell_section(target_sec)
             self.shell_section_requested.emit(target_sec)
+        if self._shell_chrome_compact and self._shell_section == "process":
+            self.compact_summary_bar.setVisible(tab_index != 3)
         if self.result is None:
             return
         if tab_index != 0:

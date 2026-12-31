@@ -2673,7 +2673,19 @@ class MainWindow(QMainWindow):
 
         skip_note = f"（已跳过未识图 {skipped_cnt} 项）" if skipped_cnt > 0 else ""
         wb = self.quote_workbench
-        if wb is not None and wb._external_mode and wb.result is not None:
+        if self.embedded_in_shell:
+            if wb is not None and wb._external_mode and wb.result is not None:
+                synced_n = wb.result.total_part_types
+                text = (
+                    f"已同步 {synced_n} 项 / 可同步 {eligible} 项已识图零件"
+                    f"（归档：{export_dir.name}）{skip_note}"
+                )
+            else:
+                text = (
+                    f"已同步 0 项 / 可同步 {eligible} 项已识图零件"
+                    f"（归档：{export_dir.name}）{skip_note}"
+                )
+        elif wb is not None and wb._external_mode and wb.result is not None:
             synced_n = wb.result.total_part_types
             text = f"{linked} | 报价归档：{export_dir.name} | 已同步 {synced_n} 项 / 可同步 {eligible} 项{skip_note}"
         else:
@@ -2760,13 +2772,14 @@ class MainWindow(QMainWindow):
                 if self.workspace_tabs.currentIndex() != 0:
                     self.workspace_tabs.setCurrentIndex(0)
             else:
-                self._shell_section = section
-                if section in ("process", "cost"):
-                    self._last_quote_section = section
+                norm_section = "process" if section == "cost" else section
+                self._shell_section = norm_section
+                if norm_section == "process":
+                    self._last_quote_section = "process"
                 wb = self.ensure_quote_workbench()
                 wb.set_shell_section(section)
                 if hasattr(self, "quote_sync_bar"):
-                    self.quote_sync_bar.setVisible(section != "master")
+                    self.quote_sync_bar.setVisible(norm_section != "master")
                 if hasattr(self, "lbl_quote_status_unified"):
                     self.lbl_quote_status_unified.setVisible(True)
                 if self.workspace_tabs.currentIndex() != 1:

@@ -164,7 +164,7 @@ class RateSettingsWidget(QWidget):
         self.sub_tabs.addTab(self._build_subtab_materials(), "材料与基础加工库")
         self.sub_tabs.addTab(self._build_subtab_treatments(), "热处理与表面处理库")
         self.sub_tabs.addTab(self._build_subtab_operations(), "标准工序模板库")
-        self.sub_tabs.addTab(self._build_subtab_capacity_summary(), "工种产能与总报价汇总")
+        self.sub_tabs.addTab(self._build_subtab_capacity_summary(), "报价费率与汇总")
         outer.addWidget(self.sub_tabs, 1)
 
     def _build_subtab_equipment(self) -> QWidget:

@@ -488,6 +488,7 @@ class MultiProjectShellWindow(QMainWindow):
         self.project_tab_bar.setProperty("globalMode", "false")
         self.project_tab_bar.setIconSize(QSize(10, 10))
         self.project_tab_bar.currentChanged.connect(self._on_tab_bar_current_changed)
+        self.project_tab_bar.tabBarClicked.connect(self._on_tab_bar_clicked)
         self.project_tab_bar.tabCloseRequested.connect(self._on_tab_close_requested)
         strip_row.addWidget(self.project_tab_bar, stretch=1)
 
@@ -558,13 +559,9 @@ class MultiProjectShellWindow(QMainWindow):
         self.btn_rail_blueprint.clicked.connect(lambda: self.set_active_section("blueprint"))
         rail_vbox.addWidget(self.btn_rail_blueprint)
 
-        self.btn_rail_process = _make_rail_btn("工艺", "切换到当前项目制造工艺与工序复审", checkable=True)
+        self.btn_rail_process = _make_rail_btn("工艺报价", "切换到当前项目制造工艺复审与 BOM 组件打包报价", checkable=True)
         self.btn_rail_process.clicked.connect(lambda: self.set_active_section("process"))
         rail_vbox.addWidget(self.btn_rail_process)
-
-        self.btn_rail_cost = _make_rail_btn("报价", "切换到当前项目成本分析、排程与外购明细", checkable=True)
-        self.btn_rail_cost.clicked.connect(lambda: self.set_active_section("cost"))
-        rail_vbox.addWidget(self.btn_rail_cost)
 
         rail_vbox.addWidget(_make_rail_divider())
 
@@ -712,26 +709,27 @@ class MultiProjectShellWindow(QMainWindow):
             self._syncing_rates = False
 
     def set_active_section(self, section: str) -> None:
-        """Switch active activity rail section: blueprint, process, cost, or master."""
+        """Switch active activity rail section: blueprint, process (or legacy cost alias), or master."""
         if section not in ("blueprint", "process", "cost", "master"):
             return
-        self._current_section = section
-        if section != "master":
-            self._last_project_section = section
+        is_legacy_cost = section == "cost"
+        rail_section = "process" if is_legacy_cost else section
+        self._current_section = rail_section
+        if rail_section != "master":
+            self._last_project_section = rail_section
 
         rail_map = {
             "blueprint": self.btn_rail_blueprint,
             "process": self.btn_rail_process,
-            "cost": self.btn_rail_cost,
             "master": self.btn_rail_master,
         }
         for key, btn in rail_map.items():
             btn.blockSignals(True)
-            btn.setChecked(key == section)
+            btn.setChecked(key == rail_section)
             btn.blockSignals(False)
         self._refresh_rail_icons()
 
-        is_global = section == "master"
+        is_global = rail_section == "master"
         self.lbl_global_scope_badge.setVisible(is_global)
         self.project_tab_bar.setProperty("globalMode", "true" if is_global else "false")
         self.project_tab_bar.style().unpolish(self.project_tab_bar)
@@ -743,7 +741,7 @@ class MultiProjectShellWindow(QMainWindow):
         if active is not None and not self._syncing_section:
             self._syncing_section = True
             try:
-                active.set_shell_section(section)
+                active.set_shell_section("cost" if is_legacy_cost else rail_section)
             finally:
                 self._syncing_section = False
 
@@ -1055,7 +1053,6 @@ class MultiProjectShellWindow(QMainWindow):
         rail_specs = (
             (self.btn_rail_blueprint, "blueprint"),
             (self.btn_rail_process, "process"),
-            (self.btn_rail_cost, "cost"),
             (self.btn_rail_master, "master"),
             (self.btn_rail_remote_sw, "remote_sw"),
             (self.btn_rail_theme, "theme"),
@@ -1081,6 +1078,10 @@ class MultiProjectShellWindow(QMainWindow):
             if self.project_tab_bar.tabButton(i, QTabBar.ButtonPosition.RightSide) is sender:
                 self.project_tab_bar.tabCloseRequested.emit(i)
                 return
+
+    def _on_tab_bar_clicked(self, index: int) -> None:
+        if self._current_section == "master" and 0 <= index < len(self._tabs):
+            self.set_active_section(self._last_project_section)
 
     def _on_tab_bar_current_changed(self, index: int) -> None:
         self._refresh_tab_close_buttons()

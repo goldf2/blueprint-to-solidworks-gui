@@ -1228,16 +1228,43 @@ def export_customer_quote(
     today_str = _dt.date.today().isoformat()
 
     included_parts = [p for p in result.parts if p.included_in_cost]
-    module_totals: Dict[str, Tuple[int, int, float]] = {}
+    all_modules = sorted(
+        {(p.module or "未分组零件").strip() or "未分组零件" for p in result.parts}
+    )
+    tot_mod_cnt = len(all_modules)
+
+    # Per-module detailed totals for included parts:
+    # (cnt, pcs, net_wt, hrs, mat_cost, proc_ht_sf_cost, subtotal)
+    module_totals: Dict[str, Tuple[int, int, float, float, float, float, float]] = {}
     for p in included_parts:
-        cnt, pcs, amt = module_totals.get(p.module, (0, 0, 0.0))
-        module_totals[p.module] = (cnt + 1, pcs + p.qty * batch_sets, round(amt + p.batch_cost, 2))
+        mod_name = (p.module or "未分组零件").strip() or "未分组零件"
+        cnt, pcs, wt, hrs, mat_c, proc_c, amt = module_totals.get(
+            mod_name, (0, 0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        )
+        p_qty = p.qty * batch_sets
+        module_totals[mod_name] = (
+            cnt + 1,
+            pcs + p_qty,
+            wt + p.effective_weight_kg * p_qty,
+            hrs + p.total_process_hours,
+            mat_c + p.material_cost,
+            proc_c + p.machining_cost + p.welding_cost + p.heat_treat_cost + p.surface_treat_cost,
+            round(amt + p.batch_cost, 2),
+        )
+    inc_mod_cnt = len(module_totals)
 
     mod_rows_html = []
-    for idx, (mod_name, (cnt, pcs, amt)) in enumerate(sorted(module_totals.items()), start=1):
+    for idx, (mod_name, (cnt, pcs, wt, hrs, mat_c, proc_c, amt)) in enumerate(
+        sorted(module_totals.items()), start=1
+    ):
         mod_rows_html.append(
             f"<tr><td class='center'>{idx}</td><td>{_esc(mod_name)}</td>"
-            f"<td class='center'>{cnt} 种 / {pcs} 件</td><td class='num'>¥{amt:,.2f}</td></tr>"
+            f"<td class='center'>{cnt} 种 / {pcs} 件</td>"
+            f"<td class='num'>{wt:,.2f}</td>"
+            f"<td class='num'>{hrs:,.1f}</td>"
+            f"<td class='num'>¥{mat_c:,.2f}</td>"
+            f"<td class='num'>¥{proc_c:,.2f}</td>"
+            f"<td class='num'>¥{amt:,.2f}</td></tr>"
         )
 
     pur_rows_html = []
@@ -1281,13 +1308,13 @@ def export_customer_quote(
       报价日期：{today_str} &nbsp;|&nbsp; 报价批量：{batch_sets} 台/套 &nbsp;|&nbsp;
       费率标准：{_esc(result.rates.preset_name)} &nbsp;|&nbsp;
       核算方案：{_esc(result.active_scheme_name)}（计入 {result.included_part_types}/{result.total_part_types} 种） &nbsp;|&nbsp;
-      预计交期：{result.total_working_days:.1f} 工作日（约 {result.total_calendar_days} 日历天）
+      总制造工时：{result.total_hours:,.1f} h
     </div>
   </div>
   <div class="kpi-grid">
     <div class="kpi"><div class="lbl">{final_quote_title}</div><div class="val">¥{result.grand_total_quote:,.2f}</div></div>
     <div class="kpi"><div class="lbl">单台折合报价</div><div class="val">¥{result.unit_machine_quote:,.2f}</div></div>
-    <div class="kpi"><div class="lbl">预计生产交期</div><div class="val">{result.total_calendar_days} 日历天</div></div>
+    <div class="kpi"><div class="lbl">计入 BOM 组件</div><div class="val">{inc_mod_cnt} / {tot_mod_cnt} 个组件</div></div>
     <div class="kpi"><div class="lbl">自制/外购种数</div><div class="val">{result.included_part_types} / {len(result.purchased_items)} 项</div></div>
   </div>
 
@@ -1306,9 +1333,9 @@ def export_customer_quote(
     </tbody>
   </table>
 
-  <h2>二、自制件按模块制造费用明细</h2>
+  <h2>二、BOM 组件打包报价明细</h2>
   <table>
-    <thead><tr><th class="center">序号</th><th>功能模块</th><th class="center">规格/件数</th><th class="num">核算费用 (RMB)</th></tr></thead>
+    <thead><tr><th class="center">序号</th><th>BOM 组件名称</th><th class="center">计入种数 / 件数</th><th class="num">总净重(kg)</th><th class="num">总工时(h)</th><th class="num">材料费(RMB)</th><th class="num">加工/热表费(RMB)</th><th class="num">组件小计(RMB)</th></tr></thead>
     <tbody>{''.join(mod_rows_html)}</tbody>
   </table>
 
@@ -1320,7 +1347,7 @@ def export_customer_quote(
 
   <h2>四、商务条款与交货说明</h2>
   <div class="terms">
-    1. <b>交货周期</b>：自合同生效及预付款到账之日起 <b>{result.total_calendar_days} 个日历天</b>（车间有效生产 {result.total_working_days:.1f} 工作日，当前产能瓶颈工种为「{_esc(result.bottleneck_workcenter)}」）。<br />
+    1. <b>制造工时与交付</b>：本次计入方案总制造工时约 <b>{result.total_hours:,.1f} h</b>（含整机装配调试 {result.final_assembly_hours:.1f} h），具体交货期按合同排产及外购件到位周期双方书面确认。<br />
     2. <b>质量与检验标准</b>：机械加工按 GB/T 1804-m 级及图纸标注公差执行，关键导轨及齿轮件执行热处理与精磨工艺，出厂前进行整机空载连续试车检验。<br />
     3. <b>付款方式</b>：合同签订预付 30%，设备出厂验收合格付 60%，质保金 10%（质保期 12 个月）。<br />
     4. <b>报价有效期</b>：本报价单自签发之日起 30 日内有效（钢材与外购机电价格大幅波动时另行核定）。
@@ -1334,7 +1361,7 @@ def export_customer_quote(
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "客户报价单"
-    ws.merge_cells("A1:E1")
+    ws.merge_cells("A1:H1")
     ws["A1"] = f"{_safe_excel_text(result.project_name)} — 设备制造商务报价单"
     ws["A1"].font = _TITLE_FONT
     ws.row_dimensions[1].height = 28
@@ -1343,8 +1370,8 @@ def export_customer_quote(
     ws["B2"] = today_str
     ws["C2"] = "报价批量(台)"
     ws["D2"] = batch_sets
-    ws["E2"] = f"预计交期：{result.total_calendar_days} 日历天"
-    ws.merge_cells("A3:E3")
+    ws["E2"] = f"总制造工时：{result.total_hours:,.1f} h"
+    ws.merge_cells("A3:H3")
     ws["A3"] = _safe_excel_text(
         f"核算方案：{result.active_scheme_name}（计入 {result.included_part_types}/{result.total_part_types} 种）"
     )
@@ -1383,6 +1410,61 @@ def export_customer_quote(
         for c in range(1, len(headers) + 1):
             ws.cell(hl_r, c).fill = _ACCENT_FILL if hl_r == 13 else _TOTAL_FILL
             ws.cell(hl_r, c).font = _BOLD_FONT
+
+    # Section 2: BOM 组件打包报价明细
+    mod_title_row = 16
+    ws.merge_cells(f"A{mod_title_row}:H{mod_title_row}")
+    ws.cell(mod_title_row, 1, "二、BOM 组件打包报价明细").font = _BOLD_FONT
+    ws.cell(mod_title_row, 1).fill = _ACCENT_FILL
+    ws.row_dimensions[mod_title_row].height = 24
+
+    mod_hdr_row = mod_title_row + 1
+    mod_headers = [
+        "序号",
+        "BOM 组件名称",
+        "计入种数 / 件数",
+        "总净重(kg)",
+        "总工时(h)",
+        "材料费(RMB)",
+        "加工/热表费(RMB)",
+        "组件小计(RMB)",
+    ]
+    for c_idx, h_text in enumerate(mod_headers, start=1):
+        ws.cell(mod_hdr_row, c_idx, h_text)
+    _style_header_row(ws, mod_hdr_row, len(mod_headers))
+
+    cur_mod_row = mod_hdr_row + 1
+    for idx, (mod_name, (cnt, pcs, wt, hrs, mat_c, proc_c, amt)) in enumerate(
+        sorted(module_totals.items()), start=1
+    ):
+        ws.cell(cur_mod_row, 1, idx).alignment = Alignment(horizontal="center", vertical="center")
+        ws.cell(cur_mod_row, 2, _safe_excel_text(mod_name))
+        ws.cell(cur_mod_row, 3, f"{cnt} 种 / {pcs} 件").alignment = Alignment(
+            horizontal="center", vertical="center"
+        )
+        ws.cell(cur_mod_row, 4, round(wt, 2)).number_format = _DEC2_FMT
+        ws.cell(cur_mod_row, 5, round(hrs, 1)).number_format = _DEC1_FMT
+        ws.cell(cur_mod_row, 6, round(mat_c, 2)).number_format = _RMB_FMT
+        ws.cell(cur_mod_row, 7, round(proc_c, 2)).number_format = _RMB_FMT
+        ws.cell(cur_mod_row, 8, round(amt, 2)).number_format = _RMB_FMT
+        cur_mod_row += 1
+
+    if module_totals:
+        mod_last = cur_mod_row - 1
+        _style_data_range(ws, mod_hdr_row + 1, mod_last, len(mod_headers))
+        tot_r = cur_mod_row
+        ws.cell(tot_r, 1, "合计")
+        ws.cell(tot_r, 2, f"计入 {inc_mod_cnt} / {tot_mod_cnt} 个组件")
+        ws.cell(tot_r, 3, f"{result.included_part_types} 种 / {result.total_piece_count} 件")
+        ws.cell(tot_r, 4, f"=SUM(D{mod_hdr_row + 1}:D{mod_last})").number_format = _DEC2_FMT
+        ws.cell(tot_r, 5, f"=SUM(E{mod_hdr_row + 1}:E{mod_last})").number_format = _DEC1_FMT
+        ws.cell(tot_r, 6, f"=SUM(F{mod_hdr_row + 1}:F{mod_last})").number_format = _RMB_FMT
+        ws.cell(tot_r, 7, f"=SUM(G{mod_hdr_row + 1}:G{mod_last})").number_format = _RMB_FMT
+        ws.cell(tot_r, 8, f"=SUM(H{mod_hdr_row + 1}:H{mod_last})").number_format = _RMB_FMT
+        _style_data_range(ws, tot_r, tot_r, len(mod_headers))
+        for c in range(1, len(mod_headers) + 1):
+            ws.cell(tot_r, c).fill = _TOTAL_FILL
+            ws.cell(tot_r, c).font = _BOLD_FONT
 
     ws.freeze_panes = "A5"
     _auto_fit_columns(ws, max_w=50.0)

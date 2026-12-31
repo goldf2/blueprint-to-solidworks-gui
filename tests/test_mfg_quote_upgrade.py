@@ -2235,6 +2235,245 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 wb.deleteLater()
                 self.app.processEvents()
 
+    def test_bom_quote_panel_tristate_bundling_jump_hide_schedule_and_exporter(self) -> None:
+        from PySide6.QtCore import Qt
+        from mfg_quote.exporters import export_customer_quote
+        from mfg_quote.gui.main_window import MainWindow
+
+        # Zero emojis across all v1.3.2-rc.4 touched/created files
+        rc4_files = (
+            "bp2sw/version.py",
+            "bp2sw/gui/multi_project_window.py",
+            "bp2sw/gui/main_window.py",
+            "mfg_quote/gui/bom_quote_panel.py",
+            "mfg_quote/gui/main_window.py",
+            "mfg_quote/gui/rate_settings.py",
+            "mfg_quote/exporters.py",
+        )
+        for rel in rc4_files:
+            text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+            m = _EMOJI_RE.search(text)
+            if m is not None:
+                self.fail(f"Forbidden emoji {m.group(0)!r} found in {rel}")
+
+        parts = self._make_sample_parts()
+        parts.append(
+            PartItem(
+                safe_id="SCH-D",
+                drawing_no="SCH-D",
+                name="导套D",
+                module="模架",
+                category="钢件",
+                material="45",
+                qty=2,
+                nominal_weight_kg=3.0,
+                part_type="shaft_revolve",
+                geometry_dims={"outer_d": 36.0, "total_length": 90.0},
+            )
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Standalone MainWindow keeps btn_project_library & cb_rate_profile visible, hides Tab 4
+            sw = MainWindow(config_dir=root / "sw_cfg", auto_load_default=False, embedded=False)
+            try:
+                sw.show()
+                self.app.processEvents()
+                self.assertTrue(sw._act_btn_project_library.isVisible())
+                self.assertTrue(sw._act_cb_rate_profile.isVisible())
+                self.assertTrue(sw._act_lbl_cost_scheme.isVisible())
+                self.assertFalse(sw.tabs.isTabVisible(4))
+                self.assertEqual(sw.rate_settings.sub_tabs.tabText(4), "报价费率与汇总")
+            finally:
+                sw.shutdown_workers()
+                sw.close()
+                sw.deleteLater()
+                self.app.processEvents()
+
+            # Embedded compact mode with BOM bundling & tri-state interactions
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("cost")  # legacy alias routes to process + Tab 3
+                wb.resize(1280, 760)
+                wb.show()
+                wb.load_external_parts(parts, project_name="BOM打包测试", export_dir=root / "exp")
+                self.app.processEvents()
+
+                self.assertEqual(wb._shell_section, "process")
+                self.assertEqual(wb.tabs.currentIndex(), 3)
+                self.assertFalse(wb.tabs.isTabVisible(4))
+                self.assertFalse(wb._act_btn_project_library.isVisible())
+                self.assertFalse(wb._act_cb_rate_profile.isVisible())
+                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
+                self.assertTrue(wb.compact_summary_bar.isHidden())
+
+                panel = wb.bom_quote_panel
+                self.assertEqual(panel.bom_bundle_table.columnCount(), 11)
+                self.assertFalse(panel.bom_bundle_table.showGrid())
+                self.assertEqual(panel.bom_bundle_table.rowCount(), 3)  # 传动, 机座, 模架
+
+                # Component sums match result.self_made_cost
+                bundle_sum = sum(
+                    float(panel.bom_bundle_table.item(r, 9).text().replace(",", ""))
+                    for r in range(panel.bom_bundle_table.rowCount())
+                )
+                self.assertAlmostEqual(bundle_sum, wb.result.self_made_cost, places=2)
+
+                # Locate 模架 (has SCH-A & SCH-D) and 传动 (has SCH-B)
+                row_by_mod = {
+                    panel.bom_bundle_table.item(r, 1).text(): r
+                    for r in range(panel.bom_bundle_table.rowCount())
+                }
+                row_frame = row_by_mod["模架"]
+                row_drive = row_by_mod["传动"]
+                self.assertEqual(panel.bom_bundle_table.item(row_frame, 0).checkState(), Qt.CheckState.Checked)
+                self.assertEqual(panel.bom_bundle_table.item(row_drive, 0).checkState(), Qt.CheckState.Checked)
+
+                full_quote = wb.result.grand_total_quote
+
+                # Toggle whole 传动 component OFF -> Unchecked & recalculates
+                panel.bom_bundle_table.item(row_drive, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                self.assertEqual(panel.bom_bundle_table.item(row_drive, 0).checkState(), Qt.CheckState.Unchecked)
+                self.assertIn("SCH-B", wb._active_costing_scheme().excluded_drawing_nos)
+                self.assertLess(wb.result.grand_total_quote, full_quote)
+
+                # Select 模架 and toggle single part SCH-A OFF -> 模架 becomes PartiallyChecked
+                panel.bom_bundle_table.selectRow(row_frame)
+                self.app.processEvents()
+                part_row_a = next(
+                    r for r in range(panel.bom_parts_table.rowCount())
+                    if panel.bom_parts_table.item(r, 1).text() == "SCH-A"
+                )
+                panel.bom_parts_table.item(part_row_a, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                self.assertEqual(
+                    panel.bom_bundle_table.item(row_frame, 0).checkState(),
+                    Qt.CheckState.PartiallyChecked,
+                )
+
+                # Toggling PartiallyChecked 模架 includes ALL parts in 模架 (Checked)
+                panel.bom_bundle_table.item(row_frame, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                self.assertEqual(
+                    panel.bom_bundle_table.item(row_frame, 0).checkState(),
+                    Qt.CheckState.Checked,
+                )
+                self.assertNotIn("SCH-A", wb._active_costing_scheme().excluded_drawing_nos)
+                self.assertNotIn("SCH-D", wb._active_costing_scheme().excluded_drawing_nos)
+
+                # Double-click part in bom_parts_table jumps to Tab 0 selecting that part
+                part_row_d = next(
+                    r for r in range(panel.bom_parts_table.rowCount())
+                    if panel.bom_parts_table.item(r, 1).text() == "SCH-D"
+                )
+                panel.bom_parts_table.cellDoubleClicked.emit(part_row_d, 1)
+                self.app.processEvents()
+                self.assertEqual(wb.tabs.currentIndex(), 0)
+                self.assertEqual(wb._selected_drawing_no, "SCH-D")
+
+                # Include all components restores full quote
+                wb.tabs.setCurrentIndex(3)
+                panel.btn_include_all_components.click()
+                self.app.processEvents()
+                self.assertAlmostEqual(wb.result.grand_total_quote, full_quote, places=2)
+
+                # Verify customer quote HTML & Excel contain BOM breakdown and zero fake 日历天
+                q_html, q_xlsx = export_customer_quote(
+                    wb.result, root / "bom_quote.html", root / "bom_quote.xlsx"
+                )
+                html_txt = q_html.read_text(encoding="utf-8")
+                self.assertIn("二、BOM 组件打包报价明细", html_txt)
+                self.assertIn("计入 BOM 组件", html_txt)
+                self.assertNotIn("日历天", html_txt)
+                self.assertNotIn("预计生产交期", html_txt)
+
+                wb_q = openpyxl.load_workbook(q_xlsx, data_only=False)
+                self.assertIn("总制造工时：", str(wb_q["客户报价单"]["E2"].value))
+                self.assertNotIn("日历天", str(wb_q["客户报价单"]["E2"].value))
+                self.assertEqual(wb_q["客户报价单"]["A16"].value, "二、BOM 组件打包报价明细")
+                wb_q.close()
+
+                # Verify Unchecked, PartiallyChecked, and Checked render pairwise distinctly across all 4 themes
+                from mfg_quote.gui.styles import THEME_ORDER, get_theme_palette
+
+                def _grab_col0_img(tbl, row: int):
+                    rect = tbl.visualRect(tbl.model().index(row, 0))
+                    return tbl.viewport().grab(rect).toImage()
+
+                def _count_diff_pixels(img_a, img_b) -> int:
+                    w = min(img_a.width(), img_b.width())
+                    h = min(img_a.height(), img_b.height())
+                    diff = 0
+                    for y in range(h):
+                        for x in range(w):
+                            if img_a.pixel(x, y) != img_b.pixel(x, y):
+                                diff += 1
+                    return diff
+
+                # Set up 3 distinct visual states: row_drive=Unchecked, row_frame=PartiallyChecked, row_base=Checked
+                row_base = row_by_mod["机座"]
+                panel.bom_bundle_table.item(row_drive, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                panel.bom_bundle_table.selectRow(row_frame)
+                self.app.processEvents()
+                part_row_a2 = next(
+                    r for r in range(panel.bom_parts_table.rowCount())
+                    if panel.bom_parts_table.item(r, 1).text() == "SCH-A"
+                )
+                panel.bom_parts_table.item(part_row_a2, 0).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                # Clear selection highlight on col 0 so pixel diff reflects the checkbox indicator itself
+                panel.bom_bundle_table.clearSelection()
+                self.app.processEvents()
+
+                self.assertEqual(panel.bom_bundle_table.item(row_drive, 0).checkState(), Qt.CheckState.Unchecked)
+                self.assertEqual(panel.bom_bundle_table.item(row_frame, 0).checkState(), Qt.CheckState.PartiallyChecked)
+                self.assertEqual(panel.bom_bundle_table.item(row_base, 0).checkState(), Qt.CheckState.Checked)
+
+                # Compare the SAME row (row_frame) across Unchecked, PartiallyChecked, and Checked
+                # so alternating-row background colors cannot inflate pixel diffs.
+                for theme_id in THEME_ORDER:
+                    pal = get_theme_palette(theme_id)
+                    wb.apply_theme(theme_id, save=False)
+                    panel.apply_theme(pal)
+                    imgs_by_state = {}
+                    for st in (
+                        Qt.CheckState.Unchecked,
+                        Qt.CheckState.PartiallyChecked,
+                        Qt.CheckState.Checked,
+                    ):
+                        panel._updating_tables = True
+                        try:
+                            panel.bom_bundle_table.item(row_frame, 0).setCheckState(st)
+                        finally:
+                            panel._updating_tables = False
+                        panel.bom_bundle_table.clearSelection()
+                        self.app.processEvents()
+                        imgs_by_state[st] = _grab_col0_img(panel.bom_bundle_table, row_frame)
+                    d_up = _count_diff_pixels(
+                        imgs_by_state[Qt.CheckState.Unchecked],
+                        imgs_by_state[Qt.CheckState.PartiallyChecked],
+                    )
+                    d_cp = _count_diff_pixels(
+                        imgs_by_state[Qt.CheckState.Checked],
+                        imgs_by_state[Qt.CheckState.PartiallyChecked],
+                    )
+                    d_uc = _count_diff_pixels(
+                        imgs_by_state[Qt.CheckState.Unchecked],
+                        imgs_by_state[Qt.CheckState.Checked],
+                    )
+                    self.assertGreater(d_up, 0, f"{theme_id}: Unchecked vs PartiallyChecked identical")
+                    self.assertGreater(d_cp, 0, f"{theme_id}: Checked vs PartiallyChecked identical")
+                    self.assertGreater(d_uc, 0, f"{theme_id}: Unchecked vs Checked identical")
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
