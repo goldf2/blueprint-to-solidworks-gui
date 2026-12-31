@@ -415,6 +415,33 @@ QWidget {{
     color: {p.text};
 }}
 
+QScrollArea {{
+    background-color: transparent;
+    border: none;
+}}
+
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
+
+QWidget#qt_scrollarea_viewport {{
+    background-color: transparent;
+}}
+
+QScrollArea#settingsScroll,
+QScrollArea#settingsScroll > QWidget#qt_scrollarea_viewport,
+QWidget#settingsScrollPage {{
+    background-color: {p.surface_bg};
+}}
+
+QToolTip {{
+    background-color: {p.surface_bg};
+    color: {p.text};
+    border: 1px solid {p.border_strong};
+    border-radius: 4px;
+    padding: 4px 6px;
+}}
+
 QMenuBar {{
     background-color: {p.menubar_bg};
     color: {p.text_secondary};

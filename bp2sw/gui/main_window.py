@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 import shiboken6
-from PySide6.QtCore import QSize, Qt, QThread, QThreadPool, QTimer
+from PySide6.QtCore import QSize, Qt, QThread, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -75,9 +75,17 @@ from ..cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
 from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig, atomic_write_text, canonicalize_path
 from ..dedup import (
     DUPLICATE_TAG,
+    DiskModelDuplicateGroup,
+    DuplicateGroup,
     DuplicateReport,
+    RestoreQuarantineReport,
+    find_duplicate_disk_models,
     find_duplicate_tasks,
+    list_quarantine_batches,
     order_groups_for_propagation,
+    quarantine_disk_model_duplicates,
+    quarantine_duplicate_tasks,
+    resolve_quarantine_root,
     reuse_canonical_spec_on_duplicate,
 )
 from ..excel_tracker import (
@@ -131,9 +139,11 @@ from ..workers import (
     GeminiAnalyzeRunnable,
     GeminiQARunnable,
     ImportIngestWorker,
+    PackageReconcileArchiveWorker,
+    PackageReconcileResult,
     SolidWorksQueueWorker,
 )
-from .duplicate_dialog import DuplicateCheckDialog
+from .duplicate_dialog import DuplicateCheckDialog, prompt_and_restore_quarantine_batch
 from .folder_import_dialog import MultiFolderImportDialog
 from .icons import make_icon
 from .image_viewer import ImageViewerWidget
@@ -345,6 +355,8 @@ def _retire_qthread(thread: QThread) -> None:
         "item_ready",
         "item_failed",
         "batch_finished",
+        "archive_finished",
+        "archive_failed",
         "result_ready",
         "sw_connection_changed",
         "sw_pool_status_changed",
@@ -741,6 +753,9 @@ class TagEditDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    _async_log_requested = Signal(str)
+    _async_save_reschedule = Signal()
+
     def __init__(self):
         super().__init__()
         self.cfg = AppConfig.load()
@@ -772,6 +787,8 @@ class MainWindow(QMainWindow):
         self._theme_actions: Dict[str, QAction] = {}
         self._activity_running = False
         self._import_worker: Optional[ImportIngestWorker] = None
+        self._archive_worker: Optional[PackageReconcileArchiveWorker] = None
+        self._package_scope_generation: int = 0
         self._pending_import_batches: List[List[Tuple[str, str]]] = []
         self._pending_import_scanned_dirs: List[List[str]] = []
         self._pending_import_extra_modified: List[List[ReconcileModifiedItem]] = []
@@ -782,6 +799,11 @@ class MainWindow(QMainWindow):
         self._closing: bool = False
         self._saving_state: bool = False
         self._state_dirty: bool = False
+        self._save_state_lock = threading.Lock()
+        self._save_state_commit_lock = threading.Lock()
+        self._save_state_seq: int = 0
+        self._save_state_committed_seq: int = 0
+        self._save_state_thread: Optional[threading.Thread] = None
         self._excel_export_lock = threading.Lock()
         self._excel_commit_lock = threading.Lock()
         self._excel_export_seq: int = 0
@@ -790,6 +812,8 @@ class MainWindow(QMainWindow):
         self._excel_pending_snapshot: Optional[Tuple[int, List[TaskRecord], str]] = None
         self._excel_export_thread: Optional[threading.Thread] = None
         self._spec_valid_cache: Dict[str, Tuple[str, bool, bool]] = {}
+        self._path_exists_cache: Dict[str, Tuple[bool, float]] = {}
+        self._deferred_ui_refresh_fs: bool = False
         self._active_package: Optional[EquipmentProjectPackage] = None
         self._last_bom_path: str = ""
         self._last_reconciliation_report: Optional[ReconciliationReport] = None
@@ -847,11 +871,26 @@ class MainWindow(QMainWindow):
         self.activity_timer.timeout.connect(self._tick_running_progress)
         self.activity_timer.start()
 
-        # Debounced state persistence & throttled async Excel progress export
+        # Coalesced deferred UI refresh (ProjectExplorerPanel + duplicate scan)
+        self._deferred_ui_refresh_timer = QTimer(self)
+        self._deferred_ui_refresh_timer.setSingleShot(True)
+        self._deferred_ui_refresh_timer.setInterval(180)
+        self._deferred_ui_refresh_timer.timeout.connect(self._flush_deferred_ui_refresh)
+
+        # Debounced non-blocking state persistence & throttled async Excel progress export
         self._save_state_timer = QTimer(self)
         self._save_state_timer.setSingleShot(True)
-        self._save_state_timer.setInterval(1500)
-        self._save_state_timer.timeout.connect(self._save_state)
+        self._save_state_timer.setInterval(1200)
+        self._save_state_timer.timeout.connect(self._flush_save_state_async)
+
+        self._async_log_requested.connect(
+            self._on_async_log_requested,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._async_save_reschedule.connect(
+            self._on_async_save_reschedule,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
         self._excel_export_timer = QTimer(self)
         self._excel_export_timer.setSingleShot(True)
@@ -1004,6 +1043,10 @@ class MainWindow(QMainWindow):
         act_dedup = QAction("图纸查重与去重...", self)
         act_dedup.triggered.connect(self._open_duplicate_check_dialog)
         m_tools.addAction(act_dedup)
+
+        act_quarantine = QAction("打开 / 还原重复文件隔离区...", self)
+        act_quarantine.triggered.connect(self._open_or_restore_quarantine)
+        m_tools.addAction(act_quarantine)
 
         act_open_bridge = QAction("打开 Antigravity 桥接目录", self)
         act_open_bridge.triggered.connect(self._open_bridge_folder)
@@ -1897,6 +1940,8 @@ class MainWindow(QMainWindow):
             return True
         if self._import_worker is not None and self._import_worker.isRunning():
             return True
+        if self._archive_worker is not None and self._archive_worker.isRunning():
+            return True
         if self._pending_import_batches:
             return True
         for t in self.tasks:
@@ -1931,6 +1976,8 @@ class MainWindow(QMainWindow):
         (k0, tid0), (stage0, t_start0) = items[0]
         if k0 == "import":
             dno0 = "导入解析"
+        elif k0 == "archive":
+            dno0 = "归档与MD5比对"
         else:
             dno0 = self.task_map[tid0].drawing_number if tid0 in self.task_map else tid0
         el0 = max(0, int(now - t_start0))
@@ -1940,7 +1987,7 @@ class MainWindow(QMainWindow):
 
         # Update table status cell text live with compact elapsed seconds
         for (kind, tid), (stage, t_start) in items:
-            if kind == "import":
+            if kind in ("import", "archive"):
                 continue
             el = max(0, int(now - t_start))
             col = 3 if kind == "ai" else (4 if kind == "sw" else 5)
@@ -1998,6 +2045,7 @@ class MainWindow(QMainWindow):
         *,
         apply_if_changed: bool = True,
         refresh_fs: bool = True,
+        async_fs: bool = False,
     ) -> None:
         dup_report = self._refresh_duplicate_report()
         if not hasattr(self, "project_panel"):
@@ -2011,12 +2059,34 @@ class MainWindow(QMainWindow):
             has_valid_spec=self._has_valid_spec,
             duplicate_task_ids=dup_report.all_involved_task_ids,
             refresh_fs=refresh_fs,
+            async_fs=async_fs,
         )
         if (effective_kind, effective_val) != (self._panel_filter_kind, self._panel_filter_value):
             self._panel_filter_kind = effective_kind
             self._panel_filter_value = effective_val
             if apply_if_changed:
                 self._apply_table_filter()
+
+    def _schedule_deferred_ui_refresh(self, *, refresh_fs: bool = False) -> None:
+        if refresh_fs:
+            self._deferred_ui_refresh_fs = True
+        if self._closing or not hasattr(self, "_deferred_ui_refresh_timer"):
+            return
+        if not self._deferred_ui_refresh_timer.isActive():
+            self._deferred_ui_refresh_timer.start()
+
+    def _flush_deferred_ui_refresh(self) -> None:
+        if hasattr(self, "_deferred_ui_refresh_timer") and self._deferred_ui_refresh_timer.isActive():
+            self._deferred_ui_refresh_timer.stop()
+        need_fs = self._deferred_ui_refresh_fs
+        self._deferred_ui_refresh_fs = False
+        if self._closing or not shiboken6.isValid(self):
+            return
+        self._refresh_project_panel(
+            apply_if_changed=True,
+            refresh_fs=need_fs,
+            async_fs=need_fs,
+        )
 
     def _on_project_panel_filter_changed(self, filter_kind: str, filter_value: str) -> None:
         self._panel_filter_kind = filter_kind or "all"
@@ -2035,15 +2105,13 @@ class MainWindow(QMainWindow):
         )
 
     def _is_task_archived_in_package(self, task: TaskRecord) -> bool:
-        if self._active_package is None:
+        pkg = self._active_package
+        if pkg is None:
             return False
         src = (task.source_path or "").strip()
         if not src:
             return False
-        try:
-            return Path(src).resolve().is_relative_to(self._active_package.root.resolve())
-        except (OSError, ValueError):
-            return False
+        return bool(pkg.to_rel_path(src))
 
     def _refresh_project_mode_ui(self, *, refresh_panel: bool = True) -> None:
         is_pkg = self._active_package is not None
@@ -2297,12 +2365,132 @@ class MainWindow(QMainWindow):
                 return r
         return -1
 
+    def _on_async_log_requested(self, msg: str) -> None:
+        if not self._closing and shiboken6.isValid(self):
+            self.log(msg)
+
+    def _on_async_save_reschedule(self) -> None:
+        if (
+            not self._closing
+            and shiboken6.isValid(self)
+            and self._state_dirty
+            and hasattr(self, "_save_state_timer")
+            and not self._save_state_timer.isActive()
+        ):
+            self._save_state_timer.start()
+
     def _schedule_save_state(self) -> None:
         self._state_dirty = True
         if self._closing or not hasattr(self, "_save_state_timer"):
             return
         if not self._save_state_timer.isActive():
             self._save_state_timer.start()
+
+    def _wait_for_async_save_state(self, timeout_s: float = 5.0) -> None:
+        if hasattr(self, "_save_state_timer") and self._save_state_timer.isActive():
+            self._save_state_timer.stop()
+        with self._save_state_lock:
+            save_th = self._save_state_thread
+        if save_th is not None and save_th.is_alive():
+            save_th.join(timeout=timeout_s)
+
+    def _flush_save_state_async(self) -> None:
+        if self._closing or not self._state_dirty:
+            return
+        with self._save_state_lock:
+            if self._save_state_thread is not None and self._save_state_thread.is_alive():
+                if hasattr(self, "_save_state_timer") and not self._save_state_timer.isActive():
+                    self._save_state_timer.start()
+                return
+            snap_tasks = [t.model_copy(deep=True) for t in self.tasks]
+            pkg_ref = self._active_package
+            state_file = self._state_file()
+            out_dir = self.cfg.output_dir
+            bom_path = self._last_bom_path
+            self._save_state_seq += 1
+            seq = self._save_state_seq
+            self._state_dirty = False
+            th = threading.Thread(
+                target=self._run_save_state_worker,
+                args=(seq, snap_tasks, pkg_ref, state_file, out_dir, bom_path),
+                name="SaveStateWorker",
+                daemon=True,
+            )
+            self._save_state_thread = th
+            th.start()
+
+    def _run_save_state_worker(
+        self,
+        seq: int,
+        snap_tasks: List[TaskRecord],
+        pkg_ref: Optional[EquipmentProjectPackage],
+        state_file: Path,
+        out_dir: str,
+        bom_path: str,
+    ) -> None:
+        log_msgs: List[str] = []
+        try:
+            with self._save_state_commit_lock:
+                if pkg_ref is not None:
+                    pkg_ref.save_tasks(snap_tasks)
+                else:
+                    payload = [t.model_dump() for t in snap_tasks]
+                    atomic_write_text(
+                        state_file,
+                        json.dumps(payload, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    warnings = sync_folder_manifests_for_tasks(
+                        snap_tasks,
+                        output_dir=out_dir,
+                        bom_path=bom_path,
+                    )
+                    for folder_str, err_msg in warnings:
+                        norm_f = os.path.normcase(os.path.abspath(folder_str))
+                        if norm_f not in self._warned_readonly_folders:
+                            self._warned_readonly_folders.add(norm_f)
+                            log_msgs.append(
+                                f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
+                            )
+                with self._save_state_lock:
+                    self._save_state_committed_seq = max(self._save_state_committed_seq, seq)
+        except Exception as exc:
+            if not self._closing:
+                log_msgs.append(f"[状态保存失败] {exc}")
+        finally:
+            with self._save_state_lock:
+                if self._save_state_thread is threading.current_thread():
+                    self._save_state_thread = None
+                need_resched = bool(self._state_dirty)
+            if not self._closing and shiboken6.isValid(self):
+                for m in log_msgs:
+                    try:
+                        self._async_log_requested.emit(m)
+                    except RuntimeError:
+                        break
+                if need_resched:
+                    try:
+                        self._async_save_reschedule.emit()
+                    except RuntimeError:
+                        pass
+
+    def _shutdown_archive_worker(self, timeout_ms: int = 3000) -> None:
+        if self._archive_worker is None:
+            return
+        worker = self._archive_worker
+        self._archive_worker = None
+        for sig_name in ("progress", "archive_finished", "archive_failed"):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+        if not worker.shutdown(timeout_ms):
+            _retire_qthread(worker)
+        else:
+            worker.deleteLater()
+        self._clear_job_running("archive", "__archive__")
 
     def _schedule_excel_export(self) -> None:
         if not self.cfg.export_progress_xlsx or self._closing or not hasattr(self, "_excel_export_timer"):
@@ -2381,32 +2569,32 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "同步完成", "未发现可从输出目录恢复的新已完成任务。")
 
     def _save_state(self):
-        if hasattr(self, "_save_state_timer") and self._save_state_timer.isActive():
-            self._save_state_timer.stop()
+        self._wait_for_async_save_state(timeout_s=5.0)
         self._state_dirty = False
         if self._saving_state:
             return
         self._saving_state = True
         try:
-            if self._active_package is not None:
-                self._active_package.save_tasks(self.tasks)
-            else:
-                payload = [t.model_dump() for t in self.tasks]
-                atomic_write_text(
-                    self._state_file(),
-                    json.dumps(payload, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-                warnings = sync_folder_manifests_for_tasks(
-                    self.tasks,
-                    output_dir=self.cfg.output_dir,
-                    bom_path=self._last_bom_path,
-                )
-                for folder_str, err_msg in warnings:
-                    norm_f = os.path.normcase(os.path.abspath(folder_str))
-                    if norm_f not in self._warned_readonly_folders:
-                        self._warned_readonly_folders.add(norm_f)
-                        self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
+            with self._save_state_commit_lock:
+                if self._active_package is not None:
+                    self._active_package.save_tasks(self.tasks)
+                else:
+                    payload = [t.model_dump() for t in self.tasks]
+                    atomic_write_text(
+                        self._state_file(),
+                        json.dumps(payload, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    warnings = sync_folder_manifests_for_tasks(
+                        self.tasks,
+                        output_dir=self.cfg.output_dir,
+                        bom_path=self._last_bom_path,
+                    )
+                    for folder_str, err_msg in warnings:
+                        norm_f = os.path.normcase(os.path.abspath(folder_str))
+                        if norm_f not in self._warned_readonly_folders:
+                            self._warned_readonly_folders.add(norm_f)
+                            self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
         except Exception as e:
             try:
                 self.log(f"[状态保存失败] {e}")
@@ -2516,8 +2704,13 @@ class MainWindow(QMainWindow):
         flush_excel: bool = True,
     ) -> None:
         """Stop debounced persistence timers and flush or discard pending old-scope writes."""
-        if hasattr(self, "_save_state_timer") and self._save_state_timer.isActive():
-            self._save_state_timer.stop()
+        self._package_scope_generation += 1
+        self._shutdown_archive_worker(timeout_ms=3000)
+        if hasattr(self, "_deferred_ui_refresh_timer") and self._deferred_ui_refresh_timer.isActive():
+            self._deferred_ui_refresh_timer.stop()
+        self._deferred_ui_refresh_fs = False
+
+        self._wait_for_async_save_state(timeout_s=5.0)
         if save_state and self._state_dirty:
             self._save_state()
         else:
@@ -2561,6 +2754,9 @@ class MainWindow(QMainWindow):
                 self.log(f"[进度表警告] {msg}")
 
     def _close_active_package(self, *, save_first: bool = True) -> None:
+        self._package_scope_generation += 1
+        self._shutdown_archive_worker(timeout_ms=3000)
+        self._wait_for_async_save_state(timeout_s=5.0)
         if self._active_package is None:
             return
         if save_first:
@@ -3615,7 +3811,12 @@ class MainWindow(QMainWindow):
             return
 
         has_non_raster = any(Path(ap).suffix.lower() not in RASTER_EXTS for ap, _grp in new_items)
-        if has_non_raster:
+        is_pkg_archiving = (
+            self._active_package is not None
+            and self._archive_worker is not None
+            and self._archive_worker.isRunning()
+        )
+        if has_non_raster or is_pkg_archiving:
             self._pending_import_batches.append(new_items)
             self._pending_import_scanned_dirs.append(scanned_list)
             self._pending_import_extra_modified.append(in_place_modified)
@@ -3678,6 +3879,8 @@ class MainWindow(QMainWindow):
     def _start_next_import_batch(self) -> None:
         if self._import_worker is not None and self._import_worker.isRunning():
             return
+        if self._archive_worker is not None and self._archive_worker.isRunning():
+            return
         if not self._pending_import_batches:
             return
         items = self._pending_import_batches.pop(0)
@@ -3723,14 +3926,363 @@ class MainWindow(QMainWindow):
         self._import_dirty_count += 1
         if task.source_kind != "image":
             self.log(f"[导入完成] {Path(src).name if src else task.drawing_number} [{task.source_kind.upper()}]")
-        if self._import_dirty_count >= 10:
+        if self._import_dirty_count >= 25:
             self._import_dirty_count = 0
-            self._rebuild_table()
+            self._rebuild_table(refresh_fs=False)
 
     def _on_import_item_failed(self, name: str, err: str) -> None:
         if self._closing or not shiboken6.isValid(self):
             return
         self.log(f"[导入失败] {name}: {err}")
+
+    def _start_package_archive_worker(
+        self,
+        batch_tasks: List[TaskRecord],
+        *,
+        scanned_dirs: Optional[Sequence[str]],
+        extra_modified: Optional[List[ReconcileModifiedItem]],
+        already_in_tasks: bool = True,
+    ) -> None:
+        if self._active_package is None:
+            return
+        auto_guessed_ids: Set[str] = {
+            t.task_id for t in batch_tasks if t.task_id in self._auto_filename_skipped_ids
+        }
+        gen = self._package_scope_generation
+        worker = PackageReconcileArchiveWorker(
+            generation=gen,
+            active_package=self._active_package,
+            batch_tasks=batch_tasks,
+            existing_tasks=self.tasks,
+            scanned_dirs=scanned_dirs,
+            extra_modified=extra_modified,
+            last_bom_path=self._last_bom_path,
+            auto_guessed_ids=auto_guessed_ids,
+            already_in_tasks=already_in_tasks,
+            parent=self,
+        )
+        worker.progress.connect(self._on_package_archive_progress)
+        worker.archive_finished.connect(self._on_package_archive_finished)
+        worker.archive_failed.connect(self._on_package_archive_failed)
+        self._archive_worker = worker
+        self._set_job_running(
+            "archive",
+            "__archive__",
+            f"归档原图与MD5比对 0/{len(batch_tasks)}...",
+            reset_start=True,
+        )
+        self.log(f"[项目包归档] 后台开始归档原图与 MD5 比对（共 {len(batch_tasks)} 项）...")
+        worker.start()
+
+    def _on_package_archive_progress(self, done: int, total: int, label: str) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        worker = self._archive_worker
+        if (
+            worker is None
+            or (self.sender() is not None and self.sender() is not worker)
+            or worker.is_cancelled()
+        ):
+            return
+        self._set_job_running(
+            "archive",
+            "__archive__",
+            f"归档原图与MD5比对 {done}/{total} · {label}",
+            reset_start=False,
+        )
+
+    def _finalize_active_archive_worker(self, worker: Optional[PackageReconcileArchiveWorker]) -> None:
+        self._archive_worker = None
+        if worker is not None:
+            for sig_name in ("progress", "archive_finished", "archive_failed"):
+                sig = getattr(worker, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+            if worker.wait(2000):
+                worker.deleteLater()
+            else:
+                _retire_qthread(worker)
+        self._clear_job_running("archive", "__archive__")
+
+    def _on_package_archive_failed(self, generation: int, err: str) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        worker = self._archive_worker
+        if (
+            generation != self._package_scope_generation
+            or (self.sender() is not None and self.sender() is not worker)
+        ):
+            return
+        self._finalize_active_archive_worker(worker)
+        self.log(f"[项目包归档失败] {err}")
+        self._rebuild_table()
+        if not self._closing and self._pending_import_batches:
+            self._start_next_import_batch()
+        self._refresh_stop_button_state()
+
+    def _on_package_archive_finished(self, generation: int, result: object) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        worker = self._archive_worker
+        if (
+            generation != self._package_scope_generation
+            or (self.sender() is not None and self.sender() is not worker)
+        ):
+            return
+        self._finalize_active_archive_worker(worker)
+        if self._active_package is None or not isinstance(result, PackageReconcileResult):
+            return
+
+        self._commit_archived_package_batch(result)
+        if not self._closing and self._pending_import_batches:
+            self._start_next_import_batch()
+        self._refresh_stop_button_state()
+
+    def _commit_archived_package_batch(self, res: PackageReconcileResult) -> None:
+        """Apply completed background MD5 reconciliation + package archiving deltas without clobbering concurrent edits."""
+        if self._active_package is None:
+            return
+        for fname, err in res.copy_errors:
+            self.log(f"[项目包复制源图失败] {fname}: {err}")
+
+        report = res.report
+        self._last_reconciliation_report = report
+
+        _ARCHIVE_STORAGE_FIELDS: Tuple[str, ...] = (
+            "source_path",
+            "image_path",
+            "dxf_path",
+            "file_md5",
+            "file_size",
+            "file_mtime_ns",
+        )
+        _RECONCILE_AI_FIELDS: Tuple[str, ...] = (
+            "spec_json",
+            "custom_script",
+            "rotation_deg",
+            "md5_state",
+            "previous_md5",
+            "previous_spec_json",
+            "previous_custom_script",
+            "analyze_status",
+            "calculated_mass_kg",
+            "mass_diff_pct",
+        )
+        _RECONCILE_META_FIELDS: Tuple[str, ...] = (
+            "drawing_number",
+            "part_name",
+            "material",
+            "bom_qty",
+            "bom_weight_kg",
+            "custom_group",
+        )
+
+        live_batch: List[TaskRecord] = []
+        diverged_ai_ids: Set[str] = set()
+        user_overrode_non_part_ids: Set[str] = set()
+        for archived_t in res.batch_tasks:
+            live_t = self.task_map.get(archived_t.task_id)
+            if live_t is None:
+                if res.already_in_tasks:
+                    continue
+                self.tasks.append(archived_t)
+                self.task_map[archived_t.task_id] = archived_t
+                live_t = archived_t
+            else:
+                init_t = res.initial_by_id.get(archived_t.task_id)
+                for fld in _ARCHIVE_STORAGE_FIELDS:
+                    new_val = getattr(archived_t, fld)
+                    if init_t is None or new_val != getattr(init_t, fld):
+                        setattr(live_t, fld, new_val)
+
+                live_ai_diverged = (
+                    self._is_task_active(live_t)
+                    or (
+                        init_t is not None
+                        and live_t.spec_json != init_t.spec_json
+                        and bool((live_t.spec_json or "").strip())
+                    )
+                    or (
+                        init_t is not None
+                        and live_t.analyze_status != init_t.analyze_status
+                        and (
+                            any(tok in (live_t.analyze_status or "") for tok in ACTIVE_STATUS_TOKENS)
+                            or is_task_analyzed_complete(live_t)
+                        )
+                    )
+                )
+                if live_ai_diverged:
+                    diverged_ai_ids.add(live_t.task_id)
+                else:
+                    for fld in _RECONCILE_AI_FIELDS:
+                        new_val = getattr(archived_t, fld)
+                        if init_t is None or (
+                            new_val != getattr(init_t, fld)
+                            and getattr(live_t, fld) == getattr(init_t, fld)
+                        ):
+                            setattr(live_t, fld, new_val)
+                    if init_t is None or (
+                        archived_t.notes != init_t.notes and live_t.notes == init_t.notes
+                    ):
+                        live_t.notes = archived_t.notes
+
+                for fld in _RECONCILE_META_FIELDS:
+                    new_val = getattr(archived_t, fld)
+                    if init_t is None or (
+                        new_val != getattr(init_t, fld)
+                        and getattr(live_t, fld) == getattr(init_t, fld)
+                    ):
+                        setattr(live_t, fld, new_val)
+
+                if init_t is None:
+                    live_t.tags = list(archived_t.tags)
+                elif archived_t.tags != init_t.tags:
+                    if live_t.tags == init_t.tags:
+                        live_t.tags = list(archived_t.tags)
+                    else:
+                        live_t.tags = normalize_task_tags(list(live_t.tags) + list(archived_t.tags))
+
+                if init_t is not None and live_t.manual_non_part != init_t.manual_non_part:
+                    user_overrode_non_part_ids.add(live_t.task_id)
+                else:
+                    live_t.manual_non_part = archived_t.manual_non_part
+            live_batch.append(live_t)
+
+        auto_skipped_cnt = 0
+        for t in live_batch:
+            was_auto_guessed = t.task_id in res.auto_guessed_ids
+            self._auto_filename_skipped_ids.discard(t.task_id)
+            if t.task_id in user_overrode_non_part_ids or t.task_id in diverged_ai_ids or self._is_task_active(t):
+                continue
+            has_cached_part_spec = bool((t.spec_json or "").strip()) and not is_non_part_spec(t.get_spec())
+            if was_auto_guessed and has_cached_part_spec and not t.manual_non_part:
+                if t.sw_status == SW_STATUS_SKIPPED:
+                    t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
+                if t.qa_status == SW_STATUS_SKIPPED:
+                    t.qa_status = "未质检"
+                self._default_unchecked_task_ids.discard(t.task_id)
+                existing_row = self._find_task_row(t.task_id)
+                if existing_row >= 0:
+                    chk_item = self.tbl.item(existing_row, 0)
+                    if chk_item is not None and chk_item.checkState() == Qt.CheckState.Unchecked:
+                        prev_pop = self._populating_table
+                        prev_blk = self.tbl.blockSignals(True)
+                        self._populating_table = True
+                        try:
+                            chk_item.setCheckState(Qt.CheckState.Checked)
+                        finally:
+                            self.tbl.blockSignals(prev_blk)
+                            self._populating_table = prev_pop
+            elif t.manual_non_part:
+                if not has_completed_sw_artifacts(t):
+                    if not (t.spec_json or "").strip() and "跳过" not in (t.analyze_status or ""):
+                        t.analyze_status = "已跳过(非零件图)"
+                    t.sw_status = SW_STATUS_SKIPPED
+                    t.qa_status = SW_STATUS_SKIPPED
+                self._default_unchecked_task_ids.add(t.task_id)
+            elif self._apply_filename_non_part_rule(t):
+                self._auto_filename_skipped_ids.discard(t.task_id)
+                auto_skipped_cnt += 1
+        if auto_skipped_cnt:
+            self.log(f"[非零件图预筛] 已按文件名自动标记跳过 {auto_skipped_cnt} 份非零件图（右键可恢复按零件处理）。")
+
+        batch_ids = {t.task_id for t in live_batch}
+        pre_existing = [t for t in self.tasks if t.task_id not in batch_ids]
+        drop_dup_ids: Set[str] = set()
+        for t in live_batch:
+            if self._is_task_active(t) or t.task_id in diverged_ai_ids:
+                continue
+            orig_name_low = res.orig_name_low_by_id.get(t.task_id, "")
+            norm_dno = normalize_drawing_no(t.drawing_number)
+            if t.md5_state != "modified":
+                norm_src = os.path.normcase(os.path.abspath(t.source_path)) if t.source_path else ""
+                dup = next(
+                    (
+                        ex
+                        for ex in pre_existing
+                        if (t.file_md5 and ex.file_md5 == t.file_md5 and ex.source_group == t.source_group)
+                        or (
+                            norm_src
+                            and ex.source_path
+                            and os.path.normcase(os.path.abspath(ex.source_path)) == norm_src
+                        )
+                    ),
+                    None,
+                )
+                if dup is not None:
+                    if not (dup.spec_json or "").strip() and (t.spec_json or "").strip():
+                        dup.spec_json = t.spec_json
+                        if t.custom_script:
+                            dup.custom_script = t.custom_script
+                        dup.rotation_deg = t.rotation_deg
+                        dup.analyze_status = t.analyze_status
+                        dup.md5_state = t.md5_state
+                        dup.notes = t.notes
+                        if not dup.part_name and t.part_name:
+                            dup.part_name = t.part_name
+                        if not dup.material and t.material:
+                            dup.material = t.material
+                    drop_dup_ids.add(t.task_id)
+                    continue
+            elif t.md5_state == "modified" and t.previous_md5:
+                existing_target = next(
+                    (
+                        ex
+                        for ex in pre_existing
+                        if ex.file_md5 == t.previous_md5
+                        and (
+                            (orig_name_low and Path(ex.source_path or ex.image_path).name.lower() == orig_name_low)
+                            or (norm_dno and normalize_drawing_no(ex.drawing_number) == norm_dno)
+                        )
+                    ),
+                    None,
+                )
+                if existing_target is not None:
+                    existing_target.source_path = t.source_path
+                    existing_target.image_path = t.image_path
+                    existing_target.dxf_path = t.dxf_path
+                    existing_target.file_md5 = t.file_md5
+                    existing_target.file_size = t.file_size
+                    existing_target.file_mtime_ns = t.file_mtime_ns
+                    existing_target.md5_state = "modified"
+                    existing_target.previous_md5 = t.previous_md5
+                    existing_target.previous_spec_json = t.previous_spec_json
+                    existing_target.previous_custom_script = t.previous_custom_script
+                    existing_target.analyze_status = t.analyze_status
+                    existing_target.notes = t.notes
+                    drop_dup_ids.add(t.task_id)
+
+        if drop_dup_ids:
+            self.tasks = [x for x in self.tasks if x.task_id not in drop_dup_ids]
+            for did in drop_dup_ids:
+                self.task_map.pop(did, None)
+
+        cancel_note = "（已中断）" if res.cancelled else ""
+        self.log(
+            f"[项目包归档] 已将 {res.copied_count} 份原图复制归档至 "
+            f"{self._active_package.root.name}\\00_原始图纸_Sources\\{cancel_note}（当前包内共 {len(self.tasks)} 项图纸）。"
+        )
+
+        self._rebuild_table()
+        self._schedule_save_state()
+
+        if report.has_findings():
+            self.log(f"[MD5比对] {report.summary_line()}")
+        if report.missing_files:
+            for m in report.missing_files:
+                self.log(f"[缺失图纸] {m.filename} (图号={m.drawing_number or '-'}, 原目录={m.folder})")
+            self._notify_missing_drawings(report)
+
+        dup_report = self._refresh_duplicate_report()
+        surviving_batch_ids = {t.task_id for t in live_batch if t.task_id in self.task_map}
+        if surviving_batch_ids and (surviving_batch_ids & dup_report.all_involved_task_ids):
+            self.log(
+                f"[图纸查重] {dup_report.summary_line()}，"
+                "可在左侧【疑似重复图纸】或【工具 -> 图纸查重与去重】中一键复用规格或去重以节省费用与建模时间。"
+            )
 
     def _on_import_batch_finished(self, added: int, failed: int, cancelled: bool) -> None:
         if self._closing or not shiboken6.isValid(self):
@@ -3748,6 +4300,21 @@ class MainWindow(QMainWindow):
         self._current_import_tasks.clear()
         self._current_import_scanned_dirs.clear()
         self._current_import_extra_modified.clear()
+
+        status_note = "（已取消）" if cancelled else ""
+        self.log(f"后台导入结束{status_note}：新增 {added} 份，失败 {failed} 份（当前共 {len(self.tasks)} 项）。")
+
+        if self._active_package is not None and len(batch_tasks) > 5:
+            self._rebuild_table(refresh_fs=False)
+            self._start_package_archive_worker(
+                batch_tasks,
+                scanned_dirs=None if cancelled else batch_scanned,
+                extra_modified=batch_extra_mod,
+                already_in_tasks=True,
+            )
+            self._refresh_stop_button_state()
+            return
+
         if not cancelled and (batch_tasks or batch_scanned or batch_extra_mod):
             self._reconcile_and_commit_imported_tasks(
                 batch_tasks,
@@ -3765,8 +4332,6 @@ class MainWindow(QMainWindow):
         else:
             self._rebuild_table()
             self._save_state()
-        status_note = "（已取消）" if cancelled else ""
-        self.log(f"后台导入结束{status_note}：新增 {added} 份，失败 {failed} 份（当前共 {len(self.tasks)} 项）。")
         if not self._closing and self._pending_import_batches:
             self._start_next_import_batch()
         self._refresh_stop_button_state()
@@ -3778,6 +4343,7 @@ class MainWindow(QMainWindow):
         has_active = (
             any(self._is_task_active(t) for t in to_remove)
             or (self._import_worker is not None and self._import_worker.isRunning())
+            or (self._archive_worker is not None and self._archive_worker.isRunning())
             or bool(self._pending_import_batches)
         )
         if has_active:
@@ -4117,6 +4683,10 @@ class MainWindow(QMainWindow):
     # Table Management & Selection
     # ------------------------------------------------------------------
     def _rebuild_table(self, *, refresh_fs: bool = True):
+        self._invalidate_path_exists_cache()
+        if hasattr(self, "_deferred_ui_refresh_timer") and self._deferred_ui_refresh_timer.isActive():
+            self._deferred_ui_refresh_timer.stop()
+        self._deferred_ui_refresh_fs = False
         prev_tid = self.current_task_id
         checked_by_id: Dict[str, Qt.CheckState] = {}
         for r in range(self.tbl.rowCount()):
@@ -4144,7 +4714,7 @@ class MainWindow(QMainWindow):
             self._populating_table = False
         self._refresh_group_filter_items()
         self._refresh_project_panel(apply_if_changed=False, refresh_fs=refresh_fs)
-        self._apply_table_filter()
+        self._apply_table_filter(refresh_counts=False)
         self._update_stats()
         self._refresh_stop_button_state()
         self._refresh_quote_sync_bar()
@@ -4286,6 +4856,28 @@ class MainWindow(QMainWindow):
             return True
         return self._get_spec_cache_entry(task)[1]
 
+    def _path_exists_cached(self, path: str, ttl_s: float = 5.0) -> bool:
+        p = (path or "").strip()
+        if not p:
+            return False
+        now = time.monotonic()
+        entry = self._path_exists_cache.get(p)
+        if entry is not None and (now - entry[1]) < ttl_s:
+            return entry[0]
+        exists = os.path.exists(p)
+        if len(self._path_exists_cache) > 4096:
+            self._path_exists_cache.clear()
+        self._path_exists_cache[p] = (exists, now)
+        return exists
+
+    def _invalidate_path_exists_cache(self, *paths: str) -> None:
+        if not paths:
+            self._path_exists_cache.clear()
+            return
+        for p in paths:
+            if p:
+                self._path_exists_cache.pop(p.strip(), None)
+
     def _refresh_selection_and_pipeline_counts(self):
         visible_count = 0
         checked: List[TaskRecord] = []
@@ -4300,14 +4892,14 @@ class MainWindow(QMainWindow):
         n_ai = sum(
             1
             for t in checked
-            if t.image_path and os.path.exists(t.image_path) and not self._is_task_non_part_cached(t)
+            if t.image_path and self._path_exists_cached(t.image_path) and not self._is_task_non_part_cached(t)
         )
         n_sw = sum(1 for t in checked if self._has_valid_spec(t) and not self._is_task_non_part_cached(t))
         n_qa = sum(
             1
             for t in checked
-            if t.preview_drw_path and os.path.exists(t.preview_drw_path)
-            and t.image_path and os.path.exists(t.image_path)
+            if t.preview_drw_path and self._path_exists_cached(t.preview_drw_path)
+            and t.image_path and self._path_exists_cached(t.image_path)
             and not self._is_task_non_part_cached(t)
         )
         self.lbl_sel_count.setText(f"已选 {len(checked)}/{visible_count}")
@@ -4315,19 +4907,55 @@ class MainWindow(QMainWindow):
         self.btn_sw_batch.setText(f"2. SW建模出图 ({n_sw})")
         self.btn_qa_batch.setText(f"3. 视觉质检 ({n_qa})")
 
+    def _should_hide_task_row(
+        self,
+        t: TaskRecord,
+        *,
+        query: str,
+        selected_group: str,
+    ) -> bool:
+        eff_grp = t.effective_group()
+        if selected_group and eff_grp != selected_group:
+            return True
+        if query:
+            tags_str = " ".join(t.tags)
+            hay = f"{t.drawing_number} {t.part_name} {t.material} {t.source_group} {t.custom_group} {tags_str} {t.image_path}".lower()
+            if query not in hay:
+                return True
+        return not self._task_matches_panel_filter(t)
+
     def _refresh_task_row(self, tid: str, *, refresh_fs: bool = False, persist: bool = True):
         r = self._find_task_row(tid)
         if r >= 0:
-            self._populate_row(r, self.tasks[r], keep_checked=True)
+            t = self.tasks[r]
+            self._invalidate_path_exists_cache(
+                t.image_path,
+                t.preview_3d_path,
+                t.preview_drw_path,
+                t.part_path,
+                t.step_path,
+                t.drawing_path,
+                t.pdf_path,
+                t.dwg_path,
+            )
+            self._populate_row(r, t, keep_checked=True)
+            if self._panel_filter_kind == "status" and self._panel_filter_value == "duplicate":
+                self._refresh_duplicate_report()
+            q = self.ed_search.text().strip().lower()
+            selected_group = ""
+            if hasattr(self, "cb_group_filter") and self.cb_group_filter.count() > 0:
+                selected_group = str(self.cb_group_filter.currentData() or "")
+            hide = self._should_hide_task_row(t, query=q, selected_group=selected_group)
+            if hide != self.tbl.isRowHidden(r):
+                self.tbl.setRowHidden(r, hide)
         if self.current_task_id == tid and tid in self.task_map:
             self._show_task_details(self.task_map[tid])
-        self._refresh_project_panel(apply_if_changed=False, refresh_fs=refresh_fs)
-        self._apply_table_filter()
         self._update_stats()
         self._refresh_stop_button_state()
         self._refresh_quote_sync_bar()
+        self._schedule_deferred_ui_refresh(refresh_fs=refresh_fs)
         if persist:
-            self._save_state()
+            self._schedule_save_state()
 
     def _refresh_group_filter_items(self):
         if not hasattr(self, "cb_group_filter"):
@@ -4355,20 +4983,17 @@ class MainWindow(QMainWindow):
         finally:
             self.cb_group_filter.blockSignals(False)
 
-    def _apply_table_filter(self):
+    def _apply_table_filter(self, *, refresh_counts: bool = True):
         q = self.ed_search.text().strip().lower()
         selected_group = ""
         if hasattr(self, "cb_group_filter") and self.cb_group_filter.count() > 0:
             selected_group = str(self.cb_group_filter.currentData() or "")
         for r, t in enumerate(self.tasks):
-            eff_grp = t.effective_group()
-            group_mismatch = bool(selected_group) and (eff_grp != selected_group)
-            tags_str = " ".join(t.tags)
-            hay = f"{t.drawing_number} {t.part_name} {t.material} {t.source_group} {t.custom_group} {tags_str} {t.image_path}".lower()
-            search_mismatch = bool(q) and (q not in hay)
-            panel_mismatch = not self._task_matches_panel_filter(t)
-            self.tbl.setRowHidden(r, group_mismatch or search_mismatch or panel_mismatch)
-        self._refresh_selection_and_pipeline_counts()
+            hide = self._should_hide_task_row(t, query=q, selected_group=selected_group)
+            if hide != self.tbl.isRowHidden(r):
+                self.tbl.setRowHidden(r, hide)
+        if refresh_counts:
+            self._refresh_selection_and_pipeline_counts()
 
     def _batch_check(self, mode: str):
         norm_mode = "qa_failed" if mode == "failed_qa" else mode
@@ -4521,28 +5146,377 @@ class MainWindow(QMainWindow):
         self._refresh_selection_and_pipeline_counts()
         return changed
 
+    def _resolve_quarantine_root(self) -> Path:
+        return resolve_quarantine_root(
+            active_package_root=self._active_package.root if self._active_package is not None else None,
+            output_dir=self.cfg.output_dir,
+        )
+
+    def _disk_model_search_dirs(self) -> List[Path]:
+        raw_dirs: List[Path] = []
+        if self._active_package is not None:
+            raw_dirs.extend([self._active_package.parts_dir, self._active_package.drawings_dir])
+        else:
+            raw_dirs.extend([self.cfg.resolve_parts_dir(), self.cfg.resolve_drawings_dir()])
+            if (self.cfg.output_dir or "").strip():
+                raw_dirs.append(Path(self.cfg.output_dir))
+        out: List[Path] = []
+        seen: Set[str] = set()
+        for d in raw_dirs:
+            try:
+                if not d.is_dir():
+                    continue
+                canon = canonicalize_path(d)
+                if not canon:
+                    continue
+                key = os.path.normcase(canon)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(Path(canon))
+            except (OSError, ValueError):
+                continue
+        return out
+
+    def _on_quarantine_restored(self, res: RestoreQuarantineReport) -> None:
+        self.log(f"[隔离还原] {res.summary_line()} ({res.batch_dir})")
+        self._refresh_project_panel(apply_if_changed=False, refresh_fs=True)
+
+    def _open_or_restore_quarantine(self) -> None:
+        q_root = self._resolve_quarantine_root()
+        batches = list_quarantine_batches(q_root)
+        if batches:
+            res = prompt_and_restore_quarantine_batch(
+                self,
+                q_root,
+                palette=self._theme_palette,
+                open_folder_cb=lambda p: self._open_path_external(p, "重复文件隔离区"),
+            )
+            if res is not None:
+                self._on_quarantine_restored(res)
+            return
+        if q_root.is_dir():
+            self.log(f"[重复文件隔离区] 当前暂无待还原批次，正在打开目录：{q_root}")
+            self._open_path_external(str(q_root), "重复文件隔离区")
+            return
+        QMessageBox.information(
+            self,
+            "重复文件隔离区",
+            f"当前尚无隔离批次，隔离区目录将在首次隔离重复文件后自动创建：\n{q_root}",
+        )
+
+    @staticmethod
+    def _is_path_under_dir(path_str: str, ancestor_str: str) -> bool:
+        c_path = canonicalize_path(path_str)
+        c_anc = canonicalize_path(ancestor_str)
+        if not c_path or not c_anc:
+            return False
+        try:
+            return os.path.commonpath([os.path.normcase(c_path), os.path.normcase(c_anc)]) == os.path.normcase(c_anc)
+        except ValueError:
+            return False
+
     def _open_duplicate_check_dialog(self) -> None:
         report = self._refresh_duplicate_report()
-        if not report.groups:
+        q_root = self._resolve_quarantine_root()
+        disk_report = find_duplicate_disk_models(
+            self._disk_model_search_dirs(),
+            all_tasks=self.tasks,
+            quarantine_root=q_root,
+        )
+        batches = list_quarantine_batches(q_root)
+        if not report.groups and not disk_report.groups and not batches:
             QMessageBox.information(
                 self,
                 "图纸查重与去重",
-                "当前任务列表未发现疑似重复图纸。",
+                "当前未发现疑似重复图纸或重复 3D 模型/工程图，隔离区暂无批次。",
             )
             return
 
-        dlg = DuplicateCheckDialog(
-            report,
-            self.task_map,
-            parent=self,
-            palette=self._theme_palette,
-        )
+        dlg_kwargs: Dict[str, object] = {
+            "parent": self,
+            "palette": self._theme_palette,
+        }
+        opt_dlg_kwargs: Dict[str, object] = {
+            "disk_model_report": disk_report,
+            "quarantine_root": q_root,
+            "open_folder_cb": lambda p: self._open_path_external(p, "重复文件隔离区"),
+        }
+        try:
+            dlg_params = inspect.signature(DuplicateCheckDialog.__init__).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in dlg_params.values())
+            for k, v in opt_dlg_kwargs.items():
+                if has_var_kw or k in dlg_params:
+                    dlg_kwargs[k] = v
+        except (TypeError, ValueError):
+            dlg_kwargs.update(opt_dlg_kwargs)
+
+        dlg = DuplicateCheckDialog(report, self.task_map, **dlg_kwargs)
+        restored_sig = getattr(dlg, "quarantine_restored", None)
+        if restored_sig is not None and hasattr(restored_sig, "connect"):
+            restored_sig.connect(self._on_quarantine_restored)
+
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
         action = dlg.selected_action
+        if not action:
+            return
+
+        if action == "quarantine_disk_models":
+            disk_groups = (
+                dlg.resolved_disk_model_groups()
+                if callable(getattr(dlg, "resolved_disk_model_groups", None))
+                else list(disk_report.groups)
+            )
+            if not disk_groups:
+                return
+
+            active_sw_ids: Set[str] = set()
+            if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
+                active_sw_ids = set(self.sw_worker.active_build_task_ids())
+
+            active_protected_norms: Set[str] = set()
+            for t in self.tasks:
+                if self._is_task_active(t) or t.task_id in active_sw_ids:
+                    for attr in (
+                        "source_path",
+                        "image_path",
+                        "dxf_path",
+                        "part_crop_path",
+                        "part_path",
+                        "step_path",
+                        "drawing_path",
+                        "pdf_path",
+                        "dwg_path",
+                        "preview_3d_path",
+                        "preview_drw_path",
+                    ):
+                        val = (getattr(t, attr, "") or "").strip()
+                        if val:
+                            canon = canonicalize_path(val)
+                            if canon:
+                                active_protected_norms.add(os.path.normcase(canon))
+
+            filtered_disk_groups: List[DiskModelDuplicateGroup] = []
+            skipped_active_paths: List[str] = []
+            for grp in disk_groups:
+                kept_dups: List[str] = []
+                for dp in grp.duplicate_paths:
+                    c_dp = canonicalize_path(dp)
+                    norm_dp = os.path.normcase(c_dp) if c_dp else ""
+                    if norm_dp and norm_dp in active_protected_norms:
+                        skipped_active_paths.append(dp)
+                    else:
+                        kept_dups.append(dp)
+                filtered_disk_groups.append(
+                    DiskModelDuplicateGroup(
+                        group_id=grp.group_id,
+                        match_tier=grp.match_tier,
+                        match_label=grp.match_label,
+                        match_key=grp.match_key,
+                        ext=grp.ext,
+                        canonical_path=grp.canonical_path,
+                        member_files=list(grp.member_files),
+                        duplicate_paths=kept_dups,
+                    )
+                )
+
+            if skipped_active_paths:
+                self.log(
+                    f"[重复模型隔离] 跳过 {len(skipped_active_paths)} 个正被执行中任务使用的模型/工程图文件。"
+                )
+
+            q_rep = quarantine_disk_model_duplicates(
+                filtered_disk_groups,
+                q_root,
+                all_tasks=self.tasks,
+                active_package_root=self._active_package.root if self._active_package is not None else None,
+            )
+
+            moved_orig_norms: Set[str] = set()
+            for entry in q_rep.moved_entries:
+                canon = canonicalize_path(entry.original_path)
+                if canon:
+                    moved_orig_norms.add(os.path.normcase(canon))
+                moved_orig_norms.add(os.path.normcase(os.path.abspath(entry.original_path)))
+
+            if moved_orig_norms:
+                for t in self.tasks:
+                    for attr in (
+                        "part_path",
+                        "step_path",
+                        "drawing_path",
+                        "pdf_path",
+                        "dwg_path",
+                        "preview_3d_path",
+                        "preview_drw_path",
+                    ):
+                        val = (getattr(t, attr, "") or "").strip()
+                        if not val:
+                            continue
+                        c_val = canonicalize_path(val)
+                        if (c_val and os.path.normcase(c_val) in moved_orig_norms) or (
+                            os.path.normcase(os.path.abspath(val)) in moved_orig_norms
+                        ):
+                            setattr(t, attr, "")
+
+            self._rebuild_table(refresh_fs=True)
+            self._save_state()
+            self.log(f"[重复模型隔离] {q_rep.summary_line()}")
+            if q_rep.moved_entries and q_rep.batch_dir:
+                ans = QMessageBox.question(
+                    self,
+                    "重复 3D 模型与工程图已移入隔离区",
+                    f"{q_rep.summary_line()}\n\n"
+                    f"隔离批次目录：{q_rep.batch_dir}\n"
+                    "随时可在「工具 -> 打开 / 还原重复文件隔离区...」中一键还原。\n\n"
+                    "是否立即打开隔离区目录查看？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._open_path_external(str(q_root), "重复文件隔离区")
+            elif q_rep.skipped_locked:
+                QMessageBox.warning(self, "重复模型隔离", q_rep.summary_line())
+            else:
+                QMessageBox.information(self, "重复模型隔离", q_rep.summary_line())
+            return
+
         resolved_groups = dlg.resolved_groups()
-        if not action or not resolved_groups:
+        if not resolved_groups:
+            return
+
+        if action == "quarantine_duplicates":
+            iso_sources, iso_models, remove_tasks = (
+                dlg.quarantine_options()
+                if callable(getattr(dlg, "quarantine_options", None))
+                else (True, True, True)
+            )
+            if not iso_sources and not iso_models:
+                return
+
+            active_sw_ids = set()
+            if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
+                active_sw_ids = set(self.sw_worker.active_build_task_ids())
+
+            skipped_active_ids: Set[str] = set()
+            skipped_active_tasks: List[TaskRecord] = []
+            filtered_groups: List[DuplicateGroup] = []
+            for grp in resolved_groups:
+                kept_dup_ids: List[str] = []
+                for did in grp.duplicate_task_ids:
+                    t = self.task_map.get(did)
+                    if t is None:
+                        continue
+                    if self._is_task_active(t) or did in active_sw_ids:
+                        if did not in skipped_active_ids:
+                            skipped_active_ids.add(did)
+                            skipped_active_tasks.append(t)
+                    else:
+                        kept_dup_ids.append(did)
+                filtered_groups.append(
+                    DuplicateGroup(
+                        group_id=grp.group_id,
+                        match_tier=grp.match_tier,
+                        match_label=grp.match_label,
+                        match_key=grp.match_key,
+                        canonical_task_id=grp.canonical_task_id,
+                        member_task_ids=[grp.canonical_task_id, *kept_dup_ids],
+                        duplicate_task_ids=kept_dup_ids,
+                    )
+                )
+
+            if skipped_active_tasks:
+                skipped_labels = "、".join(
+                    (t.drawing_number or Path(t.source_path or t.image_path).name or t.task_id)
+                    for t in skipped_active_tasks[:5]
+                )
+                extra = f" 等共 {len(skipped_active_tasks)} 项" if len(skipped_active_tasks) > 5 else ""
+                self.log(
+                    f"[重复文件隔离] 跳过 {len(skipped_active_tasks)} 项正在执行/排队中的重复副本：{skipped_labels}{extra}。"
+                )
+
+            # Temporary folder mode confirmation when isolating source drawings outside output_dir
+            if self._active_package is None and iso_sources:
+                canonical_ids = {g.canonical_task_id for g in filtered_groups if g.canonical_task_id}
+                external_sources: List[str] = []
+                for grp in filtered_groups:
+                    for did in grp.duplicate_task_ids:
+                        if did in canonical_ids:
+                            continue
+                        dup_t = self.task_map.get(did)
+                        if dup_t is None:
+                            continue
+                        src_raw = (dup_t.source_path or "").strip()
+                        if not src_raw and (dup_t.source_kind or "").strip().lower() == "image":
+                            src_raw = (dup_t.image_path or "").strip()
+                        if src_raw and os.path.isfile(src_raw) and not self._is_path_under_dir(src_raw, self.cfg.output_dir):
+                            external_sources.append(src_raw)
+                if external_sources:
+                    confirm = QMessageBox.question(
+                        self,
+                        "确认隔离原目录中的重复图纸",
+                        f"当前处于临时/目录模式，将把 {len(external_sources)} 份位于输出目录之外的重复原始图纸移入隔离区：\n"
+                        f"{q_root}\n\n"
+                        "各组主本与共享文件受严格保护不会被移动，且随时可在「工具 -> 打开 / 还原重复文件隔离区...」中一键还原回原位置。\n\n"
+                        "是否继续执行隔离？",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.Yes,
+                    )
+                    if confirm != QMessageBox.StandardButton.Yes:
+                        return
+
+            q_rep = quarantine_duplicate_tasks(
+                filtered_groups,
+                self.tasks,
+                q_root,
+                isolate_sources=iso_sources,
+                isolate_models=iso_models,
+                active_package_root=self._active_package.root if self._active_package is not None else None,
+            )
+
+            removed_count = 0
+            if remove_tasks and q_rep.removed_task_ids:
+                removable_ids = {
+                    tid
+                    for tid in q_rep.removed_task_ids
+                    if tid in self.task_map and tid not in skipped_active_ids
+                }
+                if removable_ids:
+                    removed_count = len(removable_ids)
+                    self.tasks = [x for x in self.tasks if x.task_id not in removable_ids]
+                    for tid in removable_ids:
+                        self.task_map.pop(tid, None)
+                        self._spec_valid_cache.pop(tid, None)
+                        self._pending_reanalyze_snapshots.pop(tid, None)
+                        self._qa_repair_pending_build.discard(tid)
+                        self._default_unchecked_task_ids.discard(tid)
+                        self._auto_filename_skipped_ids.discard(tid)
+                    if self.current_task_id in removable_ids:
+                        self.current_task_id = self.tasks[0].task_id if self.tasks else None
+
+            self._rebuild_table(refresh_fs=True)
+            self._save_state()
+            rem_note = f"；并从任务列表移除了 {removed_count} 份重复副本" if removed_count else ""
+            self.log(f"[重复文件隔离] {q_rep.summary_line()}{rem_note}。")
+
+            if q_rep.moved_entries and q_rep.batch_dir:
+                ans = QMessageBox.question(
+                    self,
+                    "重复文件已移入隔离区",
+                    f"{q_rep.summary_line()}{rem_note}\n\n"
+                    f"隔离批次目录：{q_rep.batch_dir}\n"
+                    "随时可在「工具 -> 打开 / 还原重复文件隔离区...」中一键还原。\n\n"
+                    "是否立即打开隔离区目录查看？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._open_path_external(str(q_root), "重复文件隔离区")
+            elif q_rep.skipped_locked:
+                QMessageBox.warning(self, "重复文件隔离", f"{q_rep.summary_line()}{rem_note}")
+            else:
+                QMessageBox.information(self, "重复文件隔离", f"{q_rep.summary_line()}{rem_note}")
             return
 
         if action == "reuse_and_uncheck":
@@ -5137,9 +6111,13 @@ class MainWindow(QMainWindow):
         elif self._preview_debounce_timer.isActive():
             self._preview_debounce_timer.stop()
 
-        self.ed_spec_json.setPlainText(t.spec_json)
-        self.ed_custom_script.setPlainText(t.custom_script)
-        self.txt_qa_report.setPlainText(t.qa_summary or "尚未执行视觉质检复核。")
+        if self.ed_spec_json.toPlainText() != t.spec_json:
+            self.ed_spec_json.setPlainText(t.spec_json)
+        if self.ed_custom_script.toPlainText() != t.custom_script:
+            self.ed_custom_script.setPlainText(t.custom_script)
+        qa_text = t.qa_summary or "尚未执行视觉质检复核。"
+        if self.txt_qa_report.toPlainText() != qa_text:
+            self.txt_qa_report.setPlainText(qa_text)
 
         spec = t.get_spec()
         is_np = is_task_non_part(t)
@@ -5159,10 +6137,7 @@ class MainWindow(QMainWindow):
             else ""
         )
         if self._is_task_archived_in_package(t) and self._active_package is not None:
-            try:
-                rel_path = Path(t.source_path).resolve().relative_to(self._active_package.root.resolve()).as_posix()
-            except (OSError, ValueError):
-                rel_path = Path(t.source_path).name
+            rel_path = self._active_package.to_rel_path(t.source_path) or Path(t.source_path).name
             storage_html = f"<b>存储位置：</b>项目包内已归档 ({html.escape(rel_path)})"
         else:
             src_ref = t.source_path or t.image_path
@@ -6151,7 +7126,7 @@ class MainWindow(QMainWindow):
                 self._show_task_details(self.task_map[self.current_task_id])
             self._update_stats()
             self._refresh_stop_button_state()
-            self._save_state()
+            self._schedule_save_state()
 
         if high_priority:
             t0 = to_queue[0]
@@ -6435,6 +7410,8 @@ class MainWindow(QMainWindow):
         self._current_import_scanned_dirs.clear()
         if self._import_worker is not None:
             self._import_worker.cancel()
+        if self._archive_worker is not None:
+            self._archive_worker.cancel()
         self.sw_worker.clear_pending_builds()
         for ev in self._batch_cancel_events:
             ev.set()
@@ -6449,8 +7426,8 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 self._release_runnable(r)
         self.thread_pool.clear()
-        AntigravityCLIAgent.cancel_all_running()
-        CodexCLIAgent.cancel_all_running()
+        AntigravityCLIAgent.cancel_all_running(blocking=False)
+        CodexCLIAgent.cancel_all_running(blocking=False)
         active_sw_tid = (
             self.sw_worker.active_build_task_id()
             if callable(getattr(self.sw_worker, "active_build_task_id", None))
@@ -6690,11 +7667,15 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._closing = True
+        self._package_scope_generation += 1
         self._qa_repair_pending_build.clear()
         self.bridge_timer.stop()
         self.activity_timer.stop()
         if hasattr(self, "_preview_debounce_timer"):
             self._preview_debounce_timer.stop()
+        if hasattr(self, "_deferred_ui_refresh_timer"):
+            self._deferred_ui_refresh_timer.stop()
+        self._deferred_ui_refresh_fs = False
         ImageViewerWidget.shutdown_preview_pool(timeout_ms=1500)
         if hasattr(self, "_save_state_timer"):
             self._save_state_timer.stop()
@@ -6711,6 +7692,7 @@ class MainWindow(QMainWindow):
             self._import_worker = None
             if not worker.shutdown(3000):
                 _retire_qthread(worker)
+        self._shutdown_archive_worker(timeout_ms=3000)
         if self._update_thread is not None:
             upd_thread = self._update_thread
             self._update_thread = None

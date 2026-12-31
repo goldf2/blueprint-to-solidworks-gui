@@ -1,19 +1,135 @@
-"""Headless 3-tier drawing deduplication and canonical spec reuse utilities."""
+"""Headless 3-tier drawing deduplication, disk-model dedup, and reversible quarantine utilities."""
 
 from __future__ import annotations
 
+import datetime
+import errno
+import hashlib
+import json
+import logging
 import os
-from dataclasses import dataclass, field
+import re
+import shutil
+import stat
+import threading
+import uuid
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Literal, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple
 
-from .config import canonicalize_path
-from .excel_tracker import is_placeholder_drawing_no, normalize_drawing_no
+from .config import atomic_write_text, canonicalize_path
+from .excel_tracker import (
+    guess_drawing_no_from_filename,
+    is_placeholder_drawing_no,
+    normalize_drawing_no,
+)
 from .schemas import TaskRecord, is_qa_passed, normalize_task_tags
 
+logger = logging.getLogger(__name__)
+
 MatchTier = Literal["exact_md5", "same_drawing_no", "same_filename"]
+DiskMatchTier = Literal["exact_md5", "same_drawing_no"]
+QuarantineCategory = Literal["source_drawing", "model_3d_or_drawing"]
 
 DUPLICATE_TAG: str = "重复图纸"
+
+PACKAGE_QUARANTINE_DIR_NAME: str = "99_重复隔离区_Quarantine"
+FOLDER_QUARANTINE_DIR_NAME: str = "_重复隔离区_Quarantine"
+QUARANTINE_MANIFEST_NAME: str = "quarantine_manifest.json"
+QUARANTINE_MANIFEST_SCHEMA_VERSION: str = "1.0"
+DISK_MODEL_EXTENSIONS: Tuple[str, ...] = (".sldprt", ".step", ".stp", ".slddrw", ".pdf", ".dwg")
+
+_DISK_MODEL_EXT_SET: FrozenSet[str] = frozenset(DISK_MODEL_EXTENSIONS)
+_QUARANTINE_SOURCES_SUBDIR: str = "00_原始图纸_Sources"
+_QUARANTINE_MODELS_SUBDIR: str = "01_重复3D与工程图_Models"
+_MD5_CHUNK_SIZE: int = 1024 * 1024  # 1 MiB streaming buffer
+
+_ALL_TASK_PATH_ATTRS: Tuple[str, ...] = (
+    "source_path",
+    "image_path",
+    "dxf_path",
+    "part_crop_path",
+    "part_path",
+    "step_path",
+    "drawing_path",
+    "pdf_path",
+    "dwg_path",
+    "preview_3d_path",
+    "preview_drw_path",
+)
+
+_MODEL_ARTIFACT_ATTRS: Tuple[str, ...] = (
+    "part_path",
+    "step_path",
+    "drawing_path",
+    "pdf_path",
+    "dwg_path",
+    "preview_3d_path",
+    "preview_drw_path",
+)
+
+_TASK_MODEL_REF_ATTRS: Tuple[str, ...] = (
+    "part_path",
+    "step_path",
+    "drawing_path",
+    "pdf_path",
+    "dwg_path",
+)
+
+_TASK_SOURCE_INPUT_ATTRS: Tuple[str, ...] = (
+    "source_path",
+    "image_path",
+    "dxf_path",
+    "part_crop_path",
+)
+
+_DISK_SCAN_SKIP_DIRS: FrozenSet[str] = frozenset(
+    {
+        PACKAGE_QUARANTINE_DIR_NAME.lower(),
+        FOLDER_QUARANTINE_DIR_NAME.lower(),
+        "00_原始图纸_sources",
+        "00_图纸解析规格_specs",
+        "00_bom",
+        ".backups",
+        ".bp2sw_backups",
+        "_backups",
+        "_antigravity_bridge",
+        "_cad_cache",
+        "_previews",
+        "_db_cache",
+        "__pycache__",
+        ".git",
+        ".svn",
+        ".hg",
+        ".venv",
+        "venv",
+        "__macosx",
+    }
+)
+
+_TEMP_SUBFOLDER_TOKENS: Tuple[str, ...] = (
+    "新建文件夹",
+    "副本",
+    "copy",
+    "backup",
+    "temp",
+    "tmp",
+    "old",
+    "bak",
+)
+
+_WINDOWS_RESERVED_NAMES: FrozenSet[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_UNSAFE_PATH_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 MATCH_TIER_LABELS: Dict[MatchTier, str] = {
     "exact_md5": "完全相同文件 (MD5)",
@@ -364,3 +480,1275 @@ def reuse_canonical_spec_on_duplicate(master: TaskRecord, dup: TaskRecord) -> bo
     sw_note = "；主本已有完成的 3D/工程图输出文件，可直接复用" if sw_ready else ""
     dup.notes = f"已复用主本 {ref_label} 的识别规格{sw_note}"
     return True
+
+
+# ======================================================================
+# Reversible Duplicate Quarantine & Disk-Model Deduplication (Headless)
+# ======================================================================
+
+@dataclass
+class QuarantineFileEntry:
+    """One file moved into a reversible quarantine batch."""
+
+    category: QuarantineCategory
+    original_path: str
+    quarantined_path: str
+    file_size: int
+    file_md5: str
+    task_id: str = ""
+    drawing_number: str = ""
+    group_id: str = ""
+    master_drawing_number: str = ""
+    master_path: str = ""
+
+
+@dataclass
+class QuarantineReport:
+    """Outcome of a duplicate quarantine batch operation."""
+
+    batch_dir: str = ""
+    manifest_path: str = ""
+    moved_entries: List[QuarantineFileEntry] = field(default_factory=list)
+    skipped_shared: List[str] = field(default_factory=list)
+    skipped_locked: List[Tuple[str, str]] = field(default_factory=list)
+    skipped_missing: List[str] = field(default_factory=list)
+    removed_task_ids: List[str] = field(default_factory=list)
+
+    def summary_line(self) -> str:
+        src_cnt = sum(1 for e in self.moved_entries if e.category == "source_drawing")
+        mdl_cnt = sum(1 for e in self.moved_entries if e.category == "model_3d_or_drawing")
+        parts: List[str] = []
+        if self.moved_entries:
+            detail_bits: List[str] = []
+            if src_cnt:
+                detail_bits.append(f"原始图纸 {src_cnt} 个")
+            if mdl_cnt:
+                detail_bits.append(f"3D/工程图 {mdl_cnt} 个")
+            detail = f"（{'，'.join(detail_bits)}）" if detail_bits else ""
+            parts.append(f"已移入隔离区 {len(self.moved_entries)} 个文件{detail}")
+        else:
+            parts.append("未移动任何文件到隔离区")
+        if self.skipped_shared:
+            parts.append(f"保护主本/共享文件 {len(self.skipped_shared)} 个")
+        if self.skipped_locked:
+            parts.append(f"占用或安全跳过 {len(self.skipped_locked)} 个")
+        if self.skipped_missing:
+            parts.append(f"原路径缺失 {len(self.skipped_missing)} 个")
+        return "；".join(parts)
+
+
+@dataclass
+class RestoreQuarantineReport:
+    """Outcome of restoring a quarantine batch back to original paths."""
+
+    batch_dir: str = ""
+    restored_count: int = 0
+    skipped_conflict: List[Tuple[str, str]] = field(default_factory=list)
+    skipped_missing: List[str] = field(default_factory=list)
+    failed: List[Tuple[str, str]] = field(default_factory=list)
+
+    def summary_line(self) -> str:
+        parts: List[str] = [f"已还原 {self.restored_count} 个文件"]
+        if self.skipped_conflict:
+            parts.append(f"目标已存在跳过 {len(self.skipped_conflict)} 个")
+        if self.skipped_missing:
+            parts.append(f"隔离文件缺失 {len(self.skipped_missing)} 个")
+        if self.failed:
+            parts.append(f"失败/拒绝 {len(self.failed)} 个")
+        return "；".join(parts)
+
+
+@dataclass
+class DiskModelFile:
+    """One 3D model or engineering drawing file discovered on disk."""
+
+    path: str
+    rel_display: str
+    drawing_no: str
+    ext: str
+    size: int
+    mtime_ns: int
+    file_md5: str
+    is_referenced_by_task: bool
+
+
+@dataclass
+class DiskModelDuplicateGroup:
+    """One cluster of duplicate 3D model or engineering drawing files on disk."""
+
+    group_id: str
+    match_tier: DiskMatchTier
+    match_label: str
+    match_key: str
+    ext: str
+    canonical_path: str
+    member_files: List[DiskModelFile]
+    duplicate_paths: List[str]
+
+
+@dataclass
+class DiskModelDuplicateReport:
+    """Aggregated 2-tier duplicate report for on-disk 3D models & engineering drawings."""
+
+    groups: List[DiskModelDuplicateGroup] = field(default_factory=list)
+    duplicate_paths: Set[str] = field(default_factory=set)
+    all_involved_paths: Set[str] = field(default_factory=set)
+
+    @property
+    def exact_group_count(self) -> int:
+        return sum(1 for g in self.groups if g.match_tier == "exact_md5")
+
+    @property
+    def drawing_no_group_count(self) -> int:
+        return sum(1 for g in self.groups if g.match_tier == "same_drawing_no")
+
+    def summary_line(self) -> str:
+        if not self.groups:
+            return "未发现已建重复 3D 模型或工程图"
+        bits: List[str] = []
+        if self.exact_group_count:
+            bits.append(f"完全相同模型/图纸 {self.exact_group_count} 组")
+        if self.drawing_no_group_count:
+            bits.append(f"相同图号模型/图纸 {self.drawing_no_group_count} 组")
+        detail = f"（{'、'.join(bits)}）" if bits else ""
+        return (
+            f"发现 {len(self.groups)} 组已建重复 3D 模型/工程图{detail}，"
+            f"含 {len(self.duplicate_paths)} 个重复文件"
+        )
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def _norm_path_key(path: Path | str) -> str:
+    canon = canonicalize_path(path)
+    if canon:
+        return os.path.normcase(canon)
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(raw))
+    except (OSError, ValueError):
+        return ""
+
+
+def _abs_norm_key(path: Path | str) -> str:
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(raw))
+    except (OSError, ValueError):
+        return ""
+
+
+def _is_link_or_reparse_point(path: Path | str) -> bool:
+    """Return True if `path` is a symlink, Windows junction/reparse point, or fails lstat unexpectedly."""
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    try:
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and is_junc(path):
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(st, "st_file_attributes", 0) & reparse_flag:
+        return True
+    return False
+
+
+def _has_symlink_component_under(base_dir: Path, target: Path) -> bool:
+    """Check every lexical segment from `target` upward to `base_dir` for symlinks/junctions."""
+    try:
+        base_res = base_dir.resolve()
+    except (OSError, ValueError):
+        return True
+    cur = target
+    while True:
+        if _is_link_or_reparse_point(cur):
+            return True
+        try:
+            if cur.resolve() == base_res:
+                return False
+        except (OSError, ValueError):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return True
+        cur = parent
+
+
+def _has_reparse_ancestor(path: Path) -> bool:
+    """Return True if any non-root ancestor directory of `path` is a symlink or reparse point."""
+    for anc in path.parents:
+        if anc == anc.parent:
+            break
+        if _is_link_or_reparse_point(anc):
+            return True
+    return False
+
+
+def _is_path_inside(child: Path | str, ancestor: Path | str) -> bool:
+    c_key = _norm_path_key(child)
+    a_key = _norm_path_key(ancestor)
+    if not c_key or not a_key:
+        return False
+    try:
+        return os.path.commonpath([c_key, a_key]) == a_key
+    except ValueError:
+        return False
+
+
+def _compute_file_md5(path: Path) -> Tuple[str, int, int]:
+    """Stream 1 MiB chunks to compute lowercase MD5, returning (md5_hex, size, mtime_ns)."""
+    hasher = hashlib.md5()
+    with open(path, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        while True:
+            chunk = fh.read(_MD5_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower(), int(st.st_size), int(st.st_mtime_ns)
+
+
+def _sanitize_path_segment(raw: str, fallback: str = "group", max_len: int = 64) -> str:
+    text = _DRIVE_PREFIX_RE.sub("", str(raw or "").strip())
+    text = text.replace("\\", "_").replace("/", "_")
+    while ".." in text:
+        text = text.replace("..", "_")
+    cleaned = _UNSAFE_PATH_CHARS_RE.sub("_", text)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" ._")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = fallback
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" ._") or fallback
+    return cleaned
+
+
+def _sanitize_filename(name: str, fallback: str = "file") -> str:
+    raw = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    raw = _DRIVE_PREFIX_RE.sub("", raw)
+    cleaned = _UNSAFE_PATH_CHARS_RE.sub("_", raw).strip().strip(".")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = fallback
+    stem, ext = os.path.splitext(cleaned)
+    stem = stem.strip().rstrip(". ")
+    if not stem or stem in (".", ".."):
+        stem = fallback
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        stem = f"_{stem}"
+    ext = _UNSAFE_PATH_CHARS_RE.sub("", ext)
+    max_stem_len = max(16, 120 - len(ext))
+    if len(stem) > max_stem_len:
+        stem = stem[:max_stem_len].rstrip(". ") or fallback
+    return f"{stem}{ext}"
+
+
+def _allocate_unique_dest(dest_dir: Path, filename: str) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    base_resolved = dest_dir.resolve()
+    safe_name = _sanitize_filename(filename, fallback="file")
+    stem, ext = os.path.splitext(safe_name)
+    cand = base_resolved / safe_name
+    if not cand.exists() and not _is_link_or_reparse_point(cand):
+        return cand
+    for idx in range(2, 1000):
+        numbered = base_resolved / f"{stem}_{idx}{ext}"
+        if not numbered.exists() and not _is_link_or_reparse_point(numbered):
+            return numbered
+    return base_resolved / f"{stem}_{uuid.uuid4().hex[:8]}{ext}"
+
+
+def _safe_move_file(src: Path, dst: Path) -> None:
+    """Safely move a regular file, falling back to verified copy+replace+unlink on cross-device moves."""
+    if _is_link_or_reparse_point(src):
+        raise OSError(f"拒绝移动符号链接或联接点：{src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        is_cross_dev = exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+        if not is_cross_dev:
+            raise
+
+    src_md5, src_size, _ = _compute_file_md5(src)
+    tmp_dst = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        with open(src, "rb") as rfh, open(tmp_dst, "wb") as wfh:
+            shutil.copyfileobj(rfh, wfh, length=_MD5_CHUNK_SIZE)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        tmp_md5, tmp_size, _ = _compute_file_md5(tmp_dst)
+        if tmp_size != src_size or tmp_md5 != src_md5:
+            raise OSError(
+                f"跨盘复制校验不一致 ({src.name}: size {tmp_size}!={src_size}, md5 {tmp_md5}!={src_md5})"
+            )
+        os.replace(tmp_dst, dst)
+    except Exception:
+        try:
+            if tmp_dst.exists():
+                tmp_dst.unlink()
+        except OSError:
+            pass
+        raise
+
+    try:
+        src.unlink()
+    except OSError:
+        try:
+            if dst.exists():
+                dst.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _prune_empty_dirs(root_dir: Path, *, remove_root_if_empty: bool = False) -> None:
+    """Remove empty subdirectories bottom-up under `root_dir` without following symlinks."""
+    if not root_dir.is_dir() or _is_link_or_reparse_point(root_dir):
+        return
+    for cur_dir, _dirnames, _filenames in os.walk(root_dir, topdown=False, followlinks=False):
+        cur_path = Path(cur_dir)
+        if cur_path == root_dir and not remove_root_if_empty:
+            continue
+        if _is_link_or_reparse_point(cur_path):
+            continue
+        try:
+            if not any(cur_path.iterdir()):
+                cur_path.rmdir()
+        except OSError:
+            continue
+
+
+def _new_batch_dir_path(quarantine_root: Path) -> Path:
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return quarantine_root / f"batch_{stamp}_{uuid.uuid4().hex[:6]}"
+
+
+def _write_quarantine_manifest(
+    batch_dir: Path,
+    quarantine_root: Path,
+    entries: Sequence[QuarantineFileEntry],
+    *,
+    active_package_root: Optional[Path | str] = None,
+) -> Path:
+    manifest_path = batch_dir / QUARANTINE_MANIFEST_NAME
+    payload: Dict[str, Any] = {
+        "schema_version": QUARANTINE_MANIFEST_SCHEMA_VERSION,
+        "created_at": _now_iso(),
+        "quarantine_root": str(quarantine_root.resolve()),
+        "batch_name": batch_dir.name,
+        "active_package_root": str(Path(active_package_root).resolve())
+        if active_package_root and str(active_package_root).strip()
+        else "",
+        "entries": [asdict(e) for e in entries],
+    }
+    atomic_write_text(
+        manifest_path,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
+def resolve_quarantine_root(
+    *,
+    active_package_root: Optional[Path | str] = None,
+    output_dir: Path | str = "",
+) -> Path:
+    """Resolve the quarantine root folder for either package mode or standalone folder mode."""
+    if active_package_root is not None and str(active_package_root).strip():
+        return Path(str(active_package_root).strip()).resolve() / PACKAGE_QUARANTINE_DIR_NAME
+    if output_dir is not None and str(output_dir).strip():
+        return Path(str(output_dir).strip()).resolve() / FOLDER_QUARANTINE_DIR_NAME
+    return (Path.cwd() / FOLDER_QUARANTINE_DIR_NAME).resolve()
+
+
+def quarantine_duplicate_tasks(
+    groups: Sequence[DuplicateGroup],
+    all_tasks: Sequence[TaskRecord],
+    quarantine_root: Path | str,
+    *,
+    isolate_sources: bool = True,
+    isolate_models: bool = True,
+    active_package_root: Optional[Path | str] = None,
+) -> QuarantineReport:
+    """Safely isolate duplicate task source drawings and/or 3D/drawing outputs into a reversible batch."""
+    report = QuarantineReport()
+    if not groups or (not isolate_sources and not isolate_models):
+        return report
+
+    q_root = Path(quarantine_root).resolve()
+    task_by_id: Dict[str, TaskRecord] = {t.task_id: t for t in all_tasks}
+
+    # Ironclad master protection: no task that is canonical in ANY group may be treated as a duplicate.
+    canonical_ids: Set[str] = {g.canonical_task_id for g in groups if g.canonical_task_id}
+    dup_to_group: Dict[str, DuplicateGroup] = {}
+    duplicate_task_ids: List[str] = []
+    seen_dup_ids: Set[str] = set()
+    for grp in groups:
+        for did in grp.duplicate_task_ids:
+            if not did or did in canonical_ids or did in seen_dup_ids:
+                continue
+            if did in task_by_id:
+                seen_dup_ids.add(did)
+                duplicate_task_ids.append(did)
+                dup_to_group[did] = grp
+
+    if not duplicate_task_ids:
+        return report
+
+    # Collect ALL path fields from every preserved/non-duplicate task (including every canonical master).
+    protected_paths: Set[str] = set()
+    for t in all_tasks:
+        if t.task_id in seen_dup_ids:
+            continue
+        for attr in _ALL_TASK_PATH_ATTRS:
+            raw = (getattr(t, attr, "") or "").strip()
+            if not raw:
+                continue
+            norm_k = _norm_path_key(raw)
+            if norm_k:
+                protected_paths.add(norm_k)
+            abs_k = _abs_norm_key(raw)
+            if abs_k:
+                protected_paths.add(abs_k)
+
+    batch_dir = _new_batch_dir_path(q_root)
+    already_moved_norms: Dict[str, QuarantineFileEntry] = {}
+    recorded_shared: Set[str] = set()
+    recorded_missing: Set[str] = set()
+
+    def _try_move_one(
+        raw_path: str,
+        *,
+        category: QuarantineCategory,
+        subdir_name: str,
+        hint: str,
+        dup: TaskRecord,
+        grp: DuplicateGroup,
+        master_dno: str,
+        master_path: str,
+    ) -> Tuple[bool, bool, bool]:
+        """Attempt to isolate one file; return (moved_or_already_moved, had_lock_error, skipped_as_shared)."""
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            return False, False, False
+
+        if _is_link_or_reparse_point(cleaned):
+            report.skipped_locked.append((cleaned, "跳过符号链接或联接点（安全保护）"))
+            return False, True, False
+
+        norm_k = _norm_path_key(cleaned)
+        abs_k = _abs_norm_key(cleaned)
+
+        if norm_k and norm_k in already_moved_norms:
+            return True, False, False
+
+        if (norm_k and norm_k in protected_paths) or (abs_k and abs_k in protected_paths):
+            key = norm_k or abs_k or cleaned
+            if key not in recorded_shared:
+                recorded_shared.add(key)
+                report.skipped_shared.append(cleaned)
+            return False, False, True
+
+        src_path = Path(cleaned)
+        try:
+            exists = src_path.exists()
+        except OSError as exc:
+            report.skipped_locked.append((cleaned, str(exc)))
+            return False, True, False
+
+        if not exists:
+            key = norm_k or abs_k or cleaned
+            if key not in recorded_missing:
+                recorded_missing.add(key)
+                report.skipped_missing.append(cleaned)
+            return False, False, False
+
+        if not src_path.is_file():
+            return False, False, False
+
+        if _is_path_inside(src_path, q_root):
+            return False, False, False
+
+        try:
+            resolved_src = src_path.resolve()
+            file_md5, file_size, _mtime_ns = _compute_file_md5(resolved_src)
+            dst_dir = batch_dir / subdir_name / _sanitize_path_segment(hint, fallback="group")
+            dst_path = _allocate_unique_dest(dst_dir, resolved_src.name)
+            _safe_move_file(resolved_src, dst_path)
+        except (PermissionError, OSError) as exc:
+            report.skipped_locked.append((cleaned, str(exc)))
+            return False, True, False
+
+        entry = QuarantineFileEntry(
+            category=category,
+            original_path=str(resolved_src),
+            quarantined_path=str(dst_path.resolve()),
+            file_size=file_size,
+            file_md5=file_md5,
+            task_id=dup.task_id,
+            drawing_number=(dup.drawing_number or "").strip(),
+            group_id=grp.group_id,
+            master_drawing_number=master_dno,
+            master_path=master_path,
+        )
+        report.moved_entries.append(entry)
+        if norm_k:
+            already_moved_norms[norm_k] = entry
+        if abs_k:
+            already_moved_norms[abs_k] = entry
+        return True, False, False
+
+    for did in duplicate_task_ids:
+        dup = task_by_id[did]
+        grp = dup_to_group[did]
+        master = task_by_id.get(grp.canonical_task_id)
+        master_dno = (master.drawing_number or "").strip() if master is not None else ""
+        master_path = ((master.source_path or master.image_path or "").strip()) if master is not None else ""
+        dup_had_lock_error = False
+        dup_moved_any = False
+        dup_source_shared = False
+
+        if isolate_sources:
+            src_raw = (dup.source_path or "").strip()
+            used_image_as_source = False
+            if not src_raw and (dup.source_kind or "").strip().lower() == "image":
+                src_raw = (dup.image_path or "").strip()
+                used_image_as_source = True
+            if src_raw:
+                src_hint = dup.effective_group() or Path(src_raw).parent.name or grp.group_id
+                src_norm = _norm_path_key(src_raw)
+                src_abs = _abs_norm_key(src_raw)
+                img_raw = (dup.image_path or "").strip()
+                dxf_raw = (dup.dxf_path or "").strip()
+                img_matches_src = used_image_as_source or (
+                    bool(img_raw)
+                    and (
+                        (bool(src_norm) and _norm_path_key(img_raw) == src_norm)
+                        or (bool(src_abs) and _abs_norm_key(img_raw) == src_abs)
+                    )
+                )
+                dxf_matches_src = bool(dxf_raw) and (
+                    (bool(src_norm) and _norm_path_key(dxf_raw) == src_norm)
+                    or (bool(src_abs) and _abs_norm_key(dxf_raw) == src_abs)
+                )
+                moved, locked, shared = _try_move_one(
+                    src_raw,
+                    category="source_drawing",
+                    subdir_name=_QUARANTINE_SOURCES_SUBDIR,
+                    hint=src_hint,
+                    dup=dup,
+                    grp=grp,
+                    master_dno=master_dno,
+                    master_path=master_path,
+                )
+                if locked:
+                    dup_had_lock_error = True
+                if shared:
+                    dup_source_shared = True
+                if moved:
+                    dup_moved_any = True
+                    if not used_image_as_source:
+                        dup.source_path = ""
+                    if img_matches_src:
+                        dup.image_path = ""
+                    if dxf_matches_src:
+                        dup.dxf_path = ""
+
+        if isolate_models:
+            for attr in _MODEL_ARTIFACT_ATTRS:
+                val = (getattr(dup, attr, "") or "").strip()
+                if not val:
+                    continue
+                mdl_hint = dup.effective_group() or Path(val).parent.name or grp.group_id
+                moved, locked, _shared = _try_move_one(
+                    val,
+                    category="model_3d_or_drawing",
+                    subdir_name=_QUARANTINE_MODELS_SUBDIR,
+                    hint=mdl_hint,
+                    dup=dup,
+                    grp=grp,
+                    master_dno=master_dno,
+                    master_path=master_path,
+                )
+                if locked:
+                    dup_had_lock_error = True
+                if moved:
+                    dup_moved_any = True
+                    setattr(dup, attr, "")
+
+        if not dup_had_lock_error and (dup_moved_any or (isolate_sources and dup_source_shared)):
+            report.removed_task_ids.append(did)
+
+    if report.moved_entries:
+        manifest_path = _write_quarantine_manifest(
+            batch_dir,
+            q_root,
+            report.moved_entries,
+            active_package_root=active_package_root,
+        )
+        report.batch_dir = str(batch_dir.resolve())
+        report.manifest_path = str(manifest_path.resolve())
+    else:
+        _prune_empty_dirs(batch_dir, remove_root_if_empty=True)
+        report.batch_dir = ""
+        report.manifest_path = ""
+
+    return report
+
+
+def _extract_disk_model_drawing_no(filepath: str) -> str:
+    guessed = guess_drawing_no_from_filename(filepath)
+    if not guessed or is_placeholder_drawing_no(guessed):
+        return ""
+    up = guessed.upper()
+    if up.startswith("UNREADABLE") or up in _IGNORED_DRAWING_NO_TOKENS:
+        return ""
+    if guessed.lower() in _GENERIC_FILENAME_STEMS:
+        return ""
+    norm = normalize_drawing_no(guessed)
+    if len(norm) < 2 or is_placeholder_drawing_no(norm):
+        return ""
+    if norm.startswith("UNREADABLE") or norm in _IGNORED_DRAWING_NO_TOKENS:
+        return ""
+    if norm.lower() in _GENERIC_FILENAME_STEMS:
+        return ""
+    return norm
+
+
+@dataclass
+class _ScannedDiskCandidate:
+    file: DiskModelFile
+    norm_key: str
+    rel_depth: int
+    in_temp_subfolder: bool
+
+
+def _has_temp_subfolder_segment(rel_parent_parts: Tuple[str, ...]) -> bool:
+    for seg in rel_parent_parts:
+        low = seg.lower()
+        if any(tok in low for tok in _TEMP_SUBFOLDER_TOKENS):
+            return True
+    return False
+
+
+def _disk_canonical_sort_key(cand: _ScannedDiskCandidate) -> Tuple[int, int, int, int, int, str]:
+    return (
+        0 if cand.file.is_referenced_by_task else 1,
+        1 if cand.in_temp_subfolder else 0,
+        cand.rel_depth,
+        -cand.file.mtime_ns,
+        -cand.file.size,
+        cand.norm_key,
+    )
+
+
+def find_duplicate_disk_models(
+    search_dirs: Sequence[Path | str],
+    *,
+    all_tasks: Sequence[TaskRecord] = (),
+    quarantine_root: Optional[Path | str] = None,
+) -> DiskModelDuplicateReport:
+    """Scan output directories for duplicate 3D models & engineering drawings across 2 tiers."""
+    q_root_norm = _norm_path_key(quarantine_root) if quarantine_root and str(quarantine_root).strip() else ""
+
+    # Identify model paths referenced by active/non-duplicate tasks AND all task source blueprint inputs.
+    dup_task_ids: Set[str] = (
+        find_duplicate_tasks(all_tasks).duplicate_task_ids if len(all_tasks) >= 2 else set()
+    )
+    active_task_model_norms: Set[str] = set()
+    task_source_norms: Set[str] = set()
+    for t in all_tasks:
+        for src_attr in _TASK_SOURCE_INPUT_ATTRS:
+            raw_src = (getattr(t, src_attr, "") or "").strip()
+            if not raw_src:
+                continue
+            nk = _norm_path_key(raw_src)
+            if nk:
+                task_source_norms.add(nk)
+            ak = _abs_norm_key(raw_src)
+            if ak:
+                task_source_norms.add(ak)
+        if t.task_id in dup_task_ids:
+            continue
+        for attr in _TASK_MODEL_REF_ATTRS:
+            raw = (getattr(t, attr, "") or "").strip()
+            if not raw:
+                continue
+            nk = _norm_path_key(raw)
+            if nk:
+                active_task_model_norms.add(nk)
+
+    by_norm: Dict[str, _ScannedDiskCandidate] = {}
+
+    for raw_dir in search_dirs:
+        if not raw_dir or not str(raw_dir).strip():
+            continue
+        root_p = Path(str(raw_dir).strip())
+        if not root_p.is_dir() or _is_link_or_reparse_point(root_p):
+            continue
+        root_resolved = root_p.resolve()
+        if q_root_norm and _is_path_inside(root_resolved, q_root_norm):
+            continue
+
+        stack: List[Path] = [root_resolved]
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as entries:
+                    entry_list = list(entries)
+            except OSError:
+                continue
+
+            for entry in entry_list:
+                name = entry.name
+                if not name:
+                    continue
+                entry_path = Path(entry.path)
+                if _is_link_or_reparse_point(entry_path):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    low_name = name.lower()
+                    if name.startswith(".") or low_name in _DISK_SCAN_SKIP_DIRS:
+                        continue
+                    if q_root_norm and _is_path_inside(entry_path, q_root_norm):
+                        continue
+                    stack.append(entry_path)
+                    continue
+
+                if name.startswith("~$") or name.startswith("._"):
+                    continue
+                ext = Path(name).suffix.lower()
+                if ext not in _DISK_MODEL_EXT_SET:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                canon_str = canonicalize_path(entry_path)
+                if not canon_str:
+                    continue
+                norm_k = os.path.normcase(canon_str)
+                abs_k = _abs_norm_key(entry_path)
+                if norm_k in task_source_norms or (abs_k and abs_k in task_source_norms):
+                    continue
+                try:
+                    rel_path = Path(canon_str).relative_to(root_resolved)
+                    rel_display = rel_path.as_posix()
+                    rel_parent_parts = rel_path.parent.parts
+                    rel_depth = len(rel_parent_parts)
+                except ValueError:
+                    rel_display = Path(canon_str).name
+                    rel_parent_parts = ()
+                    rel_depth = 0
+
+                in_temp = _has_temp_subfolder_segment(rel_parent_parts)
+                cand = _ScannedDiskCandidate(
+                    file=DiskModelFile(
+                        path=canon_str,
+                        rel_display=rel_display,
+                        drawing_no=_extract_disk_model_drawing_no(canon_str),
+                        ext=ext,
+                        size=int(st.st_size),
+                        mtime_ns=int(st.st_mtime_ns),
+                        file_md5="",
+                        is_referenced_by_task=(norm_k in active_task_model_norms),
+                    ),
+                    norm_key=norm_k,
+                    rel_depth=rel_depth,
+                    in_temp_subfolder=in_temp,
+                )
+                prev = by_norm.get(norm_k)
+                if prev is None or (cand.rel_depth, int(cand.in_temp_subfolder)) < (
+                    prev.rel_depth,
+                    int(prev.in_temp_subfolder),
+                ):
+                    by_norm[norm_k] = cand
+
+    candidates = list(by_norm.values())
+    if len(candidates) < 2:
+        return DiskModelDuplicateReport()
+
+    # Fast size+ext pre-grouping so MD5 is only computed for same-(ext, size) collisions.
+    by_ext_size: Dict[Tuple[str, int], List[_ScannedDiskCandidate]] = {}
+    for cand in candidates:
+        by_ext_size.setdefault((cand.file.ext, cand.file.size), []).append(cand)
+
+    for bucket in by_ext_size.values():
+        if len(bucket) < 2:
+            continue
+        for cand in bucket:
+            try:
+                md5_hex, _sz, _mt = _compute_file_md5(Path(cand.file.path))
+                cand.file.file_md5 = md5_hex
+            except OSError as exc:
+                logger.debug("跳过无法读取计算 MD5 的磁盘模型 %s: %s", cand.file.path, exc)
+
+    groups: List[DiskModelDuplicateGroup] = []
+    tier1_dup_norms: Set[str] = set()
+    all_dup_paths: Set[str] = set()
+    all_involved_paths: Set[str] = set()
+    group_counter = 0
+
+    # Tier 1: exact_md5
+    by_ext_md5: Dict[Tuple[str, str], List[_ScannedDiskCandidate]] = {}
+    for cand in candidates:
+        if cand.file.file_md5:
+            by_ext_md5.setdefault((cand.file.ext, cand.file.file_md5), []).append(cand)
+
+    for (ext, md5_hex), members in sorted(by_ext_md5.items()):
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=_disk_canonical_sort_key)
+        canonical = ordered[0]
+        dups = ordered[1:]
+        group_counter += 1
+        dup_paths = [c.file.path for c in dups]
+        grp = DiskModelDuplicateGroup(
+            group_id=f"disk_md5_{group_counter:03d}",
+            match_tier="exact_md5",
+            match_label="完全相同模型/图纸 (MD5)",
+            match_key=md5_hex,
+            ext=ext,
+            canonical_path=canonical.file.path,
+            member_files=[c.file for c in ordered],
+            duplicate_paths=dup_paths,
+        )
+        groups.append(grp)
+        for c in dups:
+            tier1_dup_norms.add(c.norm_key)
+        all_dup_paths.update(dup_paths)
+        all_involved_paths.update(c.file.path for c in ordered)
+
+    # Tier 2: same_drawing_no (remaining non-duplicate candidates so Tier-1 duplicates aren't double-counted)
+    by_ext_dno: Dict[Tuple[str, str], List[_ScannedDiskCandidate]] = {}
+    for cand in candidates:
+        if cand.norm_key in tier1_dup_norms:
+            continue
+        if cand.file.drawing_no:
+            by_ext_dno.setdefault((cand.file.ext, cand.file.drawing_no), []).append(cand)
+
+    for (ext, dno_key), members in sorted(by_ext_dno.items()):
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=_disk_canonical_sort_key)
+        canonical = ordered[0]
+        dups = ordered[1:]
+        group_counter += 1
+        dup_paths = [c.file.path for c in dups]
+        grp = DiskModelDuplicateGroup(
+            group_id=f"disk_dno_{group_counter:03d}",
+            match_tier="same_drawing_no",
+            match_label="相同图号模型/图纸",
+            match_key=dno_key,
+            ext=ext,
+            canonical_path=canonical.file.path,
+            member_files=[c.file for c in ordered],
+            duplicate_paths=dup_paths,
+        )
+        groups.append(grp)
+        all_dup_paths.update(dup_paths)
+        all_involved_paths.update(c.file.path for c in ordered)
+
+    return DiskModelDuplicateReport(
+        groups=groups,
+        duplicate_paths=all_dup_paths,
+        all_involved_paths=all_involved_paths,
+    )
+
+
+def quarantine_disk_model_duplicates(
+    groups: Sequence[DiskModelDuplicateGroup],
+    quarantine_root: Path | str,
+    *,
+    all_tasks: Sequence[TaskRecord] = (),
+    active_package_root: Optional[Path | str] = None,
+) -> QuarantineReport:
+    """Safely move duplicate on-disk 3D models & engineering drawings into a reversible quarantine batch."""
+    report = QuarantineReport()
+    if not groups:
+        return report
+
+    q_root = Path(quarantine_root).resolve()
+
+    # Pass 1: Protect EVERY group's canonical_path unconditionally (order-independent).
+    canonical_norms: Set[str] = set()
+    for grp in groups:
+        if grp.canonical_path:
+            nk = _norm_path_key(grp.canonical_path)
+            if nk:
+                canonical_norms.add(nk)
+            ak = _abs_norm_key(grp.canonical_path)
+            if ak:
+                canonical_norms.add(ak)
+
+    # Unconditionally protect ALL original task source blueprint inputs so Tab 2 can never move them.
+    protected_source_norms: Set[str] = set()
+    for t in all_tasks:
+        for attr in _TASK_SOURCE_INPUT_ATTRS:
+            raw = (getattr(t, attr, "") or "").strip()
+            if not raw:
+                continue
+            nk = _norm_path_key(raw)
+            if nk:
+                protected_source_norms.add(nk)
+            ak = _abs_norm_key(raw)
+            if ak:
+                protected_source_norms.add(ak)
+
+    batch_dir = _new_batch_dir_path(q_root)
+    seen_moved_norms: Set[str] = set()
+    recorded_shared: Set[str] = set()
+    recorded_missing: Set[str] = set()
+
+    for grp in groups:
+        master_dno = _extract_disk_model_drawing_no(grp.canonical_path) if grp.canonical_path else ""
+        for raw_dup in grp.duplicate_paths:
+            cleaned = (raw_dup or "").strip()
+            if not cleaned:
+                continue
+
+            if _is_link_or_reparse_point(cleaned):
+                report.skipped_locked.append((cleaned, "跳过符号链接或联接点（安全保护）"))
+                continue
+
+            nk = _norm_path_key(cleaned)
+            ak = _abs_norm_key(cleaned)
+            if nk and nk in seen_moved_norms:
+                continue
+
+            if (
+                (nk and nk in canonical_norms)
+                or (ak and ak in canonical_norms)
+                or (nk and nk in protected_source_norms)
+                or (ak and ak in protected_source_norms)
+            ):
+                key = nk or ak or cleaned
+                if key not in recorded_shared:
+                    recorded_shared.add(key)
+                    report.skipped_shared.append(cleaned)
+                continue
+
+            src_path = Path(cleaned)
+            try:
+                exists = src_path.exists()
+            except OSError as exc:
+                report.skipped_locked.append((cleaned, str(exc)))
+                continue
+
+            if not exists:
+                key = nk or ak or cleaned
+                if key not in recorded_missing:
+                    recorded_missing.add(key)
+                    report.skipped_missing.append(cleaned)
+                continue
+
+            if not src_path.is_file() or _is_path_inside(src_path, q_root):
+                continue
+
+            try:
+                resolved_src = src_path.resolve()
+                file_md5, file_size, _mtime_ns = _compute_file_md5(resolved_src)
+                parent_hint = _sanitize_path_segment(resolved_src.parent.name or grp.group_id, fallback="models")
+                dst_dir = batch_dir / _QUARANTINE_MODELS_SUBDIR / parent_hint
+                dst_path = _allocate_unique_dest(dst_dir, resolved_src.name)
+                _safe_move_file(resolved_src, dst_path)
+            except (PermissionError, OSError) as exc:
+                report.skipped_locked.append((cleaned, str(exc)))
+                continue
+
+            entry = QuarantineFileEntry(
+                category="model_3d_or_drawing",
+                original_path=str(resolved_src),
+                quarantined_path=str(dst_path.resolve()),
+                file_size=file_size,
+                file_md5=file_md5,
+                task_id="",
+                drawing_number=_extract_disk_model_drawing_no(str(resolved_src)),
+                group_id=grp.group_id,
+                master_drawing_number=master_dno,
+                master_path=grp.canonical_path,
+            )
+            report.moved_entries.append(entry)
+            if nk:
+                seen_moved_norms.add(nk)
+            if ak:
+                seen_moved_norms.add(ak)
+
+    if report.moved_entries:
+        manifest_path = _write_quarantine_manifest(
+            batch_dir,
+            q_root,
+            report.moved_entries,
+            active_package_root=active_package_root,
+        )
+        report.batch_dir = str(batch_dir.resolve())
+        report.manifest_path = str(manifest_path.resolve())
+    else:
+        _prune_empty_dirs(batch_dir, remove_root_if_empty=True)
+        report.batch_dir = ""
+        report.manifest_path = ""
+
+    return report
+
+
+def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]:
+    """List quarantine batches under `quarantine_root`, newest-first, skipping corrupt/linked dirs."""
+    if not quarantine_root or not str(quarantine_root).strip():
+        return []
+    q_root = Path(str(quarantine_root).strip())
+    if not q_root.is_dir() or _is_link_or_reparse_point(q_root):
+        return []
+
+    batches: List[Dict[str, Any]] = []
+    try:
+        with os.scandir(q_root) as entries:
+            dir_entries = list(entries)
+    except OSError:
+        return []
+
+    for entry in dir_entries:
+        b_path = Path(entry.path)
+        if _is_link_or_reparse_point(b_path):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+
+        manifest_path = b_path / QUARANTINE_MANIFEST_NAME
+        if _is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
+            continue
+
+        try:
+            raw_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            logger.debug("跳过损坏的隔离清单 %s: %s", manifest_path, exc)
+            continue
+
+        if not isinstance(raw_data, dict):
+            continue
+        raw_entries = raw_data.get("entries")
+        if not isinstance(raw_entries, list):
+            continue
+
+        b_resolved = b_path.resolve()
+        manifest_resolved = manifest_path.resolve()
+        total_count = 0
+        restorable_count = 0
+        source_count = 0
+        model_count = 0
+
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            total_count += 1
+            cat = str(item.get("category") or "")
+            if cat == "source_drawing":
+                source_count += 1
+            elif cat == "model_3d_or_drawing":
+                model_count += 1
+
+            q_raw = str(item.get("quarantined_path") or "").strip()
+            if not q_raw or "\x00" in q_raw or ".." in Path(q_raw).parts:
+                continue
+            q_cand = Path(q_raw)
+            if not q_cand.is_absolute():
+                q_cand = b_resolved / q_cand
+            if _is_link_or_reparse_point(q_cand) or _has_symlink_component_under(b_resolved, q_cand):
+                continue
+            try:
+                q_res = q_cand.resolve()
+            except (OSError, ValueError):
+                continue
+            if (
+                q_res.is_relative_to(b_resolved)
+                and q_res != b_resolved
+                and q_res != manifest_resolved
+                and not _has_symlink_component_under(b_resolved, q_res)
+                and q_res.is_file()
+            ):
+                restorable_count += 1
+
+        batches.append(
+            {
+                "batch_dir": str(b_resolved),
+                "batch_name": str(raw_data.get("batch_name") or b_resolved.name),
+                "created_at": str(raw_data.get("created_at") or ""),
+                "total_count": total_count,
+                "restorable_count": restorable_count,
+                "source_count": source_count,
+                "model_count": model_count,
+            }
+        )
+
+    batches.sort(key=lambda item: (item["created_at"], item["batch_name"]), reverse=True)
+    return batches
+
+
+def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
+    """Safely restore quarantined files back to their original paths with traversal & conflict guards."""
+    b_path = Path(str(batch_dir or "").strip())
+    report = RestoreQuarantineReport(batch_dir=str(b_path))
+
+    if not str(b_path) or _is_link_or_reparse_point(b_path) or not b_path.is_dir():
+        report.failed.append((str(b_path), "隔离批次目录不存在或为非法符号链接/联接点"))
+        return report
+
+    b_root = b_path.resolve()
+    report.batch_dir = str(b_root)
+    manifest_path = b_root / QUARANTINE_MANIFEST_NAME
+    if _is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
+        report.failed.append((str(manifest_path), f"缺少有效的隔离清单 {QUARANTINE_MANIFEST_NAME}"))
+        return report
+
+    manifest_resolved = manifest_path.resolve()
+    try:
+        raw_data = json.loads(manifest_resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        report.failed.append((str(manifest_resolved), f"无法解析隔离清单：{exc}"))
+        return report
+
+    if not isinstance(raw_data, dict) or not isinstance(raw_data.get("entries"), list):
+        report.failed.append((str(manifest_resolved), "隔离清单格式无效（缺少 entries 列表）"))
+        return report
+
+    remaining_entries: List[Any] = []
+
+    for item in raw_data["entries"]:
+        if not isinstance(item, dict):
+            report.failed.append(("", "隔离清单包含非对象条目"))
+            remaining_entries.append(item)
+            continue
+
+        q_raw = str(item.get("quarantined_path") or "").strip()
+        orig_raw = str(item.get("original_path") or "").strip()
+
+        # 1. Strict quarantined_path containment & symlink validation
+        if not q_raw or "\x00" in q_raw or ".." in Path(q_raw).parts:
+            report.failed.append((q_raw or "<empty>", "隔离文件路径无效或包含目录穿越段"))
+            remaining_entries.append(item)
+            continue
+
+        q_cand = Path(q_raw)
+        if not q_cand.is_absolute():
+            q_cand = b_root / q_cand
+
+        if _is_link_or_reparse_point(q_cand) or _has_symlink_component_under(b_root, q_cand):
+            report.failed.append((q_raw, "隔离路径为符号链接/联接点或越出批次目录，拒绝还原"))
+            remaining_entries.append(item)
+            continue
+
+        try:
+            q_resolved = q_cand.resolve()
+        except (OSError, ValueError) as exc:
+            report.failed.append((q_raw, f"隔离路径解析失败：{exc}"))
+            remaining_entries.append(item)
+            continue
+
+        if (
+            not q_resolved.is_relative_to(b_root)
+            or q_resolved == b_root
+            or q_resolved == manifest_resolved
+            or _has_symlink_component_under(b_root, q_resolved)
+        ):
+            report.failed.append((q_raw, "路径越界：拒绝还原隔离批次目录之外的文件"))
+            remaining_entries.append(item)
+            continue
+
+        # 2. Strict original_path validation
+        if not orig_raw or "\x00" in orig_raw:
+            report.failed.append((orig_raw or "<empty>", "原始路径为空或包含非法字符"))
+            remaining_entries.append(item)
+            continue
+        orig_path = Path(orig_raw)
+        if not orig_path.is_absolute() or ".." in orig_path.parts:
+            report.failed.append((orig_raw, "原始路径不是合法绝对路径或包含目录穿越段"))
+            remaining_entries.append(item)
+            continue
+
+        if _is_link_or_reparse_point(orig_path):
+            report.failed.append((orig_raw, "原始目标路径为符号链接或联接点，拒绝覆盖"))
+            remaining_entries.append(item)
+            continue
+
+        # 3. Check quarantined source exists
+        if not q_resolved.exists():
+            report.skipped_missing.append(q_raw)
+            remaining_entries.append(item)
+            continue
+        if not q_resolved.is_file():
+            report.failed.append((q_raw, "隔离路径不是常规文件"))
+            remaining_entries.append(item)
+            continue
+
+        # 4. Never overwrite existing target file
+        if orig_path.exists():
+            report.skipped_conflict.append((orig_raw, q_raw))
+            remaining_entries.append(item)
+            continue
+
+        if _has_reparse_ancestor(orig_path):
+            report.failed.append((orig_raw, "目标路径包含符号链接或联接点祖先目录，拒绝写入"))
+            remaining_entries.append(item)
+            continue
+
+        # 5. Safe move back
+        try:
+            orig_path.parent.mkdir(parents=True, exist_ok=True)
+            _safe_move_file(q_resolved, orig_path)
+            report.restored_count += 1
+        except (PermissionError, OSError) as exc:
+            report.failed.append((orig_raw, str(exc)))
+            remaining_entries.append(item)
+
+    # Prune empty subdirectories and atomically update or retire manifest
+    _prune_empty_dirs(b_root, remove_root_if_empty=False)
+    if len(remaining_entries) == 0:
+        try:
+            if manifest_resolved.exists():
+                manifest_resolved.unlink()
+        except OSError as exc:
+            report.failed.append((str(manifest_resolved), f"清理隔离清单失败：{exc}"))
+        _prune_empty_dirs(b_root, remove_root_if_empty=True)
+    else:
+        raw_data["entries"] = remaining_entries
+        raw_data["updated_at"] = _now_iso()
+        try:
+            atomic_write_text(
+                manifest_resolved,
+                json.dumps(raw_data, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            report.failed.append((str(manifest_resolved), f"更新隔离清单失败：{exc}"))
+
+    return report

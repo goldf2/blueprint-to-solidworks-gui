@@ -3209,7 +3209,7 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                          patch.object(
                              AntigravityCLIAgent,
                              "cancel_all_running",
-                             side_effect=lambda: stop_calls.append("cancel_all_running"),
+                             side_effect=lambda *_a, **_kw: stop_calls.append("cancel_all_running"),
                          ):
                         win._stop_queues()
                     self.assertTrue(ev_stop.is_set())
@@ -7662,10 +7662,12 @@ class TestHardeningRegressions(unittest.TestCase):
                         win._refresh_selection_and_pipeline_counts()
                         self.assertEqual(mock_get.call_count, 0)
 
-                    # 3) Batch _dispatch_sw saves state once
-                    with patch.object(win, "_save_state", wraps=win._save_state) as mock_save:
+                    # 3) Batch _dispatch_sw schedules non-blocking debounced state save once
+                    with patch.object(win, "_save_state", wraps=win._save_state) as mock_save, \
+                         patch.object(win, "_schedule_save_state", wraps=win._schedule_save_state) as mock_sched:
                         win._dispatch_sw([t1, t2])
-                        self.assertEqual(mock_save.call_count, 1)
+                        self.assertEqual(mock_save.call_count, 0)
+                        self.assertEqual(mock_sched.call_count, 1)
 
                     # 4) auto_qa_after_sw skipped silently in 3D-only mode without popup
                     win.cfg.auto_qa_after_sw = True
@@ -8466,6 +8468,7 @@ class TestProjectPackageAndReconciliation(unittest.TestCase):
                     tm.spec_json = self._sample_spec("M-09", "改版件").model_dump_json(indent=2)
                     tm.analyze_status = "完成"
                     win2._refresh_task_row(tm.task_id)
+                    win2._save_state()
                     # Clear tasks, modify image bytes, re-import -> MD5 changed!
                     win2.tasks.clear()
                     win2.task_map.clear()
@@ -21027,7 +21030,7 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
             parse_version,
         )
 
-        self.assertEqual(APP_VERSION, "1.3.0-rc.1")
+        self.assertEqual(APP_VERSION, "1.3.1-rc.1")
         self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
 
         # Backward-compatible parse_version ignoring +build and -prerelease
@@ -21944,6 +21947,2387 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
                     "treatment_catalog.json",
                 ):
                     self.assertIn(cfg_json, spec_txt)
+
+
+class TestV130Rc2HotfixSettingsAndAntiFreeze(unittest.TestCase):
+    """v1.3.0-rc.2 hotfix regression suite: SettingsDialog theme/clipping pixels & GUI anti-freeze."""
+
+    def test_settings_dialog_dark_light_pixels_and_zero_horizontal_overflow(self):
+        from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
+        from bp2sw.gui.settings_dialog import SettingsDialog
+        from bp2sw.gui.styles import THEMES, get_theme_qss
+
+        app = QApplication.instance() or QApplication([])
+        prev_qss = app.styleSheet()
+        try:
+            for tid, pal in THEMES.items():
+                qss = get_theme_qss(tid)
+                self.assertIn("QToolTip", qss)
+                self.assertIn("QScrollArea#settingsScroll", qss)
+                app.setStyleSheet(qss)
+                dlg = SettingsDialog(AppConfig(theme=tid))
+                try:
+                    dlg.resize(820, 740)
+                    dlg.show()
+                    app.processEvents()
+                    self.assertEqual(dlg.tabs.count(), 3)
+                    for tab_idx in range(dlg.tabs.count()):
+                        dlg.tabs.setCurrentIndex(tab_idx)
+                        app.processEvents()
+                        scroll = dlg.tabs.widget(tab_idx)
+                        self.assertIsInstance(scroll, QScrollArea)
+                        engines = ["antigravity_cli", "openai_api", "codex_cli"] if tab_idx == 0 else [None]
+                        for eng in engines:
+                            if eng is not None:
+                                dlg.cb_engine.setCurrentIndex(dlg._engine_keys.index(eng))
+                                app.processEvents()
+                            self.assertEqual(
+                                scroll.horizontalScrollBar().maximum(),
+                                0,
+                                f"Horizontal overflow in theme={tid} tab={tab_idx} engine={eng}",
+                            )
+                            vp = scroll.viewport()
+                            self.assertIsNotNone(vp)
+                            img = vp.grab().toImage()
+                            self.assertGreater(img.width(), 100)
+                            self.assertGreater(img.height(), 100)
+                            lums = []
+                            for x in range(2, min(11, img.width())):
+                                for y in range(2, min(img.height() - 2, 220), 8):
+                                    c = img.pixelColor(x, y)
+                                    lums.append(0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue())
+                            avg_lum = sum(lums) / len(lums)
+                            if pal.is_light:
+                                self.assertGreater(
+                                    avg_lum,
+                                    200.0,
+                                    f"Light theme {tid} tab={tab_idx} eng={eng} too dark: {avg_lum:.1f}",
+                                )
+                            else:
+                                self.assertLess(
+                                    avg_lum,
+                                    70.0,
+                                    f"Dark theme {tid} tab={tab_idx} eng={eng} rendered light/white: {avg_lum:.1f}",
+                                )
+                            # Confirm no visible push button is clipped past the right viewport edge
+                            for btn in scroll.widget().findChildren(QPushButton):
+                                if btn.isVisible():
+                                    br = btn.mapTo(vp, btn.rect().bottomRight())
+                                    self.assertLessEqual(
+                                        br.x(),
+                                        vp.width() + 1,
+                                        f"Clipped button {btn.text()!r} in theme={tid} tab={tab_idx} eng={eng}",
+                                    )
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+        finally:
+            app.setStyleSheet(prev_qss)
+
+    def test_project_package_incremental_save_tasks_and_spec_sync(self):
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_dir = root / "IncrSave.bp2sw"
+            with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                tasks: List[TaskRecord] = []
+                for i in range(50):
+                    dno = f"INC-{i:03d}"
+                    spec = BlueprintSpec(
+                        drawing_number=dno,
+                        part_name=f"零件{i}",
+                        material="45钢",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=100.0 + i, width_mm=60.0, thickness_mm=10.0),
+                    )
+                    tasks.append(
+                        TaskRecord(
+                            task_id=f"tid_{i:03d}",
+                            drawing_number=dno,
+                            part_name=f"零件{i}",
+                            material="45钢",
+                            image_path=str(pkg.sources_dir / f"{dno}.png"),
+                            source_path=str(pkg.sources_dir / f"{dno}.png"),
+                            spec_json=spec.model_dump_json(indent=2),
+                            analyze_status="完成",
+                        )
+                    )
+
+                # Initial save writes all 50 spec JSONs & rows
+                spec_map_1 = pkg.save_tasks(tasks)
+                self.assertEqual(len(spec_map_1), 50)
+                unchanged_0_path = pkg.specs_dir / "INC-000.json"
+                unchanged_49_path = pkg.specs_dir / "INC-049.json"
+                mutated_17_path = pkg.specs_dir / "INC-017.json"
+                self.assertTrue(unchanged_0_path.is_file())
+                self.assertTrue(mutated_17_path.is_file())
+                mtime_0_before = unchanged_0_path.stat().st_mtime_ns
+                mtime_49_before = unchanged_49_path.stat().st_mtime_ns
+
+                # Mutate ONLY 1 task -> spy BlueprintSpec.model_validate_json must be called ONCE (not 50!)
+                spec_17_new = BlueprintSpec(
+                    drawing_number="INC-017",
+                    part_name="改版零件17",
+                    material="Q235-A",
+                    category="plate_with_holes",
+                    plate=PlateSpec(length_mm=222.0, width_mm=80.0, thickness_mm=12.0),
+                )
+                tasks[17].part_name = "改版零件17"
+                tasks[17].material = "Q235-A"
+                tasks[17].spec_json = spec_17_new.model_dump_json(indent=2)
+
+                with patch.object(
+                    BlueprintSpec,
+                    "model_validate_json",
+                    wraps=BlueprintSpec.model_validate_json,
+                ) as spy_val:
+                    pkg.save_tasks(tasks)
+                    self.assertEqual(spy_val.call_count, 1)
+
+                # Unchanged spec files were NOT rewritten
+                self.assertEqual(unchanged_0_path.stat().st_mtime_ns, mtime_0_before)
+                self.assertEqual(unchanged_49_path.stat().st_mtime_ns, mtime_49_before)
+                self.assertIn("改版零件17", mutated_17_path.read_text(encoding="utf-8"))
+
+                # Reload from SQLite confirms mutated row persisted accurately
+                reloaded = pkg.load_tasks(reingest_missing_previews=False)
+                self.assertEqual(len(reloaded), 50)
+                self.assertEqual(reloaded[17].part_name, "改版零件17")
+                self.assertEqual(reloaded[17].material, "Q235-A")
+
+                # No-op save skips validation completely
+                with patch.object(
+                    BlueprintSpec,
+                    "model_validate_json",
+                    wraps=BlueprintSpec.model_validate_json,
+                ) as spy_noop:
+                    pkg.save_tasks(tasks)
+                    self.assertEqual(spy_noop.call_count, 0)
+
+                # External deletion & external tampering on disk are detected and repaired by sync_spec_files
+                unchanged_0_path.unlink()
+                unchanged_49_path.write_text('{"tampered": true}', encoding="utf-8")
+                pkg.sync_spec_files(tasks)
+                self.assertTrue(unchanged_0_path.is_file())
+                self.assertEqual(unchanged_0_path.read_text(encoding="utf-8"), tasks[0].spec_json)
+                self.assertEqual(unchanged_49_path.read_text(encoding="utf-8"), tasks[49].spec_json)
+
+                # Deleting 1 task removes DB row and prunes its stale spec JSON
+                removed = tasks.pop(10)
+                removed_spec_file = pkg.specs_dir / f"{removed.drawing_number}.json"
+                self.assertTrue(removed_spec_file.is_file())
+                pkg.save_tasks(tasks)
+                self.assertFalse(removed_spec_file.exists())
+                self.assertEqual(len(pkg.load_tasks(reingest_missing_previews=False)), 49)
+
+                # to_rel_path fast path safety: accepts inside paths, rejects traversal & sibling-prefix dirs
+                self.assertEqual(
+                    pkg.to_rel_path(str(pkg.sources_dir / "INC-001.png")),
+                    "00_原始图纸_Sources/INC-001.png",
+                )
+                self.assertEqual(pkg.to_rel_path(str(pkg.root / ".." / "escape.png")), "")
+                sibling_evil = root / f"{pkg.root.name}_evil" / "x.png"
+                self.assertEqual(pkg.to_rel_path(str(sibling_evil)), "")
+
+    def test_mainwindow_hot_row_refresh_nonblocking_save_panel_sig_and_editor_guard(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            pkg_dir = root / "Hot150.bp2sw"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    pkg = win.create_project_package(pkg_dir, project_name="Hot150")
+                    tasks: List[TaskRecord] = []
+                    for i in range(150):
+                        dno = f"H-{i:03d}"
+                        spec = BlueprintSpec(
+                            drawing_number=dno,
+                            part_name=f"件{i}",
+                            material="Q235-A",
+                            category="plate_with_holes",
+                            plate=PlateSpec(length_mm=50.0, width_mm=40.0, thickness_mm=5.0),
+                        )
+                        tasks.append(
+                            TaskRecord(
+                                task_id=f"h_{i:03d}",
+                                drawing_number=dno,
+                                part_name=f"件{i}",
+                                material="Q235-A",
+                                image_path=str(pkg.sources_dir / f"{dno}.png"),
+                                source_path=str(pkg.sources_dir / f"{dno}.png"),
+                                spec_json=spec.model_dump_json(indent=2),
+                                analyze_status="完成",
+                            )
+                        )
+                    win.tasks = tasks
+                    win.task_map = {t.task_id: t for t in tasks}
+                    win._rebuild_table()
+                    win._save_state()
+
+                    # Select task 0 so _show_task_details populates editors once
+                    win.current_task_id = tasks[0].task_id
+                    win._show_task_details(tasks[0])
+
+                    # Mutate non-structural note on task 0 and trigger _refresh_task_row
+                    tasks[0].notes = "热更新备注"
+                    with patch.object(pkg, "save_tasks", wraps=pkg.save_tasks) as spy_save_tasks, \
+                         patch.object(win.project_panel.tree, "clear", wraps=win.project_panel.tree.clear) as spy_tree_clear, \
+                         patch.object(win.ed_spec_json, "setPlainText", wraps=win.ed_spec_json.setPlainText) as spy_set_spec, \
+                         patch.object(win.ed_custom_script, "setPlainText", wraps=win.ed_custom_script.setPlainText) as spy_set_script, \
+                         patch.object(win.txt_qa_report, "setPlainText", wraps=win.txt_qa_report.setPlainText) as spy_set_qa:
+                        win._refresh_task_row(tasks[0].task_id)
+                        # 1) No synchronous SQLite save on hot path; debounced timer scheduled instead
+                        self.assertEqual(spy_save_tasks.call_count, 0)
+                        self.assertTrue(win._save_state_timer.isActive())
+                        self.assertTrue(win._state_dirty)
+                        # 2) Deferred UI refresh scheduled
+                        self.assertTrue(win._deferred_ui_refresh_timer.isActive())
+                        # 3) Unchanged QPlainTextEdits skipped redundant setPlainText reflows
+                        self.assertEqual(spy_set_spec.call_count, 0)
+                        self.assertEqual(spy_set_script.call_count, 0)
+                        self.assertEqual(spy_set_qa.call_count, 0)
+
+                        # 4) Flushing deferred UI refresh with unchanged structural signature skips tree.clear()
+                        win._flush_deferred_ui_refresh()
+                        self.assertEqual(spy_tree_clear.call_count, 0)
+
+                    # 5) Async debounced flush persists off main thread into SQLite
+                    win._flush_save_state_async()
+                    win._wait_for_async_save_state(timeout_s=5.0)
+                    reloaded_async = pkg.load_tasks(reingest_missing_previews=False)
+                    self.assertEqual(reloaded_async[0].notes, "热更新备注")
+
+                    # 6) Explicit synchronous _save_state flushes cleanly & deterministically
+                    tasks[1].notes = "同步刷盘备注"
+                    win._schedule_save_state()
+                    win._save_state()
+                    self.assertFalse(win._state_dirty)
+                    reloaded_sync = pkg.load_tasks(reingest_missing_previews=False)
+                    self.assertEqual(reloaded_sync[1].notes, "同步刷盘备注")
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_cancel_all_running_nonblocking_terminates_procs_in_parallel(self):
+        import threading
+        import time as _time
+        import bp2sw.antigravity_agent as agy_mod
+        import bp2sw.openai_agent as oai_mod
+
+        for mod, cls in (
+            (agy_mod, agy_mod.AntigravityCLIAgent),
+            (oai_mod, oai_mod.CodexCLIAgent),
+        ):
+            cls.reset_cancel()
+            fake_procs = [object() for _ in range(4)]
+            killed: List[object] = []
+            kill_lock = threading.Lock()
+            all_done = threading.Event()
+
+            def _slow_kill(proc, _killed=killed, _lock=kill_lock, _done=all_done):
+                _time.sleep(0.25)
+                with _lock:
+                    _killed.append(proc)
+                    if len(_killed) == 4:
+                        _done.set()
+
+            with cls._proc_lock:
+                cls._active_procs.clear()
+                cls._active_procs.update(fake_procs)
+
+            try:
+                with patch.object(mod, "_kill_process_tree", side_effect=_slow_kill):
+                    t0 = _time.monotonic()
+                    cls.cancel_all_running(blocking=False)
+                    elapsed_ms = (_time.monotonic() - t0) * 1000.0
+                    self.assertLess(
+                        elapsed_ms,
+                        100.0,
+                        f"{cls.__name__}.cancel_all_running(blocking=False) took {elapsed_ms:.1f}ms",
+                    )
+                    self.assertTrue(cls.is_cancelled())
+                    with cls._proc_lock:
+                        self.assertEqual(len(cls._active_procs), 0)
+                    self.assertTrue(
+                        all_done.wait(timeout=2.0),
+                        f"{cls.__name__} background kills did not complete in time",
+                    )
+                    self.assertEqual(len(killed), 4)
+            finally:
+                cls.reset_cancel()
+                with cls._proc_lock:
+                    cls._active_procs.clear()
+
+    def test_large_package_import_batch_uses_background_archive_worker(self):
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            src_dir = root / "incoming"
+            src_dir.mkdir()
+            pkg_dir = root / "BgArchive.bp2sw"
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    pkg = win.create_project_package(pkg_dir, project_name="BgArchive")
+                    batch: List[TaskRecord] = []
+                    for i in range(8):
+                        fp = src_dir / f"BG-{i:02d}.png"
+                        fp.write_bytes(f"fake-png-bytes-{i}".encode("utf-8"))
+                        t = TaskRecord(
+                            task_id=f"bg_{i:02d}",
+                            drawing_number=f"BG-{i:02d}",
+                            image_path=str(fp),
+                            source_path=str(fp),
+                            source_kind="image",
+                        )
+                        win.tasks.append(t)
+                        win.task_map[t.task_id] = t
+                        batch.append(t)
+
+                    win._current_import_tasks = list(batch)
+                    win._current_import_scanned_dirs = [str(src_dir)]
+                    win._on_import_batch_finished(added=8, failed=0, cancelled=False)
+
+                    # Should have spawned background PackageReconcileArchiveWorker
+                    self.assertIsNotNone(win._archive_worker)
+                    deadline = _time.monotonic() + 5.0
+                    while win._archive_worker is not None and _time.monotonic() < deadline:
+                        app.processEvents()
+                        _time.sleep(0.02)
+                    app.processEvents()
+
+                    self.assertIsNone(win._archive_worker)
+                    self.assertEqual(len(win.tasks), 8)
+                    for t in win.tasks:
+                        self.assertTrue(
+                            Path(t.source_path).resolve().is_relative_to(pkg.sources_dir.resolve()),
+                            f"Task {t.task_id} was not archived into package sources: {t.source_path}",
+                        )
+                        self.assertTrue(Path(t.source_path).is_file())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_windows_junction_rejected_by_to_rel_path_and_sync_spec_files(self):
+        import subprocess
+        from bp2sw.project_store import EquipmentProjectPackage, ProjectStoreError
+
+        if sys.platform != "win32":
+            self.skipTest("Windows NTFS junction test requires win32")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_src = root / "outside_src"
+            outside_src.mkdir()
+            outside_file = outside_src / "escape.png"
+            outside_file.write_bytes(b"outside")
+
+            outside_specs = root / "outside_specs"
+            outside_specs.mkdir()
+
+            pkg_dir = root / "JuncTest.bp2sw"
+            junc_src = pkg_dir / "00_原始图纸_Sources" / "evil_junction"
+            with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_src), str(outside_src)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res.returncode, 0, f"mklink /J failed: {res.returncode}")
+                try:
+                    # 1) to_rel_path MUST fail closed (return "") for junction dir and files inside it
+                    self.assertEqual(pkg.to_rel_path(str(junc_src)), "")
+                    self.assertEqual(pkg.to_rel_path(str(junc_src / "escape.png")), "")
+                    self.assertEqual(pkg.to_rel_path(str(junc_src / "nonexistent.png")), "")
+                finally:
+                    if junc_src.exists():
+                        os.rmdir(junc_src)
+
+                # 2) Replacing specs_dir with a junction pointing outside pkg.root MUST raise ProjectStoreError
+                os.rmdir(pkg.specs_dir)
+                res2 = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(pkg.specs_dir), str(outside_specs)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res2.returncode, 0, f"mklink /J specs failed: {res2.returncode}")
+                try:
+                    spec = BlueprintSpec(
+                        drawing_number="JUNC-01",
+                        part_name="板",
+                        material="Q235-A",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=50.0, width_mm=30.0, thickness_mm=5.0),
+                    )
+                    t = TaskRecord(
+                        task_id="jt1",
+                        drawing_number="JUNC-01",
+                        image_path="",
+                        spec_json=spec.model_dump_json(),
+                    )
+                    with self.assertRaises(ProjectStoreError):
+                        pkg.sync_spec_files([t])
+                    self.assertEqual(list(outside_specs.iterdir()), [])
+                finally:
+                    if pkg.specs_dir.exists():
+                        os.rmdir(pkg.specs_dir)
+
+    def test_rework_r1_stale_archive_worker_signals_and_wait_timeout_safety(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import ReconciliationReport
+        from bp2sw.workers import PackageReconcileResult
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    win.create_project_package(root / "StaleSig.bp2sw", project_name="StaleSig")
+                    active_w = MagicMock()
+                    active_w.is_cancelled.return_value = False
+                    active_w.isRunning.return_value = True
+                    active_w.wait.return_value = False
+                    active_w.shutdown.return_value = True
+                    win._archive_worker = active_w
+                    win._set_job_running("archive", "__archive__", "进行中...", reset_start=True)
+                    cur_gen = win._package_scope_generation
+
+                    # 1) Stale-generation finished/failed MUST NOT clobber active_w or running_jobs
+                    stale_res = PackageReconcileResult(
+                        batch_tasks=[],
+                        initial_by_id={},
+                        report=ReconciliationReport(),
+                        orig_name_low_by_id={},
+                        auto_guessed_ids=set(),
+                        copied_count=0,
+                        copy_errors=[],
+                        already_in_tasks=True,
+                        cancelled=False,
+                    )
+                    win._on_package_archive_finished(cur_gen - 1, stale_res)
+                    win._on_package_archive_failed(cur_gen - 1, "stale err")
+                    self.assertIs(win._archive_worker, active_w)
+                    active_w.deleteLater.assert_not_called()
+                    self.assertIn(("archive", "__archive__"), win._running_jobs)
+
+                    # 2) Cancelled worker or mismatched sender progress MUST NOT re-insert running_jobs
+                    active_w.is_cancelled.return_value = True
+                    win._clear_job_running("archive", "__archive__")
+                    win._on_package_archive_progress(1, 5, "a.png")
+                    self.assertNotIn(("archive", "__archive__"), win._running_jobs)
+
+                    # 3) If wait(2000) returns False on active finish, retire instead of deleteLater()
+                    active_w.is_cancelled.return_value = False
+                    with patch.object(mw_mod, "_retire_qthread") as mock_retire:
+                        win._on_package_archive_failed(cur_gen, "boom")
+                        mock_retire.assert_called_once_with(active_w)
+                        active_w.deleteLater.assert_not_called()
+                    self.assertIsNone(win._archive_worker)
+                    self.assertNotIn(("archive", "__archive__"), win._running_jobs)
+
+                    # 4) Progress after shutdown MUST NOT stick marquee progress bar
+                    win._on_package_archive_progress(2, 5, "late.png")
+                    self.assertNotIn(("archive", "__archive__"), win._running_jobs)
+                finally:
+                    win._archive_worker = None
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_archive_commit_preserves_concurrent_edits_and_serializes_raster_import(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import ReconciliationReport
+        from bp2sw.workers import PackageReconcileResult
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    pkg = win.create_project_package(root / "ConcurrentEdit.bp2sw", project_name="ConcurrentEdit")
+
+                    # Pre-existing task with same MD5 as t1 to test active-task dedup guard
+                    t_pre = TaskRecord(
+                        task_id="pre_dup",
+                        drawing_number="PRE-01",
+                        image_path=str(pkg.sources_dir / "P1.png"),
+                        source_path=str(pkg.sources_dir / "P1.png"),
+                        file_md5="1" * 32,
+                    )
+                    t0 = TaskRecord(task_id="ce0", drawing_number="CE-00", image_path="/ext/0.png", source_path="/ext/0.png")
+                    t1 = TaskRecord(task_id="ce1", drawing_number="CE-01", image_path="/ext/1.png", source_path="/ext/1.png")
+                    t2 = TaskRecord(task_id="ce2", drawing_number="CE-02", image_path="/ext/2.png", source_path="/ext/2.png")
+                    t3 = TaskRecord(task_id="ce3", drawing_number="CE-03", image_path="/ext/3.png", source_path="/ext/3.png")
+                    win.tasks = [t_pre, t0, t1, t2, t3]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    initial_by_id = {t.task_id: t.model_copy(deep=True) for t in (t0, t1, t2, t3)}
+
+                    # Simulate worker output snapshots (archived paths + MD5s + cached spec on t3)
+                    a0 = t0.model_copy(deep=True)
+                    a0.source_path = str(pkg.sources_dir / "0.png")
+                    a0.image_path = a0.source_path
+                    a0.file_md5 = "0" * 32
+                    a0.md5_state = "new"
+
+                    a1 = t1.model_copy(deep=True)
+                    a1.source_path = str(pkg.sources_dir / "1.png")
+                    a1.image_path = a1.source_path
+                    a1.file_md5 = "1" * 32  # collides with t_pre, but t1 is actively analyzing!
+                    a1.md5_state = "new"
+
+                    a2 = t2.model_copy(deep=True)
+                    a2.source_path = str(pkg.sources_dir / "2.png")
+                    a2.image_path = a2.source_path
+                    a2.file_md5 = "2" * 32
+                    a2.md5_state = "new"
+
+                    spec_cached = BlueprintSpec(
+                        drawing_number="CE-03",
+                        part_name="缓存件",
+                        material="304",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=40.0, width_mm=20.0, thickness_mm=4.0),
+                    ).model_dump_json()
+                    a3 = t3.model_copy(deep=True)
+                    a3.source_path = str(pkg.sources_dir / "3.png")
+                    a3.image_path = a3.source_path
+                    a3.file_md5 = "3" * 32
+                    a3.md5_state = "exact"
+                    a3.spec_json = spec_cached
+                    a3.analyze_status = "已缓存(MD5)"
+                    a3.part_name = "缓存件"
+
+                    # Meanwhile on GUI thread, user edits t0 (tags/group/BOM/notes), starts AI on t1, finishes AI on t2!
+                    t0.tags = ["紧急"]
+                    t0.custom_group = "主轴"
+                    t0.notes = "人工备注"
+                    t0.bom_qty = "4"
+                    t0.bom_weight_kg = 12.5
+                    t0.part_name = "法兰"
+                    t0.material = "45钢"
+
+                    t1.analyze_status = "识图中..."
+                    spec_live_2 = BlueprintSpec(
+                        drawing_number="CE-02",
+                        part_name="刚识完件",
+                        material="Q235-A",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=80.0, width_mm=60.0, thickness_mm=8.0),
+                    ).model_dump_json()
+                    t2.spec_json = spec_live_2
+                    t2.analyze_status = "完成"
+                    t2.calculated_mass_kg = 3.2
+
+                    res = PackageReconcileResult(
+                        batch_tasks=[a0, a1, a2, a3],
+                        initial_by_id=initial_by_id,
+                        report=ReconciliationReport(),
+                        orig_name_low_by_id={"ce0": "0.png", "ce1": "1.png", "ce2": "2.png", "ce3": "3.png"},
+                        auto_guessed_ids=set(),
+                        copied_count=4,
+                        copy_errors=[],
+                        already_in_tasks=True,
+                        cancelled=False,
+                    )
+                    win._commit_archived_package_batch(res)
+
+                    # t0: archived path applied, ALL concurrent user/BOM edits preserved
+                    self.assertEqual(t0.source_path, str(pkg.sources_dir / "0.png"))
+                    self.assertEqual(t0.tags, ["紧急"])
+                    self.assertEqual(t0.custom_group, "主轴")
+                    self.assertEqual(t0.notes, "人工备注")
+                    self.assertEqual(t0.bom_qty, "4")
+                    self.assertEqual(t0.bom_weight_kg, 12.5)
+                    self.assertEqual(t0.part_name, "法兰")
+                    self.assertEqual(t0.material, "45钢")
+
+                    # t1: active AI task NOT clobbered and NOT dropped as duplicate
+                    self.assertIn("ce1", win.task_map)
+                    self.assertEqual(t1.source_path, str(pkg.sources_dir / "1.png"))
+                    self.assertEqual(t1.analyze_status, "识图中...")
+
+                    # t2: completed AI result preserved while source_path archived
+                    self.assertEqual(t2.source_path, str(pkg.sources_dir / "2.png"))
+                    self.assertEqual(t2.spec_json, spec_live_2)
+                    self.assertEqual(t2.analyze_status, "完成")
+                    self.assertEqual(t2.calculated_mass_kg, 3.2)
+
+                    # t3: unedited task received MD5 cache reconciliation cleanly
+                    self.assertEqual(t3.source_path, str(pkg.sources_dir / "3.png"))
+                    self.assertEqual(t3.spec_json, spec_cached)
+                    self.assertEqual(t3.analyze_status, "已缓存(MD5)")
+                    self.assertEqual(t3.part_name, "缓存件")
+
+                    # Raster batch arriving while archive_worker is running queues instead of running concurrently
+                    running_arch = MagicMock()
+                    running_arch.isRunning.return_value = True
+                    running_arch.wait.return_value = True
+                    win._archive_worker = running_arch
+                    raster_p = root / "late_raster.png"
+                    raster_p.write_bytes(b"png-bytes")
+                    with patch.object(win, "_reconcile_and_commit_imported_tasks") as mock_sync_rec:
+                        win._add_image_paths([str(raster_p)])
+                        mock_sync_rec.assert_not_called()
+                    self.assertEqual(len(win._pending_import_batches), 1)
+
+                    # Finishing active archive triggers _start_next_import_batch()
+                    with patch.object(win, "_start_next_import_batch") as mock_start_next:
+                        win._on_package_archive_finished(
+                            win._package_scope_generation,
+                            PackageReconcileResult(
+                                batch_tasks=[],
+                                initial_by_id={},
+                                report=ReconciliationReport(),
+                                orig_name_low_by_id={},
+                                auto_guessed_ids=set(),
+                                copied_count=0,
+                                copy_errors=[],
+                                already_in_tasks=True,
+                                cancelled=False,
+                            ),
+                        )
+                        mock_start_next.assert_called_once()
+                finally:
+                    win._archive_worker = None
+                    win._pending_import_batches.clear()
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_sync_fs_refresh_supersedes_inflight_async_fs_scan(self):
+        import threading
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.gui.project_panel as pp_mod
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_dir = root / "SyncSupersede.bp2sw"
+            panel = pp_mod.ProjectExplorerPanel()
+            try:
+                with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                    (pkg.sources_dir / "F1.png").write_bytes(b"1")
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[str(pkg_dir)],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                        async_fs=False,
+                    )
+                    self.assertEqual(panel.tree.topLevelItem(2).child(0).text(0), "00_原始图纸_Sources (1)")
+
+                    entered = threading.Event()
+                    release = threading.Event()
+                    orig_compute = pp_mod._compute_fs_snapshot
+                    stale_snapshot = orig_compute(pkg, [str(pkg_dir)])
+
+                    def _paused_async_compute(active_package, recent_packages):
+                        entered.set()
+                        release.wait(timeout=3.0)
+                        return stale_snapshot
+
+                    # Kick off async scan that captures stale count (1) and blocks before emitting
+                    with patch.object(pp_mod, "_compute_fs_snapshot", side_effect=_paused_async_compute):
+                        started = panel.request_async_fs_refresh(pkg, [str(pkg_dir)], throttle_s=0.0)
+                        self.assertTrue(started)
+                        self.assertTrue(entered.wait(timeout=2.0))
+
+                    # Add 2nd file and perform synchronous refresh -> immediately shows (2)
+                    (pkg.sources_dir / "F2.png").write_bytes(b"2")
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[str(pkg_dir)],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                        async_fs=False,
+                    )
+                    self.assertEqual(panel.tree.topLevelItem(2).child(0).text(0), "00_原始图纸_Sources (2)")
+
+                    # Release older async thread and process events -> stale (1) MUST be discarded!
+                    release.set()
+                    for _ in range(15):
+                        app.processEvents()
+                        _time.sleep(0.01)
+                    self.assertEqual(panel.tree.topLevelItem(2).child(0).text(0), "00_原始图纸_Sources (2)")
+            finally:
+                panel.close()
+                panel.deleteLater()
+                _drain_qt_deletes(app)
+
+
+class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
+    """v1.3.1-rc.1 suite: reversible duplicate quarantine, disk-model dedup, UI, and SW script progress_cb."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_fake_sw_cls(self, active_ids_ref=None):
+        active_set = active_ids_ref if active_ids_ref is not None else set()
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self):
+                pass
+
+            def shutdown(self, *_a):
+                return True
+
+            def update_config(self, *_a):
+                pass
+
+            def enqueue_check_connection(self):
+                return True
+
+            def enqueue_build(self, _task, **_kw):
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+            def is_building(self):
+                return bool(active_set)
+
+            def is_busy_with_builds(self):
+                return bool(active_set)
+
+            def active_build_task_id(self):
+                return next(iter(active_set), None)
+
+            def active_build_task_ids(self):
+                return set(active_set)
+
+            def pending_build_count(self):
+                return 0
+
+            def is_stopping(self):
+                return False
+
+        return _FakeSW
+
+    def test_quarantine_duplicate_tasks_master_shared_symlink_lock_crossdev_and_empty_cleanup(self):
+        import errno as _errno
+        import subprocess
+        from bp2sw import dedup as dedup_mod
+        from bp2sw.dedup import (
+            FOLDER_QUARANTINE_DIR_NAME,
+            PACKAGE_QUARANTINE_DIR_NAME,
+            QUARANTINE_MANIFEST_NAME,
+            find_duplicate_tasks,
+            quarantine_duplicate_tasks,
+            resolve_quarantine_root,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_root = root / "Demo.bp2sw"
+            out_dir = root / "OutDir"
+            self.assertEqual(
+                resolve_quarantine_root(active_package_root=pkg_root, output_dir=out_dir),
+                pkg_root.resolve() / PACKAGE_QUARANTINE_DIR_NAME,
+            )
+            self.assertEqual(
+                resolve_quarantine_root(active_package_root=None, output_dir=out_dir),
+                out_dir.resolve() / FOLDER_QUARANTINE_DIR_NAME,
+            )
+
+            q_root = root / PACKAGE_QUARANTINE_DIR_NAME
+
+            # Master files (must NEVER be moved)
+            m_src = root / "src" / "P-01.dwg"
+            m_img = root / "src" / "P-01.png"
+            m_prt = root / "parts" / "P-01.SLDPRT"
+            shared_drw = root / "drw" / "SHARED_P-01.SLDDRW"
+
+            # Duplicate 1 files (own source + own 3D + shared drw with master + missing pdf)
+            d1_src = root / "dup1" / "P-01.png"
+            d1_prt = root / "parts_dup1" / "P-01.SLDPRT"
+            d1_step = root / "parts_dup1" / "P-01.STEP"
+            d1_prev = root / "previews" / "P-01_3d.png"
+            d1_missing_pdf = root / "drw_dup1" / "MISSING.pdf"
+
+            # Duplicate 2 points to the EXACT same physical source file as Duplicate 1 (dedup move check)
+            # Duplicate 3 has a locked file (PermissionError)
+            d3_src = root / "dup3" / "P-01_locked.png"
+
+            for fp, payload in (
+                (m_src, b"master-dwg-bytes"),
+                (m_img, b"master-img-bytes"),
+                (m_prt, b"master-prt-bytes"),
+                (shared_drw, b"shared-drawing-bytes"),
+                (d1_src, b"dup1-src-bytes"),
+                (d1_prt, b"dup1-prt-bytes"),
+                (d1_step, b"dup1-step-bytes"),
+                (d1_prev, b"dup1-prev-bytes"),
+                (d3_src, b"dup3-locked-bytes"),
+            ):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(payload)
+
+            md5_same = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+            t_master = TaskRecord(
+                task_id="m1",
+                drawing_number="P-01",
+                part_name="底座",
+                image_path=str(m_img),
+                source_path=str(m_src),
+                source_kind="dwg",
+                file_md5=md5_same,
+                part_path=str(m_prt),
+                drawing_path=str(shared_drw),
+                sw_status="完成",
+                analyze_status="完成",
+            )
+            t_dup1 = TaskRecord(
+                task_id="d1",
+                drawing_number="P-01",
+                part_name="底座副本1",
+                image_path=str(d1_src),
+                source_path=str(d1_src),
+                source_kind="image",
+                file_md5=md5_same,
+                part_path=str(d1_prt),
+                step_path=str(d1_step),
+                drawing_path=str(shared_drw),
+                pdf_path=str(d1_missing_pdf),
+                preview_3d_path=str(d1_prev),
+            )
+            t_dup2 = TaskRecord(
+                task_id="d2",
+                drawing_number="P-01",
+                part_name="底座副本2",
+                image_path=str(d1_src),
+                source_path=str(d1_src),
+                source_kind="image",
+                file_md5=md5_same,
+            )
+            t_dup3 = TaskRecord(
+                task_id="d3",
+                drawing_number="P-01",
+                part_name="底座锁定副本",
+                image_path=str(d3_src),
+                source_path=str(d3_src),
+                source_kind="image",
+                file_md5=md5_same,
+            )
+
+            dup_rep = find_duplicate_tasks([t_master, t_dup1, t_dup2, t_dup3])
+            self.assertEqual(len(dup_rep.groups), 1)
+            self.assertEqual(dup_rep.groups[0].canonical_task_id, "m1")
+
+            orig_safe_move = dedup_mod._safe_move_file
+
+            def _move_with_lock_sim(src: Path, dst: Path) -> None:
+                if src.name == "P-01_locked.png":
+                    raise PermissionError("file locked by SolidWorks")
+                orig_safe_move(src, dst)
+
+            with patch.object(dedup_mod, "_safe_move_file", side_effect=_move_with_lock_sim):
+                q_rep = quarantine_duplicate_tasks(
+                    dup_rep.groups,
+                    [t_master, t_dup1, t_dup2, t_dup3],
+                    q_root,
+                    isolate_sources=True,
+                    isolate_models=True,
+                    active_package_root=pkg_root,
+                )
+
+            # Master & shared files completely untouched
+            self.assertTrue(m_src.is_file())
+            self.assertTrue(m_img.is_file())
+            self.assertTrue(m_prt.is_file())
+            self.assertTrue(shared_drw.is_file())
+            self.assertTrue(d3_src.is_file())
+
+            # Duplicate 1 own source + 3D artifacts moved into quarantine
+            self.assertFalse(d1_src.exists())
+            self.assertFalse(d1_prt.exists())
+            self.assertFalse(d1_step.exists())
+            self.assertFalse(d1_prev.exists())
+            self.assertEqual(len(q_rep.moved_entries), 4)
+            self.assertEqual(len(q_rep.skipped_shared), 1)
+            self.assertEqual(len(q_rep.skipped_missing), 1)
+            self.assertEqual(len(q_rep.skipped_locked), 1)
+            self.assertIn("d1", q_rep.removed_task_ids)
+            self.assertIn("d2", q_rep.removed_task_ids)
+            self.assertNotIn("d3", q_rep.removed_task_ids)
+            self.assertNotIn("m1", q_rep.removed_task_ids)
+
+            # Cleared path fields on moved duplicates
+            self.assertEqual(t_dup1.source_path, "")
+            self.assertEqual(t_dup1.image_path, "")
+            self.assertEqual(t_dup1.part_path, "")
+            self.assertEqual(t_dup1.step_path, "")
+            self.assertEqual(t_dup1.preview_3d_path, "")
+            self.assertEqual(t_dup2.source_path, "")
+            self.assertEqual(t_dup2.image_path, "")
+
+            # Valid atomic manifest written
+            self.assertTrue(Path(q_rep.manifest_path).is_file())
+            self.assertEqual(Path(q_rep.manifest_path).name, QUARANTINE_MANIFEST_NAME)
+            manifest_data = json.loads(Path(q_rep.manifest_path).read_text(encoding="utf-8"))
+            self.assertEqual(manifest_data["schema_version"], "1.0")
+            self.assertEqual(len(manifest_data["entries"]), 4)
+            for entry in q_rep.moved_entries:
+                self.assertTrue(Path(entry.quarantined_path).is_file())
+                self.assertEqual(len(entry.file_md5), 32)
+            self.assertIn("已移入隔离区 4 个文件", q_rep.summary_line())
+
+            # Cross-device fallback (_safe_move_file handles EXDEV with MD5 verify)
+            x_src = root / "xdev_src.bin"
+            x_dst = root / "xdev_dir" / "xdev_dst.bin"
+            x_src.write_bytes(b"cross-device-payload-12345")
+            real_replace = os.replace
+            calls = {"count": 0}
+
+            def _exdev_first(s, d):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise OSError(_errno.EXDEV, "Invalid cross-device link")
+                return real_replace(s, d)
+
+            with patch.object(dedup_mod.os, "replace", side_effect=_exdev_first):
+                dedup_mod._safe_move_file(x_src, x_dst)
+            self.assertFalse(x_src.exists())
+            self.assertEqual(x_dst.read_bytes(), b"cross-device-payload-12345")
+
+            # Symlink/reparse point protection + empty batch cleanup when 0 files moved
+            q_root_empty = root / "empty_q"
+            t_sym_m = TaskRecord(task_id="sm", drawing_number="S-01", image_path=str(m_src), source_path=str(m_src))
+            t_sym_d = TaskRecord(task_id="sd", drawing_number="S-01", image_path=str(d3_src), source_path=str(d3_src))
+            grp_sym = find_duplicate_tasks([t_sym_m, t_sym_d]).groups
+            with patch.object(dedup_mod, "_is_link_or_reparse_point", return_value=True):
+                q_sym = quarantine_duplicate_tasks(grp_sym, [t_sym_m, t_sym_d], q_root_empty)
+            self.assertEqual(len(q_sym.moved_entries), 0)
+            self.assertEqual(len(q_sym.skipped_locked), 1)
+            self.assertEqual(q_sym.batch_dir, "")
+            self.assertEqual(q_sym.manifest_path, "")
+            self.assertTrue(d3_src.is_file())
+            if q_root_empty.exists():
+                self.assertEqual(list(q_root_empty.iterdir()), [])
+
+            # Real Windows NTFS junction directory skipped by _is_link_or_reparse_point
+            if sys.platform == "win32":
+                real_target = root / "junc_target"
+                real_target.mkdir()
+                junc_link = root / "junc_link"
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_link), str(real_target)],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0:
+                    try:
+                        self.assertTrue(dedup_mod._is_link_or_reparse_point(junc_link))
+                    finally:
+                        subprocess.run(["cmd", "/c", "rmdir", str(junc_link)], capture_output=True)
+
+    def test_find_and_quarantine_duplicate_disk_models_two_tiers_and_skips(self):
+        from bp2sw.dedup import (
+            FOLDER_QUARANTINE_DIR_NAME,
+            PACKAGE_QUARANTINE_DIR_NAME,
+            find_duplicate_disk_models,
+            quarantine_disk_model_duplicates,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parts_dir = root / "01_零件_Parts"
+            drws_dir = root / "03_工程图_Drawings"
+            q_root = root / PACKAGE_QUARANTINE_DIR_NAME
+
+            # Tier 1 (exact MD5): active task references deep file -> active task wins!
+            p1_active = parts_dir / "frame" / "P-01.SLDPRT"
+            p1_dup_new = parts_dir / "新建文件夹" / "P-01_copy.SLDPRT"
+            # Tier 1 (exact MD5, no active task): shallow non-temp beats 新建文件夹
+            d1_keep = drws_dir / "P-02.SLDDRW"
+            d1_temp = drws_dir / "新建文件夹" / "P-02.SLDDRW"
+            # Tier 2 (same drawing no, different bytes/MD5): 42202_01.pdf vs 42202-1.pdf
+            pdf_keep = drws_dir / "42202-1.pdf"
+            pdf_old = drws_dir / "old" / "42202_01.pdf"
+
+            # Ignored directories & lock files (MUST NEVER be scanned!)
+            ignored_q1 = parts_dir / PACKAGE_QUARANTINE_DIR_NAME / "P-01.SLDPRT"
+            ignored_q2 = parts_dir / FOLDER_QUARANTINE_DIR_NAME / "P-01.SLDPRT"
+            ignored_bak = parts_dir / ".bp2sw_backups" / "P-01.SLDPRT"
+            ignored_cache = parts_dir / "_cad_cache" / "P-01.SLDPRT"
+            ignored_lock = parts_dir / "~$P-01.SLDPRT"
+            ignored_dot = parts_dir / ".hidden" / "P-01.SLDPRT"
+
+            for fp, data in (
+                (p1_active, b"identical-sldprt-bytes-001"),
+                (p1_dup_new, b"identical-sldprt-bytes-001"),
+                (d1_keep, b"identical-slddrw-bytes-002"),
+                (d1_temp, b"identical-slddrw-bytes-002"),
+                (pdf_keep, b"pdf-version-new-longer-content"),
+                (pdf_old, b"pdf-version-old"),
+                (ignored_q1, b"identical-sldprt-bytes-001"),
+                (ignored_q2, b"identical-sldprt-bytes-001"),
+                (ignored_bak, b"identical-sldprt-bytes-001"),
+                (ignored_cache, b"identical-sldprt-bytes-001"),
+                (ignored_lock, b"identical-sldprt-bytes-001"),
+                (ignored_dot, b"identical-sldprt-bytes-001"),
+            ):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(data)
+
+            t_active = TaskRecord(
+                task_id="t_act",
+                drawing_number="P-01",
+                image_path=str(root / "P-01.png"),
+                part_path=str(p1_active),
+            )
+
+            disk_rep = find_duplicate_disk_models(
+                [parts_dir, drws_dir],
+                all_tasks=[t_active],
+                quarantine_root=q_root,
+            )
+
+            self.assertEqual(disk_rep.exact_group_count, 2)
+            self.assertEqual(disk_rep.drawing_no_group_count, 1)
+            self.assertEqual(len(disk_rep.groups), 3)
+            self.assertEqual(len(disk_rep.duplicate_paths), 3)
+            self.assertIn("发现 3 组已建重复 3D 模型/工程图", disk_rep.summary_line())
+
+            # Verify canonical priority
+            by_ext_tier = {(g.ext, g.match_tier): g for g in disk_rep.groups}
+            grp_prt = by_ext_tier[(".sldprt", "exact_md5")]
+            self.assertEqual(Path(grp_prt.canonical_path).resolve(), p1_active.resolve())
+            self.assertEqual(len(grp_prt.member_files), 2)  # none of the ignored dirs/locks included!
+            self.assertTrue(grp_prt.member_files[0].is_referenced_by_task)
+
+            grp_drw = by_ext_tier[(".slddrw", "exact_md5")]
+            self.assertEqual(Path(grp_drw.canonical_path).resolve(), d1_keep.resolve())
+
+            grp_pdf = by_ext_tier[(".pdf", "same_drawing_no")]
+            self.assertEqual(Path(grp_pdf.canonical_path).resolve(), pdf_keep.resolve())
+            self.assertEqual(grp_pdf.match_key, "42202-1")
+
+            # Quarantine disk duplicates -> canonicals protected, duplicates moved cleanly
+            q_rep = quarantine_disk_model_duplicates(
+                disk_rep.groups,
+                q_root,
+                all_tasks=[t_active],
+            )
+            self.assertEqual(len(q_rep.moved_entries), 3)
+            self.assertTrue(p1_active.is_file())
+            self.assertTrue(d1_keep.is_file())
+            self.assertTrue(pdf_keep.is_file())
+            self.assertFalse(p1_dup_new.exists())
+            self.assertFalse(d1_temp.exists())
+            self.assertFalse(pdf_old.exists())
+            self.assertTrue(Path(q_rep.manifest_path).is_file())
+
+            # Re-scanning finds 0 duplicates (quarantine dir strictly ignored!)
+            disk_rep_after = find_duplicate_disk_models(
+                [parts_dir, drws_dir, root],
+                all_tasks=[t_active],
+                quarantine_root=q_root,
+            )
+            self.assertEqual(len(disk_rep_after.groups), 0)
+
+    def test_list_and_restore_quarantine_batches_conflict_missing_and_traversal_guards(self):
+        from bp2sw.dedup import (
+            QUARANTINE_MANIFEST_NAME,
+            find_duplicate_tasks,
+            list_quarantine_batches,
+            quarantine_duplicate_tasks,
+            restore_quarantine_batch,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_root = root / "99_重复隔离区_Quarantine"
+
+            # Create batch 1
+            f_m1 = root / "m1.png"
+            f_d1 = root / "sub_a" / "d1.png"
+            f_d1_prt = root / "parts" / "d1.SLDPRT"
+            f_d1.parent.mkdir(parents=True, exist_ok=True)
+            f_d1_prt.parent.mkdir(parents=True, exist_ok=True)
+            f_m1.write_bytes(b"master-1")
+            f_d1.write_bytes(b"dup-1-src")
+            f_d1_prt.write_bytes(b"dup-1-prt")
+
+            tm = TaskRecord(task_id="m", drawing_number="B-01", image_path=str(f_m1), source_path=str(f_m1))
+            td1 = TaskRecord(
+                task_id="d",
+                drawing_number="B-01",
+                image_path=str(f_d1),
+                source_path=str(f_d1),
+                part_path=str(f_d1_prt),
+            )
+            q1 = quarantine_duplicate_tasks(find_duplicate_tasks([tm, td1]).groups, [tm, td1], q_root)
+            self.assertEqual(len(q1.moved_entries), 2)
+
+            # Create batch 2 (newer timestamp)
+            f_d2 = root / "sub_b" / "d2.png"
+            f_d2.parent.mkdir(parents=True, exist_ok=True)
+            f_d2.write_bytes(b"dup-2-src")
+            td2 = TaskRecord(task_id="d2", drawing_number="B-01", image_path=str(f_d2), source_path=str(f_d2))
+            q2 = quarantine_duplicate_tasks(find_duplicate_tasks([tm, td2]).groups, [tm, td2], q_root)
+            # Ensure batch 2 has strictly newer created_at for deterministic ordering test
+            m1_json = json.loads(Path(q1.manifest_path).read_text(encoding="utf-8"))
+            m1_json["created_at"] = "2026-12-30T10:00:00+00:00"
+            Path(q1.manifest_path).write_text(json.dumps(m1_json, indent=2), encoding="utf-8")
+            m2_json = json.loads(Path(q2.manifest_path).read_text(encoding="utf-8"))
+            m2_json["created_at"] = "2026-12-31T10:00:00+00:00"
+            Path(q2.manifest_path).write_text(json.dumps(m2_json, indent=2), encoding="utf-8")
+
+            # Add a corrupted batch dir -> list_quarantine_batches must skip gracefully
+            corrupt_dir = q_root / "batch_corrupt"
+            corrupt_dir.mkdir(parents=True, exist_ok=True)
+            (corrupt_dir / QUARANTINE_MANIFEST_NAME).write_text("{not valid json", encoding="utf-8")
+
+            batches = list_quarantine_batches(q_root)
+            self.assertEqual(len(batches), 2)
+            self.assertEqual(Path(batches[0]["batch_dir"]).resolve(), Path(q2.batch_dir).resolve())
+            self.assertEqual(batches[0]["restorable_count"], 1)
+            self.assertEqual(batches[0]["source_count"], 1)
+            self.assertEqual(batches[0]["model_count"], 0)
+            self.assertEqual(Path(batches[1]["batch_dir"]).resolve(), Path(q1.batch_dir).resolve())
+            self.assertEqual(batches[1]["restorable_count"], 2)
+            self.assertEqual(batches[1]["source_count"], 1)
+            self.assertEqual(batches[1]["model_count"], 1)
+
+            # Conflict guard on batch 1: recreate f_d1 so it MUST NOT be overwritten, while f_d1_prt restores!
+            f_d1.write_bytes(b"new-user-file-do-not-overwrite")
+            res1 = restore_quarantine_batch(q1.batch_dir)
+            self.assertEqual(res1.restored_count, 1)
+            self.assertEqual(len(res1.skipped_conflict), 1)
+            self.assertEqual(f_d1.read_bytes(), b"new-user-file-do-not-overwrite")
+            self.assertTrue(f_d1_prt.is_file())
+            self.assertEqual(f_d1_prt.read_bytes(), b"dup-1-prt")
+            # Batch 1 manifest still kept with 1 remaining unrestored entry
+            self.assertTrue(Path(q1.manifest_path).is_file())
+            rem1 = json.loads(Path(q1.manifest_path).read_text(encoding="utf-8"))
+            self.assertEqual(len(rem1["entries"]), 1)
+
+            # Remove conflicting file and retry -> fully restored and empty batch 1 cleaned up!
+            f_d1.unlink()
+            res1_retry = restore_quarantine_batch(q1.batch_dir)
+            self.assertEqual(res1_retry.restored_count, 1)
+            self.assertEqual(f_d1.read_bytes(), b"dup-1-src")
+            self.assertFalse(Path(q1.batch_dir).exists())
+
+            # Full restore of batch 2 cleans up empty batch 2
+            res2 = restore_quarantine_batch(q2.batch_dir)
+            self.assertEqual(res2.restored_count, 1)
+            self.assertEqual(f_d2.read_bytes(), b"dup-2-src")
+            self.assertFalse(Path(q2.batch_dir).exists())
+
+            # Path-traversal attack in crafted manifest MUST be rejected safely into `failed`!
+            secret_outside = root / "outside_secret.txt"
+            secret_outside.write_bytes(b"do-not-move-me")
+            evil_batch = q_root / "batch_evil"
+            evil_batch.mkdir(parents=True, exist_ok=True)
+            evil_manifest = {
+                "schema_version": "1.0",
+                "created_at": "2026-12-31T12:00:00+00:00",
+                "entries": [
+                    {
+                        "category": "source_drawing",
+                        "original_path": str(root / "stolen1.txt"),
+                        "quarantined_path": str(secret_outside),
+                        "file_size": 14,
+                        "file_md5": "0" * 32,
+                    },
+                    {
+                        "category": "source_drawing",
+                        "original_path": str(root / "stolen2.txt"),
+                        "quarantined_path": str(evil_batch / ".." / ".." / "outside_secret.txt"),
+                        "file_size": 14,
+                        "file_md5": "0" * 32,
+                    },
+                    {
+                        "category": "source_drawing",
+                        "original_path": "relative/escape.txt",
+                        "quarantined_path": str(evil_batch / "inside.txt"),
+                        "file_size": 1,
+                        "file_md5": "0" * 32,
+                    },
+                ],
+            }
+            (evil_batch / QUARANTINE_MANIFEST_NAME).write_text(
+                json.dumps(evil_manifest, indent=2),
+                encoding="utf-8",
+            )
+            res_evil = restore_quarantine_batch(evil_batch)
+            self.assertEqual(res_evil.restored_count, 0)
+            self.assertEqual(len(res_evil.failed), 3)
+            self.assertTrue(secret_outside.is_file())
+            self.assertFalse((root / "stolen1.txt").exists())
+            self.assertFalse((root / "stolen2.txt").exists())
+
+    def test_package_quarantine_dir_scanner_ignore_and_project_panel_display(self):
+        from bp2sw.folder_scanner import is_ignored_dir_name, scan_folders
+        from bp2sw.gui.project_panel import ProjectExplorerPanel
+        from bp2sw.project_store import (
+            FOLDER_MANIFEST_NAME,
+            INTERNAL_CACHE_DIR_NAMES,
+            QUARANTINE_DIR_NAME,
+            EquipmentProjectPackage,
+            sync_folder_manifests_for_tasks,
+        )
+
+        self.assertEqual(QUARANTINE_DIR_NAME, "99_重复隔离区_Quarantine")
+        self.assertIn(QUARANTINE_DIR_NAME.lower(), INTERNAL_CACHE_DIR_NAMES)
+        self.assertIn("_重复隔离区_quarantine", INTERNAL_CACHE_DIR_NAMES)
+        self.assertTrue(is_ignored_dir_name("99_重复隔离区_Quarantine"))
+        self.assertTrue(is_ignored_dir_name("_重复隔离区_Quarantine"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # folder_scanner ignores files in both quarantine folder names
+            scan_root = root / "scan_me"
+            (scan_root / "ok").mkdir(parents=True)
+            (scan_root / "ok" / "A-01.png").write_bytes(b"png")
+            (scan_root / "99_重复隔离区_Quarantine" / "b1").mkdir(parents=True)
+            (scan_root / "99_重复隔离区_Quarantine" / "b1" / "A-01.png").write_bytes(b"png")
+            (scan_root / "_重复隔离区_Quarantine" / "b2").mkdir(parents=True)
+            (scan_root / "_重复隔离区_Quarantine" / "b2" / "A-02.png").write_bytes(b"png")
+            scanned = scan_folders([str(scan_root)])
+            all_scanned = [f.path for r in scanned.roots for f in r.iter_files()]
+            self.assertEqual(len(all_scanned), 1)
+            self.assertTrue(all_scanned[0].endswith("A-01.png"))
+
+            # sync_folder_manifests_for_tasks skips quarantine dirs
+            q_file = scan_root / "99_重复隔离区_Quarantine" / "b1" / "A-01.png"
+            sync_folder_manifests_for_tasks(
+                [TaskRecord(task_id="q1", image_path=str(q_file), source_path=str(q_file))]
+            )
+            self.assertFalse((q_file.parent / FOLDER_MANIFEST_NAME).exists())
+
+            # Package does NOT force-create quarantine_dir; ProjectExplorerPanel lists it once created
+            pkg_dir = root / "ProjQ.bp2sw"
+            panel = ProjectExplorerPanel()
+            opened: List[Tuple[str, str]] = []
+            panel.open_path_requested.connect(lambda p, lbl: opened.append((p, lbl)))
+            try:
+                with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                    self.assertEqual(pkg.quarantine_dir, pkg.root / QUARANTINE_DIR_NAME)
+                    self.assertFalse(pkg.quarantine_dir.exists())
+
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                    )
+                    sec_dirs = panel.tree.topLevelItem(2)
+                    texts_before = [sec_dirs.child(i).text(0) for i in range(sec_dirs.childCount())]
+                    self.assertFalse(any(QUARANTINE_DIR_NAME in t for t in texts_before), texts_before)
+
+                    # Create quarantine batch files -> panel displays live count & double-click emits open
+                    b_sub = pkg.quarantine_dir / "batch_001" / "00_原始图纸_Sources"
+                    b_sub.mkdir(parents=True, exist_ok=True)
+                    (b_sub / "dup1.png").write_bytes(b"1")
+                    (b_sub / "dup2.png").write_bytes(b"2")
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                    )
+                    sec_dirs2 = panel.tree.topLevelItem(2)
+                    q_item = next(
+                        (
+                            sec_dirs2.child(i)
+                            for i in range(sec_dirs2.childCount())
+                            if QUARANTINE_DIR_NAME in sec_dirs2.child(i).text(0)
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(q_item)
+                    self.assertIn("(2)", q_item.text(0))
+                    panel._on_tree_item_double_clicked(q_item, 0)
+                    self.assertEqual(len(opened), 1)
+                    self.assertEqual(Path(opened[0][0]).resolve(), pkg.quarantine_dir.resolve())
+            finally:
+                panel.close()
+                panel.deleteLater()
+                _drain_qt_deletes(self.app)
+
+    def test_duplicate_dialog_two_tabs_quarantine_controls_zero_emoji_and_no_overflow(self):
+        import re
+        from PySide6.QtWidgets import QAbstractButton, QDialog, QLabel
+        from bp2sw.dedup import (
+            DuplicateReport,
+            find_duplicate_disk_models,
+            find_duplicate_tasks,
+        )
+        from bp2sw.gui.duplicate_dialog import DuplicateCheckDialog, QuarantineRestoreDialog
+        from bp2sw.gui.styles import get_theme_palette, get_theme_qss
+
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+
+        prev_qss = self.app.styleSheet()
+        try:
+            self.app.setStyleSheet(get_theme_qss("dark_cad"))
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                f_a = root / "parts" / "D-01.SLDPRT"
+                f_b = root / "parts" / "新建文件夹" / "D-01.SLDPRT"
+                f_a.parent.mkdir(parents=True, exist_ok=True)
+                f_b.parent.mkdir(parents=True, exist_ok=True)
+                f_a.write_bytes(b"same-model-bytes")
+                f_b.write_bytes(b"same-model-bytes")
+
+                t1 = TaskRecord(
+                    task_id="q1",
+                    drawing_number="D-01",
+                    image_path=str(root / "a.png"),
+                    source_path=str(root / "a.png"),
+                    file_md5="a" * 32,
+                )
+                t2 = TaskRecord(
+                    task_id="q2",
+                    drawing_number="D-01",
+                    image_path=str(root / "b.png"),
+                    source_path=str(root / "b.png"),
+                    file_md5="a" * 32,
+                )
+                dup_rep = find_duplicate_tasks([t1, t2])
+                disk_rep = find_duplicate_disk_models([root / "parts"])
+                q_root = root / "99_重复隔离区_Quarantine"
+
+                dlg = DuplicateCheckDialog(
+                    dup_rep,
+                    {"q1": t1, "q2": t2},
+                    palette=get_theme_palette("dark_cad"),
+                    disk_model_report=disk_rep,
+                    quarantine_root=q_root,
+                )
+                try:
+                    dlg.show()
+                    self.app.processEvents()
+                    self.assertEqual(dlg.tabs.count(), 2)
+                    self.assertEqual(dlg.tabs.currentIndex(), 0)
+                    self.assertEqual(dlg.quarantine_options(), (True, True, True))
+                    self.assertTrue(dlg.btn_quarantine_duplicates.isEnabled())
+                    self.assertTrue(dlg.btn_quarantine_disk_models.isEnabled())
+
+                    # Unchecking both source & model disables quarantine button
+                    dlg.chk_iso_sources.setChecked(False)
+                    dlg.chk_iso_models.setChecked(False)
+                    self.app.processEvents()
+                    self.assertFalse(dlg.btn_quarantine_duplicates.isEnabled())
+                    self.assertEqual(dlg.quarantine_options(), (False, False, True))
+                    dlg.chk_iso_sources.setChecked(True)
+                    self.app.processEvents()
+                    self.assertTrue(dlg.btn_quarantine_duplicates.isEnabled())
+
+                    # Zero emoji & zero horizontal overflow/clipping across both tabs
+                    for tab_idx in (0, 1):
+                        dlg.tabs.setCurrentIndex(tab_idx)
+                        self.app.processEvents()
+                        for btn in dlg.findChildren(QAbstractButton):
+                            self.assertIsNone(emoji_re.search(btn.text()), btn.text())
+                            self.assertIsNone(emoji_re.search(btn.toolTip()), btn.toolTip())
+                            if btn.isVisible():
+                                br = btn.mapTo(dlg, btn.rect().bottomRight())
+                                self.assertLessEqual(
+                                    br.x(),
+                                    dlg.width() + 1,
+                                    f"Button clipped on tab {tab_idx}: {btn.text()!r}",
+                                )
+                        for lbl in dlg.findChildren(QLabel):
+                            self.assertIsNone(emoji_re.search(lbl.text()), lbl.text())
+
+                    # Tab 2 canonical promotion via button + context menu
+                    dlg.tabs.setCurrentIndex(1)
+                    self.app.processEvents()
+                    grp_item = dlg.disk_tree.topLevelItem(0)
+                    self.assertEqual(grp_item.childCount(), 2)
+                    self.assertFalse(dlg.btn_set_disk_canonical.isEnabled())
+                    dlg.disk_tree.setCurrentItem(grp_item.child(1))
+                    self.app.processEvents()
+                    self.assertTrue(dlg.btn_set_disk_canonical.isEnabled())
+                    dlg.btn_set_disk_canonical.click()
+                    self.app.processEvents()
+
+                    resolved_disk = dlg.resolved_disk_model_groups()
+                    self.assertEqual(Path(resolved_disk[0].canonical_path).resolve(), f_b.resolve())
+                    self.assertEqual(len(resolved_disk[0].duplicate_paths), 1)
+                    self.assertEqual(Path(resolved_disk[0].duplicate_paths[0]).resolve(), f_a.resolve())
+
+                    # Promote back via Tab 2 context menu
+                    grp_after = dlg.disk_tree.topLevelItem(0)
+                    menu2 = dlg._build_disk_item_context_menu(grp_after.child(1))
+                    self.assertIsNotNone(menu2)
+                    act_prom = next(a for a in menu2.actions() if a.text() == "设为本组保留模型")
+                    act_prom.trigger()
+                    self.app.processEvents()
+                    self.assertEqual(
+                        Path(dlg.resolved_disk_model_groups()[0].canonical_path).resolve(),
+                        f_a.resolve(),
+                    )
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                # Auto-select Tab 2 when Tab 1 has 0 groups & Tab 1 buttons disabled
+                dlg_t2_only = DuplicateCheckDialog(
+                    DuplicateReport(),
+                    {},
+                    palette=get_theme_palette("dark_cad"),
+                    disk_model_report=disk_rep,
+                    quarantine_root=q_root,
+                )
+                try:
+                    self.assertEqual(dlg_t2_only.tabs.currentIndex(), 1)
+                    self.assertFalse(dlg_t2_only.btn_reuse_and_uncheck.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_uncheck_and_tag.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_remove_duplicates.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_quarantine_duplicates.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_filter_in_main.isEnabled())
+                    self.assertTrue(dlg_t2_only.btn_quarantine_disk_models.isEnabled())
+                    dlg_t2_only.btn_quarantine_disk_models.click()
+                    self.app.processEvents()
+                    self.assertEqual(dlg_t2_only.selected_action, "quarantine_disk_models")
+                    self.assertEqual(dlg_t2_only.result(), QDialog.DialogCode.Accepted)
+                finally:
+                    dlg_t2_only.close()
+                    dlg_t2_only.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                # QuarantineRestoreDialog zero-emoji & batch selection check
+                dlg_r = QuarantineRestoreDialog(
+                    [
+                        {
+                            "batch_dir": str(q_root / "batch_1"),
+                            "batch_name": "batch_1",
+                            "created_at": "2026-12-31T08:00:00+00:00",
+                            "total_count": 3,
+                            "restorable_count": 3,
+                            "source_count": 2,
+                            "model_count": 1,
+                        }
+                    ],
+                    quarantine_root=q_root,
+                    palette=get_theme_palette("dark_cad"),
+                )
+                try:
+                    self.assertIsNotNone(dlg_r.selected_batch())
+                    self.assertEqual(dlg_r.selected_batch()["batch_name"], "batch_1")
+                    for w_txt in (
+                        [dlg_r.windowTitle()]
+                        + [b.text() for b in dlg_r.findChildren(QAbstractButton)]
+                        + [l.text() for l in dlg_r.findChildren(QLabel)]
+                    ):
+                        self.assertIsNone(emoji_re.search(w_txt), w_txt)
+                finally:
+                    dlg_r.close()
+                    dlg_r.deleteLater()
+                    _drain_qt_deletes(self.app)
+        finally:
+            self.app.setStyleSheet(prev_qss)
+
+    def test_mainwindow_end_to_end_quarantine_and_restore_flow(self):
+        from PySide6.QtWidgets import QDialog, QMessageBox
+        from bp2sw import config as cfg_mod
+        from bp2sw.dedup import list_quarantine_batches, restore_quarantine_batch
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import QUARANTINE_DIR_NAME
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            pkg_dir = root / "E2EQuarantine.bp2sw"
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # Verify Tools menu contains quarantine action next to dedup action
+                    tools_act = next(a for a in win.menuBar().actions() if a.text() == "工具(&L)")
+                    tools_texts = [a.text() for a in tools_act.menu().actions()]
+                    self.assertIn("打开 / 还原重复文件隔离区...", tools_texts)
+
+                    pkg = win.create_project_package(pkg_dir, project_name="E2EQuarantine")
+                    m_src = pkg.sources_dir / "master" / "P-100.png"
+                    m_prt = pkg.parts_dir / "master" / "P-100.SLDPRT"
+                    d_src = pkg.sources_dir / "dup" / "P-100.png"
+                    d_prt = pkg.parts_dir / "dup" / "P-100.SLDPRT"
+                    for fp, data in (
+                        (m_src, b"same-drawing-bytes"),
+                        (m_prt, b"master-part-bytes"),
+                        (d_src, b"same-drawing-bytes"),
+                        (d_prt, b"dup-part-bytes"),
+                    ):
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_bytes(data)
+
+                    md5_val = "00112233445566778899aabbccddeeff"
+                    t_m = TaskRecord(
+                        task_id="tm",
+                        drawing_number="P-100",
+                        part_name="基座",
+                        image_path=str(m_src),
+                        source_path=str(m_src),
+                        file_md5=md5_val,
+                        part_path=str(m_prt),
+                        sw_status="完成",
+                        analyze_status="完成",
+                    )
+                    t_d = TaskRecord(
+                        task_id="td",
+                        drawing_number="P-100",
+                        part_name="基座副本",
+                        image_path=str(d_src),
+                        source_path=str(d_src),
+                        file_md5=md5_val,
+                        part_path=str(d_prt),
+                    )
+                    win.tasks = [t_m, t_d]
+                    win.task_map = {"tm": t_m, "td": t_d}
+                    win._rebuild_table(refresh_fs=True)
+                    win._save_state()
+
+                    class _AutoQuarantineDlg:
+                        def __init__(self, report, _task_map, **_kw):
+                            self._groups = list(report.groups)
+                            self.selected_action = "quarantine_duplicates"
+
+                        def exec(self):
+                            return QDialog.DialogCode.Accepted
+
+                        def resolved_groups(self):
+                            return list(self._groups)
+
+                        def quarantine_options(self):
+                            return (True, True, True)
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _AutoQuarantineDlg), \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                        win._open_duplicate_check_dialog()
+
+                    # Master untouched, duplicate source & model moved to package quarantine, task removed & persisted
+                    self.assertTrue(m_src.is_file())
+                    self.assertTrue(m_prt.is_file())
+                    self.assertFalse(d_src.exists())
+                    self.assertFalse(d_prt.exists())
+                    self.assertIn("tm", win.task_map)
+                    self.assertNotIn("td", win.task_map)
+                    self.assertEqual(len(pkg.load_tasks(reingest_missing_previews=False)), 1)
+
+                    batches = list_quarantine_batches(pkg.quarantine_dir)
+                    self.assertEqual(len(batches), 1)
+                    self.assertEqual(batches[0]["restorable_count"], 2)
+
+                    # Left ProjectExplorerPanel shows 99_重复隔离区_Quarantine with live count
+                    sec_dirs = win.project_panel.tree.topLevelItem(2)
+                    dir_labels = [sec_dirs.child(i).text(0) for i in range(sec_dirs.childCount())]
+                    self.assertTrue(any(QUARANTINE_DIR_NAME in lbl for lbl in dir_labels), dir_labels)
+
+                    # Restore batch brings files right back to exact original paths
+                    res = restore_quarantine_batch(batches[0]["batch_dir"])
+                    win._on_quarantine_restored(res)
+                    self.assertEqual(res.restored_count, 2)
+                    self.assertTrue(d_src.is_file())
+                    self.assertTrue(d_prt.is_file())
+                    self.assertEqual(list_quarantine_batches(pkg.quarantine_dir), [])
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_sw_worker_progress_cb_forwarding_and_legacy_mock_agent_compat(self):
+        import threading
+        from bp2sw import workers as w_mod
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput, CustomScriptExecutionError
+        from bp2sw.workers import SolidWorksQueueWorker, _call_generate_custom_sw_script
+
+        spec = BlueprintSpec(
+            drawing_number="PROG-01",
+            part_name="异形支架",
+            material="45钢",
+            category="custom_script",
+        )
+        cfg = AppConfig(
+            ai_engine="gemini_api",
+            gemini_api_key="test-key",
+            auto_repair_script_retries=1,
+            sw_task_timeout_sec=0,
+        )
+
+        # 1) Direct helper test: agent WITH progress_cb receives it; legacy agent WITHOUT progress_cb still works
+        seen_stages: List[str] = []
+
+        class _ProgressAgent:
+            def generate_custom_sw_script(self, _spec, **kw):
+                cb = kw.get("progress_cb")
+                if cb:
+                    cb("正在调用模型生成 SW 脚本...")
+                return CustomScriptResponse(python_code="def build(sw, doc): pass", explanation="ok")
+
+        class _LegacyAgentNoProgress:
+            def generate_custom_sw_script(
+                self,
+                _spec,
+                image_path=None,
+                rotation_deg=0,
+                previous_error="",
+                previous_code="",
+                source_dxf_path="",
+                vector_summary="",
+            ):
+                return CustomScriptResponse(python_code="def build_legacy(sw, doc): pass", explanation="ok")
+
+        resp1 = _call_generate_custom_sw_script(
+            _ProgressAgent(),
+            spec,
+            progress_cb=lambda msg: seen_stages.append(msg),
+        )
+        self.assertIn("def build", resp1.python_code)
+        self.assertEqual(seen_stages, ["正在调用模型生成 SW 脚本..."])
+
+        resp2 = _call_generate_custom_sw_script(
+            _LegacyAgentNoProgress(),
+            spec,
+            part_crop_path="crop.png",
+            progress_cb=lambda msg: seen_stages.append(msg),
+        )
+        self.assertIn("build_legacy", resp2.python_code)
+
+        # 2) SolidWorksQueueWorker emits live [脚本预生成] and [脚本生成] logs on all 4 call sites
+        worker = SolidWorksQueueWorker(cfg)
+        emitted_logs: List[Tuple[str, str]] = []
+        worker.task_log.connect(lambda tid, msg: emitted_logs.append((tid, msg)))
+
+        class _StageSpyAgent:
+            def __init__(self, tag: str):
+                self._tag = tag
+
+            def generate_custom_sw_script(self, _spec, progress_cb=None, **_kw):
+                if progress_cb:
+                    progress_cb(f"{self._tag}: 思考中")
+                return CustomScriptResponse(python_code="def build(sw, doc): pass", explanation="ok")
+
+        # (a) _run_prefetch emits [脚本预生成]
+        t_pref = TaskRecord(
+            task_id="tid_pref",
+            drawing_number="PROG-01",
+            image_path="img.png",
+            spec_json=spec.model_dump_json(),
+        )
+        with patch.object(w_mod, "_make_agent", return_value=_StageSpyAgent("prefetch")):
+            code = worker._run_prefetch("tid_pref", 0, t_pref, spec, cfg, threading.Event())
+        self.assertIn("def build", code)
+        self.assertTrue(
+            any(tid == "tid_pref" and "[脚本预生成] prefetch: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+
+        # (b) On-demand + script-execution auto-repair emit [脚本生成]
+        emitted_logs.clear()
+
+        class _FailOnceEngine:
+            connected_pid = None
+            _owns_sw_process = False
+
+            def __init__(self):
+                self.calls = 0
+
+            def build_part_and_drawing(self, _spec, **_kw):
+                self.calls += 1
+                if self.calls == 1:
+                    raise CustomScriptExecutionError("syntax boom")
+                return BuildOutput(
+                    part_path="out.SLDPRT",
+                    drawing_path="",
+                    pdf_path="",
+                    preview_3d_path="",
+                    preview_drw_path="",
+                    calculated_mass_kg=1.0,
+                    features=[],
+                    log_lines=[],
+                )
+
+        t_ondemand = TaskRecord(
+            task_id="tid_od",
+            drawing_number="PROG-01",
+            image_path="img.png",
+            spec_json=spec.model_dump_json(),
+            custom_script="",
+        )
+        agent_seq = iter([_StageSpyAgent("ondemand"), _StageSpyAgent("repair")])
+        with patch.object(w_mod, "_make_agent", side_effect=lambda *_a, **_kw: next(agent_seq)), \
+             patch.object(w_mod, "_can_use_ai_script", return_value=True):
+            err = worker._execute_build_task(
+                _FailOnceEngine(),
+                t_ondemand,
+                cfg,
+                0,
+                threading.Event(),
+                worker_idx=0,
+            )
+        self.assertIsNone(err)
+        self.assertTrue(
+            any(tid == "tid_od" and "[脚本生成] ondemand: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+        self.assertTrue(
+            any(tid == "tid_od" and "[脚本生成] repair: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+
+        # (c) QA-rework script generation emits [脚本生成] AND works with legacy mock agent lacking progress_cb
+        emitted_logs.clear()
+
+        class _OkEngine:
+            connected_pid = None
+            _owns_sw_process = False
+
+            def build_part_and_drawing(self, _spec, **_kw):
+                return BuildOutput(
+                    part_path="out.SLDPRT",
+                    drawing_path="",
+                    pdf_path="",
+                    preview_3d_path="",
+                    preview_drw_path="",
+                    calculated_mass_kg=1.0,
+                    features=[],
+                    log_lines=[],
+                )
+
+        t_rework = TaskRecord(
+            task_id="tid_rw",
+            drawing_number="PROG-01",
+            image_path="img.png",
+            spec_json=spec.model_dump_json(),
+            custom_script="old_code()",
+            rework_pending=True,
+            qa_last_issues="孔径偏小",
+        )
+        with patch.object(w_mod, "_make_agent", return_value=_StageSpyAgent("qa_rework")), \
+             patch.object(w_mod, "_can_use_ai_script", return_value=True):
+            err_rw = worker._execute_build_task(
+                _OkEngine(),
+                t_rework,
+                cfg,
+                0,
+                threading.Event(),
+                worker_idx=0,
+            )
+        self.assertIsNone(err_rw)
+        self.assertTrue(
+            any(tid == "tid_rw" and "[脚本生成] qa_rework: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+
+        # Legacy mock agent without progress_cb succeeds cleanly in _execute_build_task too
+        with patch.object(w_mod, "_make_agent", return_value=_LegacyAgentNoProgress()), \
+             patch.object(w_mod, "_can_use_ai_script", return_value=True):
+            err_leg = worker._execute_build_task(
+                _OkEngine(),
+                t_rework,
+                cfg,
+                0,
+                threading.Event(),
+                worker_idx=0,
+            )
+        self.assertIsNone(err_leg)
+
+    def test_mainwindow_folder_mode_confirm_guard_and_disk_model_quarantine_e2e(self):
+        from PySide6.QtWidgets import QDialog, QMessageBox
+        from bp2sw import config as cfg_mod
+        from bp2sw.dedup import FOLDER_QUARANTINE_DIR_NAME, list_quarantine_batches
+        from bp2sw.gui import main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "output"
+            ext_dir = root / "external_drawings"
+            parts_dir = out_dir / "01_零件_Parts"
+            (parts_dir / "新建文件夹").mkdir(parents=True, exist_ok=True)
+            ext_dir.mkdir(parents=True, exist_ok=True)
+
+            # External drawings outside output_dir
+            ext_m = ext_dir / "M-01.png"
+            ext_d = ext_dir / "sub" / "M-01.png"
+            ext_d.parent.mkdir(parents=True, exist_ok=True)
+            ext_m.write_bytes(b"identical-ext-bytes")
+            ext_d.write_bytes(b"identical-ext-bytes")
+
+            # Duplicate disk models inside parts_dir
+            mdl_keep = parts_dir / "M-01.SLDPRT"
+            mdl_dup_idle = parts_dir / "新建文件夹" / "M-01.SLDPRT"
+            mdl_dup_active = parts_dir / "新建文件夹" / "M-01_active.SLDPRT"
+            mdl_keep.write_bytes(b"same-3d-model-bytes")
+            mdl_dup_idle.write_bytes(b"same-3d-model-bytes")
+            mdl_dup_active.write_bytes(b"same-3d-model-bytes")
+
+            active_sw_ids: Set[str] = {"t_busy"}
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls(active_sw_ids)), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    md5_same = "fedcba9876543210fedcba9876543210"
+                    t_m = TaskRecord(
+                        task_id="tm",
+                        drawing_number="M-01",
+                        image_path=str(ext_m),
+                        source_path=str(ext_m),
+                        file_md5=md5_same,
+                        part_path=str(mdl_keep),
+                    )
+                    t_d = TaskRecord(
+                        task_id="td",
+                        drawing_number="M-01",
+                        image_path=str(ext_d),
+                        source_path=str(ext_d),
+                        file_md5=md5_same,
+                        part_path=str(mdl_dup_idle),
+                    )
+                    t_busy = TaskRecord(
+                        task_id="t_busy",
+                        drawing_number="BUSY-99",
+                        image_path=str(out_dir / "busy.png"),
+                        part_path=str(mdl_dup_active),
+                    )
+                    win.tasks = [t_m, t_d, t_busy]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    win._rebuild_table()
+
+                    class _StubQDlg:
+                        def __init__(self, report, _task_map, *, disk_model_report=None, **_kw):
+                            self._groups = list(report.groups)
+                            self._disk_groups = list(disk_model_report.groups) if disk_model_report else []
+                            self.selected_action = "quarantine_duplicates"
+
+                        def exec(self):
+                            return QDialog.DialogCode.Accepted
+
+                        def resolved_groups(self):
+                            return list(self._groups)
+
+                        def resolved_disk_model_groups(self):
+                            return list(self._disk_groups)
+
+                        def quarantine_options(self):
+                            return (True, False, True)
+
+                    # 1) Folder mode external-source cancel aborts cleanly without moving anything
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _StubQDlg), \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as mock_q:
+                        win._open_duplicate_check_dialog()
+                        mock_q.assert_called_once()
+                    self.assertTrue(ext_d.is_file())
+                    self.assertIn("td", win.task_map)
+
+                    # 2) Confirming moves duplicate external source into output_dir/_重复隔离区_Quarantine
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _StubQDlg), \
+                         patch.object(
+                             QMessageBox,
+                             "question",
+                             side_effect=[QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No],
+                         ):
+                        win._open_duplicate_check_dialog()
+                    self.assertTrue(ext_m.is_file())
+                    self.assertFalse(ext_d.exists())
+                    self.assertNotIn("td", win.task_map)
+                    q_root = out_dir / FOLDER_QUARANTINE_DIR_NAME
+                    self.assertEqual(len(list_quarantine_batches(q_root)), 1)
+
+                    # 3) Tab 2 disk-model quarantine guards active task's model and clears stale path on idle task
+                    t_idle_ref = TaskRecord(
+                        task_id="t_idle_ref",
+                        drawing_number="IDLE-2",
+                        image_path=str(out_dir / "idle2.png"),
+                        part_path=str(mdl_dup_idle),
+                    )
+                    win.tasks.append(t_idle_ref)
+                    win.task_map["t_idle_ref"] = t_idle_ref
+
+                    class _StubDiskQDlg(_StubQDlg):
+                        def __init__(self, report, _task_map, *, disk_model_report=None, **_kw):
+                            super().__init__(report, _task_map, disk_model_report=disk_model_report, **_kw)
+                            self.selected_action = "quarantine_disk_models"
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _StubDiskQDlg), \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                        win._open_duplicate_check_dialog()
+
+                    self.assertTrue(mdl_keep.is_file())
+                    self.assertFalse(mdl_dup_idle.exists())
+                    self.assertTrue(mdl_dup_active.is_file())  # Protected by active SW task guard!
+                    self.assertEqual(t_idle_ref.part_path, "")  # Stale path cleared cleanly!
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_rework_r1_disk_model_scan_and_quarantine_protect_source_blueprints_and_source_dirs(self):
+        from bp2sw.dedup import (
+            DiskModelDuplicateGroup,
+            DiskModelFile,
+            find_duplicate_disk_models,
+            quarantine_disk_model_duplicates,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "output"
+            drw_dir = out_dir / "03_工程图_Drawings"
+            src_dir = out_dir / "00_原始图纸_Sources"
+            specs_dir = out_dir / "00_图纸解析规格_Specs"
+            bom_dir = out_dir / "00_BOM"
+            for d in (drw_dir, src_dir, specs_dir, bom_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Original source blueprints sitting directly in output_dir AND in 00_原始图纸_Sources
+            src_pdf = out_dir / "V-001.pdf"
+            exp_pdf = drw_dir / "V-001.pdf"
+            src_dwg = out_dir / "V-002.dwg"
+            exp_dwg = drw_dir / "V-002.dwg"
+            archived_pdf = src_dir / "V-001.pdf"
+            specs_pdf = specs_dir / "V-001.pdf"
+            bom_pdf = bom_dir / "V-001.pdf"
+            for fp, data in (
+                (src_pdf, b"original-source-pdf-bytes"),
+                (exp_pdf, b"exported-sw-drawing-pdf-bytes"),
+                (src_dwg, b"original-source-dwg-bytes"),
+                (exp_dwg, b"exported-sw-drawing-dwg-bytes"),
+                (archived_pdf, b"original-source-pdf-bytes"),
+                (specs_pdf, b"exported-sw-drawing-pdf-bytes"),
+                (bom_pdf, b"exported-sw-drawing-pdf-bytes"),
+            ):
+                fp.write_bytes(data)
+
+            t1 = TaskRecord(
+                task_id="t_v1",
+                drawing_number="V-001",
+                image_path=str(out_dir / "_cad_cache" / "V-001.png"),
+                source_path=str(src_pdf),
+                source_kind="pdf",
+                pdf_path=str(exp_pdf),
+            )
+            t2 = TaskRecord(
+                task_id="t_v2",
+                drawing_number="V-002",
+                image_path=str(out_dir / "_cad_cache" / "V-002.png"),
+                source_path=str(src_dwg),
+                source_kind="dwg",
+                dwg_path=str(exp_dwg),
+            )
+
+            # Scanning output_dir + drawings_dir MUST NOT pair source blueprints or 00_原始图纸_Sources!
+            disk_rep = find_duplicate_disk_models([out_dir, drw_dir], all_tasks=[t1, t2])
+            self.assertEqual(len(disk_rep.groups), 0, disk_rep.groups)
+
+            # Even if manually passed to quarantine_disk_model_duplicates, source blueprints are protected!
+            q_root = out_dir / "_重复隔离区_Quarantine"
+            manual_grp = DiskModelDuplicateGroup(
+                group_id="manual_001",
+                match_tier="same_drawing_no",
+                match_label="相同图号模型/图纸",
+                match_key="V-001",
+                ext=".pdf",
+                canonical_path=str(exp_pdf),
+                member_files=[
+                    DiskModelFile(str(exp_pdf), "03/V-001.pdf", "V-001", ".pdf", 29, 1, "", True),
+                    DiskModelFile(str(src_pdf), "V-001.pdf", "V-001", ".pdf", 25, 1, "", False),
+                ],
+                duplicate_paths=[str(src_pdf)],
+            )
+            q_rep = quarantine_disk_model_duplicates([manual_grp], q_root, all_tasks=[t1, t2])
+            self.assertEqual(len(q_rep.moved_entries), 0)
+            self.assertEqual(len(q_rep.skipped_shared), 1)
+            self.assertEqual(q_rep.batch_dir, "")
+            self.assertTrue(src_pdf.is_file())
+            self.assertTrue(exp_pdf.is_file())
+
+            # Pass-1 canonical_norms protection is order-independent (Group 1 dup == Group 2 canonical)
+            f_a = drw_dir / "A.SLDPRT"
+            f_b = drw_dir / "B.SLDPRT"
+            f_c = drw_dir / "C.SLDPRT"
+            for fp in (f_a, f_b, f_c):
+                fp.write_bytes(b"model")
+            g1 = DiskModelDuplicateGroup("g1", "exact_md5", "m", "k1", ".sldprt", str(f_a), [], [str(f_b)])
+            g2 = DiskModelDuplicateGroup("g2", "same_drawing_no", "m", "k2", ".sldprt", str(f_b), [], [str(f_c)])
+            q_ord = quarantine_disk_model_duplicates([g1, g2], q_root, all_tasks=[])
+            self.assertTrue(f_a.is_file())
+            self.assertTrue(f_b.is_file())
+            self.assertFalse(f_c.exists())
+            self.assertEqual(len(q_ord.moved_entries), 1)
+            self.assertEqual(len(q_ord.skipped_shared), 1)
+
+    def test_rework_r1_unmodeled_duplicate_not_removed_when_only_models_isolated(self):
+        from bp2sw.dedup import find_duplicate_tasks, quarantine_duplicate_tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f1 = root / "a" / "U-01.png"
+            f2 = root / "b" / "U-01.png"
+            f1.parent.mkdir(parents=True, exist_ok=True)
+            f2.parent.mkdir(parents=True, exist_ok=True)
+            f1.write_bytes(b"same-unmodeled-drawing")
+            f2.write_bytes(b"same-unmodeled-drawing")
+
+            md5 = "1234567890abcdef1234567890abcdef"
+            tm = TaskRecord(task_id="m", drawing_number="U-01", image_path=str(f1), source_path=str(f1), file_md5=md5)
+            td1 = TaskRecord(task_id="d1", drawing_number="U-01", image_path=str(f2), source_path=str(f2), file_md5=md5)
+
+            q_root = root / "99_重复隔离区_Quarantine"
+            groups = find_duplicate_tasks([tm, td1]).groups
+
+            # isolate_sources=False, isolate_models=True on unmodeled duplicate -> 0 files moved & 0 tasks removed!
+            q_rep = quarantine_duplicate_tasks(
+                groups,
+                [tm, td1],
+                q_root,
+                isolate_sources=False,
+                isolate_models=True,
+            )
+            self.assertEqual(q_rep.moved_entries, [])
+            self.assertEqual(q_rep.batch_dir, "")
+            self.assertEqual(q_rep.removed_task_ids, [])
+            self.assertTrue(f2.is_file())
+
+            # Contrast: isolate_sources=True when dup shares exact same physical file as master -> file protected, dup task removable
+            td_shared = TaskRecord(
+                task_id="d_shared",
+                drawing_number="U-01",
+                image_path=str(f1),
+                source_path=str(f1),
+                file_md5=md5,
+            )
+            groups_shared = find_duplicate_tasks([tm, td_shared]).groups
+            q_shared = quarantine_duplicate_tasks(
+                groups_shared,
+                [tm, td_shared],
+                q_root,
+                isolate_sources=True,
+                isolate_models=False,
+            )
+            self.assertEqual(q_shared.moved_entries, [])
+            self.assertEqual(len(q_shared.skipped_shared), 1)
+            self.assertEqual(q_shared.removed_task_ids, ["d_shared"])
+            self.assertTrue(f1.is_file())
+
+    def test_rework_r1_restore_rejects_nonexistent_subdir_under_windows_junction_ancestor(self):
+        import subprocess
+        from bp2sw.dedup import QUARANTINE_MANIFEST_NAME, restore_quarantine_batch
+
+        if sys.platform != "win32":
+            self.skipTest("Windows NTFS junction test requires win32")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_target = root / "outside_target"
+            outside_target.mkdir()
+
+            junc_dir = root / "evil_junction"
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_dir), str(outside_target)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                self.skipTest(f"mklink /J unavailable: {res.stderr}")
+
+            batch_dir = root / "q" / "batch_001"
+            q_file = batch_dir / "00_原始图纸_Sources" / "g" / "payload.png"
+            q_file.parent.mkdir(parents=True, exist_ok=True)
+            q_file.write_bytes(b"quarantined-payload")
+
+            # Also create an internal junction inside batch_dir pointing to 00_原始图纸_Sources
+            inner_junc = batch_dir / "inner_junc"
+            res2 = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(inner_junc), str(batch_dir / "00_原始图纸_Sources")],
+                capture_output=True,
+                text=True,
+            )
+            try:
+                escaped_dest = junc_dir / "new_nonexistent_sub" / "payload.png"
+                entries = [
+                    {
+                        "category": "source_drawing",
+                        "original_path": str(escaped_dest),
+                        "quarantined_path": str(q_file),
+                        "file_size": 19,
+                        "file_md5": "0" * 32,
+                    }
+                ]
+                if res2.returncode == 0:
+                    entries.append(
+                        {
+                            "category": "source_drawing",
+                            "original_path": str(root / "normal_dest" / "payload2.png"),
+                            "quarantined_path": str(inner_junc / "g" / "payload.png"),
+                            "file_size": 19,
+                            "file_md5": "0" * 32,
+                        }
+                    )
+                manifest = {
+                    "schema_version": "1.0",
+                    "created_at": "2026-12-31T12:00:00+00:00",
+                    "entries": entries,
+                }
+                (batch_dir / QUARANTINE_MANIFEST_NAME).write_text(
+                    json.dumps(manifest, indent=2),
+                    encoding="utf-8",
+                )
+
+                rep = restore_quarantine_batch(batch_dir)
+                self.assertEqual(rep.restored_count, 0)
+                self.assertEqual(len(rep.failed), len(entries))
+                self.assertFalse((outside_target / "new_nonexistent_sub" / "payload.png").exists())
+                self.assertFalse((root / "normal_dest" / "payload2.png").exists())
+                self.assertTrue(q_file.is_file())
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(junc_dir)], capture_output=True)
+                if res2.returncode == 0:
+                    subprocess.run(["cmd", "/c", "rmdir", str(inner_junc)], capture_output=True)
+
+    def test_rework_r1_quarantine_clears_8dot3_image_path_and_dxf_path(self):
+        import ctypes
+        from bp2sw.dedup import find_duplicate_tasks, quarantine_duplicate_tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_root = root / "99_重复隔离区_Quarantine"
+
+            # 1) Image-only duplicate with Windows 8.3 short path (used_image_as_source=True)
+            m_img = root / "master_long_drawing_name.png"
+            d_img = root / "duplicate_very_long_drawing_name.png"
+            m_img.write_bytes(b"img-bytes-same")
+            d_img.write_bytes(b"img-bytes-same")
+
+            d_img_ref = str(d_img)
+            if sys.platform == "win32":
+                buf = ctypes.create_unicode_buffer(512)
+                n = ctypes.windll.kernel32.GetShortPathNameW(str(d_img), buf, len(buf))
+                if n > 0 and buf.value:
+                    d_img_ref = buf.value
+
+            md5_img = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            t_m_img = TaskRecord(
+                task_id="m_img",
+                drawing_number="S83-01",
+                image_path=str(m_img),
+                source_path=str(m_img),
+                source_kind="image",
+                file_md5=md5_img,
+            )
+            t_d_img = TaskRecord(
+                task_id="d_img",
+                drawing_number="S83-01",
+                image_path=d_img_ref,
+                source_path="",
+                source_kind="image",
+                file_md5=md5_img,
+            )
+            q1 = quarantine_duplicate_tasks(
+                find_duplicate_tasks([t_m_img, t_d_img]).groups,
+                [t_m_img, t_d_img],
+                q_root,
+                isolate_sources=True,
+                isolate_models=False,
+            )
+            self.assertEqual(len(q1.moved_entries), 1)
+            self.assertFalse(d_img.exists())
+            self.assertEqual(t_d_img.image_path, "")
+
+            # 2) DXF duplicate where source_path == dxf_path -> BOTH source_path and dxf_path cleared!
+            m_dxf = root / "master_drawing.dxf"
+            d_dxf = root / "duplicate_drawing.dxf"
+            m_dxf.write_bytes(b"0\nSECTION\n2\nEOF\n")
+            d_dxf.write_bytes(b"0\nSECTION\n2\nEOF\n")
+            md5_dxf = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            t_m_dxf = TaskRecord(
+                task_id="m_dxf",
+                drawing_number="DXF-01",
+                image_path=str(root / "_cad_cache" / "m_dxf.png"),
+                source_path=str(m_dxf),
+                dxf_path=str(m_dxf),
+                source_kind="dxf",
+                file_md5=md5_dxf,
+            )
+            t_d_dxf = TaskRecord(
+                task_id="d_dxf",
+                drawing_number="DXF-01",
+                image_path=str(root / "_cad_cache" / "d_dxf.png"),
+                source_path=str(d_dxf),
+                dxf_path=str(d_dxf),
+                source_kind="dxf",
+                file_md5=md5_dxf,
+            )
+            q2 = quarantine_duplicate_tasks(
+                find_duplicate_tasks([t_m_dxf, t_d_dxf]).groups,
+                [t_m_dxf, t_d_dxf],
+                q_root,
+                isolate_sources=True,
+                isolate_models=False,
+            )
+            self.assertEqual(len(q2.moved_entries), 1)
+            self.assertFalse(d_dxf.exists())
+            self.assertEqual(t_d_dxf.source_path, "")
+            self.assertEqual(t_d_dxf.dxf_path, "")
+            self.assertTrue(m_dxf.is_file())
 
 
 def tearDownModule() -> None:

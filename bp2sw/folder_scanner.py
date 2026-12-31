@@ -24,6 +24,8 @@ IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
         "_antigravity_bridge",
         "_backups",
         ".bp2sw_backups",
+        "99_重复隔离区_quarantine",
+        "_重复隔离区_quarantine",
     }
 )
 

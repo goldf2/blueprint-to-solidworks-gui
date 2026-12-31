@@ -1011,14 +1011,41 @@ class CodexCLIAgent:
         return cls._cancel_event.is_set()
 
     @classmethod
-    def cancel_all_running(cls) -> None:
-        """Terminate all in-flight Codex CLI subprocesses and their child process trees."""
+    def cancel_all_running(cls, blocking: bool = True) -> None:
+        """Terminate all in-flight Codex CLI subprocesses and their child process trees.
+
+        When `blocking=False`, process-tree termination executes concurrently on daemon
+        threads so callers on the GUI main thread return immediately.
+        """
         cls._cancel_event.set()
         with cls._proc_lock:
             procs = list(cls._active_procs)
             cls._active_procs.clear()
+        if not procs:
+            return
+        if len(procs) == 1 and blocking:
+            _kill_process_tree(procs[0])
+            return
+
+        def _kill_one(proc: subprocess.Popen) -> None:
+            try:
+                _kill_process_tree(proc)
+            except Exception as exc:
+                logger.debug("Background codex process termination skipped: %s", exc)
+
+        threads: List[threading.Thread] = []
         for p in procs:
-            _kill_process_tree(p)
+            th = threading.Thread(
+                target=_kill_one,
+                args=(p,),
+                name="KillCodexProc",
+                daemon=True,
+            )
+            th.start()
+            threads.append(th)
+        if blocking:
+            for th in threads:
+                th.join(timeout=6.0)
 
     def _is_cancelled(self, cancel_event: Optional[threading.Event] = None) -> bool:
         return (not self._ignore_global_cancel and self._cancel_event.is_set()) or (

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -45,6 +46,7 @@ BOM_DIR_NAME: str = "00_BOM"
 PARTS_DIR_NAME: str = "01_零件_Parts"
 DRAWINGS_DIR_NAME: str = "03_工程图_Drawings"
 COST_DIR_NAME: str = "04_工艺与报价_Cost"
+QUARANTINE_DIR_NAME: str = "99_重复隔离区_Quarantine"
 
 STANDARD_PACKAGE_SUBDIRS: Tuple[str, ...] = (
     SOURCES_DIR_NAME,
@@ -144,6 +146,8 @@ INTERNAL_CACHE_DIR_NAMES: FrozenSet[str] = frozenset(
         "_previews",
         "_antigravity_bridge",
         ".bp2sw_backups",
+        QUARANTINE_DIR_NAME.lower(),
+        "_重复隔离区_quarantine",
     }
 )
 
@@ -364,6 +368,28 @@ def _package_stem(pkg_root: Path) -> str:
     return sanitize_filename(stem, fallback="project")
 
 
+def _is_link_or_reparse_point(path: Path | str) -> bool:
+    """Return True if `path` is a symlink, Windows junction/reparse point, or fails lstat unexpectedly."""
+    try:
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and is_junc(path):
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(st, "st_file_attributes", 0) & reparse_flag:
+        return True
+    return False
+
+
 def _safe_target_in_dir(base_dir: Path, rel_path: Path | str) -> Path:
     """Resolve `base_dir / rel_path` and verify strict containment inside `base_dir`."""
     base = base_dir.resolve()
@@ -423,7 +449,6 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         with open(src, "rb") as rfh, open(tmp_path, "wb") as wfh:
             shutil.copyfileobj(rfh, wfh, length=MD5_CHUNK_SIZE)
             wfh.flush()
-            os.fsync(wfh.fileno())
         os.replace(tmp_path, dst)
     except Exception:
         try:
@@ -634,10 +659,23 @@ class EquipmentProjectPackage:
         icon_source_path: Optional[Path | str] = None,
     ) -> None:
         self.root: Path = Path(pkg_root).resolve()
+        self._root_str: str = str(self.root)
+        self._root_norm: str = os.path.normcase(self._root_str)
+        self._root_prefix_norm: str = (
+            self._root_norm if self._root_norm.endswith(os.sep) else self._root_norm + os.sep
+        )
         self.max_backups: int = max(1, int(max_backups))
         self._lock = threading.RLock()
+        self._file_io_lock = threading.Lock()
         self._closed: bool = False
         self.last_auto_backup_path: Optional[Path] = None
+        # Incremental persistence caches (guarded by self._lock)
+        # task_id -> (exact_spec_json, target_str, st_size, st_mtime_ns, rel_path)
+        self._spec_file_cache: Dict[str, Tuple[str, str, int, int, str]] = {}
+        # task_id -> (record_json, position, spec_rel_path, updated_at, original_filename)
+        self._saved_row_cache: Dict[str, Tuple[str, int, str, str, str]] = {}
+        self._saved_row_cache_ready: bool = False
+        self._known_spec_rels: Set[str] = set()
 
         db_exists = self.db_path.exists()
         if not create_if_missing:
@@ -719,6 +757,10 @@ class EquipmentProjectPackage:
     @property
     def cost_dir(self) -> Path:
         return self.root / COST_DIR_NAME
+
+    @property
+    def quarantine_dir(self) -> Path:
+        return self.root / QUARANTINE_DIR_NAME
 
     @property
     def package_name(self) -> str:
@@ -817,8 +859,15 @@ class EquipmentProjectPackage:
             if col_name not in existing_cols:
                 self._conn.execute(f"ALTER TABLE drawings ADD COLUMN {col_name} {col_ddl}")
 
+    def _invalidate_persistence_caches(self) -> None:
+        self._spec_file_cache.clear()
+        self._saved_row_cache.clear()
+        self._saved_row_cache_ready = False
+        self._known_spec_rels.clear()
+
     def close(self) -> None:
         with self._lock:
+            self._invalidate_persistence_caches()
             if self._closed:
                 return
             try:
@@ -881,6 +930,28 @@ class EquipmentProjectPackage:
         raw = str(path_str or "").strip()
         if not raw:
             return ""
+        # Fast path for clean absolute paths inside self.root without '..', '~' (8.3 alias), or symlinks
+        if ".." not in raw and "~" not in raw and os.path.isabs(raw):
+            cleaned = os.path.normpath(raw)
+            norm_cleaned = os.path.normcase(cleaned)
+            if norm_cleaned == self._root_norm:
+                return "."
+            if norm_cleaned.startswith(self._root_prefix_norm):
+                rel_part = cleaned[len(self._root_prefix_norm) :]
+                if rel_part and not _is_link_or_reparse_point(cleaned):
+                    cur_check = os.path.dirname(cleaned)
+                    has_link = False
+                    while cur_check and os.path.normcase(cur_check) != self._root_norm:
+                        if _is_link_or_reparse_point(cur_check):
+                            has_link = True
+                            break
+                        nxt = os.path.dirname(cur_check)
+                        if nxt == cur_check:
+                            has_link = True
+                            break
+                        cur_check = nxt
+                    if not has_link:
+                        return rel_part.replace("\\", "/")
         try:
             p = Path(raw).resolve()
             if p.is_relative_to(self.root):
@@ -924,23 +995,28 @@ class EquipmentProjectPackage:
         sub_rel = sanitize_rel_subpath(source_group)
         safe_name = sanitize_filename(src.name, fallback="drawing", fallback_ext=src.suffix.lower())
         target_rel = sub_rel / safe_name if str(sub_rel) not in ("", ".") else Path(safe_name)
-        target = _safe_target_in_dir(self.sources_dir, target_rel)
 
-        if target.is_file():
-            existing_md5, _, _ = compute_file_md5(target)
-            if existing_md5 == md5_hex:
-                return target, md5_hex, file_size, mtime_ns, False
-            stem, ext = os.path.splitext(safe_name)
-            disamb_name = sanitize_filename(f"{stem}_{md5_hex[:8]}{ext}", fallback=f"drawing_{md5_hex[:8]}", fallback_ext=ext)
-            disamb_rel = sub_rel / disamb_name if str(sub_rel) not in ("", ".") else Path(disamb_name)
-            target = _safe_target_in_dir(self.sources_dir, disamb_rel)
+        with self._file_io_lock:
+            target = _safe_target_in_dir(self.sources_dir, target_rel)
             if target.is_file():
                 existing_md5, _, _ = compute_file_md5(target)
                 if existing_md5 == md5_hex:
                     return target, md5_hex, file_size, mtime_ns, False
+                stem, ext = os.path.splitext(safe_name)
+                disamb_name = sanitize_filename(
+                    f"{stem}_{md5_hex[:8]}{ext}",
+                    fallback=f"drawing_{md5_hex[:8]}",
+                    fallback_ext=ext,
+                )
+                disamb_rel = sub_rel / disamb_name if str(sub_rel) not in ("", ".") else Path(disamb_name)
+                target = _safe_target_in_dir(self.sources_dir, disamb_rel)
+                if target.is_file():
+                    existing_md5, _, _ = compute_file_md5(target)
+                    if existing_md5 == md5_hex:
+                        return target, md5_hex, file_size, mtime_ns, False
 
-        _atomic_copy_file(src, target)
-        return target, md5_hex, file_size, mtime_ns, True
+            _atomic_copy_file(src, target)
+            return target, md5_hex, file_size, mtime_ns, True
 
     def import_bom_file(self, bom_path: Path | str) -> Tuple[Path, str, int]:
         """Copy BOM Excel file into `00_BOM/` and record relative path & MD5 in metadata."""
@@ -1004,185 +1080,271 @@ class EquipmentProjectPackage:
         sub_rel = sanitize_rel_subpath(source_group)
         safe_name = sanitize_filename(src.name, fallback="artifact", fallback_ext=src.suffix.lower())
         rel = sub_rel / safe_name if str(sub_rel) not in ("", ".") else Path(safe_name)
-        dst = _safe_target_in_dir(target_base, rel)
         src_md5 = compute_file_md5(src)[0]
-        if dst.is_file():
-            if compute_file_md5(dst)[0] == src_md5:
-                return dst
-            stem, ext = os.path.splitext(safe_name)
-            disamb_name = sanitize_filename(
-                f"{stem}_{src_md5[:8]}{ext}",
-                fallback=f"artifact_{src_md5[:8]}",
-                fallback_ext=ext,
-            )
-            disamb_rel = sub_rel / disamb_name if str(sub_rel) not in ("", ".") else Path(disamb_name)
-            dst = _safe_target_in_dir(target_base, disamb_rel)
-            if dst.is_file() and compute_file_md5(dst)[0] == src_md5:
-                return dst
-        _atomic_copy_file(src, dst)
-        return dst
+        with self._file_io_lock:
+            dst = _safe_target_in_dir(target_base, rel)
+            if dst.is_file():
+                if compute_file_md5(dst)[0] == src_md5:
+                    return dst
+                stem, ext = os.path.splitext(safe_name)
+                disamb_name = sanitize_filename(
+                    f"{stem}_{src_md5[:8]}{ext}",
+                    fallback=f"artifact_{src_md5[:8]}",
+                    fallback_ext=ext,
+                )
+                disamb_rel = sub_rel / disamb_name if str(sub_rel) not in ("", ".") else Path(disamb_name)
+                dst = _safe_target_in_dir(target_base, disamb_rel)
+                if dst.is_file() and compute_file_md5(dst)[0] == src_md5:
+                    return dst
+            _atomic_copy_file(src, dst)
+            return dst
 
     def sync_spec_files(self, tasks: Sequence[TaskRecord]) -> Dict[str, str]:
-        """Write/update `00_图纸解析规格_Specs/<safe_dno>.json` atomically for all tasks with valid spec_json."""
-        self.specs_dir.mkdir(parents=True, exist_ok=True)
-        valid_entries: List[Tuple[TaskRecord, str]] = []
-        stem_counts: Dict[str, int] = {}
+        """Write/update `00_图纸解析规格_Specs/<safe_dno>.json` incrementally for tasks with valid spec_json."""
+        with self._lock:
+            self.specs_dir.mkdir(parents=True, exist_ok=True)
+            valid_entries: List[Tuple[TaskRecord, str, str]] = []
+            stem_counts: Dict[str, int] = {}
 
-        for task in tasks:
-            raw_spec = (task.spec_json or "").strip()
-            if not raw_spec:
-                continue
-            try:
-                BlueprintSpec.model_validate_json(raw_spec)
-            except Exception:
-                continue
-            base_label = (
-                (task.drawing_number or "").strip()
-                or (Path(task.source_path or task.image_path).stem if (task.source_path or task.image_path) else "")
-                or task.task_id
-            )
-            if base_label.lower().endswith(".json"):
-                base_label = base_label[:-5]
-            base_stem = sanitize_spec_stem(base_label, fallback=sanitize_spec_stem(task.task_id, fallback="spec"))
-            if base_stem.lower().endswith(".json"):
-                base_stem = base_stem[:-5]
-            key = base_stem.lower()
-            stem_counts[key] = stem_counts.get(key, 0) + 1
-            valid_entries.append((task, base_stem))
+            for task in tasks:
+                raw_content = task.spec_json or ""
+                raw_stripped = raw_content.strip()
+                if not raw_stripped:
+                    self._spec_file_cache.pop(task.task_id, None)
+                    continue
+                cached = self._spec_file_cache.get(task.task_id)
+                if cached is None or cached[0] != raw_content:
+                    try:
+                        BlueprintSpec.model_validate_json(raw_stripped)
+                    except Exception:
+                        self._spec_file_cache.pop(task.task_id, None)
+                        continue
+                base_label = (
+                    (task.drawing_number or "").strip()
+                    or (Path(task.source_path or task.image_path).stem if (task.source_path or task.image_path) else "")
+                    or task.task_id
+                )
+                if base_label.lower().endswith(".json"):
+                    base_label = base_label[:-5]
+                base_stem = sanitize_spec_stem(base_label, fallback=sanitize_spec_stem(task.task_id, fallback="spec"))
+                if base_stem.lower().endswith(".json"):
+                    base_stem = base_stem[:-5]
+                key = base_stem.lower()
+                stem_counts[key] = stem_counts.get(key, 0) + 1
+                valid_entries.append((task, base_stem, raw_content))
 
-        spec_rel_map: Dict[str, str] = {}
-        for task, base_stem in valid_entries:
-            if stem_counts.get(base_stem.lower(), 0) > 1:
-                tid_safe = sanitize_filename(task.task_id, fallback="item")
-                fname = sanitize_filename(f"{base_stem}_{tid_safe}.json", fallback=f"spec_{tid_safe}.json", fallback_ext=".json")
-            else:
-                fname = sanitize_filename(f"{base_stem}.json", fallback="spec.json", fallback_ext=".json")
-            target = _safe_target_in_dir(self.specs_dir, fname)
-            content = task.spec_json
-            need_write = True
-            if target.is_file():
+            spec_rel_map: Dict[str, str] = {}
+            specs_dir_clean = not _is_link_or_reparse_point(self.specs_dir)
+            for task, base_stem, raw_content in valid_entries:
+                if stem_counts.get(base_stem.lower(), 0) > 1:
+                    tid_safe = sanitize_filename(task.task_id, fallback="item")
+                    fname = sanitize_filename(
+                        f"{base_stem}_{tid_safe}.json",
+                        fallback=f"spec_{tid_safe}.json",
+                        fallback_ext=".json",
+                    )
+                else:
+                    fname = sanitize_filename(f"{base_stem}.json", fallback="spec.json", fallback_ext=".json")
+
+                cand = self.specs_dir / fname
+                if (
+                    specs_dir_clean
+                    and "/" not in fname
+                    and "\\" not in fname
+                    and ".." not in fname
+                    and cand.parent == self.specs_dir
+                    and not _is_link_or_reparse_point(cand)
+                ):
+                    target = cand
+                else:
+                    target = _safe_target_in_dir(self.root, Path(SPECS_DIR_NAME) / fname)
+                    if target.parent != self.specs_dir.resolve():
+                        raise ProjectStoreError(f"规格目录存在越界符号链接/联接点，拒绝写入：{fname}")
+
+                target_str = str(target)
+                cached = self._spec_file_cache.get(task.task_id)
+                if cached is not None and cached[0] == raw_content and cached[1] == target_str:
+                    try:
+                        st = os.stat(target_str)
+                        if int(st.st_size) == cached[2] and int(st.st_mtime_ns) == cached[3]:
+                            spec_rel_map[task.task_id] = cached[4]
+                            continue
+                    except OSError:
+                        pass
+
+                need_write = True
+                if target.is_file():
+                    try:
+                        if target.read_text(encoding="utf-8") == raw_content:
+                            need_write = False
+                    except OSError:
+                        need_write = True
+                if need_write:
+                    atomic_write_text(target, raw_content, encoding="utf-8")
+                rel_path = self.to_rel_path(target_str)
                 try:
-                    if target.read_text(encoding="utf-8") == content:
-                        need_write = False
+                    st_after = os.stat(target_str)
+                    self._spec_file_cache[task.task_id] = (
+                        raw_content,
+                        target_str,
+                        int(st_after.st_size),
+                        int(st_after.st_mtime_ns),
+                        rel_path,
+                    )
                 except OSError:
-                    need_write = True
-            if need_write:
-                atomic_write_text(target, content, encoding="utf-8")
-            spec_rel_map[task.task_id] = self.to_rel_path(str(target))
+                    self._spec_file_cache.pop(task.task_id, None)
+                spec_rel_map[task.task_id] = rel_path
 
-        return spec_rel_map
+            active_ids = set(spec_rel_map.keys())
+            for stale_tid in list(self._spec_file_cache.keys()):
+                if stale_tid not in active_ids:
+                    self._spec_file_cache.pop(stale_tid, None)
+
+            return spec_rel_map
 
     # ------------------------------------------------------------------
     # Tasks & Snapshots Persistence
     # ------------------------------------------------------------------
     def save_tasks(self, tasks: Sequence[TaskRecord]) -> Dict[str, str]:
-        """Persist task queue to `.bp2sw_project.db` with relative POSIX paths and live-sync spec JSONs."""
-        spec_rel_map = self.sync_spec_files(tasks)
-        now = _now_iso()
+        """Incrementally persist task queue to `.bp2sw_project.db` with relative POSIX paths and live-sync spec JSONs."""
         with self._lock:
             self._ensure_open()
+            spec_rel_map = self.sync_spec_files(tasks)
+            now = _now_iso()
             try:
-                existing_rows: Dict[str, Tuple[str, str, str, str]] = {}
-                old_spec_rels: Set[str] = set()
-                for row in self._conn.execute(
-                    "SELECT task_id, record_json, updated_at, original_filename, spec_rel_path FROM drawings"
-                ).fetchall():
-                    existing_rows[str(row["task_id"])] = (
-                        str(row["record_json"]),
-                        str(row["updated_at"]),
-                        str(row["original_filename"] or ""),
-                        str(row["spec_rel_path"] or ""),
-                    )
-                    if row["spec_rel_path"]:
-                        old_spec_rels.add(str(row["spec_rel_path"]))
+                if not self._saved_row_cache_ready:
+                    self._saved_row_cache.clear()
+                    self._known_spec_rels.clear()
+                    for row in self._conn.execute(
+                        "SELECT task_id, position, record_json, updated_at, original_filename, spec_rel_path FROM drawings"
+                    ).fetchall():
+                        tid = str(row["task_id"])
+                        s_rel = str(row["spec_rel_path"] or "")
+                        self._saved_row_cache[tid] = (
+                            str(row["record_json"]),
+                            int(row["position"]),
+                            s_rel,
+                            str(row["updated_at"]),
+                            str(row["original_filename"] or ""),
+                        )
+                        if s_rel:
+                            self._known_spec_rels.add(s_rel)
+                    self._saved_row_cache_ready = True
 
-                keep_ids = {t.task_id for t in tasks}
-                with self._conn:
-                    for old_tid in list(existing_rows.keys()):
-                        if old_tid not in keep_ids:
+                keep_ids: Set[str] = {t.task_id for t in tasks}
+                deleted_ids: List[str] = [
+                    old_tid for old_tid in self._saved_row_cache.keys() if old_tid not in keep_ids
+                ]
+                dirty_rows: List[Tuple[int, TaskRecord, str, str, str, str]] = []
+                for pos, task in enumerate(tasks):
+                    rec_json = task.model_dump_json()
+                    spec_rel = spec_rel_map.get(task.task_id, "")
+                    prev = self._saved_row_cache.get(task.task_id)
+                    if prev is not None and prev[0] == rec_json and prev[1] == pos and prev[2] == spec_rel:
+                        continue
+                    updated_at = (
+                        prev[3]
+                        if (prev is not None and prev[0] == rec_json and prev[2] == spec_rel)
+                        else now
+                    )
+                    src_for_name = task.source_path or task.image_path
+                    orig_fname = Path(src_for_name).name if src_for_name else (prev[4] if prev else "")
+                    dirty_rows.append((pos, task, rec_json, spec_rel, updated_at, orig_fname))
+
+                if deleted_ids or dirty_rows:
+                    with self._conn:
+                        for old_tid in deleted_ids:
                             self._conn.execute("DELETE FROM drawings WHERE task_id = ?", (old_tid,))
 
-                    for pos, task in enumerate(tasks):
-                        rec_json = task.model_dump_json()
-                        prev = existing_rows.get(task.task_id)
-                        spec_rel = spec_rel_map.get(task.task_id, "")
-                        updated_at = (
-                            prev[1]
-                            if (prev is not None and prev[0] == rec_json and prev[3] == spec_rel)
-                            else now
-                        )
-                        src_for_name = task.source_path or task.image_path
-                        orig_fname = Path(src_for_name).name if src_for_name else (prev[2] if prev else "")
-                        rel_vals = {
-                            col: self.to_rel_path(getattr(task, attr, ""))
-                            for attr, col in _TASK_REL_PATH_COLUMNS
-                        }
-                        self._conn.execute(
-                            """
-                            INSERT OR REPLACE INTO drawings (
-                                task_id, position, drawing_number, part_name, material, source_group,
-                                custom_group, tags, manual_non_part,
-                                original_filename,
-                                source_rel_path, image_rel_path, dxf_rel_path, spec_rel_path,
-                                part_rel_path, step_rel_path, drawing_rel_path, pdf_rel_path,
-                                dwg_rel_path, preview_3d_rel_path, preview_drw_rel_path,
-                                file_md5, file_size, mtime_ns, md5_state,
-                                previous_md5, previous_spec_json, previous_custom_script,
-                                record_json, updated_at
-                            ) VALUES (
-                                ?, ?, ?, ?, ?, ?,
-                                ?, ?, ?,
-                                ?,
-                                ?, ?, ?, ?,
-                                ?, ?, ?, ?,
-                                ?, ?, ?,
-                                ?, ?, ?, ?,
-                                ?, ?, ?,
-                                ?, ?
+                        for pos, task, rec_json, spec_rel, updated_at, orig_fname in dirty_rows:
+                            rel_vals = {
+                                col: self.to_rel_path(getattr(task, attr, ""))
+                                for attr, col in _TASK_REL_PATH_COLUMNS
+                            }
+                            self._conn.execute(
+                                """
+                                INSERT OR REPLACE INTO drawings (
+                                    task_id, position, drawing_number, part_name, material, source_group,
+                                    custom_group, tags, manual_non_part,
+                                    original_filename,
+                                    source_rel_path, image_rel_path, dxf_rel_path, spec_rel_path,
+                                    part_rel_path, step_rel_path, drawing_rel_path, pdf_rel_path,
+                                    dwg_rel_path, preview_3d_rel_path, preview_drw_rel_path,
+                                    file_md5, file_size, mtime_ns, md5_state,
+                                    previous_md5, previous_spec_json, previous_custom_script,
+                                    record_json, updated_at
+                                ) VALUES (
+                                    ?, ?, ?, ?, ?, ?,
+                                    ?, ?, ?,
+                                    ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?,
+                                    ?, ?
+                                )
+                                """,
+                                (
+                                    task.task_id,
+                                    pos,
+                                    task.drawing_number,
+                                    task.part_name,
+                                    task.material,
+                                    task.source_group,
+                                    task.custom_group,
+                                    json.dumps(task.tags, ensure_ascii=False),
+                                    1 if task.manual_non_part else 0,
+                                    orig_fname,
+                                    rel_vals["source_rel_path"],
+                                    rel_vals["image_rel_path"],
+                                    rel_vals["dxf_rel_path"],
+                                    spec_rel,
+                                    rel_vals["part_rel_path"],
+                                    rel_vals["step_rel_path"],
+                                    rel_vals["drawing_rel_path"],
+                                    rel_vals["pdf_rel_path"],
+                                    rel_vals["dwg_rel_path"],
+                                    rel_vals["preview_3d_rel_path"],
+                                    rel_vals["preview_drw_rel_path"],
+                                    task.file_md5,
+                                    int(task.file_size or 0),
+                                    int(task.file_mtime_ns or 0),
+                                    task.md5_state,
+                                    task.previous_md5,
+                                    task.previous_spec_json,
+                                    task.previous_custom_script,
+                                    rec_json,
+                                    updated_at,
+                                ),
                             )
-                            """,
-                            (
-                                task.task_id,
-                                pos,
-                                task.drawing_number,
-                                task.part_name,
-                                task.material,
-                                task.source_group,
-                                task.custom_group,
-                                json.dumps(task.tags, ensure_ascii=False),
-                                1 if task.manual_non_part else 0,
-                                orig_fname,
-                                rel_vals["source_rel_path"],
-                                rel_vals["image_rel_path"],
-                                rel_vals["dxf_rel_path"],
-                                spec_rel,
-                                rel_vals["part_rel_path"],
-                                rel_vals["step_rel_path"],
-                                rel_vals["drawing_rel_path"],
-                                rel_vals["pdf_rel_path"],
-                                rel_vals["dwg_rel_path"],
-                                rel_vals["preview_3d_rel_path"],
-                                rel_vals["preview_drw_rel_path"],
-                                task.file_md5,
-                                int(task.file_size or 0),
-                                int(task.file_mtime_ns or 0),
-                                task.md5_state,
-                                task.previous_md5,
-                                task.previous_spec_json,
-                                task.previous_custom_script,
-                                rec_json,
-                                updated_at,
-                            ),
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('updated_at', ?)",
+                            (now,),
                         )
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('updated_at', ?)",
-                        (now,),
-                    )
+
+                    for old_tid in deleted_ids:
+                        self._saved_row_cache.pop(old_tid, None)
+                    for pos, task, rec_json, spec_rel, updated_at, orig_fname in dirty_rows:
+                        self._saved_row_cache[task.task_id] = (
+                            rec_json,
+                            pos,
+                            spec_rel,
+                            updated_at,
+                            orig_fname,
+                        )
             except sqlite3.Error as exc:
+                self._saved_row_cache.clear()
+                self._saved_row_cache_ready = False
+                self._known_spec_rels.clear()
                 raise ProjectStoreError(f"保存任务到项目数据库失败：{exc}") from exc
 
             # Remove stale previously-managed spec JSONs that are no longer referenced
-            self._prune_stale_spec_files(old_spec_rels, set(spec_rel_map.values()))
+            old_spec_rels = set(self._known_spec_rels)
+            active_spec_rels = set(spec_rel_map.values())
+            if old_spec_rels != active_spec_rels:
+                self._known_spec_rels = active_spec_rels
+                self._prune_stale_spec_files(old_spec_rels, active_spec_rels)
 
         return spec_rel_map
 
@@ -1533,6 +1695,7 @@ class EquipmentProjectPackage:
                 if src_conn is not None:
                     src_conn.close()
 
+            self._invalidate_persistence_caches()
             restored_tasks = self.load_tasks(reingest_missing_previews=False)
             new_spec_map = self.sync_spec_files(restored_tasks)
             self._prune_stale_spec_files(old_spec_rels, set(new_spec_map.values()))
@@ -1875,6 +2038,8 @@ class EquipmentProjectPackage:
                             )
             except sqlite3.Error as exc:
                 raise ProjectStoreError(f"更新合并后时间戳失败：{exc}") from exc
+            finally:
+                self._invalidate_persistence_caches()
 
             return MergeReport(
                 added=added,

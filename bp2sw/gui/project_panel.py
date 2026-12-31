@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+import shiboken6
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -180,6 +183,65 @@ def _count_non_hidden_files(dir_path: Path, max_entries: int = _MAX_FILE_COUNT_S
     return count, False
 
 
+def _compute_fs_snapshot(
+    active_package: Optional[EquipmentProjectPackage],
+    recent_packages: Sequence[str],
+) -> Tuple[List[Tuple[str, str, str, str]], int, List[str]]:
+    """Compute package subdir counts, backup count, and valid other recent packages."""
+    cached_subdirs: List[Tuple[str, str, str, str]] = []
+    backup_cnt = 0
+    if active_package is not None:
+        subdir_specs: Tuple[Tuple[Path, str, str], ...] = (
+            (active_package.sources_dir, "00_原始图纸_Sources", "folder"),
+            (active_package.bom_dir, "00_BOM", "drawing"),
+            (active_package.parts_dir, "01_零件_Parts", "cube"),
+            (active_package.drawings_dir, "03_工程图_Drawings", "blueprint"),
+            (active_package.cost_dir, "04_工艺与报价_Cost", "folder"),
+        )
+        for sub_path, sub_label, ico_name in subdir_specs:
+            cnt, truncated = _count_non_hidden_files(sub_path)
+            cnt_str = f"{cnt}+" if truncated else str(cnt)
+            cached_subdirs.append((str(sub_path), sub_label, ico_name, cnt_str))
+        if active_package.quarantine_dir.is_dir():
+            q_cnt, q_truncated = _count_non_hidden_files(active_package.quarantine_dir)
+            q_cnt_str = f"{q_cnt}+" if q_truncated else str(q_cnt)
+            cached_subdirs.append(
+                (
+                    str(active_package.quarantine_dir),
+                    active_package.quarantine_dir.name,
+                    "ban",
+                    q_cnt_str,
+                )
+            )
+        try:
+            backup_cnt = len(active_package.list_backups())
+        except (ProjectStoreError, OSError):
+            backup_cnt = 0
+
+    active_canon = canonicalize_path(active_package.root) if active_package is not None else ""
+    active_norm = os.path.normcase(active_canon) if active_canon else ""
+    other_recent: List[str] = []
+    seen_recent: Set[str] = set()
+    for raw in recent_packages:
+        if not isinstance(raw, str):
+            continue
+        canon = canonicalize_path(raw)
+        if not canon:
+            continue
+        try:
+            key = os.path.normcase(canon)
+            if key == active_norm or key in seen_recent:
+                continue
+            if not is_project_package_dir(Path(canon)):
+                continue
+        except (OSError, ValueError):
+            continue
+        seen_recent.add(key)
+        other_recent.append(canon)
+
+    return cached_subdirs, backup_cnt, other_recent
+
+
 class ProjectExplorerPanel(QWidget):
     """Left workspace card + smart view/group/package-directory/recent-package navigation tree."""
 
@@ -192,6 +254,7 @@ class ProjectExplorerPanel(QWidget):
     pack_to_package_requested = Signal()
     backup_now_requested = Signal()
     switch_to_folder_mode_requested = Signal()
+    _fs_scan_finished = Signal(int, object, object, int, object)
 
     def __init__(
         self,
@@ -204,14 +267,25 @@ class ProjectExplorerPanel(QWidget):
         self._syncing: bool = False
         self._is_package_mode: bool = False
         self._active_pkg_root: str = ""
+        self._active_pkg_backup_dir: str = ""
         self._active_filter: Tuple[str, str] = ("all", "")
         self._fs_cache_key: Optional[Tuple[str, Tuple[str, ...]]] = None
+        self._expected_async_fs_key: Optional[Tuple[str, Tuple[str, ...]]] = None
         self._cached_subdir_counts: List[Tuple[str, str, str, str]] = []
         self._cached_backup_count: int = 0
         self._cached_other_recent: List[str] = []
+        self._last_tree_signature: Optional[Tuple[object, ...]] = None
+        self._fs_scan_lock = threading.Lock()
+        self._fs_scan_running: bool = False
+        self._fs_scan_seq: int = 0
+        self._last_async_fs_monotonic: float = 0.0
 
         self.setMinimumWidth(210)
         self._build_ui()
+        self._fs_scan_finished.connect(
+            self._on_async_fs_scan_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self.apply_theme(self._palette)
 
     def _build_ui(self) -> None:
@@ -361,6 +435,168 @@ class ProjectExplorerPanel(QWidget):
         parent.addChild(item)
         return item
 
+    def request_async_fs_refresh(
+        self,
+        active_package: Optional[EquipmentProjectPackage],
+        recent_packages: Sequence[str],
+        *,
+        throttle_s: float = 3.0,
+    ) -> bool:
+        """Scan package subdir/backup/recent counts off the GUI thread (throttled)."""
+        pkg_root = str(active_package.root) if active_package is not None else ""
+        recent_tuple = tuple(str(r) for r in recent_packages)
+        fs_key = (pkg_root, recent_tuple)
+        now = time.monotonic()
+
+        with self._fs_scan_lock:
+            if (
+                self._fs_cache_key == fs_key
+                and throttle_s > 0.0
+                and (now - self._last_async_fs_monotonic) < throttle_s
+            ):
+                return False
+            if self._fs_scan_running and self._expected_async_fs_key == fs_key:
+                return False
+            self._fs_scan_seq += 1
+            seq = self._fs_scan_seq
+            self._fs_scan_running = True
+            self._expected_async_fs_key = fs_key
+            self._last_async_fs_monotonic = now
+
+        def _worker() -> None:
+            try:
+                subdirs, backup_cnt, other_recent = _compute_fs_snapshot(
+                    active_package,
+                    recent_tuple,
+                )
+            except Exception:
+                with self._fs_scan_lock:
+                    if self._fs_scan_seq == seq:
+                        self._fs_scan_running = False
+                return
+            if shiboken6.isValid(self):
+                try:
+                    self._fs_scan_finished.emit(seq, fs_key, subdirs, backup_cnt, other_recent)
+                    return
+                except RuntimeError:
+                    pass
+            with self._fs_scan_lock:
+                if self._fs_scan_seq == seq:
+                    self._fs_scan_running = False
+
+        th = threading.Thread(target=_worker, name="ProjectPanelFsScan", daemon=True)
+        th.start()
+        return True
+
+    def _on_async_fs_scan_finished(
+        self,
+        seq: int,
+        fs_key: object,
+        subdirs: object,
+        backup_cnt: int,
+        other_recent: object,
+    ) -> None:
+        with self._fs_scan_lock:
+            is_latest = seq == self._fs_scan_seq
+            if is_latest:
+                self._fs_scan_running = False
+            expected_key = self._expected_async_fs_key
+        if not shiboken6.isValid(self):
+            return
+        if not is_latest or fs_key != expected_key:
+            return
+        if not isinstance(fs_key, tuple) or fs_key[0] != self._active_pkg_root:
+            return
+
+        new_subdirs = list(subdirs) if isinstance(subdirs, list) else []
+        new_recent = list(other_recent) if isinstance(other_recent, list) else []
+        changed = (
+            new_subdirs != self._cached_subdir_counts
+            or int(backup_cnt) != self._cached_backup_count
+            or new_recent != self._cached_other_recent
+            or self._fs_cache_key != fs_key
+        )
+        self._cached_subdir_counts = new_subdirs
+        self._cached_backup_count = int(backup_cnt)
+        self._cached_other_recent = new_recent
+        self._fs_cache_key = fs_key
+        if changed:
+            self._sync_fs_tree_sections()
+
+    def _sync_fs_tree_sections(self) -> None:
+        """Update only `pkg_dirs` and `recent` tree sections in place without disturbing filter selection."""
+        self._last_tree_signature = None
+        self._syncing = True
+        self.tree.blockSignals(True)
+        try:
+            sec_dirs: Optional[QTreeWidgetItem] = None
+            sec_recent: Optional[QTreeWidgetItem] = None
+            for i in range(self.tree.topLevelItemCount()):
+                top = self.tree.topLevelItem(i)
+                data = top.data(0, _NODE_DATA_ROLE)
+                if isinstance(data, tuple) and len(data) == 2 and data[0] == "section":
+                    if data[1] == "pkg_dirs":
+                        sec_dirs = top
+                    elif data[1] == "recent":
+                        sec_recent = top
+
+            if self._is_package_mode and self._active_pkg_root:
+                if sec_dirs is None:
+                    sec_dirs = self._make_section_item("项目包目录（双击打开）", "pkg_dirs")
+                    if sec_recent is not None:
+                        idx_r = self.tree.indexOfTopLevelItem(sec_recent)
+                        self.tree.insertTopLevelItem(idx_r, sec_dirs)
+                    else:
+                        self.tree.addTopLevelItem(sec_dirs)
+                sec_dirs.takeChildren()
+                for sub_path_str, sub_label, ico_name, cnt_str in self._cached_subdir_counts:
+                    self._make_child_item(
+                        sec_dirs,
+                        f"{sub_label} ({cnt_str})",
+                        "dir",
+                        (sub_path_str, sub_label),
+                        icon_name=ico_name,
+                        tooltip=sub_path_str,
+                    )
+                if self._active_pkg_backup_dir:
+                    self._make_child_item(
+                        sec_dirs,
+                        f"数据库备份 (.bp2sw_backups · {self._cached_backup_count})",
+                        "dir",
+                        (self._active_pkg_backup_dir, "项目数据库备份目录"),
+                        icon_name="database",
+                        tooltip=self._active_pkg_backup_dir,
+                    )
+                sec_dirs.setExpanded(True)
+            elif sec_dirs is not None:
+                idx_d = self.tree.indexOfTopLevelItem(sec_dirs)
+                if idx_d >= 0:
+                    self.tree.takeTopLevelItem(idx_d)
+
+            if self._cached_other_recent:
+                if sec_recent is None:
+                    sec_recent = self._make_section_item("最近项目包（双击切换）", "recent")
+                    self.tree.addTopLevelItem(sec_recent)
+                sec_recent.takeChildren()
+                for pkg_p in self._cached_other_recent:
+                    p_obj = Path(pkg_p)
+                    self._make_child_item(
+                        sec_recent,
+                        p_obj.name,
+                        "recent",
+                        pkg_p,
+                        icon_name="package",
+                        tooltip=pkg_p,
+                    )
+                sec_recent.setExpanded(True)
+            elif sec_recent is not None:
+                idx_r = self.tree.indexOfTopLevelItem(sec_recent)
+                if idx_r >= 0:
+                    self.tree.takeTopLevelItem(idx_r)
+        finally:
+            self.tree.blockSignals(False)
+            self._syncing = False
+
     def refresh_state(
         self,
         *,
@@ -372,28 +608,33 @@ class ProjectExplorerPanel(QWidget):
         has_valid_spec: Optional[Callable[[TaskRecord], bool]] = None,
         duplicate_task_ids: Optional[Set[str]] = None,
         refresh_fs: bool = True,
+        async_fs: bool = False,
     ) -> Tuple[str, str]:
         """Rebuild workspace summary card and navigation tree; return effective active filter."""
         is_pkg = active_package is not None
         self._is_package_mode = is_pkg
         self._active_pkg_root = str(active_package.root) if active_package is not None else ""
+        self._active_pkg_backup_dir = str(active_package.backup_dir) if active_package is not None else ""
 
         mode_val = "package" if is_pkg else "folder"
-        self.lbl_mode_pill.setText("项目包模式" if is_pkg else "临时/目录模式")
-        self.lbl_mode_pill.setProperty("mode", mode_val)
-        self._repolish(self.lbl_mode_pill)
+        if self.lbl_mode_pill.property("mode") != mode_val:
+            self.lbl_mode_pill.setText("项目包模式" if is_pkg else "临时/目录模式")
+            self.lbl_mode_pill.setProperty("mode", mode_val)
+            self._repolish(self.lbl_mode_pill)
 
+        pkg_name = active_package.root.name if active_package is not None else ""
+        output_dir_tip = output_dir or "临时/目录模式"
         if is_pkg and active_package is not None:
-            self.lbl_project_name.setText(active_package.root.name)
-            self.lbl_project_name.setToolTip(str(active_package.root))
+            self.lbl_project_name.setText(pkg_name)
+            self.lbl_project_name.setToolTip(self._active_pkg_root)
             self.lbl_storage_rule.setText("导入自动归档至包内 Sources")
             self.btn_panel_import.setText("归档导入")
             self.btn_panel_import.setToolTip(
-                f"导入图纸并自动复制归档到 {active_package.root.name}\\00_原始图纸_Sources\\"
+                f"导入图纸并自动复制归档到 {pkg_name}\\00_原始图纸_Sources\\"
             )
         else:
             self.lbl_project_name.setText("临时工作区")
-            self.lbl_project_name.setToolTip(output_dir or "临时/目录模式")
+            self.lbl_project_name.setToolTip(output_dir_tip)
             self.lbl_storage_rule.setText("原图保留原地 · 不复制原图")
             self.btn_panel_import.setText("临时导入")
             self.btn_panel_import.setToolTip("临时导入图纸（原图保留在原目录不复制）")
@@ -432,50 +673,135 @@ class ProjectExplorerPanel(QWidget):
 
         fs_key = (self._active_pkg_root, tuple(str(r) for r in recent_packages))
         if refresh_fs or self._fs_cache_key != fs_key:
-            cached_subdirs: List[Tuple[str, str, str, str]] = []
-            backup_cnt = 0
-            if is_pkg and active_package is not None:
-                subdir_specs: Tuple[Tuple[Path, str, str], ...] = (
-                    (active_package.sources_dir, "00_原始图纸_Sources", "folder"),
-                    (active_package.bom_dir, "00_BOM", "drawing"),
-                    (active_package.parts_dir, "01_零件_Parts", "cube"),
-                    (active_package.drawings_dir, "03_工程图_Drawings", "blueprint"),
-                    (active_package.cost_dir, "04_工艺与报价_Cost", "folder"),
+            if async_fs:
+                self.request_async_fs_refresh(active_package, recent_packages)
+            else:
+                cached_subdirs, backup_cnt, other_recent = _compute_fs_snapshot(
+                    active_package,
+                    recent_packages,
                 )
-                for sub_path, sub_label, ico_name in subdir_specs:
-                    cnt, truncated = _count_non_hidden_files(sub_path)
-                    cnt_str = f"{cnt}+" if truncated else str(cnt)
-                    cached_subdirs.append((str(sub_path), sub_label, ico_name, cnt_str))
-                try:
-                    backup_cnt = len(active_package.list_backups())
-                except (ProjectStoreError, OSError):
-                    backup_cnt = 0
+                self._cached_subdir_counts = cached_subdirs
+                self._cached_backup_count = backup_cnt
+                self._cached_other_recent = other_recent
+                self._fs_cache_key = fs_key
+                with self._fs_scan_lock:
+                    self._fs_scan_seq += 1
+                    self._fs_scan_running = False
+                    self._expected_async_fs_key = fs_key
+                    self._last_async_fs_monotonic = time.monotonic()
 
-            active_canon = canonicalize_path(active_package.root) if active_package is not None else ""
-            active_norm = os.path.normcase(active_canon) if active_canon else ""
-            other_recent: List[str] = []
-            seen_recent: set[str] = set()
-            for raw in recent_packages:
-                if not isinstance(raw, str):
-                    continue
-                canon = canonicalize_path(raw)
-                if not canon:
+        smart_counts = (
+            total_cnt,
+            todo_ai_cnt,
+            todo_sw_cnt,
+            done_sw_cnt,
+            md5_mod_cnt,
+            review_cnt,
+            non_part_cnt,
+            dup_cnt,
+        )
+        smart_defs: Tuple[Tuple[str, Tuple[str, str], str], ...] = (
+            (f"全部图纸 ({total_cnt})", ("all", ""), "blueprint"),
+            (f"待识图 ({todo_ai_cnt})", ("status", "todo_ai"), "scan"),
+            (f"待建模 ({todo_sw_cnt})", ("status", "todo_sw"), "cube"),
+            (f"已完工 ({done_sw_cnt})", ("status", "done_sw"), "check"),
+            (f"MD5 有变动 ({md5_mod_cnt})", ("status", "md5_modified"), "clock"),
+            (f"待复核 / 异常 ({review_cnt})", ("status", "needs_review"), "shield-check"),
+            (f"非零件图已跳过 ({non_part_cnt})", ("status", "non_part"), "ban"),
+            (f"疑似重复图纸 ({dup_cnt})", ("status", "duplicate"), "copy"),
+        )
+
+        # Precompute group / folder / tag structures for signature diffing
+        group_counts: Dict[str, int] = {}
+        ungrouped_cnt = 0
+        for t in tasks:
+            grp = t.effective_group()
+            if grp:
+                group_counts[grp] = group_counts.get(grp, 0) + 1
+            else:
+                ungrouped_cnt += 1
+
+        ordered_folders: List[Tuple[str, str, int]] = []
+        if group_counts:
+            group_items_sig: Tuple[object, ...] = (
+                "groups",
+                tuple((grp, group_counts[grp]) for grp in sorted(group_counts.keys())),
+                ungrouped_cnt,
+            )
+        elif tasks:
+            folder_counts: Dict[str, Tuple[str, int]] = {}
+            for t in tasks:
+                src = (t.source_path or t.image_path or "").strip()
+                if not src:
                     continue
                 try:
-                    key = os.path.normcase(canon)
-                    if key == active_norm or key in seen_recent:
-                        continue
-                    if not is_project_package_dir(Path(canon)):
-                        continue
+                    canon_dir = canonicalize_path(Path(src).parent)
                 except (OSError, ValueError):
                     continue
-                seen_recent.add(key)
-                other_recent.append(canon)
+                if not canon_dir:
+                    continue
+                norm_dir = os.path.normcase(canon_dir)
+                prev = folder_counts.get(norm_dir)
+                if prev is None:
+                    folder_counts[norm_dir] = (canon_dir, 1)
+                else:
+                    folder_counts[norm_dir] = (prev[0], prev[1] + 1)
+            if folder_counts:
+                ordered = sorted(
+                    folder_counts.items(),
+                    key=lambda kv: ((Path(kv[1][0]).name or kv[1][0]).lower(), kv[0]),
+                )
+                ordered_folders = [(norm_dir, disp_dir, cnt) for norm_dir, (disp_dir, cnt) in ordered]
+                group_items_sig = ("folders", tuple(ordered_folders))
+            else:
+                group_items_sig = ("empty",)
+        else:
+            group_items_sig = ("empty",)
 
-            self._cached_subdir_counts = cached_subdirs
-            self._cached_backup_count = backup_cnt
-            self._cached_other_recent = other_recent
-            self._fs_cache_key = fs_key
+        tag_counts: Dict[str, int] = {}
+        for t in tasks:
+            for tag_name in t.tags:
+                cleaned_tag = (tag_name or "").strip()
+                if cleaned_tag:
+                    tag_counts[cleaned_tag] = tag_counts.get(cleaned_tag, 0) + 1
+        ordered_tags: List[Tuple[str, int]] = sorted(tag_counts.items())
+        tag_items_sig: Tuple[Tuple[str, int], ...] = tuple(ordered_tags)
+
+        valid_filters: Set[Tuple[str, str]] = {flt for _lbl, flt, _ico in smart_defs}
+        if group_counts:
+            for grp in group_counts:
+                valid_filters.add(("group", grp))
+            if ungrouped_cnt > 0:
+                valid_filters.add(("group", _UNGROUPED_KEY))
+        elif ordered_folders:
+            for norm_dir, _disp_dir, _cnt in ordered_folders:
+                valid_filters.add(("folder", norm_dir))
+        for tag_name, _cnt in ordered_tags:
+            valid_filters.add(("tag", tag_name))
+
+        lookup_filter = active_filter
+        if active_filter[0] == "folder" and active_filter[1]:
+            canon_flt = canonicalize_path(active_filter[1])
+            if canon_flt:
+                lookup_filter = ("folder", os.path.normcase(canon_flt))
+        effective_filter = lookup_filter if lookup_filter in valid_filters else ("all", "")
+
+        tree_sig: Tuple[object, ...] = (
+            is_pkg,
+            pkg_name,
+            self._active_pkg_root,
+            output_dir_tip,
+            smart_counts,
+            group_items_sig,
+            tag_items_sig,
+            tuple(self._cached_subdir_counts),
+            self._cached_backup_count,
+            tuple(self._cached_other_recent),
+            effective_filter,
+        )
+        if tree_sig == self._last_tree_signature and self.tree.topLevelItemCount() > 0:
+            self._active_filter = effective_filter
+            return self._active_filter
 
         filter_items: Dict[Tuple[str, str], QTreeWidgetItem] = {}
 
@@ -487,16 +813,6 @@ class ProjectExplorerPanel(QWidget):
             # Section 1: Smart Views
             sec_smart = self._make_section_item("智能视图", "smart")
             self.tree.addTopLevelItem(sec_smart)
-            smart_defs: Tuple[Tuple[str, Tuple[str, str], str], ...] = (
-                (f"全部图纸 ({total_cnt})", ("all", ""), "blueprint"),
-                (f"待识图 ({todo_ai_cnt})", ("status", "todo_ai"), "scan"),
-                (f"待建模 ({todo_sw_cnt})", ("status", "todo_sw"), "cube"),
-                (f"已完工 ({done_sw_cnt})", ("status", "done_sw"), "check"),
-                (f"MD5 有变动 ({md5_mod_cnt})", ("status", "md5_modified"), "clock"),
-                (f"待复核 / 异常 ({review_cnt})", ("status", "needs_review"), "shield-check"),
-                (f"非零件图已跳过 ({non_part_cnt})", ("status", "non_part"), "ban"),
-                (f"疑似重复图纸 ({dup_cnt})", ("status", "duplicate"), "copy"),
-            )
             for label, flt, ico_name in smart_defs:
                 it = self._make_child_item(sec_smart, label, "filter", flt, icon_name=ico_name)
                 filter_items[flt] = it
@@ -505,15 +821,6 @@ class ProjectExplorerPanel(QWidget):
             # Section 2: Source Groups / Custom Groups / Folders
             sec_groups = self._make_section_item("来源分组 / 自定义分组", "groups")
             self.tree.addTopLevelItem(sec_groups)
-            group_counts: Dict[str, int] = {}
-            ungrouped_cnt = 0
-            for t in tasks:
-                grp = t.effective_group()
-                if grp:
-                    group_counts[grp] = group_counts.get(grp, 0) + 1
-                else:
-                    ungrouped_cnt += 1
-
             if group_counts:
                 for grp in sorted(group_counts.keys()):
                     flt = ("group", grp)
@@ -536,46 +843,19 @@ class ProjectExplorerPanel(QWidget):
                         icon_name="folder",
                     )
                     filter_items[flt] = it
-            elif tasks:
-                folder_counts: Dict[str, Tuple[str, int]] = {}
-                for t in tasks:
-                    src = (t.source_path or t.image_path or "").strip()
-                    if not src:
-                        continue
-                    try:
-                        canon_dir = canonicalize_path(Path(src).parent)
-                    except (OSError, ValueError):
-                        continue
-                    if not canon_dir:
-                        continue
-                    norm_dir = os.path.normcase(canon_dir)
-                    prev = folder_counts.get(norm_dir)
-                    if prev is None:
-                        folder_counts[norm_dir] = (canon_dir, 1)
-                    else:
-                        folder_counts[norm_dir] = (prev[0], prev[1] + 1)
-
-                if folder_counts:
-                    ordered = sorted(
-                        folder_counts.items(),
-                        key=lambda kv: ((Path(kv[1][0]).name or kv[1][0]).lower(), kv[0]),
+            elif ordered_folders:
+                for norm_dir, disp_dir, cnt in ordered_folders:
+                    base_name = Path(disp_dir).name or disp_dir
+                    flt = ("folder", norm_dir)
+                    it = self._make_child_item(
+                        sec_groups,
+                        f"{base_name} ({cnt})",
+                        "filter",
+                        flt,
+                        icon_name="folder-open",
+                        tooltip=disp_dir,
                     )
-                    for norm_dir, (disp_dir, cnt) in ordered:
-                        base_name = Path(disp_dir).name or disp_dir
-                        flt = ("folder", norm_dir)
-                        it = self._make_child_item(
-                            sec_groups,
-                            f"{base_name} ({cnt})",
-                            "filter",
-                            flt,
-                            icon_name="folder-open",
-                            tooltip=disp_dir,
-                        )
-                        filter_items[flt] = it
-                else:
-                    empty_grp = QTreeWidgetItem(["暂无图纸分组"])
-                    empty_grp.setFlags(Qt.ItemFlag.NoItemFlags)
-                    sec_groups.addChild(empty_grp)
+                    filter_items[flt] = it
             else:
                 empty_grp = QTreeWidgetItem(["暂无图纸分组"])
                 empty_grp.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -583,20 +863,14 @@ class ProjectExplorerPanel(QWidget):
             sec_groups.setExpanded(True)
 
             # Section 2.5: DEVONthink-style Document Tags (shown when any task has tags)
-            tag_counts: Dict[str, int] = {}
-            for t in tasks:
-                for tag_name in t.tags:
-                    cleaned_tag = (tag_name or "").strip()
-                    if cleaned_tag:
-                        tag_counts[cleaned_tag] = tag_counts.get(cleaned_tag, 0) + 1
-            if tag_counts:
+            if ordered_tags:
                 sec_tags = self._make_section_item("文档标记 / 标签", "tags")
                 self.tree.addTopLevelItem(sec_tags)
-                for tag_name in sorted(tag_counts.keys()):
+                for tag_name, tag_cnt in ordered_tags:
                     flt = ("tag", tag_name)
                     it = self._make_child_item(
                         sec_tags,
-                        f"{tag_name} ({tag_counts[tag_name]})",
+                        f"{tag_name} ({tag_cnt})",
                         "filter",
                         flt,
                         icon_name="tag",
@@ -644,18 +918,13 @@ class ProjectExplorerPanel(QWidget):
                     )
                 sec_recent.setExpanded(True)
 
-            # Restore selection matching active_filter (or fallback to all)
-            lookup_filter = active_filter
-            if active_filter[0] == "folder" and active_filter[1]:
-                canon_flt = canonicalize_path(active_filter[1])
-                if canon_flt:
-                    lookup_filter = ("folder", os.path.normcase(canon_flt))
-            effective_filter = lookup_filter if lookup_filter in filter_items else ("all", "")
+            # Restore selection matching effective_filter
             target_item = filter_items.get(effective_filter)
             if target_item is not None:
                 target_item.setSelected(True)
                 self.tree.setCurrentItem(target_item)
             self._active_filter = effective_filter
+            self._last_tree_signature = tree_sig
         finally:
             self.tree.blockSignals(False)
             self._syncing = False

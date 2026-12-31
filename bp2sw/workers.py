@@ -15,7 +15,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
@@ -38,7 +38,14 @@ from .physics_validator import (
     needs_spec_self_check_retry,
     validate_blueprint_spec,
 )
-from .project_store import compute_file_md5
+from .project_store import (
+    EquipmentProjectPackage,
+    ProjectStoreError,
+    ReconcileModifiedItem,
+    ReconciliationReport,
+    compute_file_md5,
+    reconcile_imported_tasks,
+)
 from .schemas import (
     BlueprintSpec,
     QAReport,
@@ -267,10 +274,22 @@ def _filter_supported_kwargs(fn, optional_kwargs: Dict[str, object]) -> Dict[str
     return {k: v for k, v in optional_kwargs.items() if k in params}
 
 
-def _call_generate_custom_sw_script(agent, spec: BlueprintSpec, *, part_crop_path: str = "", **kwargs):
-    """Call agent.generate_custom_sw_script forwarding optional part_crop_path only when supported."""
+def _call_generate_custom_sw_script(
+    agent,
+    spec: BlueprintSpec,
+    *,
+    part_crop_path: str = "",
+    progress_cb=None,
+    **kwargs,
+):
+    """Call agent.generate_custom_sw_script forwarding optional part_crop_path/progress_cb only when supported."""
+    opt: Dict[str, object] = {}
     if part_crop_path:
-        kwargs.update(_filter_supported_kwargs(agent.generate_custom_sw_script, {"part_crop_path": part_crop_path}))
+        opt["part_crop_path"] = part_crop_path
+    if progress_cb is not None:
+        opt["progress_cb"] = progress_cb
+    if opt:
+        kwargs.update(_filter_supported_kwargs(agent.generate_custom_sw_script, opt))
     return agent.generate_custom_sw_script(spec, **kwargs)
 
 
@@ -754,6 +773,11 @@ class SolidWorksQueueWorker(QThread):
                     source_dxf_path=task_copy.dxf_path,
                     vector_summary=task_copy.vector_summary,
                     part_crop_path=task_copy.part_crop_path,
+                    progress_cb=lambda stage, _t=tid, _ev=cancel_ev, _g=gen: (
+                        None
+                        if self._is_build_cancelled(_ev, _g)
+                        else _safe_emit(self, self.task_log, _t, f"[脚本预生成] {stage}")
+                    ),
                     **cancel_kw,
                 )
                 script_code = getattr(gen_resp, "python_code", "") or ""
@@ -1206,6 +1230,9 @@ class SolidWorksQueueWorker(QThread):
                         source_dxf_path=task.dxf_path,
                         vector_summary=task.vector_summary,
                         part_crop_path=task.part_crop_path,
+                        progress_cb=lambda stage, _t=tid, _p=log_prefix: _safe_emit(
+                            self, self.task_log, _t, f"{_p}[脚本生成] {stage}"
+                        ),
                         **cancel_kw,
                     )
                 finally:
@@ -1282,6 +1309,9 @@ class SolidWorksQueueWorker(QThread):
                             source_dxf_path=task.dxf_path,
                             vector_summary=task.vector_summary,
                             part_crop_path=task.part_crop_path,
+                            progress_cb=lambda stage, _t=tid, _p=log_prefix: _safe_emit(
+                                self, self.task_log, _t, f"{_p}[脚本生成] {stage}"
+                            ),
                             **extra_kw,
                             **cancel_kw,
                         )
@@ -1370,6 +1400,9 @@ class SolidWorksQueueWorker(QThread):
                                 source_dxf_path=task.dxf_path,
                                 vector_summary=task.vector_summary,
                                 part_crop_path=task.part_crop_path,
+                                progress_cb=lambda stage, _t=tid, _p=log_prefix: _safe_emit(
+                                    self, self.task_log, _t, f"{_p}[脚本生成] {stage}"
+                                ),
                                 **cancel_kw,
                             )
                         finally:
@@ -1938,3 +1971,164 @@ class ImportIngestWorker(QThread):
             if self._cancel_event.is_set():
                 cancelled = True
             _safe_emit(self, self.batch_finished, added, failed, cancelled)
+
+
+@dataclasses.dataclass
+class PackageReconcileResult:
+    """Result payload emitted by `PackageReconcileArchiveWorker` back to the GUI thread."""
+
+    batch_tasks: List[TaskRecord]
+    initial_by_id: Dict[str, TaskRecord]
+    report: ReconciliationReport
+    orig_name_low_by_id: Dict[str, str]
+    auto_guessed_ids: Set[str]
+    copied_count: int
+    copy_errors: List[Tuple[str, str]]
+    already_in_tasks: bool
+    cancelled: bool
+
+
+class PackageReconcileArchiveWorker(QThread):
+    """Background worker offloading package-mode MD5 reconciliation & source archiving."""
+
+    progress = Signal(int, int, str)  # done, total, stage_or_filename
+    archive_finished = Signal(int, object)  # generation, PackageReconcileResult
+    archive_failed = Signal(int, str)  # generation, error_message
+
+    def __init__(
+        self,
+        *,
+        generation: int,
+        active_package: EquipmentProjectPackage,
+        batch_tasks: Sequence[TaskRecord],
+        existing_tasks: Sequence[TaskRecord],
+        scanned_dirs: Optional[Sequence[str]] = None,
+        extra_modified: Optional[Sequence[ReconcileModifiedItem]] = None,
+        last_bom_path: str = "",
+        auto_guessed_ids: Optional[Set[str]] = None,
+        already_in_tasks: bool = True,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.generation: int = int(generation)
+        self._pkg: EquipmentProjectPackage = active_package
+        self._batch_tasks: List[TaskRecord] = [t.model_copy(deep=True) for t in batch_tasks]
+        self._initial_by_id: Dict[str, TaskRecord] = {
+            t.task_id: t.model_copy(deep=True) for t in self._batch_tasks
+        }
+        self._existing_tasks: List[TaskRecord] = [t.model_copy(deep=True) for t in existing_tasks]
+        self._scanned_dirs: Optional[List[str]] = list(scanned_dirs) if scanned_dirs is not None else None
+        self._extra_modified: List[ReconcileModifiedItem] = list(extra_modified or ())
+        self._last_bom_path: str = str(last_bom_path or "")
+        self._auto_guessed_ids: Set[str] = set(auto_guessed_ids or ())
+        self._already_in_tasks: bool = bool(already_in_tasks)
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def shutdown(self, timeout_ms: int = 3000) -> bool:
+        self.cancel()
+        return bool(self.wait(timeout_ms))
+
+    def run(self) -> None:
+        total = len(self._batch_tasks)
+        copied_count = 0
+        copy_errors: List[Tuple[str, str]] = []
+        orig_name_low_by_id: Dict[str, str] = {}
+        cancelled = False
+        try:
+            for t in self._batch_tasks:
+                if t.task_id in self._auto_guessed_ids:
+                    t.manual_non_part = False
+
+            _safe_emit(self, self.progress, 0, total, "MD5比对...")
+            report = reconcile_imported_tasks(
+                self._batch_tasks,
+                active_package=self._pkg,
+                scanned_dirs=self._scanned_dirs,
+                existing_tasks=self._existing_tasks,
+            )
+            if self._extra_modified:
+                report.modified_files = list(self._extra_modified) + list(report.modified_files)
+
+            if self._cancel_event.is_set():
+                cancelled = True
+            else:
+                snaps_by_dir: Dict[str, Dict[str, Dict]] = {}
+                for t in self._batch_tasks:
+                    orig_src = t.source_path or t.image_path
+                    if not orig_src or not os.path.isfile(orig_src):
+                        continue
+                    p_src = Path(orig_src)
+                    if not self._pkg.to_rel_path(orig_src):
+                        snaps_by_dir.setdefault(str(p_src.parent), {})[p_src.name] = {
+                            "file_md5": t.file_md5,
+                            "file_size": t.file_size,
+                            "mtime_ns": t.file_mtime_ns,
+                            "drawing_number": t.drawing_number,
+                            "part_name": t.part_name,
+                        }
+                for folder_s, fmap in snaps_by_dir.items():
+                    if self._cancel_event.is_set():
+                        cancelled = True
+                        break
+                    self._pkg.save_folder_snapshot(
+                        folder_s,
+                        fmap,
+                        bom_path=self._last_bom_path,
+                        merge_existing=True,
+                    )
+
+            for idx, t in enumerate(self._batch_tasks, start=1):
+                orig_src = t.source_path or t.image_path
+                orig_name = Path(orig_src).name if orig_src else ""
+                orig_name_low_by_id[t.task_id] = orig_name.lower()
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
+                _safe_emit(self, self.progress, idx, total, orig_name or t.drawing_number or t.task_id)
+                if orig_src and os.path.isfile(orig_src):
+                    try:
+                        was_same_img = bool(t.image_path) and os.path.normcase(
+                            os.path.abspath(t.image_path)
+                        ) == os.path.normcase(os.path.abspath(orig_src))
+                        was_same_dxf = bool(t.dxf_path) and os.path.normcase(
+                            os.path.abspath(t.dxf_path)
+                        ) == os.path.normcase(os.path.abspath(orig_src))
+                        copied, md5_h, sz, m_ns, did_copy = self._pkg.import_source_file(
+                            orig_src,
+                            source_group=t.source_group,
+                            file_md5=t.file_md5,
+                        )
+                        if did_copy:
+                            copied_count += 1
+                        t.source_path = str(copied)
+                        t.file_md5 = md5_h
+                        t.file_size = sz
+                        t.file_mtime_ns = m_ns
+                        if t.source_kind == "image" or was_same_img:
+                            t.image_path = str(copied)
+                        if was_same_dxf:
+                            t.dxf_path = str(copied)
+                    except (ProjectStoreError, OSError) as exc:
+                        copy_errors.append((orig_name or orig_src, str(exc)))
+
+            result = PackageReconcileResult(
+                batch_tasks=self._batch_tasks,
+                initial_by_id=self._initial_by_id,
+                report=report,
+                orig_name_low_by_id=orig_name_low_by_id,
+                auto_guessed_ids=self._auto_guessed_ids,
+                copied_count=copied_count,
+                copy_errors=copy_errors,
+                already_in_tasks=self._already_in_tasks,
+                cancelled=cancelled,
+            )
+            _safe_emit(self, self.archive_finished, self.generation, result)
+        except Exception as exc:
+            logger.exception("PackageReconcileArchiveWorker failed")
+            _safe_emit(self, self.archive_failed, self.generation, str(exc))

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -47,13 +49,63 @@ from .icons import make_icon
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette
 
 
+def _wrap_scroll(page: QWidget) -> QScrollArea:
+    """Wrap a settings tab page in a theme-safe, frameless QScrollArea."""
+    page.setObjectName("settingsScrollPage")
+    page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    scroll = QScrollArea()
+    scroll.setObjectName("settingsScroll")
+    scroll.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setWidget(page)
+    page.setAutoFillBackground(False)
+    vp = scroll.viewport()
+    if vp is not None:
+        vp.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        vp.setAutoFillBackground(False)
+    return scroll
+
+
+def _configure_form(form: QFormLayout, *, nested: bool = False) -> None:
+    """Apply consistent non-clipping form layout rules."""
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    if nested:
+        form.setContentsMargins(10, 10, 12, 10)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+    else:
+        form.setContentsMargins(14, 14, 18, 14)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(9)
+
+
+def _configure_wide_combo(cb: QComboBox) -> None:
+    """Prevent long combo items from inflating minimum width and clipping buttons."""
+    cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    cb.setMinimumContentsLength(18)
+    cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg: AppConfig, parent=None, palette: Optional[ThemePalette] = None):
         super().__init__(parent)
         self.cfg = cfg
         self._palette = palette or get_theme_palette(cfg.theme)
         self.setWindowTitle("系统设置 - 智能体引擎、保存路径与生成类型")
-        self.resize(700, 720)
+        self.setMinimumSize(680, 540)
+        target_w, target_h = 820, 740
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            if avail.width() > 0 and avail.height() > 0:
+                if avail.width() < target_w + 24:
+                    target_w = max(self.minimumWidth(), min(target_w, avail.width() - 24))
+                if avail.height() < target_h + 48:
+                    target_h = max(self.minimumHeight(), min(target_h, avail.height() - 48))
+        self.resize(target_w, target_h)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget(self)
@@ -63,9 +115,10 @@ class SettingsDialog(QDialog):
         # ---- Tab 1: Antigravity Subscription & Concurrency ----
         tab_agy = QWidget()
         form_agy = QFormLayout(tab_agy)
-        form_agy.setSpacing(10)
+        _configure_form(form_agy)
 
         self.cb_engine = QComboBox()
+        _configure_wide_combo(self.cb_engine)
         self._engine_keys = list(AI_ENGINES.keys())
         for k in self._engine_keys:
             self.cb_engine.addItem(AI_ENGINES[k], k)
@@ -74,6 +127,7 @@ class SettingsDialog(QDialog):
         form_agy.addRow("当前识图智能体引擎:", self.cb_engine)
 
         self.cb_theme = QComboBox()
+        _configure_wide_combo(self.cb_theme)
         for tid in THEME_ORDER:
             self.cb_theme.addItem(THEMES[tid].label, tid)
         active_tid = get_theme_palette(cfg.theme).id
@@ -87,15 +141,15 @@ class SettingsDialog(QDialog):
 
         self.chk_auto_sw = QCheckBox("识图结果回传后自动排入 SolidWorks 建模与出图（全自动流式流水线）")
         self.chk_auto_sw.setChecked(cfg.auto_build_sw_after_analyze)
-        form_agy.addRow("", self.chk_auto_sw)
+        form_agy.addRow(self.chk_auto_sw)
 
         self.chk_pregen_script = QCheckBox("识图阶段同时预生成异形件 SW 脚本（默认关闭：建模时按需生成，可省约 60% Token）")
         self.chk_pregen_script.setChecked(cfg.pregenerate_custom_script_on_analyze)
-        form_agy.addRow("", self.chk_pregen_script)
+        form_agy.addRow(self.chk_pregen_script)
 
         self.chk_auto_qa = QCheckBox("SolidWorks 建模出图完成后自动触发视觉质检")
         self.chk_auto_qa.setChecked(cfg.auto_qa_after_sw)
-        form_agy.addRow("", self.chk_auto_qa)
+        form_agy.addRow(self.chk_auto_qa)
 
         self.chk_auto_skip_non_part = QCheckBox("导入时按文件名快速预筛非零件图（装配图/总图/原理图/明细表）")
         self.chk_auto_skip_non_part.setChecked(cfg.auto_skip_non_part_by_filename)
@@ -103,7 +157,7 @@ class SettingsDialog(QDialog):
             "开启后，导入命名明确为总装图/装配图/原理图/明细表/BOM表/接线图等非零件图时自动标记跳过，\n"
             "不消耗 AI 识图与 SW 建模队列（随时可右键【恢复按零件处理】）。"
         )
-        form_agy.addRow("", self.chk_auto_skip_non_part)
+        form_agy.addRow(self.chk_auto_skip_non_part)
 
         self.sp_spec_self_check = QSpinBox()
         self.sp_spec_self_check.setRange(0, 2)
@@ -125,11 +179,11 @@ class SettingsDialog(QDialog):
 
         self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
         self.chk_auto_upd.setChecked(cfg.auto_check_updates)
-        form_agy.addRow("", self.chk_auto_upd)
+        form_agy.addRow(self.chk_auto_upd)
 
         self.chk_include_prerelease = QCheckBox("检查更新时包含预发布测试版 (RC / Beta)")
         self.chk_include_prerelease.setChecked(cfg.include_prerelease_updates)
-        form_agy.addRow("", self.chk_include_prerelease)
+        form_agy.addRow(self.chk_include_prerelease)
 
         agy_row = QHBoxLayout()
         self.ed_agy_path = QLineEdit(cfg.agy_cli_path)
@@ -142,12 +196,14 @@ class SettingsDialog(QDialog):
         form_agy.addRow("Antigravity CLI 路径:", agy_row)
 
         self.cb_agy_model = QComboBox()
+        _configure_wide_combo(self.cb_agy_model)
         self.cb_agy_model.setEditable(True)
         self.cb_agy_model.addItems(AVAILABLE_AGY_MODELS)
         self.cb_agy_model.setCurrentText(cfg.agy_model)
         form_agy.addRow("agy CLI 模型 (medium快/high准):", self.cb_agy_model)
 
         self.cb_agy_script_model = QComboBox()
+        _configure_wide_combo(self.cb_agy_script_model)
         self.cb_agy_script_model.setEditable(True)
         self.cb_agy_script_model.addItems(AVAILABLE_AGY_MODELS)
         self.cb_agy_script_model.setCurrentText(cfg.agy_script_model)
@@ -155,6 +211,7 @@ class SettingsDialog(QDialog):
         form_agy.addRow("异形件脚本模型 (留空同识图):", self.cb_agy_script_model)
 
         self.cb_agy_agent = QComboBox()
+        _configure_wide_combo(self.cb_agy_agent)
         self.cb_agy_agent.setEditable(True)
         self.cb_agy_agent.addItems(AVAILABLE_AGY_AGENTS)
         self.cb_agy_agent.setCurrentText(cfg.agy_agent)
@@ -162,6 +219,7 @@ class SettingsDialog(QDialog):
         form_agy.addRow("agy 识图智能体:", self.cb_agy_agent)
 
         self.cb_agy_script_agent = QComboBox()
+        _configure_wide_combo(self.cb_agy_script_agent)
         self.cb_agy_script_agent.setEditable(True)
         self.cb_agy_script_agent.addItems(AVAILABLE_AGY_SCRIPT_AGENTS)
         self.cb_agy_script_agent.setCurrentText(cfg.agy_script_agent)
@@ -169,6 +227,7 @@ class SettingsDialog(QDialog):
         form_agy.addRow("agy 脚本智能体:", self.cb_agy_script_agent)
 
         self.cb_agy_qa_agent = QComboBox()
+        _configure_wide_combo(self.cb_agy_qa_agent)
         self.cb_agy_qa_agent.setEditable(True)
         self.cb_agy_qa_agent.addItems(AVAILABLE_AGY_QA_AGENTS)
         self.cb_agy_qa_agent.setCurrentText(cfg.agy_qa_agent)
@@ -178,7 +237,7 @@ class SettingsDialog(QDialog):
         # ---- OpenAI / GPT Compatible API GroupBox ----
         self.grp_openai = QGroupBox("OpenAI / GPT 兼容 API 配置")
         form_oai = QFormLayout(self.grp_openai)
-        form_oai.setSpacing(8)
+        _configure_form(form_oai, nested=True)
 
         oai_key_row = QHBoxLayout()
         self.ed_openai_api_key = QLineEdit(cfg.openai_api_key)
@@ -200,12 +259,14 @@ class SettingsDialog(QDialog):
         form_oai.addRow("API Base URL:", self.ed_openai_base_url)
 
         self.cb_openai_model = QComboBox()
+        _configure_wide_combo(self.cb_openai_model)
         self.cb_openai_model.setEditable(True)
         self.cb_openai_model.addItems(AVAILABLE_OPENAI_MODELS)
         self.cb_openai_model.setCurrentText(cfg.openai_model)
         form_oai.addRow("主识图模型:", self.cb_openai_model)
 
         self.cb_openai_script_model = QComboBox()
+        _configure_wide_combo(self.cb_openai_script_model)
         self.cb_openai_script_model.setEditable(True)
         self.cb_openai_script_model.addItems([""] + AVAILABLE_OPENAI_MODELS)
         self.cb_openai_script_model.setCurrentText(cfg.openai_script_model)
@@ -213,6 +274,7 @@ class SettingsDialog(QDialog):
         form_oai.addRow("异形件脚本模型 (留空同主模型):", self.cb_openai_script_model)
 
         self.cb_openai_qa_model = QComboBox()
+        _configure_wide_combo(self.cb_openai_qa_model)
         self.cb_openai_qa_model.setEditable(True)
         self.cb_openai_qa_model.addItems([""] + AVAILABLE_OPENAI_MODELS)
         self.cb_openai_qa_model.setCurrentText(cfg.openai_qa_model)
@@ -223,7 +285,7 @@ class SettingsDialog(QDialog):
         # ---- Codex CLI GroupBox ----
         self.grp_codex = QGroupBox("Codex CLI 配置 (ChatGPT 订阅)")
         form_cdx = QFormLayout(self.grp_codex)
-        form_cdx.setSpacing(8)
+        _configure_form(form_cdx, nested=True)
 
         cdx_row = QHBoxLayout()
         self.ed_codex_cli_path = QLineEdit(cfg.codex_cli_path)
@@ -242,6 +304,7 @@ class SettingsDialog(QDialog):
         form_cdx.addRow("Codex CLI 路径:", cdx_row)
 
         self.cb_codex_model = QComboBox()
+        _configure_wide_combo(self.cb_codex_model)
         self.cb_codex_model.setEditable(True)
         self.cb_codex_model.addItems(AVAILABLE_CODEX_MODELS)
         self.cb_codex_model.setCurrentText(cfg.codex_model)
@@ -249,6 +312,7 @@ class SettingsDialog(QDialog):
         form_cdx.addRow("Codex 主识图模型 (留空默认):", self.cb_codex_model)
 
         self.cb_codex_script_model = QComboBox()
+        _configure_wide_combo(self.cb_codex_script_model)
         self.cb_codex_script_model.setEditable(True)
         self.cb_codex_script_model.addItems(AVAILABLE_CODEX_MODELS)
         self.cb_codex_script_model.setCurrentText(cfg.codex_script_model)
@@ -256,6 +320,7 @@ class SettingsDialog(QDialog):
         form_cdx.addRow("Codex 脚本模型 (留空同主模型):", self.cb_codex_script_model)
 
         self.cb_codex_qa_model = QComboBox()
+        _configure_wide_combo(self.cb_codex_qa_model)
         self.cb_codex_qa_model.setEditable(True)
         self.cb_codex_qa_model.addItems(AVAILABLE_CODEX_MODELS)
         self.cb_codex_qa_model.setCurrentText(cfg.codex_qa_model)
@@ -269,13 +334,10 @@ class SettingsDialog(QDialog):
         )
         tip_agy.setObjectName("tipBanner")
         tip_agy.setWordWrap(True)
-        form_agy.addRow("", tip_agy)
+        tip_agy.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        form_agy.addRow(tip_agy)
 
-        scroll_agy = QScrollArea()
-        scroll_agy.setWidgetResizable(True)
-        scroll_agy.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_agy.setWidget(tab_agy)
-        tabs.addTab(scroll_agy, "AI 智能体与引擎")
+        tabs.addTab(_wrap_scroll(tab_agy), "AI 智能体与引擎")
 
         self.cb_engine.currentIndexChanged.connect(self._sync_engine_groups)
         self._sync_engine_groups()
@@ -283,7 +345,7 @@ class SettingsDialog(QDialog):
         # ---- Tab 2: Gemini API Key (Optional Standalone) ----
         tab_ai = QWidget()
         form_ai = QFormLayout(tab_ai)
-        form_ai.setSpacing(10)
+        _configure_form(form_ai)
 
         key_row = QHBoxLayout()
         self.ed_api_key = QLineEdit(cfg.gemini_api_key)
@@ -301,23 +363,27 @@ class SettingsDialog(QDialog):
         form_ai.addRow("Gemini API Key:", key_row)
 
         self.cb_model = QComboBox()
+        _configure_wide_combo(self.cb_model)
         self.cb_model.setEditable(True)
         self.cb_model.addItems(AVAILABLE_GEMINI_MODELS)
         self.cb_model.setCurrentText(cfg.gemini_model)
         form_ai.addRow("主识图/建模模型:", self.cb_model)
 
         self.cb_qa_model = QComboBox()
+        _configure_wide_combo(self.cb_qa_model)
         self.cb_qa_model.setEditable(True)
         self.cb_qa_model.addItems(AVAILABLE_GEMINI_MODELS)
         self.cb_qa_model.setCurrentText(cfg.qa_model)
         form_ai.addRow("视觉质检模型:", self.cb_qa_model)
 
         self.cb_res = QComboBox()
+        _configure_wide_combo(self.cb_res)
         self.cb_res.addItems(AVAILABLE_RESOLUTIONS)
         self.cb_res.setCurrentText(cfg.media_resolution)
         form_ai.addRow("图像识图清晰度:", self.cb_res)
 
         self.cb_think = QComboBox()
+        _configure_wide_combo(self.cb_think)
         self.cb_think.addItems(AVAILABLE_THINKING_LEVELS)
         self.cb_think.setCurrentText(cfg.thinking_level)
         form_ai.addRow("思考深度 (thinking_level):", self.cb_think)
@@ -334,19 +400,19 @@ class SettingsDialog(QDialog):
         self.ed_proxy = QLineEdit(cfg.http_proxy)
         self.ed_proxy.setPlaceholderText("可选，如 http://127.0.0.1:7890")
         form_ai.addRow("HTTP/HTTPS 代理:", self.ed_proxy)
-        tabs.addTab(tab_ai, "Gemini API Key (独立)")
+        tabs.addTab(_wrap_scroll(tab_ai), "Gemini API Key (独立)")
 
         # ---- Tab 3: Output Location, Export File Types & SolidWorks Templates ----
         tab_sw = QWidget()
         form_sw = QFormLayout(tab_sw)
-        form_sw.setSpacing(9)
+        _configure_form(form_sw)
 
         self.ed_out_dir = QLineEdit(cfg.output_dir)
         form_sw.addRow("主输出文件夹:", self._browse_row(self.ed_out_dir, is_dir=True))
 
         self.chk_subfolders = QCheckBox("按类型自动分子目录存放 (01_零件_Parts / 03_工程图_Drawings)")
         self.chk_subfolders.setChecked(cfg.use_type_subfolders)
-        form_sw.addRow("", self.chk_subfolders)
+        form_sw.addRow(self.chk_subfolders)
 
         self.ed_parts_dir = QLineEdit(cfg.parts_output_dir)
         self.ed_parts_dir.setPlaceholderText("可选：单独指定 3D 零件(.SLDPRT/.STEP)保存位置，留空跟随主输出文件夹")
@@ -391,7 +457,8 @@ class SettingsDialog(QDialog):
         )
         tip_exp.setObjectName("tipBanner")
         tip_exp.setWordWrap(True)
-        form_sw.addRow("", tip_exp)
+        tip_exp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        form_sw.addRow(tip_exp)
 
         self.ed_part_tpl = QLineEdit(cfg.part_template)
         form_sw.addRow("零件模板 (.prtdot):", self._browse_row(self.ed_part_tpl, "SolidWorks Template (*.prtdot)"))
@@ -424,9 +491,10 @@ class SettingsDialog(QDialog):
         # Headless SolidWorks & SaaS worker options
         self.chk_sw_headless = QCheckBox("启用 SolidWorks 无头静默模式（隐藏新建文档、屏蔽弹窗，面向 SaaS 批量化）")
         self.chk_sw_headless.setChecked(cfg.sw_headless_mode)
-        form_sw.addRow("无头 SW 模式:", self.chk_sw_headless)
+        form_sw.addRow(self.chk_sw_headless)
 
         self.cb_sw_launch_policy = QComboBox()
+        _configure_wide_combo(self.cb_sw_launch_policy)
         self._sw_policy_keys = list(SW_LAUNCH_POLICIES.keys())
         for policy_key in self._sw_policy_keys:
             self.cb_sw_launch_policy.addItem(SW_LAUNCH_POLICIES[policy_key], policy_key)
@@ -440,16 +508,16 @@ class SettingsDialog(QDialog):
 
         self.chk_sw_hide_docs = QCheckBox("隐藏新建文档窗口 (DocumentVisible=False)")
         self.chk_sw_hide_docs.setChecked(cfg.sw_hide_documents)
-        form_sw.addRow("", self.chk_sw_hide_docs)
+        form_sw.addRow(self.chk_sw_hide_docs)
 
         self.chk_sw_headless_previews = QCheckBox("无头模式下导出 3D/工程图预览 PNG")
         self.chk_sw_headless_previews.setChecked(cfg.sw_export_previews_in_headless)
-        form_sw.addRow("", self.chk_sw_headless_previews)
+        form_sw.addRow(self.chk_sw_headless_previews)
 
         self.chk_sw_close_exit = QCheckBox("退出工作台时自动关闭本工具自启的无头 SW 实例")
         self.chk_sw_close_exit.setChecked(cfg.sw_close_on_exit)
         self.chk_sw_close_exit.setToolTip("仅关闭由本工具自行拉起的隐藏实例，绝不会关闭用户已手动打开的桌面 SolidWorks。")
-        form_sw.addRow("", self.chk_sw_close_exit)
+        form_sw.addRow(self.chk_sw_close_exit)
 
         self.sp_sw_parallel_workers = QSpinBox()
         self.sp_sw_parallel_workers.setRange(1, 4)
@@ -475,9 +543,9 @@ class SettingsDialog(QDialog):
 
         self.chk_sw_prefetch = QCheckBox("建模队列运行期间提前并发预生成异形件 SW 脚本（隐藏 AI 等待耗时）")
         self.chk_sw_prefetch.setChecked(cfg.sw_prefetch_custom_scripts)
-        form_sw.addRow("", self.chk_sw_prefetch)
+        form_sw.addRow(self.chk_sw_prefetch)
 
-        tabs.addTab(tab_sw, "保存位置与生成类型")
+        tabs.addTab(_wrap_scroll(tab_sw), "保存位置与生成类型")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._on_accept)

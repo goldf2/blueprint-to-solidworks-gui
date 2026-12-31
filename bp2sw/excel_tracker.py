@@ -377,8 +377,18 @@ def _sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", (name or "Part").strip())
 
 
+_QUARANTINE_DIR_NAMES_LOWER = frozenset(
+    {
+        "99_重复隔离区_quarantine",
+        "_重复隔离区_quarantine",
+    }
+)
+
+
 def _valid_output_file(p: Path) -> bool:
     try:
+        if any(part.lower() in _QUARANTINE_DIR_NAMES_LOWER for part in p.parts):
+            return False
         if not p.is_file() or p.stat().st_size <= 0:
             return False
         lock_file = p.parent / f"~${p.name}"
