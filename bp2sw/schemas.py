@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -438,6 +438,10 @@ class BlueprintSpec(BaseModel):
         default=None,
         description="Recommended 2D engineering drawing view plan (top view, side view, section A-A).",
     )
+    machining_features: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional structured machining summary (blank_type, gear_teeth, gear_module, hole_count, tapped_count, keyway, oil_groove) extracted in the same pass.",
+    )
 
     @field_validator("drawing_annotations", mode="before")
     @classmethod
@@ -696,6 +700,10 @@ class CustomScriptResponse(BaseModel):
         default=None,
         description="Recommended 2D engineering drawing view plan (top view, side view, section A-A).",
     )
+    machining_features: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional structured machining summary (blank_type, gear_teeth, gear_module, hole_count, tapped_count, keyway, oil_groove) extracted in the same pass.",
+    )
 
     @field_validator("drawing_annotations", mode="before")
     @classmethod
@@ -848,7 +856,10 @@ class TaskRecord(BaseModel):
     pdf_path: str = ""
     dwg_path: str = ""
     preview_3d_path: str = ""
+    preview_3d_back_path: str = ""
     preview_drw_path: str = ""
+    failed_cut_count: int = 0
+    unconsumed_sketch_count: int = 0
     qa_score: Optional[int] = None
     qa_3d_score: Optional[int] = None
     qa_2d_score: Optional[int] = None
@@ -880,6 +891,8 @@ class TaskRecord(BaseModel):
 
     @field_validator(
         "qa_repair_round",
+        "failed_cut_count",
+        "unconsumed_sketch_count",
         "ai_input_tokens",
         "ai_output_tokens",
         "ai_thinking_tokens",

@@ -26,12 +26,18 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .config import AVAILABLE_AGY_MODELS, AppConfig, atomic_write_text
-from .image_utils import compose_qa_comparison_sheet, save_oriented_copy, save_part_region_crop
+from .image_utils import (
+    compose_dual_3d_preview,
+    compose_qa_comparison_sheet,
+    save_oriented_copy,
+    save_part_region_crop,
+)
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
@@ -601,6 +607,7 @@ class AntigravityCLIAgent:
     _agents_cache: Dict[str, List[str]] = {}
     _proc_lock = threading.Lock()
     _active_procs: Set[subprocess.Popen] = set()
+    _procs_by_cancel_id: Dict[int, Tuple[weakref.ref[threading.Event], Set[subprocess.Popen]]] = {}
     _cancel_event = threading.Event()
     _spawn_gate_lock = threading.Lock()
     _last_spawn_monotonic: float = 0.0
@@ -638,16 +645,52 @@ class AntigravityCLIAgent:
         return cls._cancel_event.is_set()
 
     @classmethod
-    def cancel_all_running(cls, blocking: bool = True) -> None:
-        """Terminate all in-flight agy CLI subprocesses and their child trees cleanly.
+    def _register_proc_locked(
+        cls,
+        proc: subprocess.Popen,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        cls._active_procs.add(proc)
+        if cancel_event is not None:
+            dead_keys = [k for k, (ref, procs) in cls._procs_by_cancel_id.items() if ref() is None or not procs]
+            for dk in dead_keys:
+                cls._procs_by_cancel_id.pop(dk, None)
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            if bucket is None or bucket[0]() is not cancel_event:
+                cls._procs_by_cancel_id[ev_id] = (weakref.ref(cancel_event), {proc})
+            else:
+                bucket[1].add(proc)
 
-        When `blocking=False`, process-tree termination executes concurrently on daemon
-        threads so callers on the GUI main thread return immediately.
-        """
-        cls._cancel_event.set()
-        with cls._proc_lock:
-            procs = list(cls._active_procs)
-            cls._active_procs.clear()
+    @classmethod
+    def _unregister_proc_locked(
+        cls,
+        proc: subprocess.Popen,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        cls._active_procs.discard(proc)
+        if cancel_event is not None:
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            if bucket is not None:
+                ev_obj = bucket[0]()
+                if ev_obj is cancel_event:
+                    bucket[1].discard(proc)
+                    if not bucket[1]:
+                        cls._procs_by_cancel_id.pop(ev_id, None)
+                elif ev_obj is None:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+        else:
+            empty_keys: List[int] = []
+            for k, (ref, procs) in cls._procs_by_cancel_id.items():
+                procs.discard(proc)
+                if ref() is None or not procs:
+                    empty_keys.append(k)
+            for ek in empty_keys:
+                cls._procs_by_cancel_id.pop(ek, None)
+
+    @classmethod
+    def _terminate_procs(cls, procs: List[subprocess.Popen], *, blocking: bool) -> None:
         if not procs:
             return
         if len(procs) == 1 and blocking:
@@ -673,6 +716,40 @@ class AntigravityCLIAgent:
         if blocking:
             for th in threads:
                 th.join(timeout=6.0)
+
+    @classmethod
+    def cancel_for_event(cls, cancel_event: Optional[threading.Event], blocking: bool = False) -> None:
+        """Terminate only in-flight agy CLI subprocesses registered for the exact `cancel_event`."""
+        if cancel_event is None:
+            return
+        cancel_event.set()
+        with cls._proc_lock:
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            procs: List[subprocess.Popen] = []
+            if bucket is not None:
+                if bucket[0]() is cancel_event:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+                    procs = list(bucket[1])
+                    for p in procs:
+                        cls._active_procs.discard(p)
+                elif bucket[0]() is None:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+        cls._terminate_procs(procs, blocking=blocking)
+
+    @classmethod
+    def cancel_all_running(cls, blocking: bool = True) -> None:
+        """Terminate all in-flight agy CLI subprocesses and their child trees cleanly.
+
+        When `blocking=False`, process-tree termination executes concurrently on daemon
+        threads so callers on the GUI main thread return immediately.
+        """
+        cls._cancel_event.set()
+        with cls._proc_lock:
+            procs = list(cls._active_procs)
+            cls._active_procs.clear()
+            cls._procs_by_cancel_id.clear()
+        cls._terminate_procs(procs, blocking=blocking)
 
     def _build_agy_env(self, *, prefer_socks5_loopback: bool = False) -> Dict[str, str]:
         """Build subprocess env for agy.exe with resolved proxy vars and loopback NO_PROXY."""
@@ -1087,7 +1164,7 @@ class AntigravityCLIAgent:
                     if self._is_cancelled(cancel_event):
                         cancelled_after_spawn = True
                     else:
-                        self._active_procs.add(proc)
+                        self._register_proc_locked(proc, cancel_event)
                 if cancelled_after_spawn:
                     _kill_process_tree(proc)
                     try:
@@ -1095,6 +1172,22 @@ class AntigravityCLIAgent:
                     except (subprocess.TimeoutExpired, OSError):
                         pass
                     raise RuntimeError("任务已被用户取消。")
+                stop_watch = threading.Event()
+                watch_thread: Optional[threading.Thread] = None
+                if cancel_event is not None:
+                    def _watch_cancel() -> None:
+                        while not stop_watch.wait(0.05):
+                            if cancel_event.is_set():
+                                _kill_process_tree(proc)
+                                return
+
+                    watch_thread = threading.Thread(
+                        target=_watch_cancel,
+                        name="AgyCancelWatch",
+                        daemon=True,
+                    )
+                    watch_thread.start()
+
                 t0 = time.monotonic()
                 try:
                     stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
@@ -1106,8 +1199,11 @@ class AntigravityCLIAgent:
                         pass
                     raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
                 finally:
+                    stop_watch.set()
+                    if watch_thread is not None:
+                        watch_thread.join(timeout=0.5)
                     with self._proc_lock:
-                        self._active_procs.discard(proc)
+                        self._unregister_proc_locked(proc, cancel_event)
 
                 elapsed_s = time.monotonic() - t0
                 model_label = effective_model or "antigravity_cli"
@@ -1274,6 +1370,7 @@ class AntigravityCLIAgent:
                     f"套筒/法兰请使用 `bushing_or_flange` 并按图填写 `chamfer_mm`、`bore_fillet_mm`、`step_fillet_mm`，避免不必要地回退到 `custom_script`。\n"
                     f"完整 2D 标注与视图规划：请同步填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、PCD、倒角、圆角、公差与粗糙度，数量匹配原蓝图）"
                     f"与 `drawing_views`（`need_top_view`、`need_side_view`、`need_section_aa`、`section_axis`、`section_offset_mm`）。\n"
+                    f"可选填写 `machining_features` 对象（如 `blank_type`、`gear_teeth`、`gear_module`、`hole_count`、`tapped_count`、`keyway`、`oil_groove`），在同一次识图中记录典型机加工特征。\n"
                     f"若为多零件装配图、布置图、电气/气动原理图或无单件制造尺寸的示意图，请设 `category=\"non_part_drawing\"` 并填写简明 `non_part_reason`（勿强行套用零件模板）。\n"
                     f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
                     f"{repair_block}"
@@ -1413,17 +1510,23 @@ class AntigravityCLIAgent:
         cancel_event: Optional[threading.Event] = None,
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
+        generated_3d_back_png_path: str = "",
     ) -> QAReport:
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
         has_drw = bool(generated_drw_png_path and os.path.isfile(generated_drw_png_path))
         has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
-        if has_drw and has_3d:
-            if os.path.normcase(os.path.abspath(generated_3d_png_path)) == os.path.normcase(
-                os.path.abspath(generated_drw_png_path)
+        norm_drw = os.path.normcase(os.path.abspath(generated_drw_png_path)) if has_drw else ""
+        if has_drw and has_3d and os.path.normcase(os.path.abspath(generated_3d_png_path)) == norm_drw:
+            has_3d = False
+        has_3d_back = bool(generated_3d_back_png_path and os.path.isfile(generated_3d_back_png_path))
+        if has_3d_back:
+            norm_back = os.path.normcase(os.path.abspath(generated_3d_back_png_path))
+            if (has_drw and norm_back == norm_drw) or (
+                has_3d and norm_back == os.path.normcase(os.path.abspath(generated_3d_png_path))
             ):
-                has_3d = False
-        if not has_drw and not has_3d:
+                has_3d_back = False
+        if not has_drw and not has_3d and not has_3d_back:
             raise FileNotFoundError("视觉 QA 缺少可用的 SolidWorks 生成预览图（工程图与 3D 预览均不存在）。")
 
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
@@ -1431,56 +1534,20 @@ class AntigravityCLIAgent:
         uid = uuid.uuid4().hex[:8]
         tmp_sheet = str(dirs["tmp"] / f"qa_sheet_{uid}.png")
         tmp_orig = str(dirs["tmp"] / f"qa_orig_{uid}.png")
+        tmp_dual_3d = str(dirs["tmp"] / f"qa_dual3d_{uid}.png")
         tmp_crop_cand = str(dirs["tmp"] / f"qa_orig_{uid}_partcrop.png")
         tmp_crop_created: Optional[str] = None
         crop_ref: Optional[str] = None
+        dual_ref: Optional[str] = None
         ctx = f"\n参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
+        qa_angle_rule = (
+            "务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
+            "请在高分辨率原图上直接核对尺寸数字，避免因缩放误读。"
+        )
         try:
-            sheet_ready = False
+            # Prefer separate high-resolution images; fall back to composite sheet only if multi-image fails
+            multi_ready = False
             try:
-                compose_qa_comparison_sheet(
-                    orig_image_path=orig_image_path,
-                    orig_rotation_deg=orig_rotation_deg,
-                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
-                    dst_path=tmp_sheet,
-                    part_crop_path=part_crop_path,
-                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
-                )
-                sheet_ready = os.path.isfile(tmp_sheet) and os.path.getsize(tmp_sheet) > 0
-            except Exception as exc:
-                logger.debug(
-                    "QA composite sheet generation failed, falling back to multi-path prompt: %s",
-                    exc,
-                )
-                try:
-                    os.remove(tmp_sheet)
-                except OSError:
-                    pass
-                sheet_ready = False
-
-            if sheet_ready:
-                panel_descs: List[str] = [
-                    "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
-                    "- `2. Original Part-Entity Zoom`（如有）：原始去图框放大零件主体图（高分辨率核对原图几何细节、孔槽与尺寸公差）",
-                ]
-                if has_drw:
-                    panel_descs.append("- `3. SolidWorks Generated GB Drawing`：SolidWorks 生成的新国标 2D 工程图")
-                if has_3d:
-                    panel_descs.append("- `4. SolidWorks 3D Model Preview`：SolidWorks 生成的 3D 实体等轴测预览图")
-
-                prompt = (
-                    f"请仅调用一次 `read_file` 读取单张多宫格视觉对比拼图 `{os.path.basename(tmp_sheet)}`（完整路径 `{tmp_sheet}`），"
-                    "各面板顶部深色标题栏说明如下：\n"
-                    + "\n".join(panel_descs)
-                    + f"{ctx}\n"
-                    "逐项核对 3D 实体几何造型与 2D 国标工程图的几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
-                    "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
-                    "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
-                    "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
-                    "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
-                )
-                add_dirs = [str(dirs["tmp"])]
-            else:
                 save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg, max_side=2400)
                 if part_crop_path and os.path.isfile(part_crop_path):
                     if (orig_rotation_deg % 360) == 0:
@@ -1504,6 +1571,35 @@ class AntigravityCLIAgent:
                     )
                     crop_ref = tmp_crop_created
 
+                if has_3d and has_3d_back:
+                    try:
+                        compose_dual_3d_preview(
+                            generated_3d_png_path,
+                            generated_3d_back_png_path,
+                            tmp_dual_3d,
+                        )
+                        if os.path.isfile(tmp_dual_3d) and os.path.getsize(tmp_dual_3d) > 0:
+                            dual_ref = tmp_dual_3d
+                    except Exception as exc:
+                        logger.debug("compose_dual_3d_preview failed in agy agent: %s", exc)
+                        try:
+                            os.remove(tmp_dual_3d)
+                        except OSError:
+                            pass
+                        dual_ref = None
+                multi_ready = os.path.isfile(tmp_orig) and os.path.getsize(tmp_orig) > 0
+            except Exception as exc:
+                logger.debug(
+                    "Multi-image QA preparation failed, falling back to composite sheet: %s",
+                    exc,
+                )
+                try:
+                    os.remove(tmp_orig)
+                except OSError:
+                    pass
+                multi_ready = False
+
+            if multi_ready:
                 img_items: List[str] = [f"1) 原始完整蓝图：`{tmp_orig}`（用于核对总貌、标题栏与技术要求）"]
                 idx = 2
                 if crop_ref:
@@ -1514,15 +1610,27 @@ class AntigravityCLIAgent:
                 if has_drw:
                     img_items.append(f"{idx}) SolidWorks 生成的新国标 2D 工程图：`{generated_drw_png_path}`")
                     idx += 1
-                if has_3d:
+                if dual_ref:
                     img_items.append(
-                        f"{idx}) SolidWorks 生成的 3D 实体等轴测预览图：`{generated_3d_png_path}`（用于核对 3D 立体造型、台阶、孔槽穿透方向与实体特征）"
+                        f"{idx}) SolidWorks 双角度 3D 实体预览图（左：主视角 | 右：背面视角）：`{dual_ref}`"
                     )
+                    idx += 1
+                else:
+                    if has_3d:
+                        img_items.append(
+                            f"{idx}) SolidWorks 生成的 3D 实体主视角预览图：`{generated_3d_png_path}`"
+                        )
+                        idx += 1
+                    if has_3d_back:
+                        img_items.append(
+                            f"{idx}) SolidWorks 生成的 3D 实体背面视角预览图：`{generated_3d_back_png_path}`"
+                        )
+                        idx += 1
 
                 prompt = (
-                    "请仔细对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
+                    "请并行调用 `read_file` 读取以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
                     + "\n".join(img_items)
-                    + f"{ctx}\n"
+                    + f"{ctx}\n{qa_angle_rule}\n"
                     "逐项核对几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
                     "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
                     "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
@@ -1536,13 +1644,47 @@ class AntigravityCLIAgent:
                     str(dirs["tmp"]),
                     str(Path(crop_ref).parent) if crop_ref else "",
                     str(Path(generated_drw_png_path).parent) if has_drw else "",
-                    str(Path(generated_3d_png_path).parent) if has_3d else "",
+                    str(Path(generated_3d_png_path).parent) if (has_3d and not dual_ref) else "",
+                    str(Path(generated_3d_back_png_path).parent) if (has_3d_back and not dual_ref) else "",
                 ):
                     if cand_dir and os.path.isdir(cand_dir):
                         norm_d = os.path.normcase(os.path.abspath(cand_dir))
                         if norm_d not in seen_dirs:
                             seen_dirs.add(norm_d)
                             add_dirs.append(cand_dir)
+            else:
+                compose_qa_comparison_sheet(
+                    orig_image_path=orig_image_path,
+                    orig_rotation_deg=orig_rotation_deg,
+                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
+                    dst_path=tmp_sheet,
+                    part_crop_path=part_crop_path,
+                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
+                    generated_3d_back_png_path=generated_3d_back_png_path if has_3d_back else "",
+                )
+                panel_descs: List[str] = [
+                    "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
+                    "- `2. Original Part-Entity Zoom`（如有）：原始去图框放大零件主体图（高分辨率核对原图几何细节、孔槽与尺寸公差）",
+                ]
+                if has_drw:
+                    panel_descs.append("- `3. SolidWorks Generated GB Drawing`：SolidWorks 生成的新国标 2D 工程图")
+                if has_3d and has_3d_back:
+                    panel_descs.append("- `4. SolidWorks 3D Dual-Angle (Front | Back)`：SolidWorks 双角度 3D 预览（左主视 | 右背面）")
+                elif has_3d or has_3d_back:
+                    panel_descs.append("- `4. SolidWorks 3D Model Preview`：SolidWorks 生成的 3D 实体等轴测预览图")
+
+                prompt = (
+                    f"请仅调用一次 `read_file` 读取单张多宫格视觉对比拼图 `{os.path.basename(tmp_sheet)}`（完整路径 `{tmp_sheet}`），"
+                    "各面板顶部深色标题栏说明如下：\n"
+                    + "\n".join(panel_descs)
+                    + f"{ctx}\n{qa_angle_rule}\n"
+                    "逐项核对 3D 实体几何造型与 2D 国标工程图的几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
+                    "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
+                    "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
+                    "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
+                    "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
+                )
+                add_dirs = [str(dirs["tmp"])]
 
             data = self._run_agy(
                 prompt,
@@ -1554,7 +1696,9 @@ class AntigravityCLIAgent:
             )
             return QAReport.model_validate(data)
         finally:
-            for tmp_f in dict.fromkeys(p for p in (tmp_sheet, tmp_orig, tmp_crop_created, tmp_crop_cand) if p):
+            for tmp_f in dict.fromkeys(
+                p for p in (tmp_sheet, tmp_orig, tmp_dual_3d, tmp_crop_created, tmp_crop_cand) if p
+            ):
                 try:
                     os.remove(tmp_f)
                 except OSError:

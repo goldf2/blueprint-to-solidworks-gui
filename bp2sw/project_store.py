@@ -1850,6 +1850,126 @@ class EquipmentProjectPackage:
             finally:
                 shutil.rmtree(stage_dir, ignore_errors=True)
 
+    @staticmethod
+    def import_zip(
+        zip_path: Path | str,
+        dest_parent: Path | str,
+        *,
+        max_members: int = 20000,
+        max_total_bytes: int = 2 * 1024 * 1024 * 1024,
+        max_single_file_bytes: int = 512 * 1024 * 1024,
+    ) -> Path:
+        """Safely extract and validate a `.bp2sw` project package ZIP into `dest_parent`."""
+        src_zip = Path(zip_path).resolve()
+        if not src_zip.is_file():
+            raise ProjectStoreError(f"未找到 ZIP 压缩档：{src_zip}")
+        parent_p = Path(dest_parent).resolve()
+        parent_p.mkdir(parents=True, exist_ok=True)
+
+        stage_dir = Path(tempfile.mkdtemp(prefix=".bp2sw_import_", dir=str(parent_p)))
+        try:
+            with zipfile.ZipFile(src_zip, "r") as zf:
+                members = zf.infolist()
+                if not members:
+                    raise ProjectStoreError("ZIP 压缩档为空。")
+                if len(members) > max_members:
+                    raise ProjectStoreError(
+                        f"ZIP 文件数量超过安全上限（{len(members)} > {max_members}），已拒绝导入。"
+                    )
+
+                top_dirs: Set[str] = set()
+                declared_total = 0
+                validated: List[Tuple[zipfile.ZipInfo, str, bool]] = []
+                for info in members:
+                    raw_name = info.filename
+                    if not raw_name or "\x00" in raw_name:
+                        raise ProjectStoreError(f"ZIP 内包含非法空字节路径，已拒绝解压：{raw_name!r}")
+                    if raw_name.startswith(("/", "\\")):
+                        raise ProjectStoreError(f"ZIP 内包含绝对路径，已拒绝解压：{raw_name}")
+                    if ":" in raw_name:
+                        raise ProjectStoreError(f"ZIP 内包含盘符或 NTFS 数据流字符 ':'，已拒绝解压：{raw_name}")
+                    mode_bits = (info.external_attr >> 16) & 0o170000
+                    if stat.S_ISLNK(mode_bits):
+                        raise ProjectStoreError(f"ZIP 内包含符号链接，已拒绝解压：{raw_name}")
+                    norm_name = raw_name.replace("\\", "/")
+                    parts = [pt for pt in norm_name.split("/") if pt and pt != "."]
+                    if not parts:
+                        continue
+                    if any(pt == ".." for pt in parts):
+                        raise ProjectStoreError(f"ZIP 内包含目录穿越路径，已拒绝解压：{raw_name}")
+                    rel_posix = "/".join(parts)
+                    if info.is_dir():
+                        validated.append((info, rel_posix, True))
+                        top_dirs.add(parts[0])
+                        continue
+                    if info.file_size < 0 or info.file_size > max_single_file_bytes:
+                        raise ProjectStoreError(
+                            f"ZIP 内单个文件超过大小上限（{raw_name}），已拒绝导入。"
+                        )
+                    declared_total += info.file_size
+                    if declared_total > max_total_bytes:
+                        raise ProjectStoreError("ZIP 解压总大小超过安全上限，已拒绝导入。")
+                    validated.append((info, rel_posix, False))
+                    top_dirs.add(parts[0])
+
+                if not validated:
+                    raise ProjectStoreError("ZIP 压缩档不包含有效文件。")
+
+                single_top_dir = (
+                    len(top_dirs) == 1
+                    and all(
+                        (is_dir and rel == next(iter(top_dirs))) or rel.startswith(next(iter(top_dirs)) + "/")
+                        for _info, rel, is_dir in validated
+                    )
+                )
+                extract_base = stage_dir if single_top_dir else (stage_dir / ensure_package_dir_name(src_zip.stem))
+                extract_base.mkdir(parents=True, exist_ok=True)
+                extract_base_resolved = extract_base.resolve()
+
+                actual_total = 0
+                for info, rel_posix, is_dir in validated:
+                    target = (extract_base / rel_posix).resolve()
+                    if not target.is_relative_to(extract_base_resolved):
+                        raise ProjectStoreError(f"ZIP 路径越界，已拒绝解压：{info.filename}")
+                    if is_dir:
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    file_written = 0
+                    with zf.open(info, "r") as src_fh, open(target, "wb") as dst_fh:
+                        while True:
+                            chunk = src_fh.read(65536)
+                            if not chunk:
+                                break
+                            file_written += len(chunk)
+                            actual_total += len(chunk)
+                            if file_written > max_single_file_bytes:
+                                raise ProjectStoreError(
+                                    f"ZIP 文件实际解压大小超过单文件上限（{info.filename}），已中止导入。"
+                                )
+                            if actual_total > max_total_bytes:
+                                raise ProjectStoreError("ZIP 实际解压总大小超过安全上限，已中止导入。")
+                            dst_fh.write(chunk)
+
+            if single_top_dir:
+                top_name = next(iter(top_dirs))
+                staged_pkg = stage_dir / top_name
+                dest_pkg = parent_p / top_name
+            else:
+                staged_pkg = extract_base
+                dest_pkg = parent_p / extract_base.name
+
+            if not staged_pkg.is_dir() or not is_project_package_dir(staged_pkg):
+                raise ProjectStoreError(f"解压后的目录不是有效的 .bp2sw 设备项目包：{src_zip.name}")
+            if dest_pkg.exists():
+                raise ProjectStoreError(f"目标项目目录已存在，请先重命名或更换存放目录：\n{dest_pkg}")
+            os.replace(staged_pkg, dest_pkg)
+            return dest_pkg
+        except zipfile.BadZipFile as exc:
+            raise ProjectStoreError(f"无效或损坏的 ZIP 压缩档：{exc}") from exc
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
     def _copy_package_rel_file(
         self,
         other_root: Path,

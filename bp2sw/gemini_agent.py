@@ -13,7 +13,7 @@ from typing import Optional
 from google import genai
 
 from .config import AppConfig
-from .image_utils import image_to_base64_png, save_part_region_crop
+from .image_utils import compose_dual_3d_preview, image_to_base64_png, save_part_region_crop
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
@@ -58,6 +58,7 @@ BLUEPRINT_SYSTEM_PROMPT = """你是一位精通中国机械制图国家标准（
    - 请务必输出 `drawing_annotations` 数组，完整列出原蓝图上的每一项关键标注（外形尺寸、孔径/孔数、螺纹、PCD 分度圆、倒角、圆角、槽宽/槽深、台阶长度、公差、粗糙度），力求与原蓝图标注总数一致，切勿遗漏；
    - 每条标注含 `label`、`view`（`front`/`top`/`right`/`left`/`end`/`section_aa`）、`dim_type`（`linear`/`diameter`/`radius`/`thread`/`chamfer`/`angle`/`roughness`/`note`），以及可选的 `value_mm`、`tolerance`、`count_prefix`、`anchor_mm`、`notes`；
    - 请同步输出 `drawing_views`（`need_top_view`、`need_side_view`、`need_section_aa`、`section_axis`、`section_offset_mm`），按零件内部孔槽与结构复杂度推荐最清晰的国标视图组合。
+   - 可选输出 `machining_features` 对象（如 `blank_type`、`gear_teeth`、`gear_module`、`hole_count`、`tapped_count`、`keyway`、`oil_groove`），在同一次识图中记录典型机加工特征（无则返回空或省略）。
 """
 
 CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin32）建模专家。
@@ -93,6 +94,8 @@ QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
 
 请逐项核对并给出客观的中文质量评审报告：
 1. 3D 主体几何造型与 2D 投影视图（孔数/孔位、键槽、带槽数、阶梯、倒角/圆角、穿透方向）是否与原图一致；
+   - **双角度 3D 必查**：若附带了双角度 3D 预览（正面主视角与背面视角），请务必**同时检查正面与背面两个 3D 视角**后再判定任何孔、止口、台阶或凹槽是否缺失，切勿因单视角遮挡而误判漏特征！
+   - 请对照高清原图逐项核对数值，避免因缩放失真误读原始蓝图数字。
 2. 关键尺寸、公差（如 H7、js9、±0.40）、螺纹规格、板厚是否准确且无遗漏；
 3. 视图排布、标注文字与视图标题之间是否存在明显遮挡/重叠；
 4. 标题栏（图号、名称、材料、重量、比例）和技术要求是否完整。
@@ -448,18 +451,24 @@ class GeminiBlueprintAgent:
         progress_cb=None,
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
+        generated_3d_back_png_path: str = "",
     ) -> QAReport:
         """Visually compare the original scanned blueprint against the generated SolidWorks drawing and/or 3D preview."""
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
         has_drw = bool(generated_drw_png_path and os.path.isfile(generated_drw_png_path))
         has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
-        if has_drw and has_3d:
-            if os.path.normcase(os.path.abspath(generated_3d_png_path)) == os.path.normcase(
-                os.path.abspath(generated_drw_png_path)
+        norm_drw = os.path.normcase(os.path.abspath(generated_drw_png_path)) if has_drw else ""
+        if has_drw and has_3d and os.path.normcase(os.path.abspath(generated_3d_png_path)) == norm_drw:
+            has_3d = False
+        has_3d_back = bool(generated_3d_back_png_path and os.path.isfile(generated_3d_back_png_path))
+        if has_3d_back:
+            norm_back = os.path.normcase(os.path.abspath(generated_3d_back_png_path))
+            if (has_drw and norm_back == norm_drw) or (
+                has_3d and norm_back == os.path.normcase(os.path.abspath(generated_3d_png_path))
             ):
-                has_3d = False
-        if not has_drw and not has_3d:
+                has_3d_back = False
+        if not has_drw and not has_3d and not has_3d_back:
             raise FileNotFoundError("视觉 QA 缺少可用的 SolidWorks 生成预览图（工程图与 3D 预览均不存在）。")
 
         client = self._build_client()
@@ -486,20 +495,60 @@ class GeminiBlueprintAgent:
             img_descs.append(f"图片{idx}：SolidWorks 生成的新国标 2D 工程图")
             img_blocks.append({"type": "image", "data": gen_b64, "mime_type": gen_mime, "resolution": "high"})
             idx += 1
-        if has_3d:
-            p3d_b64, p3d_mime = image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000)
-            img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体等轴测预览图")
-            img_blocks.append({"type": "image", "data": p3d_b64, "mime_type": p3d_mime, "resolution": "high"})
+
+        tmp_dual_dir: Optional[str] = None
+        try:
+            if has_3d and has_3d_back:
+                tmp_dual_dir = tempfile.mkdtemp(prefix="bp2sw_gemdual_")
+                dual_path = str(Path(tmp_dual_dir) / "dual_3d.png")
+                try:
+                    compose_dual_3d_preview(generated_3d_png_path, generated_3d_back_png_path, dual_path)
+                    d_b64, d_mime = image_to_base64_png(dual_path, rotation_cw_deg=0, max_side=2400)
+                    img_descs.append(
+                        f"图片{idx}：SolidWorks 双角度 3D 实体预览图（左：主视角 | 右：背面视角，请同时检查正反两面特征）"
+                    )
+                    img_blocks.append({"type": "image", "data": d_b64, "mime_type": d_mime, "resolution": "high"})
+                    idx += 1
+                except Exception as exc:
+                    logger.debug("compose_dual_3d_preview failed in Gemini agent, sending separate 3D views: %s", exc)
+                    p3d_b64, p3d_mime = image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000)
+                    img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体主视角预览图")
+                    img_blocks.append({"type": "image", "data": p3d_b64, "mime_type": p3d_mime, "resolution": "high"})
+                    idx += 1
+                    b3d_b64, b3d_mime = image_to_base64_png(generated_3d_back_png_path, rotation_cw_deg=0, max_side=2000)
+                    img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体背面视角预览图")
+                    img_blocks.append({"type": "image", "data": b3d_b64, "mime_type": b3d_mime, "resolution": "high"})
+                    idx += 1
+            elif has_3d:
+                p3d_b64, p3d_mime = image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000)
+                img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体等轴测预览图")
+                img_blocks.append({"type": "image", "data": p3d_b64, "mime_type": p3d_mime, "resolution": "high"})
+                idx += 1
+            elif has_3d_back:
+                b3d_b64, b3d_mime = image_to_base64_png(generated_3d_back_png_path, rotation_cw_deg=0, max_side=2000)
+                img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体背面等轴测预览图")
+                img_blocks.append({"type": "image", "data": b3d_b64, "mime_type": b3d_mime, "resolution": "high"})
+                idx += 1
+        finally:
+            if tmp_dual_dir:
+                try:
+                    for child in Path(tmp_dual_dir).iterdir():
+                        child.unlink(missing_ok=True)
+                    Path(tmp_dual_dir).rmdir()
+                except OSError:
+                    pass
 
         ctx = ""
         if spec:
             ctx = f"\n参考规格：图号 {spec.drawing_number}，名称 {spec.part_name}，材料 {spec.material}，重量 {spec.blueprint_weight_kg}kg。"
 
         prompt_text = (
-            "请对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
+            "请对比以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
             + "\n".join(f"- {d}" for d in img_descs)
             + ctx
-            + "\n请分别填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+            + "\n审查要求：务必同时核对正反两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
+            "请直接在高清原图上确认尺寸数字，避免因缩放误读。"
+            "\n请分别填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
             "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（生成工程图已标出总数），"
             "并为每条 `issues` 注明 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
         )

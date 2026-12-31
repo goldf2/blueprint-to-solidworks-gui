@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStyledItemDelegate,
     QTableWidget,
@@ -185,6 +186,9 @@ class PartReviewPanel(QFrame):
     advance_next_unreviewed = Signal(str)  # current drawing_no
     save_requested = Signal()
     reuse_history_requested = Signal(str)  # current drawing_no
+    export_part_requested = Signal(str)  # current drawing_no
+    import_part_requested = Signal(str)  # current drawing_no
+    print_card_requested = Signal(str)  # current drawing_no
 
     def __init__(
         self,
@@ -200,6 +204,7 @@ class PartReviewPanel(QFrame):
         self._rates: ShopRatesConfig = ShopRatesConfig.workshop_standard_rates()
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self._loading = False
+        self._process_only_mode = False
         self._current_step_equip_path: Optional[Path] = None
         self._current_step_equip_title: str = ""
 
@@ -237,15 +242,21 @@ class PartReviewPanel(QFrame):
         step_title.setObjectName("sectionHint")
         step_bar.addWidget(step_title)
 
-        self.btn_add_step = QPushButton("新增工序")
-        self.btn_add_from_preset = QPushButton("标准工序库")
+        self.btn_add_step = QPushButton("新增")
+        self.btn_add_step.setToolTip("新增一道空白工序")
+        self.btn_add_from_preset = QPushButton("工序库")
         self.btn_add_from_preset.setObjectName("primaryBtn")
-        self.btn_reuse_history = QPushButton("复用历史工艺")
+        self.btn_add_from_preset.setToolTip("从标准工序库选择模板并插入工序")
+        self.btn_reuse_history = QPushButton("复用")
         self.btn_reuse_history.setToolTip("从跨项目历史工艺库检索相似零件并一键套用工艺路线")
         self.btn_del_step = QPushButton("删除")
+        self.btn_del_step.setToolTip("删除当前选中的工序")
         self.btn_up_step = QPushButton("上移")
+        self.btn_up_step.setToolTip("将当前工序上移一位")
         self.btn_down_step = QPushButton("下移")
-        self.btn_reset_steps = QPushButton("恢复自动")
+        self.btn_down_step.setToolTip("将当前工序下移一位")
+        self.btn_reset_steps = QPushButton("恢复")
+        self.btn_reset_steps.setToolTip("恢复自动生成的工艺路线")
 
         self.btn_add_step.clicked.connect(self._on_add_step)
         self.btn_add_from_preset.clicked.connect(self._on_add_from_preset_clicked)
@@ -271,19 +282,19 @@ class PartReviewPanel(QFrame):
         step_bar.addStretch(1)
         steps_lay.addLayout(step_bar)
 
-        # Inline-Editable Process Steps Table (exact 10 columns preserved)
+        # Inline-Editable Process Steps Table (10 logical columns preserving delegates)
         self.steps_table = QTableWidget(0, 10)
         self.steps_table.setHorizontalHeaderLabels([
-            "序号",
+            "工序号",
             "工序名称",
             "工种",
             "调用设备",
             "准备(分)",
             "单件(分)",
-            "合计(h)",
-            "费率(元/h)",
-            "工序费用(元)",
-            "工序内容",
+            "工时(h)",
+            "工单价(元/h)",
+            "工时价(元)",
+            "工步说明",
         ])
         self.steps_table.setAlternatingRowColors(True)
         self.steps_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -296,12 +307,27 @@ class PartReviewPanel(QFrame):
         self.steps_table.itemSelectionChanged.connect(self._update_selected_step_equipment_preview)
 
         hdr = self.steps_table.horizontalHeader()
-        hdr.setStretchLastSection(True)
-        for c in (0, 2, 4, 5, 6, 7, 8):
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(38)
+        for c in (7, 8):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        for c, w in ((1, 125), (3, 155), (9, 165)):
+        for c, w in (
+            (0, 48),
+            (1, 108),
+            (2, 68),
+            (3, 122),
+            (4, 58),
+            (5, 58),
+            (6, 56),
+            (9, 124),
+        ):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
             hdr.resizeSection(c, w)
+        # Visual order puts 工序号 | 工序名称 | 工种 | 调用设备 | 工步说明 | 工时(h) | 工单价(元/h) | 工时价(元) first
+        for visual_pos, logical_col in enumerate((0, 1, 2, 3, 9, 6, 7, 8, 4, 5)):
+            cur_visual = hdr.visualIndex(logical_col)
+            if cur_visual != visual_pos:
+                hdr.moveSection(cur_visual, visual_pos)
         steps_lay.addWidget(self.steps_table, 1)
 
         # Compact selected-step equipment preview strip
@@ -333,10 +359,17 @@ class PartReviewPanel(QFrame):
 
         self.inner_splitter.addWidget(self.center_splitter)
 
-        # === RIGHT PANE (~40%, min 300px, wrapped in QScrollArea) ===
+        # === RIGHT PANE (~40%, min 300px: scrollable inspector + pinned action footer) ===
+        self.right_pane = QWidget()
+        self.right_pane.setMinimumWidth(300)
+        right_pane_lay = QVBoxLayout(self.right_pane)
+        right_pane_lay.setContentsMargins(0, 0, 0, 0)
+        right_pane_lay.setSpacing(6)
+
         self.right_scroll = QScrollArea()
         self.right_scroll.setWidgetResizable(True)
-        self.right_scroll.setMinimumWidth(300)
+        self.right_scroll.setMinimumWidth(0)
+        self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.right_scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         right_content = QWidget()
@@ -349,11 +382,14 @@ class PartReviewPanel(QFrame):
         hdr_row.setSpacing(6)
         self.title_label = QLabel("请选择左侧零件进行人工复审与调参")
         self.title_label.setObjectName("panelTitle")
+        self.title_label.setMinimumWidth(0)
         self.title_label.setWordWrap(True)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         hdr_row.addWidget(self.title_label, 1)
 
         self.status_badge = QLabel("待复审")
         self.status_badge.setObjectName("badgePending")
+        self.status_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         hdr_row.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignTop)
         right_lay.addLayout(hdr_row)
 
@@ -362,6 +398,7 @@ class PartReviewPanel(QFrame):
         sum_lay = QVBoxLayout(summary_box)
         sum_lay.setContentsMargins(8, 10, 8, 8)
         self.meta_label = QLabel("")
+        self.meta_label.setMinimumWidth(0)
         self.meta_label.setWordWrap(True)
         self.meta_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.meta_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
@@ -369,8 +406,8 @@ class PartReviewPanel(QFrame):
         right_lay.addWidget(summary_box)
 
         # Quick Parameter Overrides GroupBox (clean 1-field-per-row QFormLayout)
-        param_box = QGroupBox("快捷核价调参")
-        pform = QFormLayout(param_box)
+        self.param_box = QGroupBox("快捷核价调参")
+        pform = QFormLayout(self.param_box)
         pform.setContentsMargins(8, 10, 8, 8)
         pform.setHorizontalSpacing(10)
         pform.setVerticalSpacing(6)
@@ -412,6 +449,7 @@ class PartReviewPanel(QFrame):
         self.extra_cost_spin.setKeyboardTracking(False)
 
         self.note_edit = QLineEdit()
+        self.note_edit.setMinimumWidth(0)
         self.note_edit.setPlaceholderText("复审意见、外协报价依据或工装说明...")
 
         pform.addRow("毛坯单重:", self.blank_wt_spin)
@@ -420,7 +458,7 @@ class PartReviewPanel(QFrame):
         pform.addRow("表面处理费:", self.sf_cost_spin)
         pform.addRow("其他/工装费:", self.extra_cost_spin)
         pform.addRow("复审备注:", self.note_edit)
-        right_lay.addWidget(param_box)
+        right_lay.addWidget(self.param_box)
 
         self.blank_wt_spin.valueChanged.connect(lambda v: self._on_param_edited("blank_weight", v))
         self.mat_price_spin.valueChanged.connect(lambda v: self._on_param_edited("material_price", v))
@@ -440,10 +478,22 @@ class PartReviewPanel(QFrame):
         card_lay.addWidget(card_cap)
         self.cost_summary_label = QLabel("")
         self.cost_summary_label.setObjectName("accentLabel")
+        self.cost_summary_label.setMinimumWidth(0)
         self.cost_summary_label.setWordWrap(True)
         self.cost_summary_lbl = self.cost_summary_label
         card_lay.addWidget(self.cost_summary_label)
         right_lay.addWidget(self.cost_summary_card)
+
+        right_lay.addStretch(1)
+        self.right_scroll.setWidget(right_content)
+        right_pane_lay.addWidget(self.right_scroll, 1)
+
+        # Pinned Action Footer (always visible below scroll area in both modes & 1280x760)
+        self.action_footer = QFrame()
+        self.action_footer.setObjectName("reviewActionFooter")
+        footer_lay = QVBoxLayout(self.action_footer)
+        footer_lay.setContentsMargins(4, 4, 4, 2)
+        footer_lay.setSpacing(6)
 
         # Review Action Buttons (2x2 grid, compact padding & SVG icons)
         act_grid = QGridLayout()
@@ -469,15 +519,39 @@ class PartReviewPanel(QFrame):
         act_grid.addWidget(self.btn_flag, 0, 1)
         act_grid.addWidget(self.btn_reset_all, 1, 0)
         act_grid.addWidget(self.btn_save, 1, 1)
-        right_lay.addLayout(act_grid)
+        footer_lay.addLayout(act_grid)
 
-        right_lay.addStretch(1)
-        self.right_scroll.setWidget(right_content)
-        self.inner_splitter.addWidget(self.right_scroll)
+        # Single-part Export / Import / Printable Card Row
+        io_row = QHBoxLayout()
+        io_row.setSpacing(4)
+        self.btn_export_part = QPushButton("导出本件明细")
+        self.btn_export_part.setToolTip("导出当前零件的工艺明细与成本（.xlsx / .json）")
+        self.btn_import_part = QPushButton("导入本件明细")
+        self.btn_import_part.setToolTip("从单个 .xlsx / .json 文件导入当前零件工艺明细")
+        self.btn_print_card = QPushButton("打印工艺卡")
+        self.btn_print_card.setToolTip("生成当前零件 A4 横向 GB/T 供打印工艺过程卡（.pdf / .html）")
+        self.btn_export_part.clicked.connect(
+            lambda: self.export_part_requested.emit(self._part.drawing_no) if self._part is not None else None
+        )
+        self.btn_import_part.clicked.connect(
+            lambda: self.import_part_requested.emit(self._part.drawing_no) if self._part is not None else None
+        )
+        self.btn_print_card.clicked.connect(
+            lambda: self.print_card_requested.emit(self._part.drawing_no) if self._part is not None else None
+        )
+        for b in (self.btn_export_part, self.btn_import_part, self.btn_print_card):
+            b.setProperty("compact", "true")
+            b.setFixedHeight(28)
+            b.setIconSize(QSize(13, 13))
+            io_row.addWidget(b, 1)
+        footer_lay.addLayout(io_row)
+
+        right_pane_lay.addWidget(self.action_footer, 0)
+        self.inner_splitter.addWidget(self.right_pane)
 
         self.inner_splitter.setStretchFactor(0, 6)
         self.inner_splitter.setStretchFactor(1, 4)
-        self.inner_splitter.setSizes([630, 410])
+        self.inner_splitter.setSizes([660, 380])
 
         outer.addWidget(self.inner_splitter, 1)
 
@@ -502,6 +576,9 @@ class PartReviewPanel(QFrame):
         self.btn_flag.setIcon(make_icon("alert", fg, disabled_color=dis, size=13))
         self.btn_reset_all.setIcon(make_icon("reset", fg, disabled_color=dis, size=13))
         self.btn_save.setIcon(make_icon("save", white, disabled_color=dis, size=13))
+        self.btn_export_part.setIcon(make_icon("export", fg, disabled_color=dis, size=13))
+        self.btn_import_part.setIcon(make_icon("import", fg, disabled_color=dis, size=13))
+        self.btn_print_card.setIcon(make_icon("file-spreadsheet", fg, disabled_color=dis, size=13))
 
         self.status_badge.style().unpolish(self.status_badge)
         self.status_badge.style().polish(self.status_badge)
@@ -645,11 +722,7 @@ class PartReviewPanel(QFrame):
                         item.setBackground(QColor(p.subcontract_sf_bg))
                     self.steps_table.setItem(r, c, item)
 
-            self.cost_summary_label.setText(
-                f"材料/辅料：¥{part.material_cost:,.2f}  |  机加：¥{part.machining_cost:,.2f}  |  铆焊：¥{part.welding_cost:,.2f}\n"
-                f"热/表处理：¥{part.heat_treat_cost + part.surface_treat_cost:,.2f}  |  其他：¥{part.extra_cost_rmb:,.2f}\n"
-                f"单件成本：¥{part.unit_cost:,.2f}  |  核算批次成本：¥{part.batch_cost:,.2f}（总工时 {part.total_process_hours:.2f}h）"
-            )
+            self._refresh_cost_summary_label()
             if part.process_steps:
                 if prev_dno == part.drawing_no and 0 <= prev_step_row < len(part.process_steps):
                     target_step_row = prev_step_row
@@ -659,6 +732,38 @@ class PartReviewPanel(QFrame):
         finally:
             self._loading = False
         self._update_selected_step_equipment_preview()
+
+    def set_process_only_mode(self, enabled: bool) -> None:
+        """Toggle process-only display hiding monetary columns and cost summary cards."""
+        self._process_only_mode = bool(enabled)
+        self.steps_table.setColumnHidden(7, self._process_only_mode)
+        self.steps_table.setColumnHidden(8, self._process_only_mode)
+        self.param_box.setVisible(not self._process_only_mode)
+        self._refresh_cost_summary_label()
+        self._update_selected_step_equipment_preview()
+
+    def _refresh_cost_summary_label(self) -> None:
+        part = self._part
+        if part is None:
+            self.cost_summary_label.setText("")
+            return
+        tot_h = part.total_process_hours
+        mach_weld = part.machining_cost + part.welding_cost
+        blended_rate = round(mach_weld / tot_h, 2) if tot_h > 0 else 0.0
+        ht_sf = part.heat_treat_cost + part.surface_treat_cost
+        if self._process_only_mode:
+            self.cost_summary_label.setText(
+                f"当前模式：仅看加工工艺（隐藏金额报价）\n"
+                f"工序数量：{len(part.process_steps)} 道  |  工序总工时：{tot_h:.2f} h"
+            )
+            return
+        self.cost_summary_label.setText(
+            f"材料成本：¥{part.material_cost:,.2f}  |  工序总工时：{tot_h:.2f} h  |  "
+            f"综合工单价：¥{blended_rate:,.2f}/h\n"
+            f"加工工时价：¥{mach_weld:,.2f}  |  热/表外协：¥{ht_sf:,.2f}  |  "
+            f"其他：¥{part.extra_cost_rmb:,.2f}\n"
+            f"单件总成本：¥{part.unit_cost:,.2f}  |  小计总成本：¥{part.batch_cost:,.2f}"
+        )
 
     def _apply_status_badge(self, status: str) -> None:
         obj_map = {
@@ -971,7 +1076,8 @@ class PartReviewPanel(QFrame):
             self.step_equip_thumb_btn.setEnabled(False)
             self.step_equip_thumb_btn.setToolTip("外协工序无车间自制设备实景图")
             self.step_equip_info_lbl.setText(
-                f"工序 {st.step_no}「{st.name}」为外协工序：{st.equipment or st.workcenter}（外协定额 ¥{st.cost_rmb:,.2f}）"
+                f"工序 {st.step_no}「{st.name}」为外协工序：{st.equipment or st.workcenter}"
+                + ("" if self._process_only_mode else f"（外协定额 ¥{st.cost_rmb:,.2f}）")
             )
             return
 
@@ -992,24 +1098,34 @@ class PartReviewPanel(QFrame):
                 self.step_equip_thumb_btn.setEnabled(False)
                 self.step_equip_thumb_btn.setToolTip("该设备暂无实景图")
 
-            override_note = (
-                f"（单步覆写 ¥{st.custom_rate_rmb_h:.1f}/h）"
-                if st.custom_rate_rmb_h is not None
-                else ""
-            )
-            self.step_equip_info_lbl.setText(
-                f"工序 {st.step_no} 调用设备：{eq.code} — {eq.name} | {eq.workcenter} | "
-                f"统一机时 ¥{eq.hourly_rate:.1f}/h{override_note}"
-            )
+            if self._process_only_mode:
+                self.step_equip_info_lbl.setText(
+                    f"工序 {st.step_no} 调用设备：{eq.code} — {eq.name} | {eq.workcenter}"
+                )
+            else:
+                override_note = (
+                    f"（单步覆写 ¥{st.custom_rate_rmb_h:.1f}/h）"
+                    if st.custom_rate_rmb_h is not None
+                    else ""
+                )
+                self.step_equip_info_lbl.setText(
+                    f"工序 {st.step_no} 调用设备：{eq.code} — {eq.name} | {eq.workcenter} | "
+                    f"统一机时 ¥{eq.hourly_rate:.1f}/h{override_note}"
+                )
         else:
             eff_rate = st.effective_rate(self._rates)
             self.step_equip_thumb_btn.setIcon(QIcon())
             self.step_equip_thumb_btn.setText("默认")
             self.step_equip_thumb_btn.setEnabled(False)
             self.step_equip_thumb_btn.setToolTip("按工种默认，未绑定具体设备")
-            self.step_equip_info_lbl.setText(
-                f"工序 {st.step_no} 按工种默认：{st.workcenter}（{st.equipment or '工种默认设备'} | ¥{eff_rate:.1f}/h）"
-            )
+            if self._process_only_mode:
+                self.step_equip_info_lbl.setText(
+                    f"工序 {st.step_no} 按工种默认：{st.workcenter}（{st.equipment or '工种默认设备'}）"
+                )
+            else:
+                self.step_equip_info_lbl.setText(
+                    f"工序 {st.step_no} 按工种默认：{st.workcenter}（{st.equipment or '工种默认设备'} | ¥{eff_rate:.1f}/h）"
+                )
 
     def _on_zoom_step_equip_clicked(self) -> None:
         if self._current_step_equip_path is None or not self._current_step_equip_path.is_file():

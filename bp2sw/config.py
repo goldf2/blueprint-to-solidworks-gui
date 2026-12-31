@@ -74,6 +74,12 @@ SW_LAUNCH_POLICIES: Dict[str, str] = {
     "spawn_dedicated": "独立拉起无头 SW 实例 (DispatchEx · SaaS 隔离)",
 }
 
+SW_EXECUTION_MODES: Dict[str, str] = {
+    "local": "本机 SolidWorks（按需连接）",
+    "remote": "远程 SW 建模机（局域网 HTTP 派发）",
+    "disabled": "仅识图与工艺模式（免 SW / 不连接）",
+}
+
 AVAILABLE_GEMINI_MODELS: List[str] = [
     "gemini-4-neon",
     "gemini-4-carbon",
@@ -296,6 +302,11 @@ class AppConfig:
     export_dwg: bool = False
     export_progress_xlsx: bool = True
 
+    sw_execution_mode: str = "local"
+    sw_connect_on_startup: bool = False
+    sw_remote_url: str = ""
+    sw_remote_token: str = ""
+    sw_remote_timeout_sec: int = 600
     sw_headless_mode: bool = False
     sw_launch_policy: str = "attach_or_spawn"
     sw_hide_documents: bool = True
@@ -329,8 +340,15 @@ class AppConfig:
     show_startup_wizard: bool = True
     show_project_panel: bool = True
     recent_packages: List[str] = field(default_factory=list)
+    open_project_tabs: List[str] = field(default_factory=list)
+    active_project_tab_index: int = 0
 
     def __post_init__(self) -> None:
+        if self.sw_execution_mode not in SW_EXECUTION_MODES:
+            self.sw_execution_mode = "local"
+        self.sw_connect_on_startup = bool(self.sw_connect_on_startup)
+        self.sw_remote_url = str(self.sw_remote_url or "").strip().rstrip("/")
+        self.sw_remote_token = str(self.sw_remote_token or "").strip()
         if self.sw_launch_policy not in SW_LAUNCH_POLICIES:
             self.sw_launch_policy = "attach_or_spawn"
         self.active_package_path = str(self.active_package_path or "").strip()
@@ -359,6 +377,32 @@ class AppConfig:
                     break
             self.recent_packages = normalized_recent
 
+        if not isinstance(self.open_project_tabs, (list, tuple)):
+            self.open_project_tabs = []
+        else:
+            normalized_tabs: List[str] = []
+            seen_tabs: set[str] = set()
+            for item in self.open_project_tabs:
+                canon = canonicalize_path(item)  # type: ignore[arg-type]
+                if not canon:
+                    continue
+                key = os.path.normcase(canon)
+                if key in seen_tabs:
+                    continue
+                seen_tabs.add(key)
+                normalized_tabs.append(canon)
+                if len(normalized_tabs) >= 16:
+                    break
+            self.open_project_tabs = normalized_tabs
+
+        if isinstance(self.active_project_tab_index, bool):
+            self.active_project_tab_index = 0
+        else:
+            try:
+                self.active_project_tab_index = max(0, int(self.active_project_tab_index))
+            except (TypeError, ValueError, OverflowError):
+                self.active_project_tab_index = 0
+
         def _clamp_int(val: object, lo: int, hi: int, default: int) -> int:
             if isinstance(val, bool):
                 return default
@@ -383,6 +427,7 @@ class AppConfig:
 
         self.sw_parallel_workers = _clamp_strict_int(self.sw_parallel_workers, 1, 4, 1)
         self.sw_aux_recycle_every = _clamp_strict_int(self.sw_aux_recycle_every, 0, 500, 40)
+        self.sw_remote_timeout_sec = _clamp_strict_int(self.sw_remote_timeout_sec, 30, 3600, 600)
 
         def _normalize_sw_task_timeout(val: object, default: int = 240) -> int:
             if isinstance(val, (bool, float)):
@@ -465,6 +510,19 @@ class AppConfig:
     def resolve_openai_api_key(self) -> str:
         return self.openai_api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
 
+    def resolve_sw_remote_url(self) -> str:
+        raw = str(self.sw_remote_url or "").strip().rstrip("/")
+        if not raw:
+            return ""
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"无效的远程 SW 建模机地址（仅支持 http:// 或 https:// 且须包含主机名）：{raw}")
+        if any(ch in raw for ch in ("\r", "\n", "\x00", " ", "\t")):
+            raise ValueError(f"远程 SW 建模机地址包含非法空白或控制字符：{raw}")
+        _ = parsed.port
+        return raw
+
     def resolve_openai_base_url(self) -> str:
         raw = (self.openai_base_url or "").strip().rstrip("/")
         if not raw:
@@ -536,5 +594,42 @@ class AppConfig:
         atomic_write_text(
             CONFIG_PATH,
             json.dumps(asdict(self), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def save_preserving_shell_session(self) -> None:
+        """Persist this config without clobbering sibling tabs' shell session state on disk."""
+        payload = asdict(self)
+        if CONFIG_PATH.exists():
+            try:
+                disk = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(disk, dict):
+                    if isinstance(disk.get("open_project_tabs"), list):
+                        payload["open_project_tabs"] = list(disk["open_project_tabs"])
+                    if isinstance(disk.get("active_project_tab_index"), int) and not isinstance(
+                        disk.get("active_project_tab_index"), bool
+                    ):
+                        payload["active_project_tab_index"] = max(0, int(disk["active_project_tab_index"]))
+                    disk_recent = disk.get("recent_packages")
+                    if isinstance(disk_recent, list):
+                        merged_recent: List[str] = []
+                        seen: set[str] = set()
+                        for raw in list(payload.get("recent_packages") or []) + disk_recent:
+                            canon = canonicalize_path(raw)  # type: ignore[arg-type]
+                            if not canon:
+                                continue
+                            key = os.path.normcase(canon)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            merged_recent.append(canon)
+                            if len(merged_recent) >= 8:
+                                break
+                        payload["recent_packages"] = merged_recent
+            except (OSError, ValueError, TypeError):
+                pass
+        atomic_write_text(
+            CONFIG_PATH,
+            json.dumps(payload, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )

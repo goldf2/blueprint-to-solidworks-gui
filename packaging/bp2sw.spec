@@ -21,6 +21,10 @@ datas += collect_data_files("ezdxf")
 hiddenimports = [
     "PySide6.QtSvg",
     "bp2sw.headless_runner",
+    "bp2sw.sw_remote",
+    "bp2sw.gui.sw_server_dialog",
+    "bp2sw.gui.multi_project_window",
+    "pymupdf",
     "shiboken6",
     "ezdxf.recover",
     "win32com.client",

@@ -1,0 +1,735 @@
+"""Unit and offscreen GUI tests for Phase B multi-project shell, isolation, File menu, and decoupling."""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QApplication, QMenu, QTabBar, QToolButton
+
+import bp2sw.antigravity_agent as agy_mod
+import bp2sw.config as cfg_mod
+import bp2sw.openai_agent as oai_mod
+from bp2sw.antigravity_agent import AntigravityCLIAgent
+from bp2sw.config import AppConfig
+from bp2sw.gui.main_window import MainWindow
+from bp2sw.gui.multi_project_window import MultiProjectShellWindow, _build_shell_tab_qss
+from bp2sw.gui.styles import THEME_ORDER, get_theme_palette, get_theme_qss
+from bp2sw.openai_agent import CodexCLIAgent
+from bp2sw.project_store import EquipmentProjectPackage
+from bp2sw.schemas import BlueprintSpec, PlateSpec, TaskRecord
+from bp2sw.sw_engine import BuildOutput
+from bp2sw.version import APP_VERSION
+from bp2sw.workers import (
+    GeminiAnalyzeRunnable,
+    GeminiQARunnable,
+    ProjectSWProxy,
+    SolidWorksQueueWorker,
+)
+
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002700-\U000027BF"
+    "\U00002600-\U000026FF"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def _get_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _iter_actions_with_menu(menu: QMenu):
+    for act in menu.actions():
+        sub = act.menu()
+        if sub is not None:
+            yield act, sub
+            yield from _iter_actions_with_menu(sub)
+        elif not act.isSeparator():
+            yield act, None
+
+
+def _make_package(root: Path, project_name: str, tasks: list[TaskRecord]) -> Path:
+    pkg = EquipmentProjectPackage(
+        root,
+        create_if_missing=True,
+        auto_backup_on_open=False,
+        project_name=project_name,
+        decorate=False,
+    )
+    try:
+        pkg.save_tasks(tasks)
+    finally:
+        pkg.close()
+    return root
+
+
+class TestMultiProjectAndIsolation(unittest.TestCase):
+    def setUp(self) -> None:
+        _get_app()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._cfg_path = self.root / "config.json"
+        self._orig_cfg_path = cfg_mod.CONFIG_PATH
+        cfg_mod.CONFIG_PATH = self._cfg_path
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def tearDown(self) -> None:
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+        cfg_mod.CONFIG_PATH = self._orig_cfg_path
+        self._tmp.cleanup()
+
+    def test_version_bumped_to_rc2(self) -> None:
+        self.assertEqual(APP_VERSION, "1.3.2-rc.2")
+
+    def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
+        for cls, kill_patch_target in (
+            (AntigravityCLIAgent, "bp2sw.antigravity_agent._kill_process_tree"),
+            (CodexCLIAgent, "bp2sw.openai_agent._kill_process_tree"),
+        ):
+            ev_a = threading.Event()
+            ev_b = threading.Event()
+            proc_a = MagicMock(name="proc_a")
+            proc_b = MagicMock(name="proc_b")
+
+            with cls._proc_lock:
+                cls._active_procs.clear()
+                cls._procs_by_cancel_id.clear()
+                cls._register_proc_locked(proc_a, ev_a)
+                cls._register_proc_locked(proc_b, ev_b)
+
+            killed: list[object] = []
+            with patch(kill_patch_target, side_effect=lambda p: killed.append(p)):
+                cls.cancel_for_event(None, blocking=True)
+                self.assertEqual(killed, [])
+                self.assertFalse(ev_a.is_set())
+                self.assertFalse(ev_b.is_set())
+
+                cls.cancel_for_event(ev_a, blocking=True)
+                self.assertTrue(ev_a.is_set())
+                self.assertFalse(ev_b.is_set())
+                self.assertEqual(killed, [proc_a])
+                self.assertNotIn(proc_a, cls._active_procs)
+                self.assertIn(proc_b, cls._active_procs)
+                self.assertFalse(cls.is_cancelled())
+
+            with cls._proc_lock:
+                cls._unregister_proc_locked(proc_b, ev_b)
+                self.assertEqual(len(cls._active_procs), 0)
+                self.assertEqual(len(cls._procs_by_cancel_id), 0)
+
+    def test_runnable_ignore_global_cancel_flag(self) -> None:
+        cfg = AppConfig(ai_engine="antigravity_cli", output_dir=str(self.root / "out"))
+        task = TaskRecord(task_id="t1", drawing_number="D-1", image_path="")
+        ev = threading.Event()
+
+        r_iso = GeminiAnalyzeRunnable(cfg, task, cancel_event=ev, ignore_global_cancel=True)
+        r_leg = GeminiAnalyzeRunnable(cfg, task, cancel_event=ev, ignore_global_cancel=False)
+        q_iso = GeminiQARunnable(cfg, task, cancel_event=ev, ignore_global_cancel=True)
+        q_leg = GeminiQARunnable(cfg, task, cancel_event=ev, ignore_global_cancel=False)
+
+        AntigravityCLIAgent._cancel_event.set()
+        try:
+            self.assertFalse(r_iso._is_cancelled())
+            self.assertFalse(q_iso._is_cancelled())
+            self.assertTrue(r_leg._is_cancelled())
+            self.assertTrue(q_leg._is_cancelled())
+
+            ev.set()
+            self.assertTrue(r_iso._is_cancelled())
+            self.assertTrue(q_iso._is_cancelled())
+        finally:
+            AntigravityCLIAgent.reset_cancel()
+
+    def test_qa_runnable_forwards_3d_back_path(self) -> None:
+        cfg = AppConfig(ai_engine="antigravity_cli", output_dir=str(self.root / "out"))
+        task = TaskRecord(
+            task_id="t_qa",
+            drawing_number="QA-1",
+            image_path="orig.png",
+            preview_drw_path="drw.png",
+            preview_3d_path="front.png",
+            preview_3d_back_path="back.png",
+        )
+        runnable = GeminiQARunnable(cfg, task, cancel_event=threading.Event(), ignore_global_cancel=True)
+        fake_agent = MagicMock()
+        captured: dict[str, object] = {}
+
+        def _fake_qa(**kwargs):
+            captured.update(kwargs)
+            return MagicMock()
+
+        fake_agent.qa_compare_drawing = _fake_qa
+        with patch("bp2sw.workers._make_agent", return_value=fake_agent):
+            runnable.run()
+        self.assertEqual(captured.get("generated_3d_back_png_path"), "back.png")
+
+    def test_shared_worker_project_id_routing_cancel_and_proxy(self) -> None:
+        cfg = AppConfig(output_dir=str(self.root / "out"))
+        worker = SolidWorksQueueWorker(cfg)
+        proxy_a = ProjectSWProxy(worker, project_id="proj_a")
+        proxy_b = ProjectSWProxy(worker, project_id="proj_b")
+
+        got_a: list[tuple[str, str]] = []
+        got_b: list[tuple[str, str]] = []
+        proxy_a.task_started.connect(lambda tid: got_a.append(("start", tid)))
+        proxy_a.task_log.connect(lambda tid, msg: got_a.append(("log", f"{tid}:{msg}")))
+        proxy_b.task_started.connect(lambda tid: got_b.append(("start", tid)))
+        proxy_b.task_log.connect(lambda tid, msg: got_b.append(("log", f"{tid}:{msg}")))
+
+        worker._emit_task_started("same_id", project_id="proj_a")
+        worker._emit_task_log("same_id", "hello_a", project_id="proj_a")
+        worker._emit_task_started("same_id", project_id="proj_b")
+        worker._emit_task_log("same_id", "hello_b", project_id="proj_b")
+
+        self.assertEqual(got_a, [("start", "same_id"), ("log", "same_id:hello_a")])
+        self.assertEqual(got_b, [("start", "same_id"), ("log", "same_id:hello_b")])
+
+        t_a = TaskRecord(task_id="same_id", drawing_number="A-1", image_path="")
+        t_b = TaskRecord(task_id="same_id", drawing_number="B-1", image_path="")
+        self.assertTrue(proxy_a.enqueue_build(t_a))
+        self.assertTrue(proxy_b.enqueue_build(t_b))
+        self.assertEqual(worker.pending_build_count(), 2)
+        self.assertEqual(proxy_a.pending_build_count(), 1)
+        self.assertEqual(proxy_b.pending_build_count(), 1)
+
+        # Simulate active build on both projects sharing same task_id
+        ev_act_a = threading.Event()
+        ev_act_b = threading.Event()
+        with worker._cond:
+            worker._active_builds["proj_a::act1"] = (worker._build_generation, ev_act_a)
+            worker._build_projects["proj_a::act1"] = "proj_a"
+            worker._active_builds["proj_b::act1"] = (worker._build_generation, ev_act_b)
+            worker._build_projects["proj_b::act1"] = "proj_b"
+            worker._prefetch_ready["proj_a::same_id"] = (worker._build_generation, "code_a")
+            worker._prefetch_ready["proj_b::same_id"] = (worker._build_generation, "code_b")
+
+        gen_before = worker._build_generation
+        removed = proxy_a.cancel_all_builds()
+        self.assertEqual(removed, 1)
+        self.assertEqual(worker._build_generation, gen_before)
+        self.assertTrue(ev_act_a.is_set())
+        self.assertFalse(ev_act_b.is_set())
+        self.assertNotIn("proj_a::same_id", worker._prefetch_ready)
+        self.assertIn("proj_b::same_id", worker._prefetch_ready)
+        self.assertEqual(proxy_a.pending_build_count(), 0)
+        self.assertEqual(proxy_b.pending_build_count(), 1)
+
+        # Proxy quit/wait are safe no-ops and detach cleanly
+        self.assertIsNone(proxy_a.quit())
+        self.assertTrue(proxy_a.wait(100))
+        proxy_a.detach()
+        worker._emit_task_started("after_detach", project_id="proj_a")
+        self.assertEqual(len(got_a), 2)
+        proxy_b.detach()
+
+    def test_shell_two_concurrent_tabs_dedup_menu_decoupling_and_session_restore(self) -> None:
+        pkg_a = _make_package(
+            self.root / "10B4s.bp2sw",
+            "10B4s",
+            [TaskRecord(task_id="a1", drawing_number="10B4-01", part_name="底座", image_path="")],
+        )
+        pkg_b = _make_package(
+            self.root / "13b4s.bp2sw",
+            "13b4s",
+            [TaskRecord(task_id="b1", drawing_number="13B4-01", part_name="侧板", image_path="")],
+        )
+
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(
+                skip_startup_restore=True,
+                skip_auto_update_check=True,
+            )
+            try:
+                win_a = shell.open_project_tab(str(pkg_a))
+                # Close initial blank tab so we have exactly 10B4s + 13b4s
+                shell.close_project_tab(0, confirm=False)
+                win_b = shell.open_project_tab(str(pkg_b))
+
+                self.assertEqual(shell.tab_count(), 2)
+                self.assertIn("10B4s.bp2sw", shell.project_tab_bar.tabText(0))
+                self.assertIn("13b4s.bp2sw", shell.project_tab_bar.tabText(1))
+                self.assertIs(shell.active_window(), win_b)
+
+                # Duplicate open (even uppercase path on Windows) switches instead of opening 3rd tab
+                reused = shell.open_project_tab(str(pkg_a).upper())
+                self.assertIs(reused, win_a)
+                self.assertEqual(shell.tab_count(), 2)
+                self.assertIs(shell.active_window(), win_a)
+
+                # Embedded menu bar hidden (no double menu bar); shell menu bar mirrors active tab
+                self.assertTrue(win_a.menuBar().isHidden())
+                top_titles = [a.text() for a in shell.menuBar().actions()]
+                self.assertIn("文件(&F)", top_titles)
+
+                # Complete File menu actions, zero emojis, zero duplicate shortcuts
+                seen_shortcuts: dict[str, str] = {}
+                all_labels: list[str] = []
+                file_labels: list[str] = []
+                for top_act in shell.menuBar().actions():
+                    sub = top_act.menu()
+                    if sub is None:
+                        continue
+                    is_file = top_act.text() == "文件(&F)"
+                    for act, _sub in _iter_actions_with_menu(sub):
+                        lbl = act.text()
+                        all_labels.append(lbl)
+                        if is_file:
+                            file_labels.append(lbl)
+                        self.assertIsNone(_EMOJI_RE.search(lbl), f"Unexpected emoji in menu: {lbl!r}")
+                        sc = act.shortcut().toString().strip()
+                        if sc and act.shortcutContext() != 0:  # ignore WidgetShortcut-only menu Delete
+                            self.assertNotIn(sc, seen_shortcuts, f"Duplicate shortcut {sc} on {lbl} & {seen_shortcuts.get(sc)}")
+                            seen_shortcuts[sc] = lbl
+
+                for expected_substr in (
+                    "新建设备项目包",
+                    "打开已有项目包",
+                    "在新标签页打开项目包",
+                    "新建临时文件夹工作区标签页",
+                    "最近打开的项目",
+                    "工作区与导入向导",
+                    "关闭当前项目标签页",
+                    "导入图纸/CAD文件",
+                    "导入文件夹",
+                    "多文件夹扫描导入",
+                    "导入 BOM 清单",
+                    "加载示例样板",
+                    "立即保存当前项目",
+                    "打包/另存为设备项目包",
+                    "项目包导入 / 导出 / 合并",
+                    "导出完整项目包",
+                    "从 ZIP 导入项目包",
+                    "合并其他项目包",
+                    "数据库备份与还原",
+                    "立即创建数据库备份",
+                    "从历史备份还原",
+                    "打开备份文件夹",
+                    "导出进度表",
+                    "打开当前项目 / 输出文件夹",
+                    "退出程序",
+                ):
+                    self.assertTrue(
+                        any(expected_substr in lbl for lbl in file_labels),
+                        f"Missing File menu item containing {expected_substr!r} in {file_labels}",
+                    )
+
+                # Tab 2 Process-Only default + auto-sync OFF + zero fake rows on unanalyzed tasks
+                self.assertFalse(win_a.chk_auto_sync_quote.isChecked())
+                win_a.workspace_tabs.setCurrentIndex(1)
+                wb = win_a.quote_workbench
+                self.assertIsNotNone(wb)
+                assert wb is not None
+                self.assertTrue(wb._process_only_mode)
+                assert wb.result is not None
+                self.assertEqual(wb.result.parts, [])
+                self.assertFalse(wb.empty_parts_banner.isHidden())
+                self.assertIn("已自动跳过 1 项未识图", wb.empty_parts_banner.text())
+
+                # Track A2 wiring: _on_sw_finished stores back preview & cut/sketch counts; drawing_only preserves them
+                front_png = self.root / "front.png"
+                back_png = self.root / "back.png"
+                front_png.write_bytes(b"png")
+                back_png.write_bytes(b"png")
+                out_full = BuildOutput(
+                    part_path="p.SLDPRT",
+                    step_path="",
+                    drawing_path="p.SLDDRW",
+                    pdf_path="",
+                    dwg_path="",
+                    preview_3d_path=str(front_png),
+                    preview_3d_back_path=str(back_png),
+                    preview_drw_path="",
+                    calculated_mass_kg=1.2,
+                    features=["Boss"],
+                    log_lines=[],
+                    failed_cut_count=2,
+                    unconsumed_sketch_count=1,
+                )
+                win_a._on_sw_finished("a1", out_full, "script_v1")
+                t_a1 = win_a.task_map["a1"]
+                self.assertEqual(t_a1.preview_3d_back_path, str(back_png))
+                self.assertEqual(t_a1.failed_cut_count, 2)
+                self.assertEqual(t_a1.unconsumed_sketch_count, 1)
+
+                out_drw_only = BuildOutput(
+                    part_path="p.SLDPRT",
+                    step_path="",
+                    drawing_path="p2.SLDDRW",
+                    pdf_path="",
+                    dwg_path="",
+                    preview_3d_path="",
+                    preview_3d_back_path="",
+                    preview_drw_path="drw2.png",
+                    calculated_mass_kg=1.2,
+                    features=["View"],
+                    log_lines=[],
+                    drawing_only=True,
+                )
+                win_a._on_sw_finished("a1", out_drw_only, "")
+                self.assertEqual(t_a1.preview_3d_back_path, str(back_png))
+                self.assertEqual(t_a1.failed_cut_count, 2)
+                self.assertEqual(t_a1.unconsumed_sketch_count, 1)
+
+                win_a._show_task_details(t_a1)
+                self.assertTrue(win_a.btn_3d_back.isEnabled())
+
+                # Persist session state & restore in a fresh shell
+                shell.project_tab_bar.setCurrentIndex(1)
+                shell._persist_session_state()
+            finally:
+                shell.close()
+
+            reloaded_cfg = AppConfig.load()
+            self.assertEqual(len(reloaded_cfg.open_project_tabs), 2)
+            self.assertEqual(reloaded_cfg.active_project_tab_index, 1)
+
+            shell2 = MultiProjectShellWindow(
+                skip_startup_restore=False,
+                skip_auto_update_check=True,
+            )
+            try:
+                self.assertEqual(shell2.tab_count(), 2)
+                self.assertEqual(shell2.project_tab_bar.currentIndex(), 1)
+                self.assertIn("13b4s.bp2sw", shell2.project_tab_bar.tabText(1))
+            finally:
+                shell2.close()
+
+    def test_critical_1_per_build_cfg_snapshot_prevents_output_dir_leak(self) -> None:
+        out_a = str(self.root / "pkg_a_out")
+        out_b = str(self.root / "pkg_b_out")
+        cfg_a = AppConfig(output_dir=out_a, ai_engine="gemini_api", sw_parallel_workers=1)
+        cfg_b = AppConfig(output_dir=out_b, ai_engine="openai_api", sw_parallel_workers=3)
+
+        worker = SolidWorksQueueWorker(cfg_a)
+        proxy_a = ProjectSWProxy(worker, project_id="proj_a")
+        proxy_b = ProjectSWProxy(worker, project_id="proj_b")
+
+        proxy_a.update_config(cfg_a)
+        proxy_a.enqueue_build(TaskRecord(task_id="ta", drawing_number="A-1", image_path=""))
+
+        # Tab B updates config & enqueues AFTER Tab A queued its build
+        proxy_b.update_config(cfg_b)
+        proxy_b.enqueue_build(TaskRecord(task_id="tb", drawing_number="B-1", image_path=""))
+
+        popped_1 = worker._pop_next_command(timeout=0.05)
+        popped_2 = worker._pop_next_command(timeout=0.05)
+        self.assertIsNotNone(popped_1)
+        self.assertIsNotNone(popped_2)
+        assert popped_1 is not None and popped_2 is not None
+
+        _cmd1, payload1, eff_cfg1, _g1, _ev1 = popped_1
+        _cmd2, payload2, eff_cfg2, _g2, _ev2 = popped_2
+        by_proj = {payload1[1]: eff_cfg1, payload2[1]: eff_cfg2}
+
+        self.assertEqual(by_proj["proj_a"].output_dir, out_a)
+        self.assertEqual(by_proj["proj_a"].ai_engine, "gemini_api")
+        self.assertEqual(by_proj["proj_a"].sw_parallel_workers, 3)  # shared pool setting merged
+        self.assertEqual(by_proj["proj_b"].output_dir, out_b)
+        self.assertEqual(by_proj["proj_b"].ai_engine, "openai_api")
+        self.assertEqual(by_proj["proj_b"].sw_parallel_workers, 3)
+        proxy_a.detach()
+        proxy_b.detach()
+
+    def test_critical_2_in_tab_open_routes_through_shell_dedup(self) -> None:
+        pkg_a = _make_package(
+            self.root / "PkgA.bp2sw",
+            "PkgA",
+            [TaskRecord(task_id="a1", drawing_number="A-01", image_path="")],
+        )
+        pkg_b = _make_package(
+            self.root / "PkgB.bp2sw",
+            "PkgB",
+            [TaskRecord(task_id="b1", drawing_number="B-01", image_path="")],
+        )
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                win_a = shell.open_project_tab(str(pkg_a))
+                shell.close_project_tab(0, confirm=False)
+                win_b = shell.open_project_tab(str(pkg_b))
+                orig_pkg_b = win_b._active_package
+
+                with patch("bp2sw.gui.main_window.QFileDialog.getExistingDirectory", return_value=str(pkg_a).upper()):
+                    win_b._ui_open_project_package()
+
+                self.assertEqual(shell.tab_count(), 2)
+                self.assertIs(shell.active_window(), win_a)
+                self.assertIs(win_b._active_package, orig_pkg_b)
+            finally:
+                shell.close()
+
+    def test_critical_3_embedded_cfg_save_preserves_shell_session(self) -> None:
+        pkg_a = _make_package(
+            self.root / "SessA.bp2sw",
+            "SessA",
+            [TaskRecord(task_id="sa1", drawing_number="SA-01", image_path="")],
+        )
+        pkg_b = _make_package(
+            self.root / "SessB.bp2sw",
+            "SessB",
+            [TaskRecord(task_id="sb1", drawing_number="SB-01", image_path="")],
+        )
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                win_a = shell.open_project_tab(str(pkg_a))
+                shell.close_project_tab(0, confirm=False)
+                shell.open_project_tab(str(pkg_b))
+                self.assertEqual(shell.project_tab_bar.currentIndex(), 1)
+
+                # Tab A saves its stale AppConfig instance (panel toggle + auto-chain toggle)
+                win_a._set_project_panel_visible(False, save=True)
+                win_a._on_auto_chain_toggled(True)
+
+                reloaded = AppConfig.load()
+                self.assertEqual(len(reloaded.open_project_tabs), 2)
+                self.assertEqual(reloaded.active_project_tab_index, 1)
+                self.assertFalse(reloaded.show_project_panel)
+                self.assertTrue(reloaded.auto_build_sw_after_analyze)
+            finally:
+                shell.close()
+
+    def test_important_1_cancel_project_calls_cancel_for_event_on_worker_procs(self) -> None:
+        cfg = AppConfig(output_dir=str(self.root / "out"))
+        worker = SolidWorksQueueWorker(cfg)
+        ev_a = threading.Event()
+        ev_b = threading.Event()
+        ev_pref_a = threading.Event()
+        with worker._cond:
+            worker._active_builds["proj_a::t1"] = (worker._build_generation, ev_a)
+            worker._build_projects["proj_a::t1"] = "proj_a"
+            worker._active_builds["proj_b::t1"] = (worker._build_generation, ev_b)
+            worker._build_projects["proj_b::t1"] = "proj_b"
+            worker._prefetch_inflight["proj_a::p1"] = (worker._build_generation, ev_pref_a, MagicMock())
+
+        agy_calls: list[threading.Event] = []
+        codex_calls: list[threading.Event] = []
+        with patch.object(AntigravityCLIAgent, "cancel_for_event", side_effect=lambda ev, blocking=False: agy_calls.append(ev)), \
+             patch.object(CodexCLIAgent, "cancel_for_event", side_effect=lambda ev, blocking=False: codex_calls.append(ev)):
+            worker.cancel_project("proj_a")
+
+        self.assertTrue(ev_a.is_set())
+        self.assertTrue(ev_pref_a.is_set())
+        self.assertFalse(ev_b.is_set())
+        self.assertIn(ev_a, agy_calls)
+        self.assertIn(ev_pref_a, agy_calls)
+        self.assertNotIn(ev_b, agy_calls)
+        self.assertIn(ev_a, codex_calls)
+        self.assertIn(ev_pref_a, codex_calls)
+        self.assertNotIn(ev_b, codex_calls)
+
+    def test_important_2_import_zip_security_and_roundtrip(self) -> None:
+        import zipfile
+        from bp2sw.project_store import ProjectStoreError
+
+        dest = self.root / "imports"
+        dest.mkdir(parents=True, exist_ok=True)
+
+        # 1) Valid export -> import roundtrip
+        src_pkg_dir = _make_package(
+            self.root / "SrcPkg.bp2sw",
+            "SrcPkg",
+            [TaskRecord(task_id="z1", drawing_number="Z-01", part_name="端盖", image_path="")],
+        )
+        zip_ok = self.root / "valid.zip"
+        pkg_obj = EquipmentProjectPackage(src_pkg_dir, create_if_missing=False, auto_backup_on_open=False, decorate=False)
+        try:
+            pkg_obj.export_zip(zip_ok)
+        finally:
+            pkg_obj.close()
+
+        imported_dir = EquipmentProjectPackage.import_zip(zip_ok, dest)
+        self.assertTrue(imported_dir.is_dir())
+        imp_pkg = EquipmentProjectPackage(imported_dir, create_if_missing=False, auto_backup_on_open=False, decorate=False)
+        try:
+            loaded = imp_pkg.load_tasks()
+            self.assertEqual([t.drawing_number for t in loaded], ["Z-01"])
+        finally:
+            imp_pkg.close()
+
+        clean_dest = self.root / "clean_imports"
+        clean_dest.mkdir(parents=True, exist_ok=True)
+
+        # 2) Zip Slip rejected, zero leftovers
+        z_slip = self.root / "slip.zip"
+        with zipfile.ZipFile(z_slip, "w") as zf:
+            zf.writestr("../evil.txt", "boom")
+        with self.assertRaises(ProjectStoreError):
+            EquipmentProjectPackage.import_zip(z_slip, clean_dest)
+        self.assertEqual(list(clean_dest.iterdir()), [])
+
+        # 3) Colon / NTFS ADS rejected, zero leftovers
+        z_colon = self.root / "colon.zip"
+        with zipfile.ZipFile(z_colon, "w") as zf:
+            zf.writestr("Pkg/file:stream.txt", "ads")
+        with self.assertRaises(ProjectStoreError):
+            EquipmentProjectPackage.import_zip(z_colon, clean_dest)
+        self.assertEqual(list(clean_dest.iterdir()), [])
+
+        # 4) Unix symlink rejected, zero leftovers
+        z_sym = self.root / "symlink.zip"
+        with zipfile.ZipFile(z_sym, "w") as zf:
+            zi = zipfile.ZipInfo("Pkg/link")
+            zi.external_attr = 0o120777 << 16
+            zf.writestr(zi, "/etc/passwd")
+        with self.assertRaises(ProjectStoreError):
+            EquipmentProjectPackage.import_zip(z_sym, clean_dest)
+        self.assertEqual(list(clean_dest.iterdir()), [])
+
+        # 5) Single-file invalid ZIP leaves zero leftovers
+        z_single = self.root / "single.zip"
+        with zipfile.ZipFile(z_single, "w") as zf:
+            zf.writestr("random.txt", "not a package")
+        with self.assertRaises(ProjectStoreError):
+            EquipmentProjectPackage.import_zip(z_single, clean_dest)
+        self.assertEqual(list(clean_dest.iterdir()), [])
+
+        # 6) Size bound enforcement
+        with self.assertRaises(ProjectStoreError):
+            EquipmentProjectPackage.import_zip(zip_ok, clean_dest, max_total_bytes=16)
+        self.assertEqual(list(clean_dest.iterdir()), [])
+
+    def test_important_3_embedded_sw_actions_reset_project_cancel_only(self) -> None:
+        plate_json = BlueprintSpec(
+            drawing_number="P-01",
+            part_name="板",
+            material="45",
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=50, width_mm=30, thickness_mm=10),
+        ).model_dump_json()
+        pkg_a = _make_package(
+            self.root / "RunA.bp2sw",
+            "RunA",
+            [TaskRecord(task_id="r1", drawing_number="P-01", image_path="", spec_json=plate_json)],
+        )
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                win = shell.open_project_tab(str(pkg_a))
+                t = win.task_map["r1"]
+                win._stop_queues()
+                self.assertTrue(win._project_cancel_event.is_set())
+                self.assertTrue(win._is_cli_engine_cancelled())
+
+                with patch.object(AntigravityCLIAgent, "reset_cancel") as mock_agy_reset, \
+                     patch.object(CodexCLIAgent, "reset_cancel") as mock_codex_reset:
+                    win._run_single_sw_for_task(t)
+                    mock_agy_reset.assert_not_called()
+                    mock_codex_reset.assert_not_called()
+                    self.assertFalse(win._project_cancel_event.is_set())
+                    self.assertFalse(win._is_cli_engine_cancelled())
+
+                    win._stop_queues()
+                    self.assertTrue(win._project_cancel_event.is_set())
+                    win._check_table_all(True) if hasattr(win, "_check_table_all") else win._batch_check("all")
+                    win._run_batch_sw()
+                    mock_agy_reset.assert_not_called()
+                    mock_codex_reset.assert_not_called()
+                    self.assertFalse(win._project_cancel_event.is_set())
+                    self.assertFalse(win._is_cli_engine_cancelled())
+                win._stop_queues()
+            finally:
+                try:
+                    win._stop_queues()
+                except Exception:
+                    pass
+                shell.close()
+
+    def test_project_tab_close_buttons_index_shift_accent_and_theme_refresh(self) -> None:
+        pkg_a = _make_package(
+            self.root / "TabA.bp2sw",
+            "TabA",
+            [TaskRecord(task_id="ta1", drawing_number="TA-01", image_path="")],
+        )
+        pkg_b = _make_package(
+            self.root / "TabB.bp2sw",
+            "TabB",
+            [TaskRecord(task_id="tb1", drawing_number="TB-01", image_path="")],
+        )
+        pkg_c = _make_package(
+            self.root / "TabC.bp2sw",
+            "TabC",
+            [TaskRecord(task_id="tc1", drawing_number="TC-01", image_path="")],
+        )
+
+        # QSS assertions across all themes
+        for tid in THEME_ORDER:
+            palette = get_theme_palette(tid)
+            qss = _build_shell_tab_qss(palette)
+            self.assertIn("border-top: 2px solid #3b82f6;", qss)
+            self.assertIn("QTabBar#projectTabBar::close-button", qss)
+            self.assertIn("QToolButton#projectTabCloseBtn", qss)
+            self.assertIn("background-color: transparent;", qss)
+            self.assertNotIn(f"border-color: {palette.accent};", qss)
+
+            app_qss = get_theme_qss(tid)
+            self.assertIn(f"border-bottom: 1px solid {palette.border};", app_qss)
+            self.assertIn("QTabWidget#workspaceTabs > QTabBar::tab:selected", app_qss)
+
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                shell.open_project_tab(str(pkg_a))
+                shell.close_project_tab(0, confirm=False)
+                shell.open_project_tab(str(pkg_b))
+                shell.open_project_tab(str(pkg_c))
+
+                bar = shell.project_tab_bar
+                self.assertTrue(bar.tabsClosable())
+                self.assertEqual(bar.count(), 3)
+
+                close_btns: list[QToolButton] = []
+                for i in range(bar.count()):
+                    btn = bar.tabButton(i, QTabBar.ButtonPosition.RightSide)
+                    self.assertIsInstance(btn, QToolButton)
+                    assert isinstance(btn, QToolButton)
+                    self.assertEqual(btn.objectName(), "projectTabCloseBtn")
+                    self.assertFalse(btn.icon().isNull())
+                    close_btns.append(btn)
+
+                # Theme switch updates tab_strip QSS and refreshes close button icons
+                shell._apply_shell_theme("dark_cad", sync_children=True)
+                dark_cache_key_active = close_btns[bar.currentIndex()].icon().cacheKey()
+                shell._apply_shell_theme("solidworks_light", sync_children=True)
+                light_cache_key_active = close_btns[bar.currentIndex()].icon().cacheKey()
+                self.assertIn("#ffffff", shell.tab_strip.styleSheet())
+                self.assertNotEqual(dark_cache_key_active, light_cache_key_active)
+
+                # Track tabCloseRequested emissions while closing shifted tabs
+                emitted_indices: list[int] = []
+                bar.tabCloseRequested.connect(emitted_indices.append)
+
+                # Click close on TabA (index 0); TabB shifts to 0 and TabC shifts to 1
+                close_btns[0].click()
+                self.assertEqual(emitted_indices[-1], 0)
+                self.assertEqual(bar.count(), 2)
+                self.assertIn("TabB.bp2sw", bar.tabText(0))
+                self.assertIn("TabC.bp2sw", bar.tabText(1))
+
+                # Click close on TabC (originally index 2, now index 1)
+                close_btns[2].click()
+                self.assertEqual(emitted_indices[-1], 1)
+                self.assertEqual(bar.count(), 1)
+                self.assertIn("TabB.bp2sw", bar.tabText(0))
+            finally:
+                shell.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

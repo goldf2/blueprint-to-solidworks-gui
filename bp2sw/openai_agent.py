@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Type
 
@@ -41,6 +42,7 @@ from .gemini_agent import (
     QA_SYSTEM_PROMPT,
 )
 from .image_utils import (
+    compose_dual_3d_preview,
     compose_qa_comparison_sheet,
     image_to_base64_png,
     save_oriented_copy,
@@ -336,8 +338,8 @@ def _build_analyze_user_prompt(
             "并在 `custom_geometry_summary` 中详尽列出全部几何坐标与特征步骤。"
         )
     base_prompt = (
-        "请完整、严谨地识别这张机械蓝图，提取标题栏信息和全部精确几何尺寸、公差、粗糙度与技术要求，"
-        "按 JSON Schema 输出结构化建模规格。\n" + "\n".join(hint_lines)
+        "请完整、严谨地识别这张机械蓝图，提取标题栏信息和全部精确几何尺寸、公差、粗糙度与技术要求"
+        "（可选附带 `machining_features` 机加工特征摘要），按 JSON Schema 输出结构化建模规格。\n" + "\n".join(hint_lines)
     )
     return base_prompt + _schema_instruction(BlueprintSpec)
 
@@ -392,14 +394,22 @@ def _build_script_user_prompt(
     return "\n".join(text_parts) + _schema_instruction(CustomScriptResponse)
 
 
-def _build_qa_composite_prompt(*, has_drw: bool, has_3d: bool, spec: Optional[BlueprintSpec]) -> str:
+def _build_qa_composite_prompt(
+    *,
+    has_drw: bool,
+    has_3d: bool,
+    spec: Optional[BlueprintSpec],
+    has_dual_3d: bool = False,
+) -> str:
     panel_descs: List[str] = [
         "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
         "- `2. Original Part-Entity Zoom`（如有）：原始去图框放大零件主体图（高分辨率核对原图几何细节、孔槽与尺寸公差）",
     ]
     if has_drw:
         panel_descs.append("- `3. SolidWorks Generated GB Drawing`：SolidWorks 生成的新国标 2D 工程图")
-    if has_3d:
+    if has_dual_3d:
+        panel_descs.append("- `4. SolidWorks 3D Dual-Angle (Front | Back)`：SolidWorks 双角度 3D 预览（左主视 | 右背面）")
+    elif has_3d:
         panel_descs.append("- `4. SolidWorks 3D Model Preview`：SolidWorks 生成的 3D 实体等轴测预览图")
     ctx = (
         f"\n参考规格：图号 {spec.drawing_number}，名称 {spec.part_name}，材料 {spec.material}，重量 {spec.blueprint_weight_kg}kg。"
@@ -411,7 +421,9 @@ def _build_qa_composite_prompt(*, has_drw: bool, has_3d: bool, spec: Optional[Bl
         "同时核对 3D 实体几何造型与 2D 国标工程图精度：\n"
         + "\n".join(panel_descs)
         + ctx
-        + "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+        + "\n审查要求：务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
+        "请勿因缩放失真误读原始蓝图数字。"
+        "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
     )
@@ -424,6 +436,8 @@ def _build_qa_multi_image_prompt(
     has_drw: bool,
     has_3d: bool,
     spec: Optional[BlueprintSpec],
+    has_dual_3d: bool = False,
+    has_separate_back_3d: bool = False,
 ) -> str:
     img_descs: List[str] = ["图片1：原始完整机械蓝图（参考标准）"]
     idx = 2
@@ -433,18 +447,28 @@ def _build_qa_multi_image_prompt(
     if has_drw:
         img_descs.append(f"图片{idx}：SolidWorks 生成的新国标 2D 工程图")
         idx += 1
-    if has_3d:
-        img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体等轴测预览图")
+    if has_dual_3d:
+        img_descs.append(f"图片{idx}：SolidWorks 双角度 3D 实体预览图（左：主视角 | 右：背面视角）")
+        idx += 1
+    else:
+        if has_3d:
+            img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体主视角预览图")
+            idx += 1
+        if has_separate_back_3d:
+            img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体背面视角预览图")
+            idx += 1
     ctx = (
         f"\n参考规格：图号 {spec.drawing_number}，名称 {spec.part_name}，材料 {spec.material}，重量 {spec.blueprint_weight_kg}kg。"
         if spec is not None
         else ""
     )
     prompt = (
-        "请对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
+        "请对比以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
         + "\n".join(f"- {d}" for d in img_descs)
         + ctx
-        + "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+        + "\n审查要求：务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
+        "请直接在高清原图上确认尺寸数字，避免因缩放失真误读原始蓝图。"
+        "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
     )
@@ -454,6 +478,7 @@ def _build_qa_multi_image_prompt(
 def _validate_qa_preview_inputs(
     generated_drw_png_path: str,
     generated_3d_png_path: str,
+    generated_3d_back_png_path: str = "",
 ) -> Tuple[bool, bool]:
     has_drw = bool(generated_drw_png_path and os.path.isfile(generated_drw_png_path))
     has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
@@ -462,9 +487,29 @@ def _validate_qa_preview_inputs(
             os.path.abspath(generated_drw_png_path)
         ):
             has_3d = False
-    if not has_drw and not has_3d:
+    has_3d_back = _has_distinct_3d_back(
+        generated_drw_png_path, generated_3d_png_path, generated_3d_back_png_path, has_drw, has_3d
+    )
+    if not has_drw and not has_3d and not has_3d_back:
         raise FileNotFoundError("视觉 QA 缺少可用的 SolidWorks 生成预览图（工程图与 3D 预览均不存在）。")
     return has_drw, has_3d
+
+
+def _has_distinct_3d_back(
+    generated_drw_png_path: str,
+    generated_3d_png_path: str,
+    generated_3d_back_png_path: str,
+    has_drw: bool,
+    has_3d: bool,
+) -> bool:
+    if not (generated_3d_back_png_path and os.path.isfile(generated_3d_back_png_path)):
+        return False
+    norm_back = os.path.normcase(os.path.abspath(generated_3d_back_png_path))
+    if has_drw and norm_back == os.path.normcase(os.path.abspath(generated_drw_png_path)):
+        return False
+    if has_3d and norm_back == os.path.normcase(os.path.abspath(generated_3d_png_path)):
+        return False
+    return True
 
 
 class OpenAICompatibleAgent:
@@ -785,36 +830,25 @@ class OpenAICompatibleAgent:
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
         cancel_event: Optional[threading.Event] = None,
+        generated_3d_back_png_path: str = "",
     ) -> QAReport:
         self._check_cancelled(cancel_event)
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
-        has_drw, has_3d = _validate_qa_preview_inputs(generated_drw_png_path, generated_3d_png_path)
+        has_drw, has_3d = _validate_qa_preview_inputs(
+            generated_drw_png_path, generated_3d_png_path, generated_3d_back_png_path
+        )
+        has_3d_back = _has_distinct_3d_back(
+            generated_drw_png_path, generated_3d_png_path, generated_3d_back_png_path, has_drw, has_3d
+        )
         model = self._model_for_qa()
 
         tmp_dir = tempfile.mkdtemp(prefix="bp2sw_oai_qa_")
         image_pairs: List[Tuple[str, str]] = []
-        sheet_ready = False
+        multi_ready = False
         try:
-            sheet_path = str(Path(tmp_dir) / "qa_sheet.png")
+            # Prefer separate high-resolution images; fall back to composite sheet only on failure
             try:
-                compose_qa_comparison_sheet(
-                    orig_image_path=orig_image_path,
-                    orig_rotation_deg=orig_rotation_deg,
-                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
-                    dst_path=sheet_path,
-                    part_crop_path=part_crop_path,
-                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
-                )
-                sheet_ready = os.path.isfile(sheet_path) and os.path.getsize(sheet_path) > 0
-            except Exception as exc:
-                logger.debug("OpenAI QA composite sheet failed, using multi-image fallback: %s", exc)
-                sheet_ready = False
-
-            if sheet_ready:
-                image_pairs.append(image_to_base64_png(sheet_path, rotation_cw_deg=0, max_side=2600))
-                user_prompt = _build_qa_composite_prompt(has_drw=has_drw, has_3d=has_3d, spec=spec)
-            else:
                 image_pairs.append(image_to_base64_png(orig_image_path, rotation_cw_deg=orig_rotation_deg, max_side=2000))
                 crop_file = _prepare_part_crop_file(
                     orig_image_path,
@@ -828,13 +862,55 @@ class OpenAICompatibleAgent:
                     image_pairs.append(image_to_base64_png(crop_file, rotation_cw_deg=0, max_side=2000))
                 if has_drw:
                     image_pairs.append(image_to_base64_png(generated_drw_png_path, rotation_cw_deg=0, max_side=2000))
-                if has_3d:
+                has_dual_3d = False
+                has_sep_back = False
+                if has_3d and has_3d_back:
+                    dual_path = str(Path(tmp_dir) / "dual_3d.png")
+                    try:
+                        compose_dual_3d_preview(generated_3d_png_path, generated_3d_back_png_path, dual_path)
+                        image_pairs.append(image_to_base64_png(dual_path, rotation_cw_deg=0, max_side=2400))
+                        has_dual_3d = True
+                    except Exception as exc:
+                        logger.debug("OpenAI dual 3D preview compose failed, sending separately: %s", exc)
+                        image_pairs.append(image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000))
+                        image_pairs.append(image_to_base64_png(generated_3d_back_png_path, rotation_cw_deg=0, max_side=2000))
+                        has_sep_back = True
+                elif has_3d:
                     image_pairs.append(image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000))
+                elif has_3d_back:
+                    image_pairs.append(image_to_base64_png(generated_3d_back_png_path, rotation_cw_deg=0, max_side=2000))
+                    has_sep_back = True
                 user_prompt = _build_qa_multi_image_prompt(
                     has_crop=has_crop,
                     has_drw=has_drw,
                     has_3d=has_3d,
                     spec=spec,
+                    has_dual_3d=has_dual_3d,
+                    has_separate_back_3d=has_sep_back,
+                )
+                multi_ready = True
+            except Exception as exc:
+                logger.debug("OpenAI QA multi-image prep failed, falling back to composite sheet: %s", exc)
+                image_pairs = []
+                multi_ready = False
+
+            if not multi_ready:
+                sheet_path = str(Path(tmp_dir) / "qa_sheet.png")
+                compose_qa_comparison_sheet(
+                    orig_image_path=orig_image_path,
+                    orig_rotation_deg=orig_rotation_deg,
+                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
+                    dst_path=sheet_path,
+                    part_crop_path=part_crop_path,
+                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
+                    generated_3d_back_png_path=generated_3d_back_png_path if has_3d_back else "",
+                )
+                image_pairs.append(image_to_base64_png(sheet_path, rotation_cw_deg=0, max_side=2600))
+                user_prompt = _build_qa_composite_prompt(
+                    has_drw=has_drw,
+                    has_3d=(has_3d or has_3d_back),
+                    spec=spec,
+                    has_dual_3d=(has_3d and has_3d_back),
                 )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -985,6 +1061,7 @@ class CodexCLIAgent:
 
     _proc_lock = threading.Lock()
     _active_procs: Set[subprocess.Popen] = set()
+    _procs_by_cancel_id: Dict[int, Tuple[weakref.ref[threading.Event], Set[subprocess.Popen]]] = {}
     _cancel_event = threading.Event()
 
     def __init__(self, cfg: AppConfig, ignore_global_cancel: bool = False) -> None:
@@ -1022,16 +1099,52 @@ class CodexCLIAgent:
         return cls._cancel_event.is_set()
 
     @classmethod
-    def cancel_all_running(cls, blocking: bool = True) -> None:
-        """Terminate all in-flight Codex CLI subprocesses and their child process trees.
+    def _register_proc_locked(
+        cls,
+        proc: subprocess.Popen,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        cls._active_procs.add(proc)
+        if cancel_event is not None:
+            dead_keys = [k for k, (ref, procs) in cls._procs_by_cancel_id.items() if ref() is None or not procs]
+            for dk in dead_keys:
+                cls._procs_by_cancel_id.pop(dk, None)
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            if bucket is None or bucket[0]() is not cancel_event:
+                cls._procs_by_cancel_id[ev_id] = (weakref.ref(cancel_event), {proc})
+            else:
+                bucket[1].add(proc)
 
-        When `blocking=False`, process-tree termination executes concurrently on daemon
-        threads so callers on the GUI main thread return immediately.
-        """
-        cls._cancel_event.set()
-        with cls._proc_lock:
-            procs = list(cls._active_procs)
-            cls._active_procs.clear()
+    @classmethod
+    def _unregister_proc_locked(
+        cls,
+        proc: subprocess.Popen,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        cls._active_procs.discard(proc)
+        if cancel_event is not None:
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            if bucket is not None:
+                ev_obj = bucket[0]()
+                if ev_obj is cancel_event:
+                    bucket[1].discard(proc)
+                    if not bucket[1]:
+                        cls._procs_by_cancel_id.pop(ev_id, None)
+                elif ev_obj is None:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+        else:
+            empty_keys: List[int] = []
+            for k, (ref, procs) in cls._procs_by_cancel_id.items():
+                procs.discard(proc)
+                if ref() is None or not procs:
+                    empty_keys.append(k)
+            for ek in empty_keys:
+                cls._procs_by_cancel_id.pop(ek, None)
+
+    @classmethod
+    def _terminate_procs(cls, procs: List[subprocess.Popen], *, blocking: bool) -> None:
         if not procs:
             return
         if len(procs) == 1 and blocking:
@@ -1057,6 +1170,40 @@ class CodexCLIAgent:
         if blocking:
             for th in threads:
                 th.join(timeout=6.0)
+
+    @classmethod
+    def cancel_for_event(cls, cancel_event: Optional[threading.Event], blocking: bool = False) -> None:
+        """Terminate only in-flight Codex CLI subprocesses registered for the exact `cancel_event`."""
+        if cancel_event is None:
+            return
+        cancel_event.set()
+        with cls._proc_lock:
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            procs: List[subprocess.Popen] = []
+            if bucket is not None:
+                if bucket[0]() is cancel_event:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+                    procs = list(bucket[1])
+                    for p in procs:
+                        cls._active_procs.discard(p)
+                elif bucket[0]() is None:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+        cls._terminate_procs(procs, blocking=blocking)
+
+    @classmethod
+    def cancel_all_running(cls, blocking: bool = True) -> None:
+        """Terminate all in-flight Codex CLI subprocesses and their child process trees.
+
+        When `blocking=False`, process-tree termination executes concurrently on daemon
+        threads so callers on the GUI main thread return immediately.
+        """
+        cls._cancel_event.set()
+        with cls._proc_lock:
+            procs = list(cls._active_procs)
+            cls._active_procs.clear()
+            cls._procs_by_cancel_id.clear()
+        cls._terminate_procs(procs, blocking=blocking)
 
     def _is_cancelled(self, cancel_event: Optional[threading.Event] = None) -> bool:
         return (not self._ignore_global_cancel and self._cancel_event.is_set()) or (
@@ -1241,7 +1388,7 @@ class CodexCLIAgent:
             if self._is_cancelled(cancel_event):
                 cancelled_after_spawn = True
             else:
-                self._active_procs.add(proc)
+                self._register_proc_locked(proc, cancel_event)
 
         if cancelled_after_spawn:
             _kill_process_tree(proc)
@@ -1278,7 +1425,7 @@ class CodexCLIAgent:
             if watch_thread is not None:
                 watch_thread.join(timeout=0.5)
             with self._proc_lock:
-                self._active_procs.discard(proc)
+                self._unregister_proc_locked(proc, cancel_event)
 
         elapsed_s = time.monotonic() - t0
         model_label = effective_model or "codex_cli"
@@ -1467,37 +1614,25 @@ class CodexCLIAgent:
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
         cancel_event: Optional[threading.Event] = None,
+        generated_3d_back_png_path: str = "",
     ) -> QAReport:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
-        has_drw, has_3d = _validate_qa_preview_inputs(generated_drw_png_path, generated_3d_png_path)
+        has_drw, has_3d = _validate_qa_preview_inputs(
+            generated_drw_png_path, generated_3d_png_path, generated_3d_back_png_path
+        )
+        has_3d_back = _has_distinct_3d_back(
+            generated_drw_png_path, generated_3d_png_path, generated_3d_back_png_path, has_drw, has_3d
+        )
         model = self._model_for_qa()
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="bp2sw_codex_qa_"))
         try:
-            sheet_path = str(tmp_dir / "qa_sheet.png")
-            sheet_ready = False
-            try:
-                compose_qa_comparison_sheet(
-                    orig_image_path=orig_image_path,
-                    orig_rotation_deg=orig_rotation_deg,
-                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
-                    dst_path=sheet_path,
-                    part_crop_path=part_crop_path,
-                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
-                )
-                sheet_ready = os.path.isfile(sheet_path) and os.path.getsize(sheet_path) > 0
-            except Exception as exc:
-                logger.debug("Codex QA composite sheet failed, using multi-image fallback: %s", exc)
-                sheet_ready = False
-
             imgs: List[str] = []
-            if sheet_ready:
-                imgs.append(sheet_path)
-                user_prompt = _build_qa_composite_prompt(has_drw=has_drw, has_3d=has_3d, spec=spec)
-            else:
+            multi_ready = False
+            try:
                 orig_oriented = str(tmp_dir / "qa_orig.png")
                 save_oriented_copy(orig_image_path, orig_oriented, rotation_cw_deg=orig_rotation_deg, max_side=2400)
                 imgs.append(orig_oriented)
@@ -1515,15 +1650,63 @@ class CodexCLIAgent:
                     qa_drw_path = str(tmp_dir / "qa_drw.png")
                     shutil.copy2(generated_drw_png_path, qa_drw_path)
                     imgs.append(qa_drw_path)
-                if has_3d:
+                has_dual_3d = False
+                has_sep_back = False
+                if has_3d and has_3d_back:
+                    dual_path = str(tmp_dir / "qa_dual_3d.png")
+                    try:
+                        compose_dual_3d_preview(generated_3d_png_path, generated_3d_back_png_path, dual_path)
+                        imgs.append(dual_path)
+                        has_dual_3d = True
+                    except Exception as exc:
+                        logger.debug("Codex dual 3D preview compose failed, sending separately: %s", exc)
+                        qa_3d_path = str(tmp_dir / "qa_3d.png")
+                        shutil.copy2(generated_3d_png_path, qa_3d_path)
+                        imgs.append(qa_3d_path)
+                        qa_3d_back_path = str(tmp_dir / "qa_3d_back.png")
+                        shutil.copy2(generated_3d_back_png_path, qa_3d_back_path)
+                        imgs.append(qa_3d_back_path)
+                        has_sep_back = True
+                elif has_3d:
                     qa_3d_path = str(tmp_dir / "qa_3d.png")
                     shutil.copy2(generated_3d_png_path, qa_3d_path)
                     imgs.append(qa_3d_path)
+                elif has_3d_back:
+                    qa_3d_back_path = str(tmp_dir / "qa_3d_back.png")
+                    shutil.copy2(generated_3d_back_png_path, qa_3d_back_path)
+                    imgs.append(qa_3d_back_path)
+                    has_sep_back = True
                 user_prompt = _build_qa_multi_image_prompt(
                     has_crop=has_crop,
                     has_drw=has_drw,
                     has_3d=has_3d,
                     spec=spec,
+                    has_dual_3d=has_dual_3d,
+                    has_separate_back_3d=has_sep_back,
+                )
+                multi_ready = True
+            except Exception as exc:
+                logger.debug("Codex QA multi-image prep failed, falling back to composite sheet: %s", exc)
+                imgs = []
+                multi_ready = False
+
+            if not multi_ready:
+                sheet_path = str(tmp_dir / "qa_sheet.png")
+                compose_qa_comparison_sheet(
+                    orig_image_path=orig_image_path,
+                    orig_rotation_deg=orig_rotation_deg,
+                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
+                    dst_path=sheet_path,
+                    part_crop_path=part_crop_path,
+                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
+                    generated_3d_back_png_path=generated_3d_back_png_path if has_3d_back else "",
+                )
+                imgs.append(sheet_path)
+                user_prompt = _build_qa_composite_prompt(
+                    has_drw=has_drw,
+                    has_3d=(has_3d or has_3d_back),
+                    spec=spec,
+                    has_dual_3d=(has_3d and has_3d_back),
                 )
 
             full_prompt = (

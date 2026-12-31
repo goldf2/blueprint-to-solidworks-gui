@@ -58,6 +58,7 @@ from .schemas import (
     is_task_non_part,
 )
 from .sw_engine import BuildOutput, CustomScriptExecutionError, SolidWorksEngine, sanitize_filename
+from .sw_remote import RemoteSWClient
 
 _SW_TIMEOUT_ERROR_PREFIX = "SolidWorks 建模超时"
 
@@ -76,8 +77,78 @@ class _WatchdogEntry:
     engine: object
     owned_pid: Optional[int]
     owns_process: bool
+    project_id: str = ""
     timed_out: bool = False
     warned_attached: bool = False
+
+
+def _build_key(project_id: str, tid: str) -> str:
+    """Build a collision-free internal queue key while preserving bare task_id in standalone mode."""
+    return f"{project_id}::{tid}" if project_id else tid
+
+
+_SHARED_POOL_CFG_KEYS: Tuple[str, ...] = (
+    "sw_execution_mode",
+    "sw_connect_on_startup",
+    "sw_remote_url",
+    "sw_remote_token",
+    "sw_remote_timeout_sec",
+    "sw_parallel_workers",
+    "sw_headless_mode",
+    "sw_launch_policy",
+    "sw_hide_documents",
+    "sw_suppress_dialogs",
+    "sw_export_previews_in_headless",
+    "sw_close_on_exit",
+    "sw_aux_recycle_every",
+    "sw_task_timeout_sec",
+)
+
+
+def _sw_mode_idle_status(cfg: AppConfig) -> Tuple[bool, str]:
+    mode = getattr(cfg, "sw_execution_mode", "local")
+    if mode == "disabled":
+        return False, "仅识图与工艺模式（免 SW）"
+    if mode == "remote":
+        url = (getattr(cfg, "sw_remote_url", "") or "").strip()
+        return False, f"远程 SW 建模机（待检测: {url or '未配置地址'}）"
+    return False, "SolidWorks: 未连接（按需连接）"
+
+
+def _probe_remote_health(cfg: AppConfig) -> Tuple[bool, str]:
+    try:
+        return RemoteSWClient(cfg).check_health()
+    except ValueError as exc:
+        return False, f"远程 SW 配置错误: {exc}"
+    except Exception as exc:
+        return False, f"远程 SW 建模机不可达: {exc}"
+
+
+def _merge_build_cfg(pool_cfg: AppConfig, project_cfg: Optional[AppConfig]) -> AppConfig:
+    """Overlay shared SW-pool controls from `pool_cfg` onto an immutable per-build `project_cfg`."""
+    if project_cfg is None:
+        return dataclasses.replace(pool_cfg)
+    shared_overrides = {key: getattr(pool_cfg, key) for key in _SHARED_POOL_CFG_KEYS}
+    return dataclasses.replace(project_cfg, **shared_overrides)
+
+
+def _unpack_build_payload(
+    payload: object,
+) -> Optional[Tuple[int, TaskRecord, str, Optional[AppConfig]]]:
+    """Decode legacy 2/3-tuple or multi-project 4-tuple build payload."""
+    if not isinstance(payload, tuple):
+        return None
+    if len(payload) == 2:
+        gen, task = payload
+        return (int(gen), task, "", None)
+    if len(payload) == 3:
+        gen, task, proj_id = payload
+        return (int(gen), task, str(proj_id or ""), None)
+    if len(payload) == 4:
+        gen, task, proj_id, cfg_snap = payload
+        snap = cfg_snap if isinstance(cfg_snap, AppConfig) else None
+        return (int(gen), task, str(proj_id or ""), snap)
+    return None
 
 
 def _format_timeout_sec(timeout_sec: float) -> str:
@@ -310,27 +381,26 @@ def _merge_script_drawing_metadata(spec: BlueprintSpec, script_resp: object) -> 
 
 
 def _emit_build_quality_warnings(
-    worker: QThread,
+    worker: "SolidWorksQueueWorker",
     tid: str,
     log_prefix: str,
     out: BuildOutput,
+    project_id: str = "",
 ) -> None:
     """Surface failed blind cuts and unconsumed sketch warnings in worker logs."""
     failed_cuts = int(getattr(out, "failed_cut_count", 0) or 0)
     if failed_cuts > 0:
-        _safe_emit(
-            worker,
-            worker.task_log,
+        worker._emit_task_log(
             tid,
             f"{log_prefix}[警告] 检测到 {failed_cuts} 处盲孔/切除特征失败，请核对 3D 模型。",
+            project_id=project_id,
         )
     unconsumed = int(getattr(out, "unconsumed_sketch_count", 0) or 0)
     if unconsumed > 0:
-        _safe_emit(
-            worker,
-            worker.task_log,
+        worker._emit_task_log(
             tid,
             f"{log_prefix}[警告] 检测到 {unconsumed} 个未消耗草图（可能有切除/拉伸未切入实体）。",
+            project_id=project_id,
         )
 
 
@@ -390,19 +460,18 @@ def _call_qa_compare_drawing(
     agent,
     *,
     generated_3d_png_path: str = "",
+    generated_3d_back_png_path: str = "",
     part_crop_path: str = "",
     **kwargs,
 ):
-    """Call agent.qa_compare_drawing forwarding optional 3D/crop preview kwargs only when supported."""
-    kwargs.update(
-        _filter_supported_kwargs(
-            agent.qa_compare_drawing,
-            {
-                "generated_3d_png_path": generated_3d_png_path,
-                "part_crop_path": part_crop_path,
-            },
-        )
-    )
+    """Call agent.qa_compare_drawing forwarding optional 3D/back-3D/crop preview kwargs only when supported."""
+    opt: Dict[str, object] = {
+        "generated_3d_png_path": generated_3d_png_path,
+        "part_crop_path": part_crop_path,
+    }
+    if generated_3d_back_png_path:
+        opt["generated_3d_back_png_path"] = generated_3d_back_png_path
+    kwargs.update(_filter_supported_kwargs(agent.qa_compare_drawing, opt))
     return agent.qa_compare_drawing(**kwargs)
 
 
@@ -439,6 +508,7 @@ class GeminiAnalyzeRunnable(QRunnable):
         previous_spec: Optional[BlueprintSpec] = None,
         previous_script: str = "",
         force_auto_build: bool = False,
+        ignore_global_cancel: bool = False,
     ):
         super().__init__()
         self.cfg = dataclasses.replace(cfg)
@@ -449,13 +519,17 @@ class GeminiAnalyzeRunnable(QRunnable):
         self.previous_spec = previous_spec
         self.previous_script = str(previous_script or "")
         self.force_auto_build = bool(force_auto_build)
+        self.ignore_global_cancel = bool(ignore_global_cancel)
         self.signals = GeminiAnalyzeSignals()
         self.last_usage: TokenUsageStats = TokenUsageStats()
 
     def _is_cancelled(self) -> bool:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return True
+        if self.ignore_global_cancel:
+            return False
         return (
-            (self._cancel_event is not None and self._cancel_event.is_set())
-            or (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
+            (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
             or (self.cfg.ai_engine == "codex_cli" and CodexCLIAgent.is_cancelled())
         )
 
@@ -471,7 +545,7 @@ class GeminiAnalyzeRunnable(QRunnable):
                 return
             _safe_emit(self.signals, self.signals.started, tid)
 
-            agent = _make_agent(self.cfg)
+            agent = _make_agent(self.cfg, ignore_global_cancel=self.ignore_global_cancel)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             merged_hint = dict(self.bom_hint or {})
             best_hint_dno = resolve_best_drawing_no(
@@ -636,18 +710,23 @@ class GeminiQARunnable(QRunnable):
         cfg: AppConfig,
         task: TaskRecord,
         cancel_event: Optional[threading.Event] = None,
+        ignore_global_cancel: bool = False,
     ):
         super().__init__()
         self.cfg = dataclasses.replace(cfg)
         self.task = task
         self._cancel_event = cancel_event
+        self.ignore_global_cancel = bool(ignore_global_cancel)
         self.signals = GeminiQASignals()
         self.last_usage: TokenUsageStats = TokenUsageStats()
 
     def _is_cancelled(self) -> bool:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return True
+        if self.ignore_global_cancel:
+            return False
         return (
-            (self._cancel_event is not None and self._cancel_event.is_set())
-            or (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
+            (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
             or (self.cfg.ai_engine == "codex_cli" and CodexCLIAgent.is_cancelled())
         )
 
@@ -663,7 +742,7 @@ class GeminiQARunnable(QRunnable):
                 return
             _safe_emit(self.signals, self.signals.started, tid)
 
-            agent = _make_agent(self.cfg)
+            agent = _make_agent(self.cfg, ignore_global_cancel=self.ignore_global_cancel)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             try:
                 report = _call_qa_compare_drawing(
@@ -674,6 +753,7 @@ class GeminiQARunnable(QRunnable):
                     spec=self.task.get_spec(),
                     progress_cb=_emit_progress,
                     generated_3d_png_path=self.task.preview_3d_path,
+                    generated_3d_back_png_path=self.task.preview_3d_back_path,
                     part_crop_path=self.task.part_crop_path,
                     **cancel_kw,
                 )
@@ -715,6 +795,49 @@ class SolidWorksQueueWorker(QThread):
     task_skipped = Signal(str, str)  # task_id, reason
     task_failed = Signal(str, str)
 
+    project_task_started = Signal(str, str)  # project_id, task_id
+    project_task_log = Signal(str, str, str)  # project_id, task_id, message
+    project_task_usage = Signal(str, str, object)  # project_id, task_id, TokenUsageStats
+    project_task_finished = Signal(str, str, object, str)  # project_id, task_id, BuildOutput, final_script
+    project_task_skipped = Signal(str, str, str)  # project_id, task_id, reason
+    project_task_failed = Signal(str, str, str)  # project_id, task_id, error
+
+    def _emit_task_started(self, tid: str, project_id: str = "") -> None:
+        if project_id:
+            _safe_emit(self, self.project_task_started, project_id, tid)
+        else:
+            _safe_emit(self, self.task_started, tid)
+
+    def _emit_task_log(self, tid: str, message: str, project_id: str = "") -> None:
+        if project_id:
+            _safe_emit(self, self.project_task_log, project_id, tid, message)
+        else:
+            _safe_emit(self, self.task_log, tid, message)
+
+    def _emit_task_usage(self, tid: str, usage: object, project_id: str = "") -> None:
+        if project_id:
+            _safe_emit(self, self.project_task_usage, project_id, tid, usage)
+        else:
+            _safe_emit(self, self.task_usage, tid, usage)
+
+    def _emit_task_finished(self, tid: str, out: object, final_script: str, project_id: str = "") -> None:
+        if project_id:
+            _safe_emit(self, self.project_task_finished, project_id, tid, out, final_script)
+        else:
+            _safe_emit(self, self.task_finished, tid, out, final_script)
+
+    def _emit_task_skipped(self, tid: str, reason: str, project_id: str = "") -> None:
+        if project_id:
+            _safe_emit(self, self.project_task_skipped, project_id, tid, reason)
+        else:
+            _safe_emit(self, self.task_skipped, tid, reason)
+
+    def _emit_task_failed(self, tid: str, error: str, project_id: str = "") -> None:
+        if project_id:
+            _safe_emit(self, self.project_task_failed, project_id, tid, error)
+        else:
+            _safe_emit(self, self.task_failed, tid, error)
+
     def __init__(self, cfg: AppConfig):
         super().__init__()
         self.cfg = dataclasses.replace(cfg)
@@ -730,6 +853,8 @@ class SolidWorksQueueWorker(QThread):
         self._build_generation: int = 0
         self._primary_active_cmd: Optional[str] = None
         self._active_builds: Dict[str, Tuple[int, threading.Event]] = {}
+        self._build_projects: Dict[str, str] = {}
+        self._project_cfgs: Dict[str, AppConfig] = {}
         self._primary_connected: bool = False
         self._claimed_sw_pids: Dict[int, int] = {}
         self._aux_threads: Dict[int, threading.Thread] = {}
@@ -770,7 +895,7 @@ class SolidWorksQueueWorker(QThread):
 
     def _check_watchdog_once(self) -> None:
         now = time.monotonic()
-        actions: List[Tuple[str, str, int, str, float, object, Optional[int]]] = []
+        actions: List[Tuple[str, str, str, int, str, float, object, Optional[int]]] = []
         with self._watchdog_lock:
             for entry in self._watchdog_entries.values():
                 if entry.timeout_sec <= 0.0:
@@ -783,31 +908,29 @@ class SolidWorksQueueWorker(QThread):
                     if not entry.timed_out:
                         entry.timed_out = True
                         actions.append(
-                            ("kill", entry.task_id, entry.worker_idx, entry.drawing_number, entry.timeout_sec, entry.engine, pid)
+                            ("kill", entry.project_id, entry.task_id, entry.worker_idx, entry.drawing_number, entry.timeout_sec, entry.engine, pid)
                         )
                 else:
                     if not entry.warned_attached:
                         entry.warned_attached = True
                         actions.append(
-                            ("warn", entry.task_id, entry.worker_idx, entry.drawing_number, entry.timeout_sec, None, None)
+                            ("warn", entry.project_id, entry.task_id, entry.worker_idx, entry.drawing_number, entry.timeout_sec, None, None)
                         )
 
-        for kind, tid, w_idx, dno, timeout_sec, eng, pid in actions:
+        for kind, proj_id, tid, w_idx, dno, timeout_sec, eng, pid in actions:
             t_lbl = _format_timeout_sec(timeout_sec)
             if kind == "kill" and eng is not None and pid is not None:
-                _safe_emit(
-                    self,
-                    self.task_log,
+                self._emit_task_log(
                     tid,
                     f"[防卡死看门狗] 实例 #{w_idx} 处理 {dno} 已超过 {t_lbl}s 无响应，正在回收独立 SW 进程 (PID={pid}) 并跳过该任务...",
+                    project_id=proj_id,
                 )
                 _terminate_owned_sw_process(eng, pid)
             elif kind == "warn":
-                _safe_emit(
-                    self,
-                    self.task_log,
+                self._emit_task_log(
                     tid,
                     f"[超时告警] 主实例处理 {dno} 已超过 {t_lbl}s（复用您手动打开的 SolidWorks，不会强制关闭，请检查是否存在弹窗等待确认）",
+                    project_id=proj_id,
                 )
 
     def _next_seq(self) -> int:
@@ -824,11 +947,11 @@ class SolidWorksQueueWorker(QThread):
         raw = err_text or ""
         return ("超时" in raw) or ("timeout" in raw.lower())
 
-    def _invalidate_prefetch_locked(self, tid: str) -> None:
-        self._prefetch_ready.pop(tid, None)
-        self._prefetch_meta.pop(tid, None)
-        self._prefetch_failed_timeouts.pop(tid, None)
-        inf = self._prefetch_inflight.pop(tid, None)
+    def _invalidate_prefetch_locked(self, bkey: str) -> None:
+        self._prefetch_ready.pop(bkey, None)
+        self._prefetch_meta.pop(bkey, None)
+        self._prefetch_failed_timeouts.pop(bkey, None)
+        inf = self._prefetch_inflight.pop(bkey, None)
         if inf is not None:
             _gen, cancel_ev, fut = inf
             cancel_ev.set()
@@ -842,7 +965,9 @@ class SolidWorksQueueWorker(QThread):
         spec: BlueprintSpec,
         cfg_snap: AppConfig,
         cancel_ev: threading.Event,
+        project_id: str = "",
     ) -> str:
+        bkey = _build_key(project_id, tid)
         script_code = ""
         try:
             if self._is_build_cancelled(cancel_ev, gen):
@@ -858,10 +983,10 @@ class SolidWorksQueueWorker(QThread):
                     source_dxf_path=task_copy.dxf_path,
                     vector_summary=task_copy.vector_summary,
                     part_crop_path=task_copy.part_crop_path,
-                    progress_cb=lambda stage, _t=tid, _ev=cancel_ev, _g=gen: (
+                    progress_cb=lambda stage, _t=tid, _p=project_id, _ev=cancel_ev, _g=gen: (
                         None
                         if self._is_build_cancelled(_ev, _g)
-                        else _safe_emit(self, self.task_log, _t, f"[脚本预生成] {stage}")
+                        else self._emit_task_log(_t, f"[脚本预生成] {stage}", project_id=_p)
                     ),
                     **cancel_kw,
                 )
@@ -871,42 +996,40 @@ class SolidWorksQueueWorker(QThread):
             finally:
                 u = _drain_usage(agent)
                 if u.has_usage():
-                    _safe_emit(self, self.task_usage, tid, u)
+                    self._emit_task_usage(tid, u, project_id=project_id)
             if script_code.strip() and not self._is_build_cancelled(cancel_ev, gen):
                 with self._cond:
                     if gen == self._build_generation and not self._stop_flag and not cancel_ev.is_set():
-                        self._prefetch_ready[tid] = (gen, script_code)
+                        self._prefetch_ready[bkey] = (gen, script_code)
                         if pref_anns or isinstance(pref_views, DrawingViewPlan):
-                            self._prefetch_meta[tid] = (gen, pref_anns, pref_views if isinstance(pref_views, DrawingViewPlan) else None)
+                            self._prefetch_meta[bkey] = (gen, pref_anns, pref_views if isinstance(pref_views, DrawingViewPlan) else None)
                 return script_code
             return ""
         except Exception as exc:
             err_str = str(exc)
-            logger.debug("Script prefetch failed for %s: %s", tid, exc)
+            logger.debug("Script prefetch failed for %s: %s", bkey, exc)
             if not self._is_build_cancelled(cancel_ev, gen):
                 if self._is_timeout_error_text(err_str):
                     with self._cond:
                         if gen == self._build_generation and not self._stop_flag and not cancel_ev.is_set():
-                            self._prefetch_failed_timeouts[tid] = (gen, err_str)
-                    _safe_emit(
-                        self,
-                        self.task_log,
+                            self._prefetch_failed_timeouts[bkey] = (gen, err_str)
+                    self._emit_task_log(
                         tid,
                         f"[预生成] 后台脚本预生成超时失败: {err_str}",
+                        project_id=project_id,
                     )
                 else:
-                    _safe_emit(
-                        self,
-                        self.task_log,
+                    self._emit_task_log(
                         tid,
                         f"[预生成] 后台脚本预生成失败（将在建模时重试）: {exc}",
+                        project_id=project_id,
                     )
             return ""
         finally:
             with self._cond:
-                cur = self._prefetch_inflight.get(tid)
+                cur = self._prefetch_inflight.get(bkey)
                 if cur is not None and cur[1] is cancel_ev:
-                    self._prefetch_inflight.pop(tid, None)
+                    self._prefetch_inflight.pop(bkey, None)
 
     def _schedule_prefetches_locked(self) -> None:
         if self._stop_flag or not self.cfg.sw_prefetch_custom_scripts:
@@ -922,11 +1045,13 @@ class SolidWorksQueueWorker(QThread):
         for k in stale_timeouts:
             self._prefetch_failed_timeouts.pop(k, None)
 
-        pending_builds: List[Tuple[int, int, int, TaskRecord]] = []
+        pending_builds: List[Tuple[int, int, int, TaskRecord, str, Optional[AppConfig]]] = []
         for prio, seq, cmd, payload in self._pending:
-            if cmd == "build" and isinstance(payload, tuple) and len(payload) == 2:
-                gen, task = payload
-                pending_builds.append((prio, seq, gen, task))
+            if cmd == "build":
+                unpacked = _unpack_build_payload(payload)
+                if unpacked is not None:
+                    gen, task, proj_id, cfg_snap = unpacked
+                    pending_builds.append((prio, seq, gen, task, proj_id, cfg_snap))
 
         if len(self._active_builds) + len(pending_builds) < 2:
             return
@@ -936,20 +1061,20 @@ class SolidWorksQueueWorker(QThread):
         if len(self._prefetch_inflight) + len(self._prefetch_ready) >= window:
             return
 
-        candidates: List[Tuple[int, TaskRecord, BlueprintSpec]] = []
-        for _prio, _seq, gen, task in pending_builds:
+        candidates: List[Tuple[int, TaskRecord, BlueprintSpec, str, Optional[AppConfig]]] = []
+        for _prio, _seq, gen, task, proj_id, cfg_snap in pending_builds:
             if gen != cur_gen:
                 continue
-            tid = task.task_id
-            if tid in self._active_builds:
+            bkey = _build_key(proj_id, task.task_id)
+            if bkey in self._active_builds:
                 continue
-            inf_entry = self._prefetch_inflight.get(tid)
+            inf_entry = self._prefetch_inflight.get(bkey)
             if inf_entry is not None and inf_entry[0] == cur_gen:
                 continue
-            ready_entry = self._prefetch_ready.get(tid)
+            ready_entry = self._prefetch_ready.get(bkey)
             if ready_entry is not None and ready_entry[0] == cur_gen:
                 continue
-            timeout_entry = self._prefetch_failed_timeouts.get(tid)
+            timeout_entry = self._prefetch_failed_timeouts.get(bkey)
             if timeout_entry is not None and timeout_entry[0] == cur_gen:
                 continue
             if task.rework_pending or (task.qa_last_issues or "").strip():
@@ -959,25 +1084,25 @@ class SolidWorksQueueWorker(QThread):
             spec = task.get_spec()
             if spec is None or is_non_part_spec(spec) or spec.category != "custom_script":
                 continue
-            candidates.append((gen, task, spec))
+            candidates.append((gen, task, spec, proj_id, cfg_snap))
 
         if not candidates:
             return
-        if not _can_use_ai_script(self.cfg):
-            return
 
-        if self._prefetch_executor is None:
-            self._prefetch_executor = ThreadPoolExecutor(
-                max_workers=8,
-                thread_name_prefix="SW-Prefetch",
-            )
-
-        for gen, task, spec in candidates:
+        for gen, task, spec, proj_id, cfg_snap in candidates:
             if len(self._prefetch_inflight) + len(self._prefetch_ready) >= window:
                 break
+            eff_cfg = _merge_build_cfg(self.cfg, cfg_snap or self._project_cfgs.get(proj_id))
+            if not eff_cfg.sw_prefetch_custom_scripts or not _can_use_ai_script(eff_cfg):
+                continue
+            if self._prefetch_executor is None:
+                self._prefetch_executor = ThreadPoolExecutor(
+                    max_workers=8,
+                    thread_name_prefix="SW-Prefetch",
+                )
             tid = task.task_id
+            bkey = _build_key(proj_id, tid)
             cancel_ev = threading.Event()
-            cfg_snap = dataclasses.replace(self.cfg)
             task_copy = task.model_copy(deep=True)
             fut = self._prefetch_executor.submit(
                 self._run_prefetch,
@@ -985,13 +1110,21 @@ class SolidWorksQueueWorker(QThread):
                 gen,
                 task_copy,
                 spec,
-                cfg_snap,
+                eff_cfg,
                 cancel_ev,
+                proj_id,
             )
-            self._prefetch_inflight[tid] = (gen, cancel_ev, fut)
+            self._prefetch_inflight[bkey] = (gen, cancel_ev, fut)
+            if proj_id:
+                self._build_projects[bkey] = proj_id
 
     def _ensure_aux_workers_locked(self) -> None:
-        if self._stop_flag or self._aux_disabled_until_config_change or not self._primary_connected:
+        if (
+            self._stop_flag
+            or self._aux_disabled_until_config_change
+            or not self._primary_connected
+            or self.cfg.sw_execution_mode != "local"
+        ):
             return
         target_workers = max(1, min(4, int(self.cfg.sw_parallel_workers)))
         if target_workers <= 1:
@@ -1050,10 +1183,15 @@ class SolidWorksQueueWorker(QThread):
 
     def update_config(self, cfg: AppConfig) -> None:
         pool_snap: Optional[Tuple[int, Tuple[int, int, bool]]] = None
+        mode_status: Optional[Tuple[bool, str]] = None
         with self._cond:
             old_cfg = self.cfg
             old_parallel = old_cfg.sw_parallel_workers
             self.cfg = dataclasses.replace(cfg)
+            mode_or_url_changed = (
+                old_cfg.sw_execution_mode != self.cfg.sw_execution_mode
+                or old_cfg.sw_remote_url != self.cfg.sw_remote_url
+            )
             prefetch_cfg_changed = any(
                 getattr(old_cfg, key, None) != getattr(self.cfg, key, None)
                 for key in self._PREFETCH_AFFECTING_CFG_KEYS
@@ -1070,11 +1208,21 @@ class SolidWorksQueueWorker(QThread):
                 self._aux_disabled_until_config_change = False
                 self._tripped_aux_workers.clear()
                 pool_snap = self._pool_status_snapshot_locked()
+            if mode_or_url_changed:
+                if self.cfg.sw_execution_mode != "local":
+                    self._primary_connected = False
+                    self._claimed_sw_pids.pop(0, None)
+                    pool_snap = self._pool_status_snapshot_locked()
+                    mode_status = _sw_mode_idle_status(self.cfg)
+                elif not self._primary_connected:
+                    mode_status = _sw_mode_idle_status(self.cfg)
             self._ensure_aux_workers_locked()
             self._schedule_prefetches_locked()
             self._cond.notify_all()
         if pool_snap is not None:
             self._emit_pool_status(pool_snap)
+        if mode_status is not None:
+            _safe_emit(self, self.sw_connection_changed, *mode_status)
 
     def enqueue_check_connection(self) -> bool:
         with self._cond:
@@ -1104,6 +1252,70 @@ class SolidWorksQueueWorker(QThread):
             self._cond.notify_all()
             return True
 
+    def update_project_config(self, project_id: str, cfg: AppConfig) -> None:
+        """Store per-project config without clobbering sibling projects' output_dir or AI settings."""
+        target = str(project_id or "")
+        pool_snap: Optional[Tuple[int, Tuple[int, int, bool]]] = None
+        mode_status: Optional[Tuple[bool, str]] = None
+        cancelled_evs: List[threading.Event] = []
+        with self._cond:
+            old_proj_cfg = self._project_cfgs.get(target)
+            new_proj_cfg = dataclasses.replace(cfg)
+            if target:
+                self._project_cfgs[target] = new_proj_cfg
+            old_pool = self.cfg
+            old_parallel = old_pool.sw_parallel_workers
+            shared_updates = {key: getattr(new_proj_cfg, key) for key in _SHARED_POOL_CFG_KEYS}
+            self.cfg = dataclasses.replace(old_pool, **shared_updates)
+            mode_or_url_changed = (
+                old_pool.sw_execution_mode != self.cfg.sw_execution_mode
+                or old_pool.sw_remote_url != self.cfg.sw_remote_url
+            )
+
+            if old_proj_cfg is not None and any(
+                getattr(old_proj_cfg, key, None) != getattr(new_proj_cfg, key, None)
+                for key in self._PREFETCH_AFFECTING_CFG_KEYS
+            ):
+                prefix = f"{target}::"
+                matching_keys = {
+                    k
+                    for k in (
+                        set(self._prefetch_ready.keys())
+                        | set(self._prefetch_meta.keys())
+                        | set(self._prefetch_failed_timeouts.keys())
+                        | set(self._prefetch_inflight.keys())
+                    )
+                    if self._build_projects.get(k) == target or (target and k.startswith(prefix))
+                }
+                for bkey in matching_keys:
+                    inf = self._prefetch_inflight.get(bkey)
+                    if inf is not None:
+                        cancelled_evs.append(inf[1])
+                    self._invalidate_prefetch_locked(bkey)
+
+            if self.cfg.sw_parallel_workers != old_parallel:
+                self._aux_disabled_until_config_change = False
+                self._tripped_aux_workers.clear()
+                pool_snap = self._pool_status_snapshot_locked()
+            if mode_or_url_changed:
+                if self.cfg.sw_execution_mode != "local":
+                    self._primary_connected = False
+                    self._claimed_sw_pids.pop(0, None)
+                    pool_snap = self._pool_status_snapshot_locked()
+                    mode_status = _sw_mode_idle_status(self.cfg)
+                elif not self._primary_connected:
+                    mode_status = _sw_mode_idle_status(self.cfg)
+            self._ensure_aux_workers_locked()
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
+        for ev in cancelled_evs:
+            AntigravityCLIAgent.cancel_for_event(ev, blocking=False)
+            CodexCLIAgent.cancel_for_event(ev, blocking=False)
+        if pool_snap is not None:
+            self._emit_pool_status(pool_snap)
+        if mode_status is not None:
+            _safe_emit(self, self.sw_connection_changed, *mode_status)
+
     def enqueue_build(
         self,
         task: TaskRecord,
@@ -1111,44 +1323,121 @@ class SolidWorksQueueWorker(QThread):
         high_priority: bool = False,
         repair_mode: str = "rebuild_3d",
         reannotate_only: bool = False,
+        project_id: str = "",
+        cfg_snapshot: Optional[AppConfig] = None,
     ) -> bool:
         task_copy = task.model_copy(deep=True)
+        proj_id = str(project_id or "")
+        bkey = _build_key(proj_id, task_copy.task_id)
         prio = self.PRIORITY_SINGLE_BUILD if high_priority else self.PRIORITY_BATCH_BUILD
         eff_mode = "reannotate_2d" if (reannotate_only or repair_mode == "reannotate_2d") else "rebuild_3d"
+        snap_copy = dataclasses.replace(cfg_snapshot) if cfg_snapshot is not None else None
         with self._cond:
             if self._stop_flag:
                 return False
+            if snap_copy is not None and proj_id:
+                self._project_cfgs[proj_id] = snap_copy
+            effective_snap = snap_copy or (
+                dataclasses.replace(self._project_cfgs[proj_id]) if proj_id in self._project_cfgs else None
+            )
+            new_payload: object = (
+                (self._build_generation, task_copy, proj_id, effective_snap)
+                if (proj_id or effective_snap is not None)
+                else (self._build_generation, task_copy)
+            )
             if eff_mode == "reannotate_2d":
-                self._task_repair_modes[task_copy.task_id] = eff_mode
+                self._task_repair_modes[bkey] = eff_mode
             else:
-                self._task_repair_modes.pop(task_copy.task_id, None)
+                self._task_repair_modes.pop(bkey, None)
+            if proj_id:
+                self._build_projects[bkey] = proj_id
             for idx, (old_prio, old_seq, cmd, payload) in enumerate(self._pending):
-                if cmd == "build" and isinstance(payload, tuple) and len(payload) == 2:
-                    _gen, existing_task = payload
-                    if existing_task.task_id == task_copy.task_id:
-                        new_prio = min(old_prio, prio)
-                        new_seq = self._next_seq() if new_prio < old_prio else old_seq
-                        self._pending[idx] = (
-                            new_prio,
-                            new_seq,
-                            "build",
-                            (self._build_generation, task_copy),
-                        )
-                        heapq.heapify(self._pending)
-                        self._invalidate_prefetch_locked(task_copy.task_id)
-                        self._ensure_aux_workers_locked()
-                        self._schedule_prefetches_locked()
-                        self._cond.notify_all()
-                        return False
-            self._invalidate_prefetch_locked(task_copy.task_id)
+                if cmd == "build":
+                    unpacked = _unpack_build_payload(payload)
+                    if unpacked is not None:
+                        _gen, existing_task, existing_proj, _old_cfg = unpacked
+                        if existing_proj == proj_id and existing_task.task_id == task_copy.task_id:
+                            new_prio = min(old_prio, prio)
+                            new_seq = self._next_seq() if new_prio < old_prio else old_seq
+                            self._pending[idx] = (
+                                new_prio,
+                                new_seq,
+                                "build",
+                                new_payload,
+                            )
+                            heapq.heapify(self._pending)
+                            self._invalidate_prefetch_locked(bkey)
+                            self._ensure_aux_workers_locked()
+                            self._schedule_prefetches_locked()
+                            self._cond.notify_all()
+                            return False
+            self._invalidate_prefetch_locked(bkey)
             heapq.heappush(
                 self._pending,
-                (prio, self._next_seq(), "build", (self._build_generation, task_copy)),
+                (prio, self._next_seq(), "build", new_payload),
             )
             self._ensure_aux_workers_locked()
             self._schedule_prefetches_locked()
             self._cond.notify_all()
             return True
+
+    def cancel_project(self, project_id: str) -> int:
+        """Cancel queued, active, and prefetched build work belonging ONLY to `project_id`."""
+        target = str(project_id or "")
+        if not target:
+            return 0
+        prefix = f"{target}::"
+        cancelled_evs: List[threading.Event] = []
+        with self._cond:
+            kept: List[Tuple[int, int, str, object]] = []
+            removed = 0
+            for item in self._pending:
+                if item[2] == "build":
+                    unpacked = _unpack_build_payload(item[3])
+                    if unpacked is not None and unpacked[2] == target:
+                        removed += 1
+                        continue
+                kept.append(item)
+            if removed:
+                self._pending = kept
+                heapq.heapify(self._pending)
+
+            for bkey, (_gen, cancel_ev) in list(self._active_builds.items()):
+                if self._build_projects.get(bkey) == target or bkey.startswith(prefix):
+                    cancel_ev.set()
+                    cancelled_evs.append(cancel_ev)
+
+            matching_pref_keys = {
+                k
+                for k in (
+                    set(self._prefetch_ready.keys())
+                    | set(self._prefetch_meta.keys())
+                    | set(self._prefetch_failed_timeouts.keys())
+                    | set(self._prefetch_inflight.keys())
+                    | set(self._task_repair_modes.keys())
+                )
+                if self._build_projects.get(k) == target or k.startswith(prefix)
+            }
+            for bkey in matching_pref_keys:
+                inf = self._prefetch_inflight.get(bkey)
+                if inf is not None:
+                    cancelled_evs.append(inf[1])
+                self._invalidate_prefetch_locked(bkey)
+                self._task_repair_modes.pop(bkey, None)
+                if bkey not in self._active_builds:
+                    self._build_projects.pop(bkey, None)
+
+            self._cond.notify_all()
+
+        seen_ev_ids: Set[int] = set()
+        for ev in cancelled_evs:
+            ev_id = id(ev)
+            if ev_id in seen_ev_ids:
+                continue
+            seen_ev_ids.add(ev_id)
+            AntigravityCLIAgent.cancel_for_event(ev, blocking=False)
+            CodexCLIAgent.cancel_for_event(ev, blocking=False)
+        return removed
 
     def clear_pending_builds(self) -> int:
         with self._cond:
@@ -1175,21 +1464,48 @@ class SolidWorksQueueWorker(QThread):
         with self._cond:
             return bool(self._active_builds)
 
-    def active_build_task_id(self) -> Optional[str]:
+    def active_build_task_id(self, project_id: Optional[str] = None) -> Optional[str]:
         with self._cond:
-            return next(iter(self._active_builds), None)
+            for bkey in self._active_builds:
+                if project_id is None:
+                    return bkey.split("::", 1)[1] if "::" in bkey else bkey
+                p = self._build_projects.get(bkey, "")
+                if p == project_id:
+                    return bkey.split("::", 1)[1] if "::" in bkey else bkey
+            return None
 
-    def active_build_task_ids(self) -> Set[str]:
+    def active_build_task_ids(self, project_id: Optional[str] = None) -> Set[str]:
         with self._cond:
-            return set(self._active_builds.keys())
+            out: Set[str] = set()
+            for bkey in self._active_builds:
+                if project_id is None or self._build_projects.get(bkey, "") == project_id:
+                    out.add(bkey.split("::", 1)[1] if "::" in bkey else bkey)
+            return out
 
-    def pending_build_count(self) -> int:
+    def pending_build_count(self, project_id: Optional[str] = None) -> int:
         with self._cond:
-            return sum(1 for item in self._pending if item[2] == "build")
+            if project_id is None:
+                return sum(1 for item in self._pending if item[2] == "build")
+            cnt = 0
+            for item in self._pending:
+                if item[2] == "build":
+                    unpacked = _unpack_build_payload(item[3])
+                    if unpacked is not None and unpacked[2] == project_id:
+                        cnt += 1
+            return cnt
 
-    def is_busy_with_builds(self) -> bool:
+    def is_busy_with_builds(self, project_id: Optional[str] = None) -> bool:
         with self._cond:
-            return bool(self._active_builds) or any(item[2] == "build" for item in self._pending)
+            if project_id is None:
+                return bool(self._active_builds) or any(item[2] == "build" for item in self._pending)
+            if any(self._build_projects.get(k, "") == project_id for k in self._active_builds):
+                return True
+            for item in self._pending:
+                if item[2] == "build":
+                    unpacked = _unpack_build_payload(item[3])
+                    if unpacked is not None and unpacked[2] == project_id:
+                        return True
+            return False
 
     def active_worker_count(self) -> int:
         with self._cond:
@@ -1250,9 +1566,16 @@ class SolidWorksQueueWorker(QThread):
         with self._cond:
             return build_gen != self._build_generation or self._stop_flag
 
+    def _aux_allowed_locked(self, worker_idx: int) -> bool:
+        return (
+            not self._stop_flag
+            and self.cfg.sw_execution_mode == "local"
+            and worker_idx < self.cfg.sw_parallel_workers
+        )
+
     def _should_aux_exit(self, worker_idx: int) -> bool:
         with self._cond:
-            return self._stop_flag or worker_idx >= self.cfg.sw_parallel_workers
+            return not self._aux_allowed_locked(worker_idx)
 
     def _pop_next_command(
         self, timeout: float = 0.3
@@ -1269,20 +1592,25 @@ class SolidWorksQueueWorker(QThread):
                     if cmd == "quit":
                         return ("quit", None, dataclasses.replace(self.cfg), None, None)
                     if cmd == "build":
-                        if not isinstance(payload, tuple) or len(payload) != 2:
+                        unpacked = _unpack_build_payload(payload)
+                        if unpacked is None:
                             continue
-                        gen, task = payload
+                        gen, task, proj_id, cfg_snap = unpacked
                         if gen != self._build_generation:
                             continue
-                        if task.task_id in self._active_builds:
+                        bkey = _build_key(proj_id, task.task_id)
+                        if bkey in self._active_builds:
                             deferred.append((prio, seq, cmd, payload))
                             continue
                         cancel_ev = threading.Event()
                         self._primary_active_cmd = "build"
-                        self._active_builds[task.task_id] = (gen, cancel_ev)
+                        self._active_builds[bkey] = (gen, cancel_ev)
+                        if proj_id:
+                            self._build_projects[bkey] = proj_id
+                        eff_cfg = _merge_build_cfg(self.cfg, cfg_snap or self._project_cfgs.get(proj_id))
                         self._ensure_aux_workers_locked()
                         self._schedule_prefetches_locked()
-                        return ("build", task, dataclasses.replace(self.cfg), gen, cancel_ev)
+                        return ("build", (task, proj_id), eff_cfg, gen, cancel_ev)
                     self._primary_active_cmd = cmd
                     return (cmd, payload, dataclasses.replace(self.cfg), None, None)
                 return None
@@ -1293,28 +1621,31 @@ class SolidWorksQueueWorker(QThread):
 
     def _pop_next_build_only(
         self, worker_idx: int, timeout: float = 0.3
-    ) -> Optional[Tuple[TaskRecord, AppConfig, int, threading.Event]]:
+    ) -> Optional[Tuple[TaskRecord, str, AppConfig, int, threading.Event]]:
         with self._cond:
-            if self._stop_flag or worker_idx >= self.cfg.sw_parallel_workers:
+            if not self._aux_allowed_locked(worker_idx):
                 return None
-            has_eligible = any(
-                item[2] == "build"
-                and isinstance(item[3], tuple)
-                and len(item[3]) == 2
-                and item[3][1].task_id not in self._active_builds
-                for item in self._pending
-            )
+            has_eligible = False
+            for item in self._pending:
+                if item[2] == "build":
+                    unpacked = _unpack_build_payload(item[3])
+                    if unpacked is not None and _build_key(unpacked[2], unpacked[1].task_id) not in self._active_builds:
+                        has_eligible = True
+                        break
             if not has_eligible:
                 self._cond.wait(timeout=timeout)
-            if self._stop_flag or worker_idx >= self.cfg.sw_parallel_workers:
+            if not self._aux_allowed_locked(worker_idx):
                 return None
             best_idx = -1
             best_key: Optional[Tuple[int, int]] = None
             for idx, (prio, seq, cmd, payload) in enumerate(self._pending):
-                if cmd != "build" or not isinstance(payload, tuple) or len(payload) != 2:
+                if cmd != "build":
                     continue
-                _gen, task = payload
-                if task.task_id in self._active_builds:
+                unpacked = _unpack_build_payload(payload)
+                if unpacked is None:
+                    continue
+                _gen, task, proj_id, _cfg_snap = unpacked
+                if _build_key(proj_id, task.task_id) in self._active_builds:
                     continue
                 key = (prio, seq)
                 if best_key is None or key < best_key:
@@ -1324,13 +1655,20 @@ class SolidWorksQueueWorker(QThread):
                 return None
             _prio, _seq, _cmd, payload = self._pending.pop(best_idx)
             heapq.heapify(self._pending)
-            gen, task = payload
+            unpacked = _unpack_build_payload(payload)
+            if unpacked is None:
+                return None
+            gen, task, proj_id, cfg_snap = unpacked
             if gen != self._build_generation:
                 return None
+            bkey = _build_key(proj_id, task.task_id)
             cancel_ev = threading.Event()
-            self._active_builds[task.task_id] = (gen, cancel_ev)
+            self._active_builds[bkey] = (gen, cancel_ev)
+            if proj_id:
+                self._build_projects[bkey] = proj_id
+            eff_cfg = _merge_build_cfg(self.cfg, cfg_snap or self._project_cfgs.get(proj_id))
             self._schedule_prefetches_locked()
-            return (task, dataclasses.replace(self.cfg), gen, cancel_ev)
+            return (task, proj_id, eff_cfg, gen, cancel_ev)
 
     def _run_engine_with_watchdog(
         self,
@@ -1341,6 +1679,7 @@ class SolidWorksQueueWorker(QThread):
         cmd_cfg: AppConfig,
         engine,
         fn,
+        project_id: str = "",
     ):
         """Run a SolidWorks engine operation under the per-worker anti-hang watchdog."""
         raw_timeout = (
@@ -1358,6 +1697,7 @@ class SolidWorksQueueWorker(QThread):
             engine=engine,
             owned_pid=_valid_pid(getattr(engine, "connected_pid", None)),
             owns_process=bool(getattr(engine, "_owns_sw_process", False)),
+            project_id=project_id,
         )
         if timeout_sec > 0.0:
             with self._watchdog_lock:
@@ -1394,67 +1734,91 @@ class SolidWorksQueueWorker(QThread):
         cmd_cancel: threading.Event,
         *,
         worker_idx: int,
+        project_id: str = "",
+        use_remote: bool = False,
+        ensure_connected_cb=None,
     ) -> Optional[str]:
         tid = task.task_id
-        log_prefix = f"[SW#{worker_idx}] " if cmd_cfg.sw_parallel_workers > 1 else ""
-        _safe_emit(self, self.task_started, tid)
+        bkey = _build_key(project_id, tid)
+        log_prefix = f"[SW#{worker_idx}] " if (not use_remote and cmd_cfg.sw_parallel_workers > 1) else ""
+        self._emit_task_started(tid, project_id=project_id)
         try:
             if task.manual_non_part:
-                _safe_emit(
-                    self,
-                    self.task_skipped,
+                self._emit_task_skipped(
                     tid,
                     (task.notes or "").strip() or "已标记为非零件图，跳过 3D 建模",
+                    project_id=project_id,
                 )
                 return None
             spec = task.get_spec()
             if spec is None:
                 raise ValueError("缺少有效结构化参数 JSON，请先执行识图或加载预设。")
             if is_non_part_spec(spec) or is_task_non_part(task):
-                _safe_emit(self, self.task_skipped, tid, format_non_part_skip_reason(spec))
+                self._emit_task_skipped(tid, format_non_part_skip_reason(spec), project_id=project_id)
                 return None
+
+            if not use_remote and ensure_connected_cb is not None:
+                ok_conn, conn_msg = ensure_connected_cb()
+                if not ok_conn:
+                    raise RuntimeError(f"SolidWorks 连接失败: {conn_msg}")
 
             script = task.custom_script or ""
             with self._cond:
-                repair_mode = self._task_repair_modes.pop(tid, "rebuild_3d")
+                repair_mode = self._task_repair_modes.pop(bkey, "rebuild_3d")
 
             if repair_mode == "reannotate_2d":
                 if task.part_path and os.path.isfile(task.part_path):
-                    out_drw, out_pdf, out_dwg, prev_drw = _resolve_reannotate_output_paths(
-                        cmd_cfg, task, spec
-                    )
-                    _safe_emit(
-                        self,
-                        self.task_log,
+                    self._emit_task_log(
                         tid,
                         f"{log_prefix}[仅重出2D工程图] 检测到已有 3D 零件，跳过 3D 重建直接重出工程图: {Path(task.part_path).name}",
+                        project_id=project_id,
                     )
-                    out = self._run_engine_with_watchdog(
-                        worker_idx=worker_idx,
-                        tid=tid,
-                        drawing_number=task.drawing_number or spec.drawing_number or tid,
-                        cmd_cfg=cmd_cfg,
-                        engine=engine,
-                        fn=lambda: engine.rebuild_drawing_only(
-                            task.part_path,
+                    if use_remote:
+                        remote_client = RemoteSWClient(cmd_cfg)
+                        out = remote_client.build_part_and_drawing(
+                            cmd_cfg,
                             spec,
-                            out_drw,
-                            out_pdf,
-                            out_dwg,
-                            prev_drw,
-                            progress_cb=lambda m, _t=tid, _p=log_prefix: _safe_emit(
-                                self, self.task_log, _t, f"{_p}{m}"
+                            custom_script=script,
+                            source_dxf_path=task.dxf_path,
+                            log_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                _t, f"{_p}{m}", project_id=_pid
                             ),
-                        ),
-                    )
-                    _emit_build_quality_warnings(self, tid, log_prefix, out)
-                    _safe_emit(self, self.task_finished, tid, out, script)
+                            output_subdir=task.source_group,
+                            preview_tag=task.task_id,
+                            repair_mode="reannotate_2d",
+                            existing_part_path=task.part_path,
+                            cancel_event=cmd_cancel,
+                        )
+                    else:
+                        out_drw, out_pdf, out_dwg, prev_drw = _resolve_reannotate_output_paths(
+                            cmd_cfg, task, spec
+                        )
+                        out = self._run_engine_with_watchdog(
+                            worker_idx=worker_idx,
+                            tid=tid,
+                            drawing_number=task.drawing_number or spec.drawing_number or tid,
+                            cmd_cfg=cmd_cfg,
+                            engine=engine,
+                            project_id=project_id,
+                            fn=lambda: engine.rebuild_drawing_only(
+                                task.part_path,
+                                spec,
+                                out_drw,
+                                out_pdf,
+                                out_dwg,
+                                prev_drw,
+                                progress_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                    _t, f"{_p}{m}", project_id=_pid
+                                ),
+                            ),
+                        )
+                    _emit_build_quality_warnings(self, tid, log_prefix, out, project_id=project_id)
+                    self._emit_task_finished(tid, out, script, project_id=project_id)
                     return None
-                _safe_emit(
-                    self,
-                    self.task_log,
+                self._emit_task_log(
                     tid,
                     f"{log_prefix}[仅重出2D工程图] 未找到已有 .SLDPRT 文件，自动回退为完整 3D+2D 重建。",
+                    project_id=project_id,
                 )
 
             retries = max(0, int(cmd_cfg.auto_repair_script_retries)) if spec.category == "custom_script" else 0
@@ -1463,11 +1827,10 @@ class SolidWorksQueueWorker(QThread):
 
             rework_feedback = (task.qa_last_issues or "").strip()
             if spec.category == "custom_script" and task.rework_pending and rework_feedback and can_repair:
-                _safe_emit(
-                    self,
-                    self.task_log,
+                self._emit_task_log(
                     tid,
                     f"{log_prefix}正在根据视觉质检意见生成/修正 SolidWorks 建模脚本...",
+                    project_id=project_id,
                 )
                 agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
                 cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
@@ -1482,15 +1845,15 @@ class SolidWorksQueueWorker(QThread):
                         source_dxf_path=task.dxf_path,
                         vector_summary=task.vector_summary,
                         part_crop_path=task.part_crop_path,
-                        progress_cb=lambda stage, _t=tid, _p=log_prefix: _safe_emit(
-                            self, self.task_log, _t, f"{_p}[脚本生成] {stage}"
+                        progress_cb=lambda stage, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                            _t, f"{_p}[脚本生成] {stage}", project_id=_pid
                         ),
                         **cancel_kw,
                     )
                 finally:
                     u = _drain_usage(agent)
                     if u.has_usage():
-                        _safe_emit(self, self.task_usage, tid, u)
+                        self._emit_task_usage(tid, u, project_id=project_id)
                 if self._is_build_cancelled(cmd_cancel, cmd_gen):
                     raise RuntimeError("建模任务已被用户取消。")
                 script = gen_resp.python_code
@@ -1500,8 +1863,8 @@ class SolidWorksQueueWorker(QThread):
                 inflight_fut: Optional[Future] = None
                 if not rework_feedback:
                     with self._cond:
-                        ready_entry = self._prefetch_ready.pop(tid, None)
-                        meta_entry = self._prefetch_meta.pop(tid, None)
+                        ready_entry = self._prefetch_ready.pop(bkey, None)
+                        meta_entry = self._prefetch_meta.pop(bkey, None)
                         if ready_entry is not None and ready_entry[0] == cmd_gen and ready_entry[1].strip():
                             script = ready_entry[1]
                             if meta_entry is not None and meta_entry[0] == cmd_gen:
@@ -1514,16 +1877,15 @@ class SolidWorksQueueWorker(QThread):
                                 if upd_meta:
                                     spec = spec.model_copy(update=upd_meta)
                         else:
-                            inf_entry = self._prefetch_inflight.get(tid)
+                            inf_entry = self._prefetch_inflight.get(bkey)
                             if inf_entry is not None and inf_entry[0] == cmd_gen:
                                 inflight_fut = inf_entry[2]
 
                 if not script.strip() and inflight_fut is not None:
-                    _safe_emit(
-                        self,
-                        self.task_log,
+                    self._emit_task_log(
                         tid,
                         f"{log_prefix}正在等待后台预生成的 SolidWorks 建模脚本...",
+                        project_id=project_id,
                     )
                     while not inflight_fut.done():
                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
@@ -1538,8 +1900,8 @@ class SolidWorksQueueWorker(QThread):
                     if self._is_build_cancelled(cmd_cancel, cmd_gen):
                         raise RuntimeError("建模任务已被用户取消。")
                     with self._cond:
-                        ready_entry = self._prefetch_ready.pop(tid, None)
-                        meta_entry = self._prefetch_meta.pop(tid, None)
+                        ready_entry = self._prefetch_ready.pop(bkey, None)
+                        meta_entry = self._prefetch_meta.pop(bkey, None)
                         if ready_entry is not None and ready_entry[0] == cmd_gen and ready_entry[1].strip():
                             script = ready_entry[1]
                             if meta_entry is not None and meta_entry[0] == cmd_gen:
@@ -1561,22 +1923,20 @@ class SolidWorksQueueWorker(QThread):
 
                 if not script.strip() and not rework_feedback:
                     with self._cond:
-                        pref_timeout = self._prefetch_failed_timeouts.pop(tid, None)
+                        pref_timeout = self._prefetch_failed_timeouts.pop(bkey, None)
                     if pref_timeout is not None and pref_timeout[0] == cmd_gen:
-                        _safe_emit(
-                            self,
-                            self.task_log,
+                        self._emit_task_log(
                             tid,
                             f"{log_prefix}[防空等] 后台预生成已超时失败，跳过重复盲等（建议切换 gemini-helium-medium 或稍后重试）",
+                            project_id=project_id,
                         )
                         raise RuntimeError(pref_timeout[1])
 
                 if not script.strip():
-                    _safe_emit(
-                        self,
-                        self.task_log,
+                    self._emit_task_log(
                         tid,
                         f"{log_prefix}当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
+                        project_id=project_id,
                     )
                     agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
                     cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
@@ -1594,8 +1954,8 @@ class SolidWorksQueueWorker(QThread):
                             source_dxf_path=task.dxf_path,
                             vector_summary=task.vector_summary,
                             part_crop_path=task.part_crop_path,
-                            progress_cb=lambda stage, _t=tid, _p=log_prefix: _safe_emit(
-                                self, self.task_log, _t, f"{_p}[脚本生成] {stage}"
+                            progress_cb=lambda stage, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                _t, f"{_p}[脚本生成] {stage}", project_id=_pid
                             ),
                             **extra_kw,
                             **cancel_kw,
@@ -1603,7 +1963,7 @@ class SolidWorksQueueWorker(QThread):
                     finally:
                         u = _drain_usage(agent)
                         if u.has_usage():
-                            _safe_emit(self, self.task_usage, tid, u)
+                            self._emit_task_usage(tid, u, project_id=project_id)
                     if self._is_build_cancelled(cmd_cancel, cmd_gen):
                         raise RuntimeError("建模任务已被用户取消。")
                     script = gen_resp.python_code
@@ -1613,24 +1973,40 @@ class SolidWorksQueueWorker(QThread):
                 if self._is_build_cancelled(cmd_cancel, cmd_gen):
                     raise RuntimeError("建模任务已被用户取消。")
                 try:
-                    out = self._run_engine_with_watchdog(
-                        worker_idx=worker_idx,
-                        tid=tid,
-                        drawing_number=task.drawing_number or spec.drawing_number or tid,
-                        cmd_cfg=cmd_cfg,
-                        engine=engine,
-                        fn=lambda: _call_build_part_and_drawing(
-                            engine,
+                    if use_remote:
+                        remote_client = RemoteSWClient(cmd_cfg)
+                        out = remote_client.build_part_and_drawing(
+                            cmd_cfg,
                             spec,
                             custom_script=script,
                             source_dxf_path=task.dxf_path,
-                            log_cb=lambda m, _t=tid, _p=log_prefix: _safe_emit(
-                                self, self.task_log, _t, f"{_p}{m}"
+                            log_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                _t, f"{_p}{m}", project_id=_pid
                             ),
                             output_subdir=task.source_group,
                             preview_tag=task.task_id,
-                        ),
-                    )
+                            cancel_event=cmd_cancel,
+                        )
+                    else:
+                        out = self._run_engine_with_watchdog(
+                            worker_idx=worker_idx,
+                            tid=tid,
+                            drawing_number=task.drawing_number or spec.drawing_number or tid,
+                            cmd_cfg=cmd_cfg,
+                            engine=engine,
+                            project_id=project_id,
+                            fn=lambda: _call_build_part_and_drawing(
+                                engine,
+                                spec,
+                                custom_script=script,
+                                source_dxf_path=task.dxf_path,
+                                log_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                    _t, f"{_p}{m}", project_id=_pid
+                                ),
+                                output_subdir=task.source_group,
+                                preview_tag=task.task_id,
+                            ),
+                        )
                     break
                 except _SWBuildTimeoutError:
                     raise
@@ -1644,11 +2020,10 @@ class SolidWorksQueueWorker(QThread):
                     ):
                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
                             raise RuntimeError("建模任务已被用户取消。")
-                        _safe_emit(
-                            self,
-                            self.task_log,
+                        self._emit_task_log(
                             tid,
                             f"{log_prefix}自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
+                            project_id=project_id,
                         )
                         agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
                         cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
@@ -1663,15 +2038,15 @@ class SolidWorksQueueWorker(QThread):
                                 source_dxf_path=task.dxf_path,
                                 vector_summary=task.vector_summary,
                                 part_crop_path=task.part_crop_path,
-                                progress_cb=lambda stage, _t=tid, _p=log_prefix: _safe_emit(
-                                    self, self.task_log, _t, f"{_p}[脚本生成] {stage}"
+                                progress_cb=lambda stage, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                    _t, f"{_p}[脚本生成] {stage}", project_id=_pid
                                 ),
                                 **cancel_kw,
                             )
                         finally:
                             u = _drain_usage(agent)
                             if u.has_usage():
-                                _safe_emit(self, self.task_usage, tid, u)
+                                self._emit_task_usage(tid, u, project_id=project_id)
                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
                             raise RuntimeError("建模任务已被用户取消。")
                         script = fixed.python_code
@@ -1680,12 +2055,12 @@ class SolidWorksQueueWorker(QThread):
                         raise
 
             assert out is not None
-            _emit_build_quality_warnings(self, tid, log_prefix, out)
-            _safe_emit(self, self.task_finished, tid, out, script)
+            _emit_build_quality_warnings(self, tid, log_prefix, out, project_id=project_id)
+            self._emit_task_finished(tid, out, script, project_id=project_id)
             return None
         except Exception as e:
             err_str = f"{e}"
-            _safe_emit(self, self.task_failed, tid, err_str)
+            self._emit_task_failed(tid, err_str, project_id=project_id)
             return err_str
 
     def _run_aux_worker(self, worker_idx: int) -> None:
@@ -1713,8 +2088,7 @@ class SolidWorksQueueWorker(QThread):
                         primary_missing_msg = ""
                         with self._cond:
                             if (
-                                self._stop_flag
-                                or worker_idx >= self.cfg.sw_parallel_workers
+                                not self._aux_allowed_locked(worker_idx)
                                 or self._aux_disabled_until_config_change
                                 or worker_idx in self._tripped_aux_workers
                             ):
@@ -1824,7 +2198,8 @@ class SolidWorksQueueWorker(QThread):
                         item = self._pop_next_build_only(worker_idx, timeout=0.3)
                         if item is None:
                             continue
-                        task, cmd_cfg, cmd_gen, cmd_cancel = item
+                        task, proj_id, cmd_cfg, cmd_gen, cmd_cancel = item
+                        bkey = _build_key(proj_id, task.task_id)
                         engine.cfg = dataclasses.replace(
                             cmd_cfg,
                             sw_headless_mode=True,
@@ -1841,12 +2216,14 @@ class SolidWorksQueueWorker(QThread):
                                 cmd_gen,
                                 cmd_cancel,
                                 worker_idx=worker_idx,
+                                project_id=proj_id,
                             )
                         finally:
                             with self._cond:
-                                cur = self._active_builds.get(task.task_id)
+                                cur = self._active_builds.get(bkey)
                                 if cur is not None and cur[1] is cmd_cancel:
-                                    self._active_builds.pop(task.task_id, None)
+                                    self._active_builds.pop(bkey, None)
+                                    self._build_projects.pop(bkey, None)
                                 self._cond.notify_all()
                         is_timeout_err = bool(err_msg) and _SW_TIMEOUT_ERROR_PREFIX in err_msg
                         is_fatal_com_err = bool(err_msg) and any(m in err_msg for m in _FATAL_COM_ERROR_MARKERS)
@@ -1919,8 +2296,7 @@ class SolidWorksQueueWorker(QThread):
                 with self._cond:
                     stop_recycle = (
                         not should_recycle
-                        or self._stop_flag
-                        or worker_idx >= self.cfg.sw_parallel_workers
+                        or not self._aux_allowed_locked(worker_idx)
                         or self._aux_disabled_until_config_change
                         or worker_idx in self._tripped_aux_workers
                     )
@@ -1936,6 +2312,32 @@ class SolidWorksQueueWorker(QThread):
                     _pythoncom.CoUninitialize()
                 except Exception:
                     pass
+
+    def _connect_primary_local(self, engine, cmd_cfg: AppConfig) -> Tuple[bool, str]:
+        """Connect primary local SolidWorks engine and update pool tracking state."""
+        connect_avoid: Optional[Set[int]] = (
+            set()
+            if (cmd_cfg.sw_headless_mode and cmd_cfg.sw_launch_policy == "spawn_dedicated")
+            else None
+        )
+        ok, msg = _call_engine_connect(
+            engine,
+            avoid_pids=connect_avoid,
+            cancel_event=self._stop_event,
+        )
+        with self._cond:
+            self._primary_connected = bool(ok)
+            pid = _valid_pid(getattr(engine, "connected_pid", None))
+            if ok and pid is not None:
+                self._claimed_sw_pids[0] = pid
+            else:
+                self._claimed_sw_pids.pop(0, None)
+            if ok:
+                self._ensure_aux_workers_locked()
+            pool_snap = self._pool_status_snapshot_locked()
+        _safe_emit(self, self.sw_connection_changed, ok, msg)
+        self._emit_pool_status(pool_snap)
+        return bool(ok), str(msg)
 
     def run(self):
         try:
@@ -1954,28 +2356,36 @@ class SolidWorksQueueWorker(QThread):
             with self._cond:
                 init_cfg = dataclasses.replace(self.cfg)
             engine = _instantiate_sw_engine(init_cfg, manage_com=False)
-            primary_avoid: Optional[Set[int]] = (
-                set()
-                if (init_cfg.sw_headless_mode and init_cfg.sw_launch_policy == "spawn_dedicated")
-                else None
-            )
-            ok, msg = _call_engine_connect(
-                engine,
-                avoid_pids=primary_avoid,
-                cancel_event=self._stop_event,
-            )
-            with self._cond:
-                self._primary_connected = bool(ok)
-                pid = _valid_pid(getattr(engine, "connected_pid", None))
-                if ok and pid is not None:
-                    self._claimed_sw_pids[0] = pid
-                else:
+
+            if init_cfg.sw_execution_mode == "disabled":
+                ok, msg = _sw_mode_idle_status(init_cfg)
+                with self._cond:
+                    self._primary_connected = False
                     self._claimed_sw_pids.pop(0, None)
-                if ok:
-                    self._ensure_aux_workers_locked()
-                pool_snap = self._pool_status_snapshot_locked()
-            _safe_emit(self, self.sw_connection_changed, ok, msg)
-            self._emit_pool_status(pool_snap)
+                    pool_snap = self._pool_status_snapshot_locked()
+                _safe_emit(self, self.sw_connection_changed, ok, msg)
+                self._emit_pool_status(pool_snap)
+            elif init_cfg.sw_execution_mode == "remote":
+                if init_cfg.sw_connect_on_startup and (init_cfg.sw_remote_url or "").strip():
+                    ok, msg = _probe_remote_health(init_cfg)
+                else:
+                    ok, msg = _sw_mode_idle_status(init_cfg)
+                with self._cond:
+                    self._primary_connected = False
+                    self._claimed_sw_pids.pop(0, None)
+                    pool_snap = self._pool_status_snapshot_locked()
+                _safe_emit(self, self.sw_connection_changed, ok, msg)
+                self._emit_pool_status(pool_snap)
+            elif init_cfg.sw_connect_on_startup:
+                self._connect_primary_local(engine, init_cfg)
+            else:
+                ok, msg = _sw_mode_idle_status(init_cfg)
+                with self._cond:
+                    self._primary_connected = False
+                    self._claimed_sw_pids.pop(0, None)
+                    pool_snap = self._pool_status_snapshot_locked()
+                _safe_emit(self, self.sw_connection_changed, ok, msg)
+                self._emit_pool_status(pool_snap)
 
             while True:
                 item = self._pop_next_command(timeout=0.3)
@@ -1988,31 +2398,48 @@ class SolidWorksQueueWorker(QThread):
 
                 try:
                     if cmd == "check":
-                        check_avoid: Optional[Set[int]] = (
-                            set()
-                            if (cmd_cfg.sw_headless_mode and cmd_cfg.sw_launch_policy == "spawn_dedicated")
-                            else None
-                        )
-                        ok, msg = _call_engine_connect(
-                            engine,
-                            avoid_pids=check_avoid,
-                            cancel_event=self._stop_event,
-                        )
-                        with self._cond:
-                            self._primary_connected = bool(ok)
-                            pid = _valid_pid(getattr(engine, "connected_pid", None))
-                            if ok and pid is not None:
-                                self._claimed_sw_pids[0] = pid
-                            else:
+                        if cmd_cfg.sw_execution_mode == "disabled":
+                            ok, msg = _sw_mode_idle_status(cmd_cfg)
+                            with self._cond:
+                                self._primary_connected = False
                                 self._claimed_sw_pids.pop(0, None)
-                            if ok:
-                                self._ensure_aux_workers_locked()
-                            pool_snap = self._pool_status_snapshot_locked()
-                        _safe_emit(self, self.sw_connection_changed, ok, msg)
-                        self._emit_pool_status(pool_snap)
+                                pool_snap = self._pool_status_snapshot_locked()
+                            _safe_emit(self, self.sw_connection_changed, ok, msg)
+                            self._emit_pool_status(pool_snap)
+                        elif cmd_cfg.sw_execution_mode == "remote":
+                            ok, msg = _probe_remote_health(cmd_cfg)
+                            with self._cond:
+                                self._primary_connected = False
+                                self._claimed_sw_pids.pop(0, None)
+                                pool_snap = self._pool_status_snapshot_locked()
+                            _safe_emit(self, self.sw_connection_changed, ok, msg)
+                            self._emit_pool_status(pool_snap)
+                        else:
+                            self._connect_primary_local(engine, cmd_cfg)
                         continue
 
                     if cmd == "open":
+                        if cmd_cfg.sw_execution_mode == "disabled":
+                            _safe_emit(
+                                self,
+                                self.task_log,
+                                "",
+                                "当前处于「仅识图与工艺模式（免 SW）」，无法在 SolidWorks 中打开文件。",
+                            )
+                            continue
+                        if cmd_cfg.sw_execution_mode == "remote":
+                            _safe_emit(
+                                self,
+                                self.task_log,
+                                "",
+                                "当前使用远程 SW 建模机，不支持直接在本机 SolidWorks 界面打开文件。",
+                            )
+                            continue
+                        if not self._primary_connected:
+                            ok_open, msg_open = self._connect_primary_local(engine, cmd_cfg)
+                            if not ok_open:
+                                _safe_emit(self, self.task_log, "", f"打开文件失败（SolidWorks 连接失败）: {msg_open}")
+                                continue
                         try:
                             engine.open_document_in_ui(str(payload))
                             _safe_emit(self, self.task_log, "", f"已在 SolidWorks 中打开: {payload}")
@@ -2021,12 +2448,41 @@ class SolidWorksQueueWorker(QThread):
                         continue
 
                     if cmd == "build":
-                        task: TaskRecord = payload
+                        if isinstance(payload, tuple) and len(payload) == 2:
+                            task, proj_id = payload
+                        else:
+                            task = payload  # type: ignore[assignment]
+                            proj_id = ""
                         if cmd_cancel is None:
                             cmd_cancel = threading.Event()
                         if cmd_gen is None:
                             with self._cond:
                                 cmd_gen = self._build_generation
+                        if cmd_cfg.sw_execution_mode == "disabled":
+                            self._emit_task_started(task.task_id, project_id=proj_id)
+                            self._emit_task_failed(
+                                task.task_id,
+                                "当前为「仅识图与工艺模式（免 SW）」，请在【系统设置 -> SolidWorks 建模机与输出】中切换为「本机 SolidWorks」或「远程 SW 建模机」后再执行建模。",
+                                project_id=proj_id,
+                            )
+                            continue
+                        if cmd_cfg.sw_execution_mode == "remote":
+                            self._execute_build_task(
+                                engine,
+                                task,
+                                cmd_cfg,
+                                cmd_gen,
+                                cmd_cancel,
+                                worker_idx=0,
+                                project_id=proj_id,
+                                use_remote=True,
+                            )
+                            continue
+                        ensure_cb = (
+                            (lambda _e=engine, _c=cmd_cfg: self._connect_primary_local(_e, _c))
+                            if not self._primary_connected
+                            else None
+                        )
                         build_err = self._execute_build_task(
                             engine,
                             task,
@@ -2034,6 +2490,9 @@ class SolidWorksQueueWorker(QThread):
                             cmd_gen,
                             cmd_cancel,
                             worker_idx=0,
+                            project_id=proj_id,
+                            use_remote=False,
+                            ensure_connected_cb=ensure_cb,
                         )
                         if (
                             build_err
@@ -2113,10 +2572,19 @@ class SolidWorksQueueWorker(QThread):
                 finally:
                     with self._cond:
                         self._primary_active_cmd = None
-                        if cmd == "build" and isinstance(payload, TaskRecord):
-                            cur = self._active_builds.get(payload.task_id)
-                            if cur is not None and cur[1] is cmd_cancel:
-                                self._active_builds.pop(payload.task_id, None)
+                        if cmd == "build":
+                            if isinstance(payload, tuple) and len(payload) == 2:
+                                p_task, p_proj = payload
+                            elif isinstance(payload, TaskRecord):
+                                p_task, p_proj = payload, ""
+                            else:
+                                p_task, p_proj = None, ""
+                            if isinstance(p_task, TaskRecord):
+                                bkey = _build_key(p_proj, p_task.task_id)
+                                cur = self._active_builds.get(bkey)
+                                if cur is not None and cur[1] is cmd_cancel:
+                                    self._active_builds.pop(bkey, None)
+                                    self._build_projects.pop(bkey, None)
                         self._cond.notify_all()
         finally:
             try:
@@ -2393,3 +2861,188 @@ class PackageReconcileArchiveWorker(QThread):
         except Exception as exc:
             logger.exception("PackageReconcileArchiveWorker failed")
             _safe_emit(self, self.archive_failed, self.generation, str(exc))
+
+
+class ProjectSWProxy(QObject):
+    """Per-project facade over a shared `SolidWorksQueueWorker`.
+
+    Exposes the same signals and build-queue methods as `SolidWorksQueueWorker`,
+    strictly filtered and scoped to `project_id`, while making `quit()`/`wait()`/
+    `shutdown()` safe no-ops so closing one project tab never stops sibling tabs.
+    """
+
+    sw_connection_changed = Signal(bool, str)
+    sw_pool_status_changed = Signal(int, int, bool)
+    task_started = Signal(str)
+    task_log = Signal(str, str)
+    task_usage = Signal(str, object)
+    task_finished = Signal(str, object, str)
+    task_skipped = Signal(str, str)
+    task_failed = Signal(str, str)
+
+    def __init__(
+        self,
+        worker: SolidWorksQueueWorker,
+        project_id: str,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        if not str(project_id or "").strip():
+            raise ValueError("ProjectSWProxy requires a non-empty project_id.")
+        self._worker = worker
+        self.project_id: str = str(project_id).strip()
+        self._detached: bool = False
+        self._connections: List[Tuple[object, object]] = []
+
+        self._bind(worker.sw_connection_changed, self._on_sw_connection_changed)
+        if hasattr(worker, "sw_pool_status_changed"):
+            self._bind(worker.sw_pool_status_changed, self._on_sw_pool_status_changed)
+        self._bind(worker.project_task_started, self._on_project_task_started)
+        self._bind(worker.project_task_log, self._on_project_task_log)
+        self._bind(worker.project_task_usage, self._on_project_task_usage)
+        self._bind(worker.project_task_finished, self._on_project_task_finished)
+        self._bind(worker.project_task_skipped, self._on_project_task_skipped)
+        self._bind(worker.project_task_failed, self._on_project_task_failed)
+
+    def _bind(self, sig, slot) -> None:
+        sig.connect(slot)
+        self._connections.append((sig, slot))
+
+    def detach(self) -> None:
+        """Disconnect all signals from the shared worker cleanly."""
+        if self._detached:
+            return
+        self._detached = True
+        for sig, slot in self._connections:
+            try:
+                if shiboken6.isValid(self._worker):
+                    sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        self._connections.clear()
+
+    def close_proxy(self) -> None:
+        """Alias for `detach()` when closing a project tab."""
+        self.detach()
+
+    def _on_sw_connection_changed(self, ok: bool, msg: str) -> None:
+        if not self._detached:
+            _safe_emit(self, self.sw_connection_changed, ok, msg)
+
+    def _on_sw_pool_status_changed(self, ready: int, target: int, fallback: bool) -> None:
+        if not self._detached:
+            _safe_emit(self, self.sw_pool_status_changed, ready, target, fallback)
+
+    def _on_project_task_started(self, project_id: str, tid: str) -> None:
+        if not self._detached and project_id == self.project_id:
+            _safe_emit(self, self.task_started, tid)
+
+    def _on_project_task_log(self, project_id: str, tid: str, message: str) -> None:
+        if not self._detached and project_id == self.project_id:
+            _safe_emit(self, self.task_log, tid, message)
+
+    def _on_project_task_usage(self, project_id: str, tid: str, usage: object) -> None:
+        if not self._detached and project_id == self.project_id:
+            _safe_emit(self, self.task_usage, tid, usage)
+
+    def _on_project_task_finished(
+        self,
+        project_id: str,
+        tid: str,
+        out: object,
+        final_script: str,
+    ) -> None:
+        if not self._detached and project_id == self.project_id:
+            _safe_emit(self, self.task_finished, tid, out, final_script)
+
+    def _on_project_task_skipped(self, project_id: str, tid: str, reason: str) -> None:
+        if not self._detached and project_id == self.project_id:
+            _safe_emit(self, self.task_skipped, tid, reason)
+
+    def _on_project_task_failed(self, project_id: str, tid: str, error: str) -> None:
+        if not self._detached and project_id == self.project_id:
+            _safe_emit(self, self.task_failed, tid, error)
+
+    def start(self) -> None:
+        if not self._worker.isRunning():
+            self._worker.start()
+
+    def isRunning(self) -> bool:
+        return bool(self._worker.isRunning())
+
+    def quit(self) -> None:
+        # Shared worker lifecycle is owned by MultiProjectShellWindow.
+        return None
+
+    def wait(self, _timeout_ms: int = -1) -> bool:
+        return True
+
+    def shutdown(self, _timeout_ms: int = 6000) -> bool:
+        self.cancel_project()
+        self.detach()
+        return True
+
+    def update_config(self, cfg: AppConfig) -> None:
+        self._last_cfg: Optional[AppConfig] = dataclasses.replace(cfg)
+        self._worker.update_project_config(self.project_id, cfg)
+
+    def enqueue_check_connection(self) -> bool:
+        return self._worker.enqueue_check_connection()
+
+    def enqueue_open_file(self, filepath: str) -> bool:
+        return self._worker.enqueue_open_file(filepath)
+
+    def enqueue_build(
+        self,
+        task: TaskRecord,
+        *,
+        high_priority: bool = False,
+        repair_mode: str = "rebuild_3d",
+        reannotate_only: bool = False,
+        project_id: str = "",
+        cfg_snapshot: Optional[AppConfig] = None,
+    ) -> bool:
+        _ = project_id
+        snap = cfg_snapshot if cfg_snapshot is not None else getattr(self, "_last_cfg", None)
+        return self._worker.enqueue_build(
+            task,
+            high_priority=high_priority,
+            repair_mode=repair_mode,
+            reannotate_only=reannotate_only,
+            project_id=self.project_id,
+            cfg_snapshot=snap,
+        )
+
+    def cancel_project(self, project_id: Optional[str] = None) -> int:
+        return self._worker.cancel_project(project_id if project_id is not None else self.project_id)
+
+    def clear_pending_builds(self) -> int:
+        return self.cancel_project()
+
+    def cancel_all_builds(self) -> int:
+        return self.cancel_project()
+
+    def is_building(self) -> bool:
+        return bool(self._worker.active_build_task_ids(self.project_id))
+
+    def active_build_task_id(self) -> Optional[str]:
+        return self._worker.active_build_task_id(self.project_id)
+
+    def active_build_task_ids(self) -> Set[str]:
+        return self._worker.active_build_task_ids(self.project_id)
+
+    def pending_build_count(self) -> int:
+        return self._worker.pending_build_count(self.project_id)
+
+    def is_busy_with_builds(self) -> bool:
+        return self._worker.is_busy_with_builds(self.project_id)
+
+    def active_worker_count(self) -> int:
+        return self._worker.active_worker_count()
+
+    def ready_worker_count(self) -> int:
+        return self._worker.ready_worker_count()
+
+    def is_stopping(self) -> bool:
+        return self._worker.is_stopping()
+

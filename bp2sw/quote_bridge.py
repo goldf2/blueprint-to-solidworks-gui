@@ -31,7 +31,80 @@ _TREAT_CLAUSE_SPLIT_RE = re.compile(r"[|；;，,。\n]+")
 _TREAT_NEGATION_PREFIX_RE = re.compile(r"(?:无需|未注|不用|不得|不可|禁止|免去|不要|无|不|勿|免|禁)")
 _BLANKET_NONE_RE = re.compile(r"^(?:无|无要求|无需处理|无处理|none|n/a|-|--)$", re.IGNORECASE)
 
-_CAST_IRON_TOKENS = ("HT150", "HT200", "HT250", "HT300", "QT400", "QT450", "QT500", "QT600", "铸铁", "球墨", "灰铁")
+_CAST_IRON_TOKENS = (
+    "HT150", "HT200", "HT250", "HT300",
+    "QT400", "QT450", "QT500", "QT600",
+    "FC150", "FC200", "FC250", "FC300",
+    "FCD400", "FCD450", "FCD500", "FCD600", "FCD700",
+    "GA350", "GG25", "GGG50",
+    "铸铁", "球墨", "灰铁",
+)
+
+_BOX_3D_RE = re.compile(
+    r"(?<!\d)(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?(?!\d)"
+)
+
+
+def _parse_labeled_dim(
+    cn_label_re: str,
+    letter_re: str,
+    blob: str,
+    *,
+    allow_compact_lower_t: bool = False,
+) -> Optional[float]:
+    """Parse a labeled dimension safely without matching material/HT/tolerance tokens.
+
+    Rejects tokens like T235, HT250, QT450, H7, 6061-T6, AL5052 by requiring either:
+    - a Chinese label (e.g. '总长185', '厚42'), or
+    - a standalone letter followed by an explicit separator ('=', '＝', ':', '：') or 'mm' unit, or
+    - (when allow_compact_lower_t=True) lowercase 't'/'δ' not preceded by alnum/'-' (e.g. '×t10').
+    """
+    cn_pat = re.compile(rf"(?:{cn_label_re})\s*[=＝:：]?\s*(\d+(?:\.\d+)?)\s*(?:mm)?(?![A-Za-z0-9])")
+    m = cn_pat.search(blob)
+    if m:
+        val = float(m.group(1))
+        if val > 0:
+            return val
+
+    sep_pat = re.compile(
+        rf"(?<![A-Za-z0-9\-])(?:{letter_re})\s*(?:[=＝:：]\s*(\d+(?:\.\d+)?)\s*(?:mm|MM)?|(\d+(?:\.\d+)?)\s*(?:mm|MM))(?![A-Za-z0-9])"
+    )
+    m = sep_pat.search(blob)
+    if m:
+        val = float(m.group(1) or m.group(2))
+        if val > 0:
+            return val
+
+    if allow_compact_lower_t:
+        compact_t = re.compile(r"(?<![A-Za-z0-9\-])[tδ]\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9])")
+        m = compact_t.search(blob)
+        if m:
+            val = float(m.group(1))
+            if val > 0:
+                return val
+
+    return None
+_DIA_RE = re.compile(r"[ØΦφ]\s*(\d+(?:\.\d+)?)")
+_OUTER_DIA_RE = re.compile(r"(?:外径|齿顶圆|最大外径)\s*[ØΦφ]?\s*(\d+(?:\.\d+)?)")
+_BORE_DIA_RE = re.compile(r"(?:内孔|孔径|中心孔|轴承孔|镗孔|内径)\s*[ØΦφ]?\s*(\d+(?:\.\d+)?)")
+_HOLE_COUNT_DIA_RE = re.compile(r"(\d{1,3})\s*[×xX\-]\s*[ØΦφ]\s*(\d+(?:\.\d+)?)")
+_TAP_COUNT_RE = re.compile(r"(\d{1,3})\s*[×xX\-]\s*(M\d+(?:\.\d+)?)", re.IGNORECASE)
+_HOLE_CN_COUNT_RE = re.compile(r"(\d{1,3})\s*(?:个|处)\s*(?:通?孔|安装孔|螺栓孔|销孔|沉孔|底孔)")
+_TAP_CN_COUNT_RE = re.compile(r"(\d{1,3})\s*(?:个|处)\s*(?:螺[纹丝]孔|丝孔|攻丝|牙孔)")
+_KEYWAY_COUNT_RE = re.compile(r"(\d{1,3})\s*(?:个|处)\s*键槽")
+_SLOT_COUNT_RE = re.compile(r"(\d{1,3})\s*(?:个|处)\s*(?:长圆槽|T[形型]槽|铣槽|导槽|键槽|槽)")
+_GROOVE_COUNT_RE = re.compile(r"(\d{1,2})\s*槽\s*(?:V[形型]?带|皮带|环)?")
+_GEAR_TEETH_RE = re.compile(r"(?:齿数\s*[Zz]?|(?<![A-Za-z0-9])[Zz])\s*[=：:]?\s*(\d{1,3})|(\d{1,3})\s*齿(?!数)")
+_GEAR_MODULE_RE = re.compile(r"(?:模数\s*[=：:]?\s*(\d+(?:\.\d+)?)|(?<![A-Za-z0-9])m\s*=\s*(\d+(?:\.\d+)?))")
+_THREAD_GENERAL_RE = re.compile(r"(?<![A-Za-z0-9])(?:M\d+(?:\.\d+)?|Tr\d+(?:\.\d+)?)|攻丝|螺纹|丝孔|大螺丝|螺杆", re.IGNORECASE)
+_OIL_GROOVE_TOKENS = ("油槽", "油道", "润滑槽")
+_SPIRAL_BEVEL_GEAR_TOKENS = ("蜗线斜齿轮", "螺旋锥齿轮", "螺旋锥齿", "弧齿锥齿", "伞齿轮", "锥齿轮")
+_SPUR_GEAR_TOKENS = ("齿轮", "齿圈", "星轮", "直齿轮", "斜齿轮")
+_CAST_HOUSING_TOKENS = ("刹车座", "外壳", "箱体", "轴承座", "支座", "机架", "底座", "支架", "壳体", "机体")
+_SLIDE_GUIDE_TOKENS = ("滑板", "导轨", "夹板", "受压板", "压板", "滑块")
+_CAM_ROCKER_TOKENS = ("凸轮", "摇臂", "连杆", "凸板")
+_PULLEY_TOKENS = ("皮带轮", "带轮", "飞轮")
+_SHAFT_REVOLVE_TOKENS = ("大螺丝", "螺杆", "主轴", "心轴", "转动轴", "传动轴", "销轴", "衬套", "轴受", "轴承盖", "套筒", "螺栓", "螺轴")
 _TUBE_MATERIAL_TOKENS = ("方钢管", "矩形钢管", "槽钢", "角钢", "工字钢", "焊管", "无缝管", "钢管", "型材")
 _NONFERROUS_TOKENS = ("6061", "7075", "5052", "2024", "AL", "铝", "铜", "H62", "H59", "QSN", "黄铜", "青铜", "紫铜")
 
@@ -248,12 +321,230 @@ def _extract_treatments_from_spec(spec: Optional[BlueprintSpec]) -> Tuple[str, s
     return ht_str, sf_str, explicit_ht, explicit_sf
 
 
+def _collect_custom_annotation_blob(spec: BlueprintSpec, name: str, task_notes: str) -> str:
+    """Gather all textual clues from a custom_script BlueprintSpec and task notes."""
+    chunks: List[str] = []
+    if name.strip():
+        chunks.append(name.strip())
+    summary_txt = (spec.custom_geometry_summary or "").strip()
+    if summary_txt:
+        chunks.append(summary_txt)
+    for note in spec.technical_notes or []:
+        nt = str(note or "").strip()
+        if nt:
+            chunks.append(nt)
+    annotations = getattr(spec, "drawing_annotations", None) or []
+    for ann in annotations:
+        if isinstance(ann, str):
+            s = ann.strip()
+            if s:
+                chunks.append(s)
+            continue
+        lbl = str(getattr(ann, "label", "") or "").strip()
+        cnt = str(getattr(ann, "count_prefix", "") or "").strip()
+        note_s = str(getattr(ann, "notes", "") or "").strip()
+        tol_s = str(getattr(ann, "tolerance", "") or "").strip()
+        part_txt = "".join(x for x in (cnt, lbl, tol_s) if x)
+        if part_txt:
+            chunks.append(part_txt)
+        if note_s:
+            chunks.append(note_s)
+    mach_feats = getattr(spec, "machining_features", None) or []
+    for mf in mach_feats:
+        if isinstance(mf, str):
+            s = mf.strip()
+            if s:
+                chunks.append(s)
+        elif isinstance(mf, dict):
+            desc = " ".join(str(v).strip() for v in mf.values() if str(v or "").strip())
+            if desc:
+                chunks.append(desc)
+        else:
+            s = str(mf).strip()
+            if s:
+                chunks.append(s)
+    if task_notes.strip():
+        chunks.append(task_notes.strip())
+    return "；".join(chunks)
+
+
+def _extract_custom_dims_and_features(
+    blob: str,
+    *,
+    is_gear_context: bool,
+) -> Tuple[Dict[str, float], List[str]]:
+    """Extract structured dimensional & machining feature hints from free-form blueprint text."""
+    dims: Dict[str, float] = {}
+    highlights: List[str] = []
+    if not blob:
+        return dims, highlights
+
+    # 3D envelope box e.g. 1200×600×350
+    m_box = _BOX_3D_RE.search(blob)
+    if m_box:
+        a, b, c = (float(m_box.group(i)) for i in (1, 2, 3))
+        if min(a, b, c) > 0:
+            dims["length_mm"] = a
+            dims["width_mm"] = b
+            dims["height_mm"] = c
+            dims["thickness_mm"] = min(a, b, c)
+            highlights.append(f"外形{a:g}×{b:g}×{c:g}mm")
+
+    if "length_mm" not in dims:
+        lv = _parse_labeled_dim("总长|长度?", "L", blob)
+        if lv is not None:
+            dims["length_mm"] = lv
+    if "width_mm" not in dims:
+        wv = _parse_labeled_dim("宽度?|宽", "W", blob)
+        if wv is not None:
+            dims["width_mm"] = wv
+    if "height_mm" not in dims:
+        hv = _parse_labeled_dim("高度?|高", "H", blob)
+        if hv is not None:
+            dims["height_mm"] = hv
+    if "thickness_mm" not in dims:
+        tv = _parse_labeled_dim("厚度?|厚", "[tδT]", blob, allow_compact_lower_t=True)
+        if tv is not None:
+            dims["thickness_mm"] = tv
+
+    # Diameters
+    m_od = _OUTER_DIA_RE.search(blob)
+    if m_od:
+        od_v = float(m_od.group(1))
+        if od_v > 0:
+            dims["outer_d"] = od_v
+    m_bore = _BORE_DIA_RE.search(blob)
+    if m_bore:
+        bd_v = float(m_bore.group(1))
+        if bd_v > 0:
+            dims["bore_d"] = bd_v
+    all_dias = [float(x) for x in _DIA_RE.findall(blob) if float(x) > 0]
+    if "outer_d" not in dims and all_dias:
+        dims["outer_d"] = max(all_dias)
+    if "outer_d" in dims and "length_mm" in dims:
+        dims.setdefault("total_length", dims["length_mm"])
+
+    # Gear teeth & module
+    if is_gear_context:
+        for m_z in _GEAR_TEETH_RE.finditer(blob):
+            z_raw = m_z.group(1) or m_z.group(2)
+            z_val = int(z_raw)
+            if 5 <= z_val <= 400:
+                dims["gear_teeth"] = float(z_val)
+                dims["tooth_count"] = float(z_val)
+                highlights.append(f"Z={z_val}齿")
+                break
+        m_mod = _GEAR_MODULE_RE.search(blob)
+        if m_mod:
+            mod_raw = m_mod.group(1) or m_mod.group(2)
+            mod_val = float(mod_raw)
+            if 0.2 <= mod_val <= 50.0:
+                dims["gear_module"] = mod_val
+                highlights.append(f"m={mod_val:g}")
+
+    # Holes & tapped holes (deduplicate identical callouts repeated across summary/notes/annotations)
+    dia_callouts = [
+        (min(200, int(c)), float(d))
+        for c, d in _HOLE_COUNT_DIA_RE.findall(blob)
+        if int(c) > 0
+    ]
+    tap_callouts = [
+        (min(200, int(c)), m_spec.upper())
+        for c, m_spec in _TAP_COUNT_RE.findall(blob)
+        if int(c) > 0
+    ]
+    dia_hole_sum = sum(c for c, _d in dict.fromkeys(dia_callouts))
+    tap_sum = sum(c for c, _m in dict.fromkeys(tap_callouts))
+    cn_hole_sum = sum(min(200, int(c)) for c in _HOLE_CN_COUNT_RE.findall(blob) if int(c) > 0)
+    cn_tap_sum = sum(min(200, int(c)) for c in _TAP_CN_COUNT_RE.findall(blob) if int(c) > 0)
+
+    tapped_total = max(tap_sum, cn_tap_sum)
+    holes_total = max(dia_hole_sum + tap_sum, cn_hole_sum + cn_tap_sum, tapped_total)
+    if holes_total > 0:
+        dims["hole_count"] = float(holes_total)
+        highlights.append(f"{holes_total}孔")
+    if tapped_total > 0:
+        dims["tapped_hole_count"] = float(tapped_total)
+        dims["threaded"] = 1.0
+        highlights.append(f"含{tapped_total}处螺纹孔")
+    elif _THREAD_GENERAL_RE.search(blob) and not re.search(r"无螺纹|免攻丝", blob):
+        dims["threaded"] = 1.0
+        highlights.append("含螺纹")
+
+    if any(tok in blob.upper() for tok in _COUNTERBORE_TOKENS):
+        dims["has_counterbore"] = 1.0
+        highlights.append("沉孔")
+
+    kw_cnt = sum(min(50, int(c)) for c in _KEYWAY_COUNT_RE.findall(blob) if int(c) > 0)
+    if kw_cnt > 0:
+        dims["keyway"] = 1.0
+        dims["keyway_count"] = float(kw_cnt)
+        highlights.append(f"{kw_cnt}处键槽")
+    elif "键槽" in blob and "无键槽" not in blob:
+        dims["keyway"] = 1.0
+        dims["keyway_count"] = 1.0
+        highlights.append("键槽")
+
+    if any(tok in blob for tok in _OIL_GROOVE_TOKENS):
+        dims["oil_groove"] = 1.0
+        highlights.append("油槽")
+
+    slot_cnt = sum(min(50, int(c)) for c in _SLOT_COUNT_RE.findall(blob) if int(c) > 0)
+    if slot_cnt > 0:
+        dims["slot_count"] = float(slot_cnt)
+    elif any(tok in blob for tok in ("长圆槽", "T型槽", "T形槽", "导槽", "铣槽")):
+        dims["slot_count"] = 1.0
+
+    m_grv = _GROOVE_COUNT_RE.search(blob)
+    if m_grv:
+        g_cnt = int(m_grv.group(1))
+        if 1 <= g_cnt <= 20:
+            dims["groove_count"] = float(g_cnt)
+
+    return dims, highlights
+
+
+def _classify_custom_archetype(
+    *,
+    drawing_no: str,
+    name: str,
+    material: str,
+    cat_guess: str,
+    blob: str,
+    dims: Dict[str, float],
+    weight_kg: float,
+) -> Tuple[str, str]:
+    """Classify custom_script cold-heading & general mechanical archetypes accurately."""
+    is_cast = cat_guess == "铸铁件"
+    if any(tok in name for tok in _SPIRAL_BEVEL_GEAR_TOKENS) or any(tok in blob for tok in _SPIRAL_BEVEL_GEAR_TOKENS):
+        return "gear", "spiral_bevel_gear"
+    if any(tok in name for tok in _SPUR_GEAR_TOKENS):
+        return "gear", "spur_gear"
+    if any(tok in name for tok in _PULLEY_TOKENS):
+        return "pulley", ""
+    if any(tok in name for tok in _CAST_HOUSING_TOKENS):
+        if is_cast or weight_kg >= 15.0:
+            return "cast_housing", ""
+        return "housing", ""
+    if any(tok in name for tok in _SLIDE_GUIDE_TOKENS):
+        return "slide_guide", ""
+    if any(tok in name for tok in _CAM_ROCKER_TOKENS):
+        return "cam_rocker", ""
+    if any(tok in name for tok in _SHAFT_REVOLVE_TOKENS):
+        return "shaft_revolve", _detect_part_subtype("shaft_revolve", name, dims)
+    if is_cast and weight_kg >= 15.0:
+        return "cast_housing", ""
+    return _infer_part_type(drawing_no, name, cat_guess, material, is_weldment=False), ""
+
+
 def _extract_spec_geometry(
     spec: Optional[BlueprintSpec],
     *,
     drawing_no: str,
     name: str,
     material: str,
+    task_notes: str = "",
+    weight_kg: float = 0.0,
 ) -> Tuple[str, str, Dict[str, float], str, str]:
     """Return (part_type, part_subtype, geometry_dims, features_summary, tolerances)."""
     dims: Dict[str, float] = {}
@@ -462,8 +753,31 @@ def _extract_spec_geometry(
             ptype, psub = _fill_tube()
         else:
             cat_guess = _resolve_material_category(material, "", cat, name)
-            ptype = _infer_part_type(drawing_no, name, cat_guess, material, is_weldment=False)
-            psub = ""
+            blob = _collect_custom_annotation_blob(spec, name, task_notes)
+            is_gear_ctx = (
+                any(tok in name for tok in _SPIRAL_BEVEL_GEAR_TOKENS)
+                or any(tok in name for tok in _SPUR_GEAR_TOKENS)
+                or any(tok in blob for tok in ("模数", "齿数", "齿轮"))
+            )
+            extracted_dims, highlights = _extract_custom_dims_and_features(
+                blob, is_gear_context=is_gear_ctx
+            )
+            dims.update(extracted_dims)
+            eff_wt = weight_kg or (_positive_finite_float(spec.blueprint_weight_kg) or 0.0)
+            ptype, psub = _classify_custom_archetype(
+                drawing_no=drawing_no,
+                name=name,
+                material=material,
+                cat_guess=cat_guess,
+                blob=blob,
+                dims=dims,
+                weight_kg=eff_wt,
+            )
+            if ptype == "shaft_revolve" and "length_mm" in dims and "total_length" not in dims:
+                dims["total_length"] = dims["length_mm"]
+            tols.extend(_TOL_PATTERN.findall(blob))
+            if highlights:
+                feats.append("、".join(dict.fromkeys(highlights)))
         summary_txt = (spec.custom_geometry_summary or "").strip()
         if summary_txt:
             compact = re.sub(r"\s+", " ", summary_txt)
@@ -474,25 +788,98 @@ def _extract_spec_geometry(
     return ptype, psub, dims, features_summary, tolerances
 
 
+def _build_norm_bom(bom_data: Optional[Dict[str, Dict]]) -> Dict[str, Dict[str, Any]]:
+    norm_bom: Dict[str, Dict[str, Any]] = {}
+    if not bom_data:
+        return norm_bom
+    for k, entry in bom_data.items():
+        if not isinstance(entry, dict):
+            continue
+        nk = normalize_drawing_no(k)
+        if nk:
+            norm_bom[nk] = entry
+        raw_dno = str(entry.get("drawing_number") or "").strip()
+        if raw_dno:
+            nd = normalize_drawing_no(raw_dno)
+            if nd and nd not in norm_bom:
+                norm_bom[nd] = entry
+    return norm_bom
+
+
+def _match_bom_entry(
+    task: TaskRecord,
+    spec: Optional[BlueprintSpec],
+    base_drawing_no: str,
+    file_stem: str,
+    norm_bom: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    for cand_key in (
+        task.drawing_number,
+        spec.drawing_number if spec is not None else "",
+        base_drawing_no,
+        file_stem,
+    ):
+        nk = normalize_drawing_no(cand_key)
+        if nk and nk in norm_bom:
+            return norm_bom[nk]
+    return {}
+
+
+def task_is_quote_ready(
+    task: TaskRecord,
+    bom_data: Optional[Dict[str, Dict]] = None,
+) -> bool:
+    """Return True only when task is a part with AI spec, 3D mass, or BOM weight/material."""
+    if is_task_non_part(task):
+        return False
+    spec = task.get_spec()
+    if spec is not None:
+        return True
+    if _positive_finite_float(task.calculated_mass_kg) is not None:
+        return True
+    if bom_data:
+        norm_bom = _build_norm_bom(bom_data)
+        src_path = (task.source_path or task.image_path or "").strip()
+        file_stem = guess_drawing_no_from_filename(src_path) if src_path else ""
+        base_dno = (task.drawing_number or "").strip() or file_stem or (task.task_id or "").strip()
+        entry = _match_bom_entry(task, None, base_dno, file_stem, norm_bom)
+        if entry:
+            if _positive_finite_float(entry.get("weight_kg")) is not None:
+                return True
+            if str(entry.get("material") or "").strip():
+                return True
+    return False
+
+
+def partition_quote_ready_tasks(
+    tasks: Sequence[TaskRecord],
+    bom_data: Optional[Dict[str, Dict]] = None,
+) -> Tuple[List[TaskRecord], int]:
+    """Split tasks into (quote_ready_tasks, skipped_unanalyzed_count), ignoring non-parts."""
+    ready: List[TaskRecord] = []
+    skipped_unanalyzed = 0
+    for task in tasks:
+        if is_task_non_part(task):
+            continue
+        if task_is_quote_ready(task, bom_data=bom_data):
+            ready.append(task)
+        else:
+            skipped_unanalyzed += 1
+    return ready, skipped_unanalyzed
+
+
 def task_records_to_part_items(
     tasks: Sequence[TaskRecord],
-    *,
     bom_data: Optional[Dict[str, Dict]] = None,
+    *,
+    include_unanalyzed: bool = False,
 ) -> List[PartItem]:
-    """Convert bp2sw TaskRecord list into mfg_quote PartItem list, skipping non-part drawings."""
-    norm_bom: Dict[str, Dict[str, Any]] = {}
-    if bom_data:
-        for k, entry in bom_data.items():
-            if not isinstance(entry, dict):
-                continue
-            nk = normalize_drawing_no(k)
-            if nk:
-                norm_bom[nk] = entry
-            raw_dno = str(entry.get("drawing_number") or "").strip()
-            if raw_dno:
-                nd = normalize_drawing_no(raw_dno)
-                if nd and nd not in norm_bom:
-                    norm_bom[nd] = entry
+    """Convert bp2sw TaskRecord list into mfg_quote PartItem list.
+
+    Skips non-part drawings and, unless include_unanalyzed=True, skips empty unanalyzed
+    drawings that lack AI spec, 3D mass, and matched BOM weight/material.
+    """
+    norm_bom = _build_norm_bom(bom_data)
 
     used_drawing_nos: set[str] = set()
     used_safe_ids: set[str] = set()
@@ -500,6 +887,8 @@ def task_records_to_part_items(
 
     for task in tasks:
         if is_task_non_part(task):
+            continue
+        if not include_unanalyzed and not task_is_quote_ready(task, bom_data=bom_data):
             continue
 
         spec = task.get_spec()
@@ -514,17 +903,7 @@ def task_records_to_part_items(
             or f"PART-{len(parts) + 1:03d}"
         )
 
-        bom_entry: Dict[str, Any] = {}
-        for cand_key in (
-            task.drawing_number,
-            spec.drawing_number if spec is not None else "",
-            base_drawing_no,
-            file_stem,
-        ):
-            nk = normalize_drawing_no(cand_key)
-            if nk and nk in norm_bom:
-                bom_entry = norm_bom[nk]
-                break
+        bom_entry = _match_bom_entry(task, spec, base_drawing_no, file_stem, norm_bom)
 
         drawing_no = _make_unique_drawing_no(base_drawing_no, used_drawing_nos)
         safe_id = _make_unique_safe_id(drawing_no, used_safe_ids)
@@ -575,11 +954,18 @@ def task_records_to_part_items(
             weight_source = "未提供单重"
 
         spec_category = spec.category if spec is not None else ""
+        eff_wt_hint = (
+            verified_weight_kg
+            if (verified_weight_kg is not None and verified_weight_kg > 0)
+            else nominal_weight_kg
+        )
         part_type, part_subtype, dims, features_summary, tolerances = _extract_spec_geometry(
             spec,
             drawing_no=drawing_no,
             name=name,
             material=material,
+            task_notes=task.notes or "",
+            weight_kg=eff_wt_hint,
         )
         if not features_summary and task.notes.strip():
             features_summary = task.notes.strip()[:160]

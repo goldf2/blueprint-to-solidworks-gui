@@ -27,7 +27,7 @@ import traceback
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
 import pythoncom
 import win32com.client
@@ -1195,6 +1195,7 @@ class BuildOutput:
     log_lines: List[str]
     step_path: str = ""
     dwg_path: str = ""
+    preview_3d_back_path: str = ""
     failed_cut_count: int = 0
     unconsumed_sketch_count: int = 0
     drawing_only: bool = False
@@ -2208,10 +2209,124 @@ class SolidWorksEngine:
             return fallback
         return {
             "front": pick(["*前视", "*Front"], "*前视"),
+            "back": pick(["*后视", "*Back"], "*后视"),
             "left": pick(["*左视", "*Left"], "*左视"),
             "right": pick(["*右视", "*Right"], "*右视"),
             "top": pick(["*上视", "*Top"], "*上视"),
             "iso": pick(["*等轴测", "*Isometric"], "*等轴测"),
+        }
+
+    @classmethod
+    def _iter_brep_circular_edges(cls, doc) -> List[Tuple[object, Tuple[float, ...]]]:
+        """Collect (edge, circle_params) pairs from solid bodies safely on COM & mocks."""
+        out: List[Tuple[object, Tuple[float, ...]]] = []
+        if doc is None:
+            return out
+        try:
+            get_bodies = getattr(doc, "GetBodies2", None)
+            if get_bodies is None:
+                return out
+            bodies = get_bodies(0, True) if callable(get_bodies) else get_bodies
+            if not bodies:
+                return out
+            for body in bodies:
+                if body is None:
+                    continue
+                edges_raw = getattr(body, "GetEdges", None)
+                if edges_raw is None:
+                    continue
+                edges = cls._safe_call_zero_arg(edges_raw)
+                if not edges:
+                    continue
+                for edge in edges:
+                    if edge is None:
+                        continue
+                    curve_raw = getattr(edge, "GetCurve", None)
+                    if curve_raw is None:
+                        continue
+                    curve = cls._safe_call_zero_arg(curve_raw)
+                    if curve is None:
+                        continue
+                    is_circle_raw = getattr(curve, "IsCircle", None)
+                    if is_circle_raw is None or not bool(cls._safe_call_zero_arg(is_circle_raw)):
+                        continue
+                    params_raw = getattr(curve, "CircleParams", None)
+                    if params_raw is None:
+                        continue
+                    params = cls._safe_call_zero_arg(params_raw)
+                    if not isinstance(params, (tuple, list)) or len(params) < 7:
+                        continue
+                    try:
+                        vals = tuple(float(p) for p in params[:7])
+                    except (TypeError, ValueError):
+                        continue
+                    if not all(math.isfinite(v) for v in vals):
+                        continue
+                    out.append((edge, vals))
+        except Exception as exc:
+            logger.debug("_iter_brep_circular_edges skipped: %s", exc)
+        return out
+
+    @classmethod
+    def _select_preferred_front_view_key(cls, doc, bbox_raw) -> str:
+        """Choose 'back' when the -Z face has strictly more circular/machined edges than +Z.
+
+        `bbox_raw` is expected in mm (xmin, ymin, zmin, xmax, ymax, zmax).
+        """
+        try:
+            if not bbox_raw or len(bbox_raw) < 6:
+                return "front"
+            zmin = float(bbox_raw[2])
+            zmax = float(bbox_raw[5])
+            if not (math.isfinite(zmin) and math.isfinite(zmax)):
+                return "front"
+            dz = zmax - zmin
+            if dz <= 1e-3:
+                return "front"
+            z_mid = (zmin + zmax) / 2.0
+            margin = 0.1 * dz
+            neg_z = 0
+            pos_z = 0
+            for _edge, params in cls._iter_brep_circular_edges(doc):
+                cz_mm = params[2] * 1000.0
+                if cz_mm < z_mid - margin:
+                    neg_z += 1
+                elif cz_mm > z_mid + margin:
+                    pos_z += 1
+            return "back" if neg_z > pos_z else "front"
+        except Exception as exc:
+            logger.debug("_select_preferred_front_view_key fallback to 'front': %s", exc)
+            return "front"
+
+    @classmethod
+    def _inspect_brep_circle_axes(cls, doc) -> Dict[str, Any]:
+        """Inspect circular B-Rep edges to infer axis counts and multi-depth bore complexity."""
+        z_depths: Set[float] = set()
+        y_depths: Set[float] = set()
+        z_count = 0
+        y_count = 0
+        x_count = 0
+        for _edge, params in cls._iter_brep_circular_edges(doc):
+            cx_mm, cy_mm, cz_mm = params[0] * 1000.0, params[1] * 1000.0, params[2] * 1000.0
+            nx, ny, nz = params[3], params[4], params[5]
+            if abs(nz) > 0.8:
+                z_count += 1
+                z_depths.add(round(cz_mm * 2.0) / 2.0)
+            elif abs(ny) > 0.8:
+                y_count += 1
+                y_depths.add(round(cy_mm * 2.0) / 2.0)
+            elif abs(nx) > 0.8:
+                x_count += 1
+        sorted_z = sorted(z_depths)
+        sorted_y = sorted(y_depths)
+        return {
+            "z_axis_count": z_count,
+            "y_axis_count": y_count,
+            "x_axis_count": x_count,
+            "z_depths_mm": sorted_z,
+            "y_depths_mm": sorted_y,
+            "has_top_axis_circles": y_count > 0,
+            "has_multi_depth_z_bores": len(sorted_z) >= 2,
         }
 
     # ------------------------------------------------------------------
@@ -3391,6 +3506,291 @@ class SolidWorksEngine:
             except Exception:
                 pass
 
+    @staticmethod
+    def _match_annotation_for_diameter(
+        spec: BlueprintSpec,
+        d_mm: float,
+    ) -> Tuple[str, str]:
+        """Match a measured circular diameter (mm) against spec.drawing_annotations.
+
+        Returns `(thread_prefix, tolerance_or_suffix)` with empty strings if no clean match exists.
+        """
+        annotations = getattr(spec, "drawing_annotations", None) or []
+        for item in annotations:
+            val = getattr(item, "value_mm", None)
+            if val is None:
+                continue
+            try:
+                val_f = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val_f) or abs(val_f - d_mm) > 0.25:
+                continue
+            tol = sanitize_sw_note_text(str(getattr(item, "tolerance", "") or "").strip())
+            dim_type = str(getattr(item, "dim_type", "") or "").strip().lower()
+            lbl = sanitize_sw_note_text(str(getattr(item, "label", "") or "").strip())
+            thread_prefix = ""
+            if dim_type == "thread" or re.match(r"^M\d", lbl, flags=re.IGNORECASE):
+                m_thr = re.search(r"M\d+(?:\.\d+)?(?:\s*[xX×]\s*\d+(?:\.\d+)?)?", lbl)
+                if m_thr:
+                    thread_prefix = m_thr.group(0).replace("×", "x")
+            return (thread_prefix, tol)
+        return ("", "")
+
+    @staticmethod
+    def _extract_view_projection_matrix(view) -> Optional[Tuple[float, ...]]:
+        """Read and validate the 13-element ArrayData of `view.ModelToViewTransform`.
+
+        Returns None when the transform is missing, malformed, or has a degenerate view Z axis.
+        """
+        if view is None:
+            return None
+        try:
+            mt_raw = getattr(view, "ModelToViewTransform", None)
+            if mt_raw is None:
+                return None
+            mt = unwrap(mt_raw)
+            if mt is None:
+                return None
+            data = getattr(mt, "ArrayData", None)
+            if not isinstance(data, (tuple, list)) or len(data) < 13:
+                return None
+            vals = tuple(float(v) for v in data[:13])
+        except (TypeError, ValueError, Exception):
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        view_z_norm = math.sqrt(vals[2] * vals[2] + vals[5] * vals[5] + vals[8] * vals[8])
+        if view_z_norm <= 1e-6 or abs(vals[12]) <= 1e-9:
+            return None
+        return vals
+
+    @staticmethod
+    def _is_feature_already_dimmed(
+        seen_features: List[Tuple[Tuple[int, int, int], float]],
+        axis_bucket: Tuple[int, int, int],
+        dia_mm: float,
+    ) -> bool:
+        for prev_axis, prev_d in seen_features:
+            if prev_axis == axis_bucket and abs(prev_d - dia_mm) <= 0.15:
+                return True
+        return False
+
+    def _dimension_visible_view_entities(
+        self,
+        drw,
+        view,
+        view_rect_mm: Tuple[float, float, float, float],
+        allocator: _DimensionSlotAllocator,
+        spec: BlueprintSpec,
+        *,
+        preferred_side: str = "top",
+        max_groups: int = 8,
+        max_centermarks: int = 6,
+        seen_feature_keys: Optional[List[Tuple[Tuple[int, int, int], float]]] = None,
+    ) -> Tuple[int, Set[float]]:
+        """Create genuine SolidWorks associative dimensions & centermarks on face-on circular edges.
+
+        Filters out edge-on circles using `ModelToViewTransform`, deduplicates near/far through-hole
+        rims by projected `(sx_mm, sy_mm, d_mm)` keeping the front-most rim, and tracks distinct
+        `(axis_bucket, d_mm)` features across views to prevent double-counting.
+
+        Returns `(created_dim_count, dimensioned_diameters_mm)`.
+        """
+        if view is None or drw is None:
+            return (0, set())
+        m2v = self._extract_view_projection_matrix(view)
+        if m2v is None:
+            return (0, set())
+        view_z_norm = math.sqrt(m2v[2] * m2v[2] + m2v[5] * m2v[5] + m2v[8] * m2v[8])
+        scale_m2v = m2v[12]
+
+        created = 0
+        dimmed_dias: Set[float] = set()
+        seen_ent_ids: Set[int] = set()
+        # Deduplicate near/far rims of the same through-hole by projected (sx_mm, sy_mm, d_mm),
+        # keeping the rim closest to the camera (largest zs_mm).
+        rim_best: Dict[Tuple[float, float, float], Tuple[object, float, float, float, float, float, Tuple[int, int, int]]] = {}
+        vxc = (view_rect_mm[0] + view_rect_mm[2]) / 2.0
+        vyc = (view_rect_mm[1] + view_rect_mm[3]) / 2.0
+
+        try:
+            comps_raw = getattr(view, "GetVisibleComponents", None)
+            comps = self._safe_call_zero_arg(comps_raw) if comps_raw is not None else None
+            if not comps:
+                return (0, set())
+            for comp in comps:
+                if comp is None:
+                    continue
+                ents_fn = getattr(view, "GetVisibleEntities2", None)
+                if ents_fn is None:
+                    continue
+                ents = ents_fn(comp, 1)  # 1 = swViewEntityType_Edge
+                if not ents:
+                    continue
+                for ent in ents:
+                    if ent is None or id(ent) in seen_ent_ids:
+                        continue
+                    curve_raw = getattr(ent, "GetCurve", None)
+                    if curve_raw is None:
+                        continue
+                    curve = self._safe_call_zero_arg(curve_raw)
+                    if curve is None:
+                        continue
+                    is_circle_raw = getattr(curve, "IsCircle", None)
+                    if is_circle_raw is None or not bool(self._safe_call_zero_arg(is_circle_raw)):
+                        continue
+                    params_raw = getattr(curve, "CircleParams", None)
+                    if params_raw is None:
+                        continue
+                    params = self._safe_call_zero_arg(params_raw)
+                    if not isinstance(params, (tuple, list)) or len(params) < 7:
+                        continue
+                    try:
+                        cx_m, cy_m, cz_m = float(params[0]), float(params[1]), float(params[2])
+                        ax, ay, az = float(params[3]), float(params[4]), float(params[5])
+                        r_mm = float(params[6]) * 1000.0
+                    except (TypeError, ValueError):
+                        continue
+                    if not all(math.isfinite(v) for v in (cx_m, cy_m, cz_m, ax, ay, az, r_mm)):
+                        continue
+                    axis_norm = math.sqrt(ax * ax + ay * ay + az * az)
+                    if axis_norm <= 1e-6:
+                        continue
+                    vz = (ax * m2v[2] + ay * m2v[5] + az * m2v[8]) / (axis_norm * view_z_norm)
+                    if abs(vz) <= 0.85:
+                        continue
+                    d_mm = round(2.0 * r_mm, 2)
+                    if d_mm < 3.0:
+                        continue
+                    seen_ent_ids.add(id(ent))
+
+                    sx_mm = (scale_m2v * (cx_m * m2v[0] + cy_m * m2v[3] + cz_m * m2v[6]) + m2v[9]) * 1000.0
+                    sy_mm = (scale_m2v * (cx_m * m2v[1] + cy_m * m2v[4] + cz_m * m2v[7]) + m2v[10]) * 1000.0
+                    zs_mm = (scale_m2v * (cx_m * m2v[2] + cy_m * m2v[5] + cz_m * m2v[8]) + m2v[11]) * 1000.0
+                    dist = math.hypot(sx_mm - vxc, sy_mm - vyc)
+                    axis_bucket = (
+                        int(round(abs(ax) / axis_norm * 10.0)),
+                        int(round(abs(ay) / axis_norm * 10.0)),
+                        int(round(abs(az) / axis_norm * 10.0)),
+                    )
+                    rim_key = (round(sx_mm, 1), round(sy_mm, 1), round(d_mm, 1))
+                    prev = rim_best.get(rim_key)
+                    if prev is None or zs_mm > prev[4]:
+                        rim_best[rim_key] = (ent, d_mm, cx_m * 1000.0, cy_m * 1000.0, zs_mm, dist, axis_bucket)
+        except Exception as exc:
+            logger.debug("_dimension_visible_view_entities entity scan skipped: %s", exc)
+            return (0, set())
+
+        if not rim_best:
+            return (0, set())
+
+        circles: List[Tuple[object, float, float, float, float, Tuple[int, int, int]]] = [
+            (ent, d_mm, cx_mm, cy_mm, dist, axis_bucket)
+            for ent, d_mm, cx_mm, cy_mm, _zs_mm, dist, axis_bucket in rim_best.values()
+        ]
+
+        # Group identical/concentric diameters within 0.15 mm (per axis bucket)
+        groups: List[List[Tuple[object, float, float, float, float, Tuple[int, int, int]]]] = []
+        for entry in circles:
+            _ent, d_mm, _cx, _cy, _dist, ab = entry
+            placed = False
+            for grp in groups:
+                if grp[0][5] == ab and abs(grp[0][1] - d_mm) <= 0.15:
+                    grp.append(entry)
+                    placed = True
+                    break
+            if not placed:
+                groups.append([entry])
+
+        # Filter out features already dimensioned on another view sharing the same axis bucket
+        if seen_feature_keys is not None:
+            groups = [
+                grp
+                for grp in groups
+                if not self._is_feature_already_dimmed(
+                    seen_feature_keys,
+                    grp[0][5],
+                    round(sum(x[1] for x in grp) / len(grp), 2),
+                )
+            ]
+        if not groups:
+            return (0, set())
+
+        # Sort by engineering importance: largest distinct bores, medium holes, bolt hole patterns
+        groups.sort(key=lambda g: (-round(sum(x[1] for x in g) / len(g), 2), -len(g)))
+        selected_groups = groups[: max(1, int(max_groups))]
+
+        view_name = getattr(view, "Name", "")
+        if view_name:
+            try:
+                drw.ActivateView(view_name)
+            except Exception as exc:
+                logger.debug("ActivateView(%s) skipped: %s", view_name, exc)
+
+        centermark_count = 0
+        for grp in selected_groups:
+            rep_d = round(sum(x[1] for x in grp) / len(grp), 2)
+            grp_axis = grp[0][5]
+            # Pick entity closest to outer perimeter (farthest from view center)
+            chosen_ent = max(grp, key=lambda x: x[4])[0]
+            try:
+                drw.ClearSelection2(True)
+                sel_ok = bool(chosen_ent.Select4(False, None))
+            except Exception as exc:
+                logger.debug("Entity Select4 failed for D=%g: %s", rep_d, exc)
+                continue
+            if not sel_ok:
+                continue
+
+            thread_prefix, matched_tol = self._match_annotation_for_diameter(spec, rep_d)
+            count_prefix = f"{len(grp)}-" if len(grp) > 1 else ""
+            sample_txt = f"{count_prefix}{thread_prefix or f'Φ{rep_d:g}'}{(' ' + matched_tol) if matched_tol else ''}"
+            bw, bh = allocator.estimate_box(sample_txt, font_mm=3.0)
+            ax, ay = allocator.allocate(
+                view_rect_mm,
+                preferred_side,
+                bw,
+                bh,
+                gap_mm=6.0,
+                lane_step_mm=7.0,
+            )
+            tx_m = (ax + bw / 2.0) / 1000.0
+            ty_m = (ay - bh / 2.0) / 1000.0
+            try:
+                dd = drw.AddDimension2(tx_m, ty_m, 0.0)
+            except Exception as exc:
+                logger.debug("AddDimension2 failed for D=%g: %s", rep_d, exc)
+                dd = None
+            if dd is not None:
+                if self._is_bogus_angular_display_dim(dd):
+                    self._delete_display_dim(drw, dd)
+                    continue
+                try:
+                    prefix_txt = f"{count_prefix}{thread_prefix} " if thread_prefix else count_prefix
+                    if prefix_txt:
+                        dd.SetText(1, sanitize_sw_note_text(prefix_txt))
+                    if matched_tol:
+                        dd.SetText(2, sanitize_sw_note_text(f" {matched_tol}"))
+                except Exception as exc:
+                    logger.debug("DisplayDimension.SetText skipped for D=%g: %s", rep_d, exc)
+                self._active_assoc_dim_count += 1
+                created += 1
+                dimmed_dias.add(rep_d)
+                if seen_feature_keys is not None:
+                    seen_feature_keys.append((grp_axis, rep_d))
+
+            if centermark_count < max_centermarks:
+                try:
+                    drw.ClearSelection2(True)
+                    if bool(chosen_ent.Select4(False, None)):
+                        drw.InsertCenterMark3(0, False, False)
+                        centermark_count += 1
+                except Exception as exc:
+                    logger.debug("InsertCenterMark3 skipped for D=%g: %s", rep_d, exc)
+
+        return (created, dimmed_dias)
+
     def _create_gb_drawing(
         self,
         part_path: str,
@@ -4300,10 +4700,21 @@ class SolidWorksEngine:
                     iso_x_frac, iso_y_frac = (0.84, 0.75) if is_landscape_a4 else (0.84, 0.72)
 
                     want_side = True if view_plan is None else bool(view_plan.need_side_view)
-                    want_top = True if view_plan is None else bool(view_plan.need_top_view)
-                    want_sec = False if view_plan is None else bool(view_plan.need_section_aa)
+                    brep_axes = view_names.get("_brep_circle_axes")
+                    if view_plan is None:
+                        if isinstance(brep_axes, dict):
+                            want_top = bool(brep_axes.get("has_top_axis_circles", False))
+                            want_sec = bool(brep_axes.get("has_multi_depth_z_bores", False))
+                        else:
+                            want_top = True
+                            want_sec = False
+                    else:
+                        want_top = bool(view_plan.need_top_view)
+                        want_sec = bool(view_plan.need_section_aa)
 
-                    v_front = drw.CreateDrawViewFromModelView3(part_path, view_names["front"], (sh_w_mm * front_x_frac) / 1000.0, (sh_h_mm * front_y_frac) / 1000.0, 0.0)
+                    front_key = str(view_names.get("_preferred_front_key") or "front")
+                    front_model_view = view_names.get(front_key) or view_names["front"]
+                    v_front = drw.CreateDrawViewFromModelView3(part_path, front_model_view, (sh_w_mm * front_x_frac) / 1000.0, (sh_h_mm * front_y_frac) / 1000.0, 0.0)
                     sheet.SetScale(num, den, False, False)
                     if v_front:
                         v_front.UseSheetScale = 1
@@ -4326,28 +4737,62 @@ class SolidWorksEngine:
                             v_top.UseSheetScale = 1
                             tracked_views["top"] = v_top
                     v_sec_custom = None
+                    sec_axis_used = "vertical"
+                    sec_pos_x = sh_w_mm * right_x_frac
+                    sec_pos_y = sh_h_mm * (0.40 if is_landscape_a4 else 0.35)
                     if want_sec and v_front:
                         try:
                             drw.ActivateView(v_front.Name)
-                            sec_axis = (view_plan.section_axis if view_plan else "vertical").lower()
+                            sec_axis_used = (view_plan.section_axis if view_plan else "vertical").lower()
                             sec_off_m = (view_plan.section_offset_mm if view_plan else 0.0) / 1000.0
-                            span_m = (max(bbox) / 2.0 + 8.0) / 1000.0 if bbox else 0.04
-                            if "horiz" in sec_axis:
-                                drw.SketchManager.CreateLine(-span_m, sec_off_m, 0.0, span_m, sec_off_m, 0.0)
-                                sec_pos_x = sh_w_mm * front_x_frac
-                                sec_pos_y = sh_h_mm * (0.42 if not want_top else 0.24)
+                            if bbox_raw and len(bbox_raw) >= 6:
+                                cx_m = (float(bbox_raw[0]) + float(bbox_raw[3])) / 2000.0
+                                cy_m = (float(bbox_raw[1]) + float(bbox_raw[4])) / 2000.0
                             else:
-                                drw.SketchManager.CreateLine(sec_off_m, -span_m, 0.0, sec_off_m, span_m, 0.0)
-                                sec_pos_x = sh_w_mm * (0.60 if not want_side else 0.60)
-                                sec_pos_y = sh_h_mm * (0.44 if want_side else front_y_frac)
+                                cx_m, cy_m = 0.0, 0.0
+                            span_m = (max(bbox) / 2.0 + 8.0) / 1000.0 if bbox else 0.04
+                            if "horiz" in sec_axis_used:
+                                drw.SketchManager.CreateLine(
+                                    cx_m - span_m, cy_m + sec_off_m, 0.0,
+                                    cx_m + span_m, cy_m + sec_off_m, 0.0,
+                                )
+                                sec_pos_x = sh_w_mm * front_x_frac
+                                sec_pos_y = sh_h_mm * (0.40 if not want_top else 0.22)
+                            else:
+                                drw.SketchManager.CreateLine(
+                                    cx_m + sec_off_m, cy_m - span_m, 0.0,
+                                    cx_m + sec_off_m, cy_m + span_m, 0.0,
+                                )
+                                sec_pos_x = sh_w_mm * right_x_frac
+                                if want_side:
+                                    sec_pos_y = sh_h_mm * (0.40 if is_landscape_a4 else 0.35)
+                                else:
+                                    sec_pos_y = sh_h_mm * front_y_frac
                             v_sec_custom = drw.CreateSectionViewAt5(sec_pos_x / 1000.0, sec_pos_y / 1000.0, 0.0, "A", 0, None, 0.0)
                             if v_sec_custom:
                                 v_sec_custom.UseSheetScale = 1
                                 tracked_views["section_aa"] = v_sec_custom
-                                logs.append(f"已按视图规划创建 A-A 剖视图 ({sec_axis})")
+                                logs.append(f"已按视图规划创建 A-A 剖视图 ({sec_axis_used})")
                         except Exception as exc:
                             logger.debug("Optional custom section A-A skipped: %s", exc)
                             logs.append(f"提示：A-A 剖视图自动创建跳过 ({exc})")
+                        # Graceful fallback to hidden-lines-visible Right View if section failed
+                        if v_sec_custom is None and v_right is None:
+                            try:
+                                v_right = drw.CreateUnfoldedViewAt3((sh_w_mm * right_x_frac) / 1000.0, (sh_h_mm * right_y_frac) / 1000.0, 0.0, False)
+                                if v_right:
+                                    v_right.UseSheetScale = 1
+                                    tracked_views["right"] = v_right
+                                    v_right.SetDisplayMode4(False, 1, False, True, False)
+                                    logs.append("提示：A-A 剖视图未生成，已回退至含隐藏线右视图")
+                            except Exception as exc:
+                                logger.debug("Fallback hidden-lines right view skipped: %s", exc)
+                        elif v_sec_custom is None and v_right is not None:
+                            try:
+                                v_right.SetDisplayMode4(False, 1, False, True, False)
+                            except Exception as exc:
+                                logger.debug("Existing v_right hidden-lines toggle skipped: %s", exc)
+                    v_sec = v_sec_custom or v_sec
                     v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                     if v_iso:
                         v_iso.ScaleDecimal = min(0.55, scale_dec * 0.75)
@@ -4357,6 +4802,8 @@ class SolidWorksEngine:
                     custom_non_rev_outlines["front"] = self._get_view_outline_mm(v_front)
                     custom_non_rev_outlines["right"] = self._get_view_outline_mm(v_right)
                     custom_non_rev_outlines["top"] = self._get_view_outline_mm(v_top)
+                    if v_sec_custom:
+                        custom_non_rev_outlines["section_aa"] = self._get_view_outline_mm(v_sec_custom)
                     if bbox:
                         dx_f, dy_f, dz_f = bbox
                         view_fallback_rects["front"] = _fallback_view_rect(sh_w_mm * front_x_frac, sh_h_mm * front_y_frac, dx_f * scale_dec / 2.0, dy_f * scale_dec / 2.0)
@@ -4364,8 +4811,14 @@ class SolidWorksEngine:
                             view_fallback_rects["right"] = _fallback_view_rect(sh_w_mm * right_x_frac, sh_h_mm * right_y_frac, dz_f * scale_dec / 2.0, dy_f * scale_dec / 2.0)
                         if v_top:
                             view_fallback_rects["top"] = _fallback_view_rect(sh_w_mm * top_x_frac, sh_h_mm * top_y_frac, dx_f * scale_dec / 2.0, dz_f * scale_dec / 2.0)
+                        if v_sec_custom:
+                            sec_hw = (dx_f if "horiz" in sec_axis_used else dz_f) * scale_dec / 2.0
+                            sec_hh = (dz_f if "horiz" in sec_axis_used else dy_f) * scale_dec / 2.0
+                            view_fallback_rects["section_aa"] = _fallback_view_rect(sec_pos_x, sec_pos_y, sec_hw, sec_hh)
                     else:
                         view_fallback_rects["front"] = _fallback_view_rect(sh_w_mm * front_x_frac, sh_h_mm * front_y_frac, 26.0, 22.0)
+                        if v_sec_custom:
+                            view_fallback_rects["section_aa"] = _fallback_view_rect(sec_pos_x, sec_pos_y, 26.0, 22.0)
 
                     if bbox_raw and bbox:
                         xmin_b, ymin_b, zmin_b, xmax_b, ymax_b, zmax_b = bbox_raw
@@ -4576,7 +5029,30 @@ class SolidWorksEngine:
                 or resolved_view_rects.get("right")
                 or (sh_w_mm * 0.20, sh_h_mm * 0.55, sh_w_mm * 0.52, sh_h_mm * 0.80)
             )
-            callout_lines: List[Tuple[str, str, str]] = []
+            dimmed_entity_dias: Set[float] = set()
+            seen_feature_keys: List[Tuple[Tuple[int, int, int], float]] = []
+            if spec.category == "custom_script":
+                for vk_dim, vobj_dim, pref_side in (
+                    ("front", v_front, "top"),
+                    ("top", v_top, "bottom"),
+                    ("right", v_right, "right"),
+                    ("section_aa", v_sec, "right"),
+                ):
+                    if vobj_dim is None:
+                        continue
+                    vrect_dim = resolved_view_rects.get(vk_dim, default_anchor_rect)
+                    _cnt, dset = self._dimension_visible_view_entities(
+                        drw,
+                        vobj_dim,
+                        vrect_dim,
+                        allocator,
+                        spec,
+                        preferred_side=pref_side,
+                        seen_feature_keys=seen_feature_keys,
+                    )
+                    dimmed_entity_dias.update(dset)
+
+            callout_lines: List[Tuple[str, str, str, Optional[float]]] = []
             for item in ann_items:
                 if item.dim_type == "roughness":
                     continue
@@ -4593,46 +5069,74 @@ class SolidWorksEngine:
                     full_lbl = f"{full_lbl} {tol}"
                 if note_part and note_part not in full_lbl:
                     full_lbl = f"{full_lbl} ({note_part})"
-                callout_lines.append((item.view or "front", item.dim_type or "linear", full_lbl))
+                raw_val = getattr(item, "value_mm", None)
+                val_f = float(raw_val) if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and math.isfinite(float(raw_val)) else None
+                callout_lines.append((item.view or "front", item.dim_type or "linear", full_lbl, val_f))
 
             ann_font_mm = 2.6 if use_a3 else 2.4
             placed_note_items = 0
-            # Emit up to 10 concise individual callout notes around matching views, then pack any overflow into a tidy block
             if spec.category == "custom_script" and callout_lines:
-                indiv_limit = 10
-                preferred_sides = ("top", "right", "bottom", "left")
-                for idx_c, (vw_key, _dt, txt) in enumerate(callout_lines[:indiv_limit]):
-                    v_rect = resolved_view_rects.get(vw_key.lower(), default_anchor_rect)
-                    bw, bh = allocator.estimate_box(txt, font_mm=ann_font_mm)
-                    ax, ay = allocator.allocate(
-                        v_rect,
-                        preferred_sides[idx_c % len(preferred_sides)],
-                        bw,
-                        bh,
-                        gap_mm=4.0,
-                        lane_step_mm=6.0,
-                    )
-                    self._add_note(drw, txt, ax, ay, font_mm=ann_font_mm)
-                    placed_note_items += 1
-                overflow = callout_lines[indiv_limit:]
-                if overflow:
-                    ov_lines = ["补充标注："] + [f"- {txt}" for _, _, txt in overflow]
-                    ov_text = "\n".join(wrap_tech_notes_lines(ov_lines, max_cjk_cols=24, max_total_lines=16))
-                    bw, bh = allocator.estimate_box(ov_text, font_mm=ann_font_mm)
-                    ax, ay = allocator.allocate(
-                        default_anchor_rect,
-                        "right",
-                        bw,
-                        bh,
-                        gap_mm=6.0,
-                        lane_step_mm=6.0,
-                    )
-                    self._add_note(drw, ov_text, ax, ay, font_mm=ann_font_mm)
-                    placed_note_items += len(overflow)
+                if self._active_assoc_dim_count >= 4:
+                    # Suppress scattered bare floating notes when genuine associative dims succeeded
+                    remaining_notes: List[str] = []
+                    for _vw_key, dt_key, txt, val_f in callout_lines:
+                        if val_f is not None and dt_key.lower() in ("diameter", "radius"):
+                            chk_d = val_f if dt_key.lower() == "diameter" else (2.0 * val_f)
+                            if any(abs(chk_d - dd_val) <= 0.25 for dd_val in dimmed_entity_dias):
+                                continue
+                        remaining_notes.append(txt)
+                    if remaining_notes:
+                        block_lines = ["关键加工特征说明："] + [f"- {txt}" for txt in remaining_notes]
+                        block_text = "\n".join(
+                            wrap_tech_notes_lines(block_lines, max_cjk_cols=26, max_total_lines=16)
+                        )
+                        bw, bh = allocator.estimate_box(block_text, font_mm=ann_font_mm)
+                        ax, ay = allocator.allocate(
+                            default_anchor_rect,
+                            "right",
+                            bw,
+                            bh,
+                            gap_mm=6.0,
+                            lane_step_mm=6.0,
+                        )
+                        self._add_note(drw, block_text, ax, ay, font_mm=ann_font_mm)
+                        placed_note_items = len(remaining_notes)
+                else:
+                    # Fallback when fewer than 4 real associative dimensions were created
+                    indiv_limit = 10
+                    preferred_sides = ("top", "right", "bottom", "left")
+                    for idx_c, (vw_key, _dt, txt, _vf) in enumerate(callout_lines[:indiv_limit]):
+                        v_rect = resolved_view_rects.get(vw_key.lower(), default_anchor_rect)
+                        bw, bh = allocator.estimate_box(txt, font_mm=ann_font_mm)
+                        ax, ay = allocator.allocate(
+                            v_rect,
+                            preferred_sides[idx_c % len(preferred_sides)],
+                            bw,
+                            bh,
+                            gap_mm=4.0,
+                            lane_step_mm=6.0,
+                        )
+                        self._add_note(drw, txt, ax, ay, font_mm=ann_font_mm)
+                        placed_note_items += 1
+                    overflow = callout_lines[indiv_limit:]
+                    if overflow:
+                        ov_lines = ["补充标注："] + [f"- {txt}" for _, _, txt, _vf in overflow]
+                        ov_text = "\n".join(wrap_tech_notes_lines(ov_lines, max_cjk_cols=24, max_total_lines=16))
+                        bw, bh = allocator.estimate_box(ov_text, font_mm=ann_font_mm)
+                        ax, ay = allocator.allocate(
+                            default_anchor_rect,
+                            "right",
+                            bw,
+                            bh,
+                            gap_mm=6.0,
+                            lane_step_mm=6.0,
+                        )
+                        self._add_note(drw, ov_text, ax, ay, font_mm=ann_font_mm)
+                        placed_note_items += len(overflow)
             elif callout_lines:
                 # For parametric views that already have live associative dimensions, place a compact checklist note only when explicit AI annotations were supplied
                 if getattr(spec, "drawing_annotations", None):
-                    ov_lines = ["标注清单："] + [f"- {txt}" for _, _, txt in callout_lines]
+                    ov_lines = ["标注清单："] + [f"- {txt}" for _, _, txt, _vf in callout_lines]
                     ov_text = "\n".join(wrap_tech_notes_lines(ov_lines, max_cjk_cols=24, max_total_lines=14))
                     bw, bh = allocator.estimate_box(ov_text, font_mm=ann_font_mm)
                     ax, ay = allocator.allocate(
@@ -4754,6 +5258,8 @@ class SolidWorksEngine:
         pdf_path = str(drws_dir / f"{base_name}.pdf") if self.cfg.export_pdf else ""
         dwg_path = str(drws_dir / f"{base_name}.dwg") if self.cfg.export_dwg else ""
         prev_3d = str(prev_dir / f"{base_name}{prev_suffix}_3d.png")
+        prev_3d_back = str(prev_dir / f"{base_name}{prev_suffix}_3d_back.png")
+        actual_prev_3d_back = ""
         prev_drw = str(prev_dir / f"{base_name}{prev_suffix}_drw.png") if need_drw else ""
 
         try:
@@ -4850,7 +5356,78 @@ class SolidWorksEngine:
                         emit(f"警告：检测到 {unconsumed_sketches} 个未消耗草图（可能有切除/拉伸未切入实体）")
                     self._save_doc_silent(doc, actual_part_path, logs)
                     doc_title = self._safe_get_doc_title(doc, fallback=doc_title)
+
+                    # Collect bounding box & B-Rep edge orientation BEFORE preview swap & drawing creation
+                    bbox_raw_mm = None
+                    try:
+                        pb = doc.GetPartBox(True)
+                        if pb and len(pb) >= 6:
+                            bbox_raw_mm = tuple(float(v) * 1000.0 for v in pb[:6])
+                            view_names["_bbox_raw_mm"] = bbox_raw_mm
+                            view_names["_bbox_mm"] = (
+                                abs(pb[3] - pb[0]) * 1000.0,
+                                abs(pb[4] - pb[1]) * 1000.0,
+                                abs(pb[5] - pb[2]) * 1000.0,
+                            )
+                    except Exception as exc:
+                        logger.debug("GetPartBox skipped: %s", exc)
+
+                    preferred_front_key = self._select_preferred_front_view_key(doc, bbox_raw_mm)
+                    view_names["_preferred_front_key"] = preferred_front_key
+                    view_names["_brep_circle_axes"] = self._inspect_brep_circle_axes(doc)
+
                     prev_3d = self._export_preview_png(doc, prev_3d, "3D 模型", logs)
+                    if not self.cfg.sw_headless_mode or self.cfg.sw_export_previews_in_headless:
+                        try:
+                            av_raw = getattr(doc, "ActiveView", None)
+                            if av_raw is None:
+                                av = None
+                            elif callable(getattr(av_raw, "RotateAboutCenter", None)):
+                                av = av_raw
+                            else:
+                                av = self._safe_call_zero_arg(av_raw)
+                            if av is not None and callable(getattr(av, "RotateAboutCenter", None)):
+                                try:
+                                    av.RotateAboutCenter(0.0, math.pi)
+                                    try:
+                                        _ = unwrap(doc.ViewZoomtofit2)
+                                    except Exception as z_exc:
+                                        logger.debug("Back-view ViewZoomtofit2 skipped: %s", z_exc)
+                                    actual_prev_3d_back = self._export_preview_png(
+                                        doc, prev_3d_back, "3D 模型背面", logs
+                                    )
+                                finally:
+                                    try:
+                                        doc.ShowNamedView2(view_names["iso"], 7)
+                                        _ = unwrap(doc.ViewZoomtofit2)
+                                    except Exception as r_exc:
+                                        logger.debug("Restore iso view after back preview skipped: %s", r_exc)
+                        except Exception as exc:
+                            logger.debug("Dual-angle back 3D preview export skipped: %s", exc)
+                            logs.append(f"[警告] 导出 3D 背面预览失败（已忽略，不影响 CAD 输出）: {exc}")
+                            actual_prev_3d_back = ""
+
+                    # If -Z has richer circular features than +Z, swap PNGs so primary preview shows the machined face
+                    if (
+                        preferred_front_key == "back"
+                        and prev_3d
+                        and actual_prev_3d_back
+                        and os.path.isfile(prev_3d)
+                        and os.path.isfile(actual_prev_3d_back)
+                    ):
+                        try:
+                            swap_tmp = str(prev_dir / f".{base_name}{prev_suffix}_3d_swap.tmp.png")
+                            os.replace(prev_3d, swap_tmp)
+                            try:
+                                os.replace(actual_prev_3d_back, prev_3d)
+                            except Exception:
+                                os.replace(swap_tmp, prev_3d)
+                                raise
+                            os.replace(swap_tmp, actual_prev_3d_back)
+                            logs.append("已自动优选背面(-Z)作为主视图与主 3D 预览角度")
+                        except Exception as exc:
+                            logger.debug("Swapping front/back 3D preview PNGs skipped: %s", exc)
+
                     if step_path:
                         self._save_doc_silent(doc, step_path, logs)
                         emit(f"已导出 3D STEP: {Path(step_path).name}")
@@ -4859,7 +5436,7 @@ class SolidWorksEngine:
                     else:
                         emit(f"已完成 3D 建模计算 (质量 {mass_kg:.3f} kg，按配置未保留 .SLDPRT)")
 
-                    # Collect feature list & bounding box before closing part
+                    # Collect feature list before closing part
                     feats = []
                     f = unwrap(doc.FirstFeature)
                     while f is not None:
@@ -4868,17 +5445,6 @@ class SolidWorksEngine:
                             feats.append(f"{f.Name}({ft})")
                         f = unwrap(f.GetNextFeature)
                     view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
-                    try:
-                        pb = doc.GetPartBox(True)
-                        if pb and len(pb) >= 6:
-                            view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
-                            view_names["_bbox_mm"] = (
-                                abs(pb[3] - pb[0]) * 1000.0,
-                                abs(pb[4] - pb[1]) * 1000.0,
-                                abs(pb[5] - pb[2]) * 1000.0,
-                            )
-                    except Exception as exc:
-                        logger.debug("GetPartBox skipped: %s", exc)
 
                     # Create GB drawing only if at least one drawing output (.SLDDRW / .pdf / .dwg) is enabled!
                     if need_drw:
@@ -4905,6 +5471,7 @@ class SolidWorksEngine:
             pdf_path=pdf_path,
             dwg_path=dwg_path,
             preview_3d_path=prev_3d,
+            preview_3d_back_path=actual_prev_3d_back,
             preview_drw_path=prev_drw,
             calculated_mass_kg=mass_kg,
             features=feats,
@@ -5018,16 +5585,19 @@ class SolidWorksEngine:
                     except Exception:
                         view_names = {
                             "front": "*前视",
+                            "back": "*后视",
                             "left": "*左视",
                             "right": "*右视",
                             "top": "*上视",
                             "iso": "*等轴测",
                         }
                     view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
+                    bbox_raw_mm = None
                     try:
                         pb = doc.GetPartBox(True)
                         if pb and len(pb) >= 6:
-                            view_names["_bbox_raw_mm"] = tuple(float(v) * 1000.0 for v in pb[:6])
+                            bbox_raw_mm = tuple(float(v) * 1000.0 for v in pb[:6])
+                            view_names["_bbox_raw_mm"] = bbox_raw_mm
                             view_names["_bbox_mm"] = (
                                 abs(pb[3] - pb[0]) * 1000.0,
                                 abs(pb[4] - pb[1]) * 1000.0,
@@ -5035,6 +5605,8 @@ class SolidWorksEngine:
                             )
                     except Exception as exc:
                         logger.debug("GetPartBox skipped in rebuild_drawing_only: %s", exc)
+                    view_names["_preferred_front_key"] = self._select_preferred_front_view_key(doc, bbox_raw_mm)
+                    view_names["_brep_circle_axes"] = self._inspect_brep_circle_axes(doc)
 
                     emit(f"正在重新生成国标 2D 工程图 ({spec.recommended_sheet_size}, {spec.recommended_scale})...")
                     actual_drw_png = self._create_gb_drawing(

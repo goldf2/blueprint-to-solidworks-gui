@@ -17,6 +17,32 @@ from mfg_quote.models import (
 from mfg_quote.scheduler import build_production_schedule
 
 
+_CUTTING_WORKCENTERS = frozenset({
+    "下料切割",
+    "车削",
+    "铣削/CNC",
+    "大型龙门镗铣",
+    "钻攻插槽",
+    "精密磨削",
+})
+
+_CAST_IRON_GRADE_TOKENS = (
+    "HT150", "HT200", "HT250", "HT300",
+    "QT400", "QT450", "QT500", "QT600",
+    "FC150", "FC200", "FC250", "FC300",
+    "FCD400", "FCD450", "FCD500", "FCD600", "FCD700",
+    "GA350", "GG25", "GGG50",
+    "铸铁", "球墨", "灰铁",
+)
+
+
+def _is_cast_iron_part(part: PartItem) -> bool:
+    if "铸铁" in (part.category or ""):
+        return True
+    mat_up = (part.material or "").strip().upper()
+    return any(tok in mat_up for tok in _CAST_IRON_GRADE_TOKENS)
+
+
 def _mins(minutes: float) -> float:
     """Convert shop minutes into hours rounded to 4 decimals (0.1-min round-trip safe)."""
     return round(max(0.0, minutes) / 60.0, 4)
@@ -124,10 +150,22 @@ def compute_blank_spec_and_weight(
             blank_wt = round(max(eff_wt * 1.12, min(cyl_wt, cap_wt)), 3)
             return f"{mat} 圆钢 Ø{stock_d:.0f}×{stock_l:.0f}", blank_wt
 
-    # 6. Gear / Star Wheel (round bar slice / forging blank)
+    # 6. Gear / Star Wheel / Spiral Bevel Gear
     if ptype == "gear":
         od = dims.get("outer_d", 0.0)
-        thk = dims.get("thickness_mm", 0.0)
+        thk = dims.get("thickness_mm") or dims.get("height_mm") or dims.get("total_length", 0.0)
+        is_cast = _is_cast_iron_part(part)
+        if is_cast:
+            blank_wt = round(max(eff_wt * 1.25, 0.5), 3)
+            if od > 0 and thk > 0:
+                return f"{mat} 砂型铸造齿坯 Ø{od + 10:.0f}×{thk + 8:.0f}", blank_wt
+            return f"{mat} 砂型铸造齿坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+        if subtype == "spiral_bevel_gear":
+            blank_wt = round(max(eff_wt * 1.30, 0.3), 3)
+            if od > 0 and thk > 0:
+                stock_d = _round_up_stock(od + 8.0, 5.0)
+                return f"{mat} 模锻件/圆钢锻坯 Ø{stock_d:.0f}×{thk + 6:.0f}", blank_wt
+            return f"{mat} 模锻件齿坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
         if od > 0 and thk > 0:
             stock_d = _round_up_stock(od + 6.0, 5.0)
             stock_t = thk + 3.0
@@ -176,11 +214,48 @@ def compute_blank_spec_and_weight(
             blank_wt = round(max(eff_wt * 1.05, min(rect_wt, max_nesting)), 3)
             return f"{mat} 钢板/扁钢 t{bt:.0f}×{bl:.0f}×{bw:.0f}", blank_wt
 
-    # 8. Housing / Bracket / Split Bearing Pedestal
+    # 8. Cast Housing / Heavy Bracket / Brake Seat
+    if ptype == "cast_housing":
+        lx = dims.get("length_mm", 0.0)
+        wy = dims.get("width_mm", 0.0)
+        hz = dims.get("height_mm") or dims.get("thickness_mm", 0.0)
+        blank_wt = round(max(eff_wt * 1.25, 0.5), 3)
+        if lx > 0 and wy > 0 and hz > 0:
+            return f"{mat} 砂型铸造毛坯 {lx + 12:.0f}×{wy + 12:.0f}×{hz + 12:.0f}", blank_wt
+        return f"{mat} 砂型铸造毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+
+    # 8b. Slide Plate / Guideway Block
+    if ptype == "slide_guide":
+        lx = dims.get("length_mm", 0.0)
+        wy = dims.get("width_mm", 0.0)
+        tz = dims.get("thickness_mm") or dims.get("height_mm", 0.0)
+        if _is_cast_iron_part(part):
+            blank_wt = round(max(eff_wt * 1.22, 0.5), 3)
+            if lx > 0 and wy > 0 and tz > 0:
+                return f"{mat} 铸造毛坯 {lx + 10:.0f}×{wy + 10:.0f}×{tz + 8:.0f}", blank_wt
+            return f"{mat} 铸造毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+        blank_wt = round(max(eff_wt * 1.18, 0.3), 3)
+        if lx > 0 and wy > 0 and tz > 0:
+            return f"{mat} 钢板/扁钢坯 {lx + 8:.0f}×{wy + 8:.0f}×{tz + 4:.0f}", blank_wt
+        return f"{mat} 锻坯/厚板毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+
+    # 8c. Cam / Rocker / Link
+    if ptype == "cam_rocker":
+        blank_wt = round(max(eff_wt * 1.25, 0.2), 3)
+        if _is_cast_iron_part(part):
+            return f"{mat} 砂型铸造毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+        return f"{mat} 模锻件/厚板毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+
+    # 8d. Housing / Bracket / Split Bearing Pedestal
     if ptype == "housing":
         lx = dims.get("length_mm", 0.0)
         wy = dims.get("width_mm", 0.0)
         tz = dims.get("thickness_mm", 0.0)
+        if _is_cast_iron_part(part):
+            blank_wt = round(max(eff_wt * 1.25, 0.5), 3)
+            if lx > 0 and wy > 0 and tz > 0:
+                return f"{mat} 砂型铸造毛坯 {lx + 10:.0f}×{wy + 10:.0f}×{tz + 10:.0f}", blank_wt
+            return f"{mat} 砂型铸造毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
         if lx > 0 and wy > 0 and tz > 0:
             bl, bw, bt = lx + 6.0, wy + 6.0, tz + 6.0
             blk_wt = bl * bw * bt * mat_density_g_mm3
@@ -198,8 +273,10 @@ def compute_blank_spec_and_weight(
     # Fallback when geometry dims are genuinely absent
     ratio = rates.resolve_blank_ratio(part.category, ptype, mat)
     blank_wt = round(max(eff_wt * ratio, 0.02), 3)
-    if "铸铁" in part.category or "HT250" in mat.upper():
-        return f"{mat} 铸造毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
+    if mat_preset.default_blank_form:
+        return f"{mat} {mat_preset.default_blank_form}（估算毛重 {blank_wt:.2f} kg）", blank_wt
+    if _is_cast_iron_part(part):
+        return f"{mat} 砂型铸造毛坯（估算毛重 {blank_wt:.2f} kg）", blank_wt
     if ptype == "shaft_revolve":
         return f"{mat} 圆钢棒料（估算毛重 {blank_wt:.2f} kg）", blank_wt
     return f"{mat} 钢板/型坯下料（估算毛重 {blank_wt:.2f} kg）", blank_wt
@@ -279,9 +356,9 @@ def _needs_precision_grinding(part: PartItem) -> bool:
     if part.part_type == "pulley":
         return False
     if part.part_type == "shaft_revolve":
-        return any(tok in blob for tok in ("Ra1.6", "Ra0.8", "h6", "k6", "js6", "42HRC", "48HRC", "外圆磨"))
+        return any(tok in blob for tok in ("Ra1.6", "Ra0.8", "h6", "k6", "js6", "42HRC", "48HRC", "CARB", "HF52", "渗碳", "高频", "外圆磨"))
     if part.part_type == "gear":
-        return any(tok in blob for tok in ("Ra1.6", "42HRC", "48HRC", "磨"))
+        return any(tok in blob for tok in ("Ra1.6", "42HRC", "48HRC", "CARB", "HF52", "渗碳", "高频", "磨"))
     if part.part_type == "plate":
         # 42212/01 has T265 but notes say faces are finished after welding (not ground before welding)
         if part.drawing_no == "42212/01":
@@ -357,6 +434,12 @@ def generate_process_route(
     remark_blob = f"{part.orig_process_type} {part.orig_remarks} {part.features_summary} {' '.join(part.tech_notes)}"
     clamp_f = _batch_clamp_factor(part.qty)
 
+    mat_preset = (
+        None
+        if part.is_weldment_parent
+        else rates.resolve_material_preset(part.material, part.category, part.part_type)
+    )
+
     steps: List[ProcessStep] = []
     sn = 10
 
@@ -380,6 +463,11 @@ def generate_process_route(
         resolved_equip = equip or (
             eq_preset.name if eq_preset is not None else rates.get_workcenter(wc).equipment_label
         )
+        scaled_run_m = (
+            round(run_m * mat_preset.machinability_factor, 2)
+            if (mat_preset is not None and resolved_wc in _CUTTING_WORKCENTERS)
+            else run_m
+        )
         steps.append(
             ProcessStep(
                 step_no=sn,
@@ -390,7 +478,7 @@ def generate_process_route(
                 description=desc,
                 step_type="inhouse",
                 setup_hours=_mins(setup_m),
-                run_hours_per_unit=_mins(run_m),
+                run_hours_per_unit=_mins(scaled_run_m),
             )
         )
         sn += 10
@@ -806,59 +894,374 @@ def generate_process_route(
                 run_m=round(max(14.0, (10.0 + wt * 11.0) * clamp_f), 1),
                 equip_code="EQ-GRIND-CYL",
             )
-        add_sf_if_needed()
+        if part.surface_finish:
+            add_sf_if_needed()
+        elif wt >= 0.5 and part.heat_treatment:
+            add(
+                "螺纹与关键尺寸终检、去毛刺及防锈涂油",
+                "装配调试",
+                "去毛刺清理铁屑，用通止规/千分尺全检关键轴颈与螺纹尺寸，涂防锈油入库。",
+                setup_m=6.0,
+                run_m=round(max(6.0, (5.0 + wt * 2.0) * clamp_f), 1),
+                equip_code="EQ-ASM",
+            )
 
     # =========================================================================
-    # Archetype 4: Gears & Star Wheels (42232, 42234)
+    # Archetype 4: Gears, Spiral Bevel Gears & Star Wheels
     # =========================================================================
     elif ptype == "gear":
-        teeth = int(dims.get("tooth_count", 16))
+        teeth = int(dims.get("gear_teeth") or dims.get("tooth_count") or 16)
         od = dims.get("outer_d", 100.0)
+        is_cast_gear = _is_cast_iron_part(part)
+        has_kw = dims.get("keyway_count", 0) > 0 or dims.get("keyway", 0) > 0
+        hole_cnt = int(dims.get("hole_count", 0))
+
+        if subtype == "spiral_bevel_gear":
+            add(
+                "模锻齿坯正火检验与端面基准准备",
+                "下料切割",
+                f"核验 {part.material} 锻坯材质及余量，清理氧化皮并准备车削装夹基准。",
+                setup_m=12.0,
+                run_m=round(max(6.0, 5.0 + wt * 2.5), 1),
+                equip_code="EQ-SAW",
+            )
+            add(
+                f"粗精车基准端面、内孔及锥面齿坯",
+                "车削",
+                "粗精车定位端面、基准内孔、外圆及螺旋锥齿锥角面，留渗碳/研齿余量。",
+                setup_m=25.0,
+                run_m=round(max(24.0, 18.0 + wt * 14.0), 1),
+                equip_code="EQ-LATHE-CNC",
+            )
+            add(
+                f"螺旋锥齿轮铣齿加工（{teeth} 齿）",
+                "铣削/CNC",
+                f"按图参数加工蜗线斜齿/弧齿锥齿轮 {teeth} 齿齿形，检验齿向与啮合印痕。",
+                setup_m=45.0,
+                run_m=round(max(55.0, 35.0 + teeth * 2.8 + wt * 12.0), 1),
+                equip_code="EQ-VMC850",
+            )
+            add(
+                "插削内孔键槽、钻攻紧定孔与齿端倒角去毛刺",
+                "钻攻插槽",
+                "插削内孔键槽并清理齿端尖边毛刺，加工油孔/紧定孔。" + (f"（含 {hole_cnt} 处孔）" if hole_cnt else ""),
+                setup_m=18.0,
+                run_m=round(max(16.0, 12.0 + hole_cnt * 3.0 + (12.0 if has_kw else 0.0)), 1),
+                equip_code="EQ-SLOTTER" if has_kw else "EQ-DRILL",
+            )
+            add_ht_if_needed()  # CARB60 carburizing strictly BEFORE finish grinding/lapping
+            add(
+                "热后精磨内孔端面与配对研齿",
+                "精密磨削",
+                "渗碳淬火后精磨基准内孔与定位端面至 Ra0.8/Ra1.6，进行齿面研磨配对检查接触区。",
+                setup_m=30.0,
+                run_m=round(max(30.0, 22.0 + wt * 10.0), 1),
+                equip_code="EQ-GRIND-CYL",
+            )
+            if part.surface_finish:
+                add_sf_if_needed()
+            else:
+                add(
+                    "清洗退磁、涂防锈油与终检",
+                    "装配调试",
+                    "清洗切屑与研磨膏、退磁检测硬度与啮合印痕，涂防锈油包装。",
+                    setup_m=8.0,
+                    run_m=round(max(10.0, 8.0 + wt * 1.5), 1),
+                    equip_code="EQ-ASM",
+                )
+        elif is_cast_gear:
+            add(
+                "铸造齿坯清砂检验与时效去应力",
+                "下料切割",
+                f"检验 {part.material} 铸造齿坯无气孔缩松及夹砂，清理飞边毛刺并自然/振动时效消除铸造应力。",
+                setup_m=20.0,
+                run_m=round(max(18.0, 10.0 + wt * 0.8), 1),
+                equip_code="EQ-SAW",
+            )
+            add(
+                "粗精车端面、齿顶圆外圆及中心基准孔",
+                "车削",
+                "找正铸坯粗精车双端面、轮毂、齿顶圆及中心基准内孔至图纸公差与同轴度。",
+                setup_m=35.0,
+                run_m=round(max(45.0, 30.0 + wt * 2.2), 1),
+                equip_code="EQ-LATHE-CNC",
+            )
+            add(
+                f"滚齿/插齿粗精加工齿形（{teeth} 齿）",
+                "铣削/CNC",
+                f"以基准孔及端面定位滚削/插削 {teeth} 齿齿形，检验齿距累积误差与公法线长度。",
+                setup_m=45.0,
+                run_m=round(max(70.0, 40.0 + teeth * 2.5 + wt * 2.0), 1),
+                equip_code="EQ-VMC850",
+            )
+            add(
+                "插削内孔键槽" + ("、钻攻孔系" if hole_cnt > 0 else "") + "与去毛刺",
+                "钻攻插槽",
+                "插削内孔键槽并检验对称度与槽宽公差，清除齿端锐边毛刺。",
+                setup_m=20.0,
+                run_m=round(max(22.0, 15.0 + hole_cnt * 3.5 + wt * 0.3), 1),
+                equip_code="EQ-SLOTTER",
+            )
+            add_ht_if_needed()
+            add(
+                "精磨基准端面与内孔/齿部修研检验",
+                "精密磨削",
+                "精磨基准内孔及贴合端面保证径跳/端跳，修研齿面毛刺与啮合接触。",
+                setup_m=25.0,
+                run_m=round(max(28.0, 18.0 + wt * 0.9), 1),
+                equip_code="EQ-GRIND-CYL",
+            )
+            if part.surface_finish:
+                add_sf_if_needed()
+            else:
+                add(
+                    "防锈涂装与尺寸终检",
+                    "装配调试",
+                    "非配合面涂工业防锈底漆、齿面与内孔涂防锈油，全检关键尺寸后入库。",
+                    setup_m=10.0,
+                    run_m=round(max(14.0, 10.0 + wt * 0.3), 1),
+                    equip_code="EQ-ASM",
+                )
+        else:
+            add(
+                "带锯床圆钢切片下料",
+                "下料切割",
+                f"按毛坯厚度锯切 {part.material} 圆钢坯并去毛刺。",
+                setup_m=10.0,
+                run_m=round(max(4.0, 3.0 + wt * 4.0), 1),
+                equip_code="EQ-SAW",
+            )
+            add(
+                f"粗精车端面、Ø{od:.0f}外圆及中心基准孔",
+                "车削",
+                "车平两侧端面留磨量，精车齿顶圆及中心定位孔至公差。",
+                setup_m=20.0,
+                run_m=round(max(22.0, 16.0 + wt * 16.0), 1),
+                equip_code="EQ-LATHE-CNC",
+            )
+            add(
+                f"CNC分度铣削 {teeth} 齿齿形/V形槽",
+                "铣削/CNC",
+                f"数控分度铣削 {teeth} 处齿槽，控制分度均匀度及槽形角度。",
+                setup_m=30.0,
+                run_m=round(max(40.0, 20.0 + teeth * 2.2 + wt * 14.0), 1),
+                equip_code="EQ-VMC850",
+            )
+            add(
+                "钻孔攻丝" + ("与插削内孔键槽" if has_kw else "与去毛刺检验"),
+                "钻攻插槽",
+                "钻削分度圆螺孔/沉孔" + ("并插削内孔键槽" if has_kw else "") + "，清除毛刺。",
+                setup_m=15.0,
+                run_m=round(max(14.0, 8.0 + max(2, hole_cnt) * 3.5 + (12.0 if has_kw else 0.0)), 1),
+                equip_code="EQ-SLOTTER" if has_kw else "EQ-DRILL",
+            )
+            add_ht_if_needed()  # 42HRC BEFORE finish grinding
+            if _needs_precision_grinding(part):
+                add(
+                    "热处理后精磨贴合端面及基准孔",
+                    "精密磨削",
+                    "淬火后精磨贴合端面至 Ra3.2/Ra1.6，保证平行度与厚度。",
+                    setup_m=20.0,
+                    run_m=round(max(20.0, 14.0 + wt * 10.0), 1),
+                    equip_code="EQ-GRIND-CYL",
+                )
+            add_sf_if_needed()
+
+    # =========================================================================
+    # Archetype 4b: Cast Housings & Heavy Cast Brackets (FC250, FCD600, etc.)
+    # =========================================================================
+    elif ptype == "cast_housing":
+        use_gantry = wt >= 80.0
+        mill_wc = "大型龙门镗铣" if use_gantry else "铣削/CNC"
+        mill_eq = "EQ-GANTRY" if use_gantry else "EQ-VMC850"
+        hole_cnt = int(dims.get("hole_count", 6))
+        has_oil = dims.get("oil_groove", 0.0) > 0
         add(
-            "带锯床圆钢切片下料",
+            "铸件清砂、去飞边毛刺与时效去应力处理",
             "下料切割",
-            f"按毛坯厚度锯切 {part.material} 圆钢坯并去毛刺。",
-            setup_m=10.0,
-            run_m=round(max(4.0, 3.0 + wt * 4.0), 1),
+            f"核验 {part.material} 铸坯无裂纹气孔缩松，喷丸清砂去飞边毛刺并时效处理消除铸造内应力。",
+            setup_m=25.0,
+            run_m=round(max(20.0, 15.0 + wt * 0.45), 1),
             equip_code="EQ-SAW",
         )
         add(
-            f"粗精车端面、Ø{od:.0f}外圆及中心基准孔",
-            "车削",
-            "车平两侧端面留磨量，精车齿顶圆及中心定位孔至公差。",
-            setup_m=20.0,
-            run_m=round(max(22.0, 16.0 + wt * 16.0), 1),
-            equip_code="EQ-LATHE-CNC",
+            "粗铣基准底面与各安装面（留精加工余量）",
+            mill_wc,
+            "找正划线粗铣底面基准、侧面安装面及结合面，留精铣余量 1.5~2.0mm。",
+            setup_m=60.0 if use_gantry else 30.0,
+            run_m=round(max(45.0, 30.0 + wt * 0.9), 1),
+            equip_code=mill_eq,
         )
         add(
-            f"CNC分度铣削 {teeth} 齿齿形/V形槽",
+            "精铣基准底面、配合台阶" + ("与润滑油槽" if has_oil else "及安装端面"),
+            mill_wc,
+            "精铣主安装基准面、配合止口/台阶" + ("并铣削润滑油槽" if has_oil else "") + "，保证平面度与垂直度。",
+            setup_m=50.0 if use_gantry else 30.0,
+            run_m=round(max(45.0, 35.0 + wt * 0.85), 1),
+            equip_code=mill_eq,
+        )
+        add(
+            "卧式镗床/CNC 精镗主轴承孔与同轴孔系",
             "铣削/CNC",
-            f"数控分度铣削 {teeth} 处齿槽，控制分度均匀度及槽形角度。",
-            setup_m=30.0,
-            run_m=round(max(40.0, 20.0 + teeth * 2.2 + wt * 14.0), 1),
+            "以底面及侧基准定位粗精镗主孔及同轴孔系至公差，检验同轴度与孔距。",
+            setup_m=45.0,
+            run_m=round(max(40.0, 30.0 + wt * 0.6), 1),
+            equip_code="EQ-BORING",
+        )
+        add(
+            "数控钻孔、锪沉孔与攻丝去毛刺",
+            "钻攻插槽",
+            f"按图钻削安装孔/销孔/沉孔并攻丝（{max(4, hole_cnt)} 处孔位参考），清理孔口毛刺。",
+            setup_m=25.0,
+            run_m=round(max(25.0, 15.0 + max(4, hole_cnt) * 4.0 + wt * 0.15), 1),
+            equip_code="EQ-DRILL",
+        )
+        add_ht_if_needed()
+        if part.surface_finish:
+            add_sf_if_needed()
+        else:
+            add(
+                "防锈底漆涂装与尺寸终检",
+                "装配调试",
+                "非加工面涂防锈底漆与面漆，加工面涂防锈油保护，检验关键基准尺寸合格入库。",
+                setup_m=15.0,
+                run_m=round(max(20.0, 15.0 + wt * 0.2), 1),
+                equip_code="EQ-ASM",
+            )
+
+    # =========================================================================
+    # Archetype 4c: Slide Plates & Guideway Blocks (e.g. FCD600 Main Slide Plate)
+    # =========================================================================
+    elif ptype == "slide_guide":
+        use_gantry = wt >= 50.0
+        mill_wc = "大型龙门镗铣" if use_gantry else "铣削/CNC"
+        mill_eq = "EQ-GANTRY" if use_gantry else "EQ-VMC850"
+        hole_cnt = int(dims.get("hole_count", 6))
+        is_cast_slide = _is_cast_iron_part(part)
+        add(
+            "铸坯清砂检验与时效处理" if is_cast_slide else "带锯床/火焰定尺下料",
+            "下料切割",
+            (
+                f"检验 {part.material} 铸坯缺陷，清砂去飞边并进行时效消除内应力。"
+                if is_cast_slide
+                else f"按毛坯尺寸定尺下料 {part.material} 钢板/扁钢并清理端面毛刺。"
+            ),
+            setup_m=20.0 if is_cast_slide else 12.0,
+            run_m=round(max(16.0, 12.0 + wt * 0.4), 1),
+            equip_code="EQ-SAW",
+        )
+        add(
+            "粗铣六面与导轨面（留精加工余量）",
+            mill_wc,
+            "粗铣大平面、侧面与导轨配合面，留半精/精加工余量 1.5mm。",
+            setup_m=50.0 if use_gantry else 25.0,
+            run_m=round(max(40.0, 28.0 + wt * 0.85), 1),
+            equip_code=mill_eq,
+        )
+        add(
+            "精铣基准面、导向面及压板台阶",
+            mill_wc,
+            "精铣滑板底面、导向滑动面与压板装配台阶，严控平行度与垂直度。",
+            setup_m=45.0 if use_gantry else 28.0,
+            run_m=round(max(40.0, 28.0 + wt * 0.8), 1),
+            equip_code=mill_eq,
+        )
+        add(
+            "CNC 铣削润滑油槽与定位键槽",
+            "铣削/CNC",
+            "按图铣削滑动面润滑油槽、T形槽/键槽并修整槽口毛刺。",
+            setup_m=25.0,
+            run_m=round(max(22.0, 18.0 + wt * 0.25), 1),
             equip_code="EQ-VMC850",
         )
-        hole_cnt = int(dims.get("hole_count", 2))
-        has_kw = dims.get("keyway_count", 0) > 0
         add(
-            "钻孔攻丝" + ("与插削内孔键槽" if has_kw else "与去毛刺检验"),
+            "钻孔、锪沉孔与攻丝去毛刺",
             "钻攻插槽",
-            "钻削分度圆螺孔/沉孔" + ("并插削内孔键槽" if has_kw else "") + "，清除毛刺。",
-            setup_m=15.0,
-            run_m=round(max(14.0, 8.0 + hole_cnt * 3.5 + (12.0 if has_kw else 0.0)), 1),
+            f"按图加工安装孔、沉头孔及螺纹孔（{max(4, hole_cnt)} 处孔位参考），清理铁屑倒钝。",
+            setup_m=20.0,
+            run_m=round(max(18.0, 14.0 + max(4, hole_cnt) * 3.5), 1),
+            equip_code="EQ-DRILL",
+        )
+        add_ht_if_needed()
+        add(
+            "导轨滑动面精密平面磨削",
+            "精密磨削",
+            "精密磨削导轨工作面与贴合基准面至 Ra1.6 及平行度要求。",
+            setup_m=35.0,
+            run_m=round(max(35.0, 25.0 + wt * 0.65), 1),
+            equip_code="EQ-GRIND-SURF",
+        )
+        if part.surface_finish:
+            add_sf_if_needed()
+        else:
+            add(
+                "涂防锈油保护与尺寸终检",
+                "装配调试",
+                "复检导轨平面度/平行度及关键孔距，清理后涂防锈油保护入库。",
+                setup_m=10.0,
+                run_m=round(max(12.0, 10.0 + wt * 0.15), 1),
+                equip_code="EQ-ASM",
+            )
+
+    # =========================================================================
+    # Archetype 4d: Cams, Rockers & Link Arms
+    # =========================================================================
+    elif ptype == "cam_rocker":
+        hole_cnt = int(dims.get("hole_count", 2))
+        has_kw = dims.get("keyway_count", 0) > 0 or dims.get("keyway", 0) > 0
+        add(
+            "铸坯/锻坯检验与基准准备" if _is_cast_iron_part(part) else "带锯床定尺下料",
+            "下料切割",
+            f"核验 {part.material} 毛坯余量与外观缺陷，清理飞边毛刺。",
+            setup_m=12.0,
+            run_m=round(max(6.0, 5.0 + wt * 2.0), 1),
+            equip_code="EQ-SAW",
+        )
+        add(
+            "粗铣两端面与基准面",
+            "铣削/CNC",
+            "粗铣安装基准面与两侧端面，留精加工及磨削余量。",
+            setup_m=20.0,
+            run_m=round(max(18.0, 14.0 + wt * 6.0), 1),
+            equip_code="EQ-MILL-MAN",
+        )
+        add(
+            "CNC 精铣凸轮型面/摇臂轮廓",
+            "铣削/CNC",
+            "加工中心按轮廓曲线精铣凸轮工作型面或摇臂外形及孔系。",
+            setup_m=30.0,
+            run_m=round(max(32.0, 24.0 + wt * 8.0), 1),
+            equip_code="EQ-VMC850",
+        )
+        add(
+            "钻铰销孔、攻丝" + ("与插键槽" if has_kw else "与去毛刺"),
+            "钻攻插槽",
+            "钻铰配合销孔并攻丝" + ("，插削内孔键槽" if has_kw else "") + "，清除锐边毛刺。",
+            setup_m=16.0,
+            run_m=round(max(14.0, 10.0 + max(2, hole_cnt) * 4.0 + (12.0 if has_kw else 0.0)), 1),
             equip_code="EQ-SLOTTER" if has_kw else "EQ-DRILL",
         )
-        add_ht_if_needed()  # 42HRC BEFORE finish grinding
-        if _needs_precision_grinding(part):
+        add_ht_if_needed()
+        if part.heat_treatment or any(tok in f"{part.roughness} {part.tolerances}" for tok in ("Ra1.6", "Ra0.8", "H7")):
             add(
-                "热处理后精磨贴合端面及基准孔",
+                "精密磨削工作型面与配合内孔",
                 "精密磨削",
-                "淬火后精磨贴合端面至 Ra3.2/Ra1.6，保证平行度与厚度。",
-                setup_m=20.0,
-                run_m=round(max(20.0, 14.0 + wt * 10.0), 1),
+                "热后精磨工作型面/内孔至图纸粗糙度与轮廓度公差。",
+                setup_m=25.0,
+                run_m=round(max(20.0, 16.0 + wt * 6.0), 1),
                 equip_code="EQ-GRIND-CYL",
             )
-        add_sf_if_needed()
+        if part.surface_finish:
+            add_sf_if_needed()
+        else:
+            add(
+                "清洗防锈涂油与终检",
+                "装配调试",
+                "检验型面轮廓与孔距公差，清洗后涂防锈油入库。",
+                setup_m=8.0,
+                run_m=round(max(8.0, 6.0 + wt * 1.5), 1),
+                equip_code="EQ-ASM",
+            )
 
     # =========================================================================
     # Archetype 5: Housings & Split Bearing Pedestals (42222, 42229, 42230)
@@ -1200,6 +1603,31 @@ def generate_process_route(
                 )
             add_sf_if_needed()
 
+    if mat_preset is not None and steps:
+        if mat_preset.default_pre_process:
+            pre_step = next(
+                (s for s in steps if s.step_type == "inhouse" and s.workcenter == "下料切割"),
+                next((s for s in steps if s.step_type == "inhouse"), None),
+            )
+            if pre_step is not None and mat_preset.default_pre_process not in pre_step.description:
+                pre_step.description = (
+                    f"{pre_step.description}（备料基准：{mat_preset.default_pre_process}）"
+                )
+        if mat_preset.base_machining_notes:
+            mach_step = next(
+                (
+                    s
+                    for s in steps
+                    if s.step_type == "inhouse"
+                    and s.workcenter in ("车削", "铣削/CNC", "大型龙门镗铣", "精密磨削", "钻攻插槽")
+                ),
+                next((s for s in steps if s.step_type == "inhouse"), None),
+            )
+            if mach_step is not None and mat_preset.base_machining_notes not in mach_step.description:
+                mach_step.description = (
+                    f"{mach_step.description}【材料基础加工要点】{mat_preset.base_machining_notes}"
+                )
+
     return _score_steps(steps, total_qty, rates)
 
 
@@ -1420,6 +1848,25 @@ def analyze_project(
         part.material_unit_price = mat_rate
         part.material_cost = round(blank_wt * total_qty * mat_rate, 2)
 
+        # Apply configured base material default treatments when drawing did not specify or waive them
+        if not part.is_weldment_parent:
+            mat_preset = rates.resolve_material_preset(part.material, part.category, part.part_type)
+            notes_blob = " ".join(part.tech_notes)
+            if (
+                not part.heat_treatment
+                and not part.explicit_heat_treat_in_json
+                and mat_preset.default_heat_treatment
+                and not any(tok in notes_blob for tok in ("不热处理", "免热处理"))
+            ):
+                part.heat_treatment = mat_preset.default_heat_treatment
+            if (
+                not part.surface_finish
+                and not part.explicit_surface_treat_in_json
+                and mat_preset.default_surface_finish
+                and not any(tok in notes_blob for tok in ("不发蓝", "不喷漆", "本色", "免表面处理"))
+            ):
+                part.surface_finish = mat_preset.default_surface_finish
+
         # Compute raw treatments BEFORE route generation so heavy weldment auto-anneal is reflected in route
         ht_map, sf_map = _compute_raw_treatment_costs(part, total_qty, rates)
 
@@ -1516,14 +1963,25 @@ def analyze_project(
     purchased_per_set = round(sum(item.total_price_rmb for item in analyzed_purchased), 2)
     purchased_cost = round(purchased_per_set * batch_sets, 2)
 
-    # Final assembly hours & cost (synced with EQ-ASM via effective_assembly_rate)
-    final_asm_hours = round(rates.final_assembly_hours_per_set * batch_sets, 2)
-    final_asm_cost = round(final_asm_hours * rates.effective_assembly_rate(), 2)
+    # Final assembly hours & cost (zero when no parts and no purchased items exist)
+    if not analyzed_parts and not analyzed_purchased:
+        final_asm_hours = 0.0
+        final_asm_cost = 0.0
+        wc_loads = []
+        stages = []
+        bottleneck = "暂无待加工零件"
+        work_days = 0.0
+        cal_days = 0
+        total_hours = 0.0
+    else:
+        final_asm_hours = round(rates.final_assembly_hours_per_set * batch_sets, 2)
+        final_asm_cost = round(final_asm_hours * rates.effective_assembly_rate(), 2)
 
-    # Build 8-workcenter load & 5-stage Gantt schedule
-    wc_loads, stages, bottleneck, work_days, cal_days = build_production_schedule(
-        analyzed_parts, analyzed_purchased, rates
-    )
+        # Build 8-workcenter load & 5-stage Gantt schedule
+        wc_loads, stages, bottleneck, work_days, cal_days = build_production_schedule(
+            analyzed_parts, analyzed_purchased, rates
+        )
+        total_hours = round(sum(w.total_hours for w in wc_loads), 2)
 
     # Totals (avoiding weldment parent weight double-counting in machine net/blank weight)
     leaf_parts = [p for p in analyzed_parts if not p.is_weldment_parent]
@@ -1542,7 +2000,6 @@ def analyze_project(
     adjusted_cnt = sum(1 for p in analyzed_parts if p.review_status == "已调整")
     flagged_cnt = sum(1 for p in analyzed_parts if p.review_status == "存疑待核")
 
-    total_hours = round(sum(w.total_hours for w in wc_loads), 2)
     orig_reported = round(sum((p.orig_total_cost or 0.0) for p in analyzed_parts) * batch_sets, 2)
 
     # Commercial quote waterfall

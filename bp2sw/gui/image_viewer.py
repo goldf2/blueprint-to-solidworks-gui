@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -212,8 +213,12 @@ class ImageViewerWidget(QWidget):
         layout.setSpacing(6)
 
         bar = QHBoxLayout()
+        bar.setSpacing(4)
         self.lbl_info = QLabel(empty_hint)
         self.lbl_info.setObjectName("mutedLabel")
+        self.lbl_info.setMinimumWidth(0)
+        self.lbl_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_info.setToolTip(empty_hint)
         bar.addWidget(self.lbl_info, stretch=1)
 
         if allow_rotate:
@@ -224,13 +229,15 @@ class ImageViewerWidget(QWidget):
             self._btn_cw.clicked.connect(lambda: self._rotate_by(90))
             self._btn_180.clicked.connect(lambda: self._rotate_by(180))
             for b in (self._btn_ccw, self._btn_cw, self._btn_180):
-                b.setFixedHeight(28)
-                b.setIconSize(QSize(14, 14))
+                b.setObjectName("viewerToolBtn")
+                b.setFixedHeight(26)
+                b.setIconSize(QSize(13, 13))
                 bar.addWidget(b)
 
         self._btn_fit = QPushButton("适应窗口")
-        self._btn_fit.setFixedHeight(28)
-        self._btn_fit.setIconSize(QSize(14, 14))
+        self._btn_fit.setObjectName("viewerToolBtn")
+        self._btn_fit.setFixedHeight(26)
+        self._btn_fit.setIconSize(QSize(13, 13))
         self._btn_fit.clicked.connect(self.fit_to_view)
         bar.addWidget(self._btn_fit)
         layout.addLayout(bar)
@@ -284,13 +291,17 @@ class ImageViewerWidget(QWidget):
             self._btn_180.setIcon(make_icon("flip-180", fg, disabled_color=dis, size=14))
         self._btn_fit.setIcon(make_icon("maximize", fg, disabled_color=dis, size=14))
 
+    def _set_info_text(self, text: str) -> None:
+        self.lbl_info.setText(text)
+        self.lbl_info.setToolTip(text)
+
     def _apply_qimage(self, path: str, rotation_deg: int, qimg: QImage) -> None:
         pm = QPixmap.fromImage(qimg)
         self.pixmap_item.setPixmap(pm)
         self.scene.setSceneRect(pm.rect())
         self.fit_to_view()
         rot_txt = f" | 旋转 {rotation_deg % 360}°" if self._allow_rotate else ""
-        self.lbl_info.setText(
+        self._set_info_text(
             f"{os.path.basename(path)} ({qimg.width()}×{qimg.height()}{rot_txt})"
         )
 
@@ -299,7 +310,7 @@ class ImageViewerWidget(QWidget):
         self._image_path = ""
         self._rotation_deg = 0
         self.pixmap_item.setPixmap(QPixmap())
-        self.lbl_info.setText(self._empty_hint)
+        self._set_info_text(self._empty_hint)
 
     def set_image(self, path: str, rotation_deg: int = 0):
         self._load_gen += 1
@@ -307,7 +318,7 @@ class ImageViewerWidget(QWidget):
         self._rotation_deg = rotation_deg % 360
         if not self._image_path or not os.path.exists(self._image_path):
             self.pixmap_item.setPixmap(QPixmap())
-            self.lbl_info.setText(self._empty_hint)
+            self._set_info_text(self._empty_hint)
             return
 
         try:
@@ -317,12 +328,12 @@ class ImageViewerWidget(QWidget):
             self.scene.setSceneRect(pm.rect())
             self.fit_to_view()
             rot_txt = f" | 旋转 {self._rotation_deg}°" if self._allow_rotate else ""
-            self.lbl_info.setText(
+            self._set_info_text(
                 f"{os.path.basename(self._image_path)} ({pil_img.width}×{pil_img.height}{rot_txt})"
             )
         except Exception as e:
             self.pixmap_item.setPixmap(QPixmap())
-            self.lbl_info.setText(f"加载失败: {e}")
+            self._set_info_text(f"加载失败: {e}")
 
     def set_image_async(self, path: str, rotation_deg: int = 0, max_side: int = 2400) -> None:
         self._load_gen += 1
@@ -331,7 +342,7 @@ class ImageViewerWidget(QWidget):
         self._rotation_deg = rotation_deg % 360
         if not self._image_path or not os.path.exists(self._image_path):
             self.pixmap_item.setPixmap(QPixmap())
-            self.lbl_info.setText(self._empty_hint)
+            self._set_info_text(self._empty_hint)
             return
 
         cache_key = _make_preview_cache_key(self._image_path, self._rotation_deg, max_side)
@@ -341,7 +352,7 @@ class ImageViewerWidget(QWidget):
             return
 
         self.pixmap_item.setPixmap(QPixmap())
-        self.lbl_info.setText("加载预览中...")
+        self._set_info_text("加载预览中...")
 
         runnable = _PreviewLoadRunnable(
             weakref.ref(self),
@@ -376,7 +387,7 @@ class ImageViewerWidget(QWidget):
             return
         if not isinstance(qimg, QImage) or qimg.isNull():
             self.pixmap_item.setPixmap(QPixmap())
-            self.lbl_info.setText("加载失败: 无效图像数据")
+            self._set_info_text("加载失败: 无效图像数据")
             return
         _cache_put(cache_key, qimg)
         self._apply_qimage(path, rot, qimg)
@@ -385,7 +396,7 @@ class ImageViewerWidget(QWidget):
         if not shiboken6.isValid(self) or gen != self._load_gen:
             return
         self.pixmap_item.setPixmap(QPixmap())
-        self.lbl_info.setText(f"加载失败: {err_msg}")
+        self._set_info_text(f"加载失败: {err_msg}")
 
     def _rotate_by(self, delta: int):
         if not self._image_path:

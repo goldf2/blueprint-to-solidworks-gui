@@ -390,19 +390,42 @@ def needs_qa_repair(
 def classify_qa_repair_action(
     report: QAReport,
     threshold: float = 85.0,
+    *,
+    mass_diff_pct: Optional[float] = None,
+    failed_cut_count: int = 0,
+    unconsumed_sketch_count: int = 0,
 ) -> Literal["none", "reannotate_2d", "rebuild_3d"]:
     """Classify the minimal QA repair action for a QAReport.
 
     Returns:
       - "none": report passes threshold with no critical defects.
       - "reannotate_2d": 3D geometry is sound (score >= threshold with no critical 3D defects,
-        or only 2D annotation/view defects with no critical 3D defects) so only the 2D drawing
+        only 2D annotation/view defects with no critical 3D defects, or objective 3D metrics
+        confirm an accurate solid while 2D score is below threshold) so only the 2D drawing
         needs regeneration.
       - "rebuild_3d": 3D geometry rebuild is required.
     """
     has_critical = any(issue.severity == "critical" for issue in report.issues)
     if report.passed and report.score >= threshold and not has_critical:
         return "none"
+
+    score_3d = report.geometry_3d_score
+    score_2d = report.drawing_2d_score
+    safe_failed_cuts = int(failed_cut_count or 0)
+    safe_unconsumed = int(unconsumed_sketch_count or 0)
+    objective_3d_strong = (
+        mass_diff_pct is not None
+        and math.isfinite(float(mass_diff_pct))
+        and abs(float(mass_diff_pct)) <= 8.0
+        and safe_failed_cuts == 0
+        and safe_unconsumed == 0
+    )
+    if (
+        objective_3d_strong
+        and (score_3d is None or score_3d >= 50)
+        and (score_2d is not None and score_2d < threshold)
+    ):
+        return "reannotate_2d"
 
     has_3d_critical = False
     for issue in report.issues:
@@ -420,7 +443,6 @@ def classify_qa_repair_action(
     if has_3d_critical:
         return "rebuild_3d"
 
-    score_3d = report.geometry_3d_score
     if score_3d is not None:
         return "reannotate_2d" if score_3d >= threshold else "rebuild_3d"
 

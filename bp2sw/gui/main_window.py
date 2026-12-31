@@ -13,6 +13,7 @@ import os
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -108,7 +110,11 @@ from ..physics_validator import (
 )
 from ..presets import get_demo_presets
 from ..quality_score import compute_task_quality_score
-from ..quote_bridge import resolve_quote_workspace_dir, task_records_to_part_items
+from ..quote_bridge import (
+    partition_quote_ready_tasks,
+    resolve_quote_workspace_dir,
+    task_records_to_part_items,
+)
 from ..project_store import (
     BackupInfo,
     EquipmentProjectPackage,
@@ -140,6 +146,7 @@ from ..schemas import (
     normalize_task_tags,
 )
 from ..sw_engine import BuildOutput
+from ..sw_remote import RemoteSWModelingServer
 from ..updater import UpdateInfo
 from ..version import APP_NAME, APP_VERSION
 from ..workers import (
@@ -148,6 +155,7 @@ from ..workers import (
     ImportIngestWorker,
     PackageReconcileArchiveWorker,
     PackageReconcileResult,
+    ProjectSWProxy,
     SolidWorksQueueWorker,
 )
 from .duplicate_dialog import DuplicateCheckDialog, prompt_and_restore_quarantine_batch
@@ -164,6 +172,7 @@ from .project_panel import (
 )
 from .qa_detail_dialog import QADetailDialog
 from .settings_dialog import SettingsDialog
+from .sw_server_dialog import SWRemoteServerDialog
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette, get_theme_qss
 from .update_dialog import UpdateCheckThread, UpdateDialog
 from .workspace_wizard import WorkspaceWizardDialog
@@ -477,7 +486,7 @@ class AntigravityBridgeDialog(QDialog):
 
     def _toggle_auto_sw(self, checked: bool):
         self.cfg.auto_build_sw_after_analyze = checked
-        self.cfg.save()
+        self.cfg.save_preserving_shell_session()
 
     def _copy_prompt(self):
         QApplication.clipboard().setText(self.prompt_text)
@@ -763,9 +772,36 @@ class TagEditDialog(QDialog):
 class MainWindow(QMainWindow):
     _async_log_requested = Signal(str)
     _async_save_reschedule = Signal()
+    project_tab_meta_changed = Signal(str, str, str, str)  # project_id, title, badge_text, tooltip_path
+    open_project_in_new_tab_requested = Signal(str)
+    new_project_tab_requested = Signal(str)
+    close_current_tab_requested = Signal()
+    exit_application_requested = Signal()
+    theme_changed = Signal(str)
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        embedded_in_shell: bool = False,
+        project_id: str = "",
+        shared_sw_worker: Optional[SolidWorksQueueWorker] = None,
+        initial_package_path: Optional[str] = None,
+        skip_startup_restore: bool = False,
+        skip_auto_update_check: bool = False,
+    ):
         super().__init__()
+        self.embedded_in_shell: bool = bool(embedded_in_shell)
+        self.project_id: str = (project_id or "").strip() or f"proj_{uuid.uuid4().hex[:8]}"
+        self._uses_shared_sw_worker: bool = shared_sw_worker is not None
+        self._initial_package_path: Optional[str] = (
+            str(initial_package_path).strip() if initial_package_path else None
+        )
+        self._skip_startup_restore: bool = bool(skip_startup_restore)
+        self._skip_auto_update_check: bool = bool(skip_auto_update_check)
+        self._sw_proxy: Optional[ProjectSWProxy] = None
+        self._project_cancel_event = threading.Event()
+        self._show_3d_back: bool = False
+
         self.cfg = AppConfig.load()
         self.tasks: List[TaskRecord] = []
         self.task_map: Dict[str, TaskRecord] = {}
@@ -778,8 +814,9 @@ class MainWindow(QMainWindow):
         self._qa_repair_pending_build: Set[str] = set()
         self._queues_cancelled: bool = False
         self._quota_breaker_tripped: bool = False
-        AntigravityCLIAgent.reset_cancel()
-        CodexCLIAgent.reset_cancel()
+        if not self.embedded_in_shell:
+            AntigravityCLIAgent.reset_cancel()
+            CodexCLIAgent.reset_cancel()
         self._update_thread: Optional[UpdateCheckThread] = None
         self._latest_update_info: Optional[UpdateInfo] = None
         # Active background job tracker: key=(kind, tid) -> (stage_text, start_epoch)
@@ -791,6 +828,7 @@ class MainWindow(QMainWindow):
         self._last_log_height = 125
         self._theme_palette: ThemePalette = get_theme_palette(self.cfg.theme)
         self._sw_state: Optional[bool] = None
+        self._sw_remote_server: Optional[RemoteSWModelingServer] = None
         self._sw_ready_workers: int = 0
         self._sw_target_workers: int = max(1, int(self.cfg.sw_parallel_workers))
         self._sw_aux_fallback: bool = False
@@ -843,10 +881,14 @@ class MainWindow(QMainWindow):
         self._preview_debounce_timer.setInterval(45)
         self._preview_debounce_timer.timeout.connect(self._flush_active_tab_preview)
 
-        self.thread_pool = QThreadPool.globalInstance()
+        self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
 
-        self.sw_worker = SolidWorksQueueWorker(dataclasses.replace(self.cfg))
+        if shared_sw_worker is not None:
+            self._sw_proxy = ProjectSWProxy(shared_sw_worker, project_id=self.project_id, parent=self)
+            self.sw_worker = self._sw_proxy
+        else:
+            self.sw_worker = SolidWorksQueueWorker(dataclasses.replace(self.cfg))
         self.sw_worker.sw_connection_changed.connect(self._on_sw_connection_changed)
         if hasattr(self.sw_worker, "sw_pool_status_changed"):
             self.sw_worker.sw_pool_status_changed.connect(self._on_sw_pool_status_changed)
@@ -863,10 +905,13 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.resize(1540, 920)
         self._build_ui()
+        if self.embedded_in_shell:
+            self.menuBar().setVisible(False)
         self._load_saved_state()
-        self._apply_theme(self.cfg.theme, save=False)
+        self._apply_theme(self.cfg.theme, save=False, emit_signal=False)
         self._refresh_selection_and_pipeline_counts()
         self._refresh_stop_button_state()
+        self._emit_tab_meta()
         self.sw_worker.start()
 
         # Live watcher polling `_antigravity_bridge/results` every 1.5s (active only in bridge mode)
@@ -908,7 +953,7 @@ class MainWindow(QMainWindow):
         self._excel_export_timer.timeout.connect(self._flush_excel_export_async)
 
         # Silent startup check for new GitHub Release (3s after UI loads)
-        if self.cfg.auto_check_updates:
+        if self.cfg.auto_check_updates and not self._skip_auto_update_check:
             QTimer.singleShot(3000, lambda: self._check_for_updates(silent=True))
 
     # ------------------------------------------------------------------
@@ -947,21 +992,52 @@ class MainWindow(QMainWindow):
 
         # 文件(&F)
         m_file = mb.addMenu("文件(&F)")
+
+        # --- 项目与标签页 ---
+        self.act_file_new_pkg = QAction("新建设备项目包 (.bp2sw)...", self)
+        self.act_file_new_pkg.setShortcut(QKeySequence("Ctrl+N"))
+        self.act_file_new_pkg.triggered.connect(lambda _c=False: self._ui_create_project_package())
+        m_file.addAction(self.act_file_new_pkg)
+
+        self.act_file_open_pkg = QAction("打开已有项目包 (.bp2sw)...", self)
+        self.act_file_open_pkg.setShortcut(QKeySequence("Ctrl+O"))
+        self.act_file_open_pkg.triggered.connect(self._ui_open_project_package)
+        m_file.addAction(self.act_file_open_pkg)
+
+        self.act_file_open_pkg_new_tab = QAction("在新标签页打开项目包...", self)
+        self.act_file_open_pkg_new_tab.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        self.act_file_open_pkg_new_tab.triggered.connect(self._ui_open_project_package_in_new_tab)
+        m_file.addAction(self.act_file_open_pkg_new_tab)
+
+        self.act_file_new_temp_tab = QAction("新建临时文件夹工作区标签页", self)
+        self.act_file_new_temp_tab.triggered.connect(self._ui_new_temp_workspace_tab)
+        m_file.addAction(self.act_file_new_temp_tab)
+
+        self.menu_recent_packages = m_file.addMenu("最近打开的项目")
+        self.menu_recent_packages.aboutToShow.connect(self._populate_recent_packages_menu)
+        self._populate_recent_packages_menu()
+
         self.act_workspace_wizard = QAction("工作区与导入向导...", self)
-        self.act_workspace_wizard.setShortcut(QKeySequence("Ctrl+N"))
         self.act_workspace_wizard.triggered.connect(self.open_workspace_wizard)
         m_file.addAction(self.act_workspace_wizard)
+
+        self.act_file_close_tab = QAction("关闭当前项目标签页", self)
+        self.act_file_close_tab.setShortcut(QKeySequence("Ctrl+W"))
+        self.act_file_close_tab.triggered.connect(self._ui_close_current_tab)
+        m_file.addAction(self.act_file_close_tab)
+
         m_file.addSeparator()
 
-        act_import_files = QAction("导入图纸/CAD文件...", self)
-        act_import_files.setShortcut(QKeySequence("Ctrl+O"))
-        act_import_files.triggered.connect(self._import_files)
-        m_file.addAction(act_import_files)
+        # --- 导入图纸与清单 ---
+        self.act_import_files = QAction("导入图纸/CAD文件...", self)
+        self.act_import_files.setShortcut(QKeySequence("Ctrl+I"))
+        self.act_import_files.triggered.connect(self._import_files)
+        m_file.addAction(self.act_import_files)
 
-        act_import_folder = QAction("导入文件夹...", self)
-        act_import_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        act_import_folder.triggered.connect(self._import_folder)
-        m_file.addAction(act_import_folder)
+        self.act_import_folder = QAction("导入文件夹...", self)
+        self.act_import_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.act_import_folder.triggered.connect(self._import_folder)
+        m_file.addAction(self.act_import_folder)
 
         act_import_multi = QAction("多文件夹扫描导入...", self)
         act_import_multi.triggered.connect(lambda: self._open_multi_folder_import())
@@ -977,21 +1053,58 @@ class MainWindow(QMainWindow):
 
         m_file.addSeparator()
 
-        act_export_xlsx = QAction("导出进度表 (.xlsx)...", self)
-        act_export_xlsx.setShortcut(QKeySequence("Ctrl+E"))
-        act_export_xlsx.triggered.connect(self._export_excel)
-        m_file.addAction(act_export_xlsx)
+        # --- 项目包管理与导出 ---
+        self.act_file_save = QAction("立即保存当前项目", self)
+        self.act_file_save.setShortcut(QKeySequence("Ctrl+S"))
+        self.act_file_save.triggered.connect(self._ui_save_project_now)
+        m_file.addAction(self.act_file_save)
 
-        act_open_out = QAction("打开输出文件夹", self)
-        act_open_out.triggered.connect(self._open_output_folder)
-        m_file.addAction(act_open_out)
+        self.act_file_pack = QAction("打包/另存为设备项目包 (.bp2sw)...", self)
+        self.act_file_pack.triggered.connect(self._ui_pack_current_to_package)
+        m_file.addAction(self.act_file_pack)
+
+        self.menu_pkg_io = m_file.addMenu("项目包导入 / 导出 / 合并")
+        self.act_file_export_zip = QAction("导出完整项目包 (.zip)...", self)
+        self.act_file_export_zip.triggered.connect(self._ui_export_package_zip)
+        self.menu_pkg_io.addAction(self.act_file_export_zip)
+
+        self.act_file_import_zip = QAction("从 ZIP 导入项目包...", self)
+        self.act_file_import_zip.triggered.connect(self._ui_import_package_zip)
+        self.menu_pkg_io.addAction(self.act_file_import_zip)
+
+        self.act_file_merge_pkg = QAction("合并其他项目包...", self)
+        self.act_file_merge_pkg.triggered.connect(self._ui_merge_project_package)
+        self.menu_pkg_io.addAction(self.act_file_merge_pkg)
+
+        self.menu_db_backup = m_file.addMenu("数据库备份与还原")
+        self.act_file_backup_now = QAction("立即创建数据库备份", self)
+        self.act_file_backup_now.triggered.connect(self._ui_backup_package_now)
+        self.menu_db_backup.addAction(self.act_file_backup_now)
+
+        self.act_file_restore_backup = QAction("从历史备份还原...", self)
+        self.act_file_restore_backup.triggered.connect(self._ui_restore_package_backup)
+        self.menu_db_backup.addAction(self.act_file_restore_backup)
+
+        self.act_file_open_backups = QAction("打开备份文件夹", self)
+        self.act_file_open_backups.triggered.connect(self._open_package_backup_folder)
+        self.menu_db_backup.addAction(self.act_file_open_backups)
+
+        self.act_export_xlsx = QAction("导出进度表 (.xlsx)...", self)
+        self.act_export_xlsx.setShortcut(QKeySequence("Ctrl+E"))
+        self.act_export_xlsx.triggered.connect(self._export_excel)
+        m_file.addAction(self.act_export_xlsx)
+
+        self.act_open_out = QAction("打开当前项目 / 输出文件夹", self)
+        self.act_open_out.triggered.connect(self._open_current_project_or_output_folder)
+        m_file.addAction(self.act_open_out)
 
         m_file.addSeparator()
 
-        act_exit = QAction("退出", self)
-        act_exit.setShortcut(QKeySequence("Ctrl+Q"))
-        act_exit.triggered.connect(self.close)
-        m_file.addAction(act_exit)
+        # --- 退出 ---
+        self.act_exit = QAction("退出程序", self)
+        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        self.act_exit.triggered.connect(self._ui_exit_application)
+        m_file.addAction(self.act_exit)
 
         # 任务(&T)
         m_task = mb.addMenu("任务(&T)")
@@ -1043,8 +1156,12 @@ class MainWindow(QMainWindow):
         # 工具(&L)
         m_tools = mb.addMenu("工具(&L)")
         act_reconnect = QAction("重连 SolidWorks", self)
-        act_reconnect.triggered.connect(self.sw_worker.enqueue_check_connection)
+        act_reconnect.triggered.connect(self._on_sw_status_clicked)
         m_tools.addAction(act_reconnect)
+
+        act_sw_server = QAction("本机 SW 建模机服务 (局域网派发)...", self)
+        act_sw_server.triggered.connect(self._open_sw_remote_server_dialog)
+        m_tools.addAction(act_sw_server)
 
         act_reconcile_disk = QAction("从输出目录同步已完成建模状态", self)
         act_reconcile_disk.triggered.connect(self._manual_reconcile_disk_outputs)
@@ -1117,7 +1234,7 @@ class MainWindow(QMainWindow):
         self.btn_workspace_wizard = QPushButton("向导", tb)
         self.btn_workspace_wizard.setIconSize(QSize(15, 15))
         self.btn_workspace_wizard.setFixedHeight(32)
-        self.btn_workspace_wizard.setToolTip("打开工作区与导入向导 (Ctrl+N)：选择项目包模式或临时目录模式")
+        self.btn_workspace_wizard.setToolTip("打开工作区与导入向导：选择项目包模式或临时目录模式")
         self.btn_workspace_wizard.clicked.connect(self.open_workspace_wizard)
         tb.addWidget(self.btn_workspace_wizard)
 
@@ -1317,6 +1434,7 @@ class MainWindow(QMainWindow):
         self.project_panel.backup_now_requested.connect(self._ui_backup_package_now)
         self.project_panel.switch_to_folder_mode_requested.connect(self._ui_switch_to_folder_mode)
         self.project_panel.setMinimumWidth(200)
+        self.project_panel.set_mode_pill_visible(False)
         h_split.addWidget(self.project_panel)
 
         # === PANE 1: Task Queue Table ===
@@ -1329,30 +1447,19 @@ class MainWindow(QMainWindow):
         filter_row = QHBoxLayout()
         filter_row.setSpacing(5)
         self.ed_search = QLineEdit()
+        self.ed_search.setMinimumWidth(0)
         self.ed_search.setPlaceholderText("搜索图号 / 名称...")
         self.ed_search.textChanged.connect(self._apply_table_filter)
 
         self.lbl_sel_count = QLabel("已选 0/0")
         self.lbl_sel_count.setObjectName("selectionBadge")
 
-        sel_menu = QMenu(self)
-        self._populate_selection_menu(sel_menu)
-        self.btn_select_menu = QPushButton("选择")
-        self.btn_select_menu.setIconSize(QSize(14, 14))
-        self.btn_select_menu.setFixedHeight(28)
-        self.btn_select_menu.setMenu(sel_menu)
-
-        self.btn_remove_task = QPushButton("移除")
-        self.btn_remove_task.setIconSize(QSize(14, 14))
-        self.btn_remove_task.setFixedHeight(28)
-        self.btn_remove_task.setToolTip("从列表中移除当前选中任务 (Del)")
-        self.btn_remove_task.clicked.connect(self._remove_selected_task)
-
         filter_row.addWidget(self.ed_search, stretch=1)
         filter_row.addWidget(self.lbl_sel_count)
-        filter_row.addWidget(self.btn_select_menu)
-        filter_row.addWidget(self.btn_remove_task)
         left_vbox.addLayout(filter_row)
+
+        action_filter_row = QHBoxLayout()
+        action_filter_row.setSpacing(5)
 
         self.group_filter_bar = QWidget()
         group_row = QHBoxLayout(self.group_filter_bar)
@@ -1361,12 +1468,40 @@ class MainWindow(QMainWindow):
         lbl_group_cap = QLabel("分组")
         lbl_group_cap.setObjectName("mutedLabel")
         self.cb_group_filter = QComboBox()
+        self.cb_group_filter.setMinimumWidth(0)
+        self.cb_group_filter.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cb_group_filter.setMinimumContentsLength(6)
         self.cb_group_filter.setFixedHeight(26)
         self.cb_group_filter.currentIndexChanged.connect(self._apply_table_filter)
         group_row.addWidget(lbl_group_cap)
         group_row.addWidget(self.cb_group_filter, stretch=1)
         self.group_filter_bar.setVisible(False)
-        left_vbox.addWidget(self.group_filter_bar)
+        action_filter_row.addWidget(self.group_filter_bar, stretch=1)
+
+        self._group_row_spacer = QWidget()
+        self._group_row_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
+        )
+        action_filter_row.addWidget(self._group_row_spacer, stretch=1)
+
+        sel_menu = QMenu(self)
+        self._populate_selection_menu(sel_menu)
+        self.btn_select_menu = QPushButton("选择")
+        self.btn_select_menu.setIconSize(QSize(14, 14))
+        self.btn_select_menu.setFixedHeight(26)
+        self.btn_select_menu.setMenu(sel_menu)
+
+        self.btn_remove_task = QPushButton("移除")
+        self.btn_remove_task.setIconSize(QSize(14, 14))
+        self.btn_remove_task.setFixedHeight(26)
+        self.btn_remove_task.setToolTip("从列表中移除当前选中任务 (Del)")
+        self.btn_remove_task.clicked.connect(self._remove_selected_task)
+
+        action_filter_row.addWidget(self.btn_select_menu)
+        action_filter_row.addWidget(self.btn_remove_task)
+        left_vbox.addLayout(action_filter_row)
 
         self.tbl = QTableWidget(0, 9)
         self.tbl.setHorizontalHeaderLabels(
@@ -1383,13 +1518,13 @@ class MainWindow(QMainWindow):
         hdr.setSectionsClickable(True)
         hdr.sectionClicked.connect(self._on_table_header_clicked)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl.setColumnWidth(0, 30)
+        self.tbl.setColumnWidth(0, 28)
         for col, w in (
-            (1, 78),
-            (2, 118),
+            (1, 64),
+            (2, 82),
             (3, 78),
-            (4, 62),
-            (5, 58),
+            (4, 58),
+            (5, 56),
             (6, 118),
             (7, 66),
             (8, 108),
@@ -1410,29 +1545,54 @@ class MainWindow(QMainWindow):
 
         # === CENTER PANE: Multi-Tab Visual Preview ===
         self.center_tabs = QTabWidget()
-        self.center_tabs.setIconSize(QSize(15, 15))
+        self.center_tabs.setObjectName("centerTabs")
+        self.center_tabs.setIconSize(QSize(14, 14))
 
         self.viewer_orig = ImageViewerWidget(
             allow_rotate=True,
-            empty_hint="请从左侧选择或拖入扫描蓝图/CAD文件",
+            empty_hint="选择图纸预览",
             palette=self._theme_palette,
         )
         self.viewer_orig.rotation_changed.connect(self._on_manual_rotation)
         self.center_tabs.addTab(self.viewer_orig, "原始蓝图")
 
+        tab_3d = QWidget()
+        v3d = QVBoxLayout(tab_3d)
+        v3d.setContentsMargins(0, 0, 0, 0)
+        v3d.setSpacing(2)
+        bar_3d = QHBoxLayout()
+        bar_3d.setContentsMargins(6, 4, 6, 0)
+        bar_3d.setSpacing(6)
+        self.btn_3d_front = QPushButton("正面 3D")
+        self.btn_3d_front.setCheckable(True)
+        self.btn_3d_front.setChecked(True)
+        self.btn_3d_front.setFixedHeight(24)
+        self.btn_3d_front.clicked.connect(lambda: self._set_3d_preview_side(False))
+        self.btn_3d_back = QPushButton("背面 3D")
+        self.btn_3d_back.setCheckable(True)
+        self.btn_3d_back.setChecked(False)
+        self.btn_3d_back.setEnabled(False)
+        self.btn_3d_back.setFixedHeight(24)
+        self.btn_3d_back.setToolTip("切换到 3D 实体背面视角预览图（需完成建模并生成背面图）")
+        self.btn_3d_back.clicked.connect(lambda: self._set_3d_preview_side(True))
+        bar_3d.addWidget(self.btn_3d_front)
+        bar_3d.addWidget(self.btn_3d_back)
+        bar_3d.addStretch(1)
+        v3d.addLayout(bar_3d)
         self.viewer_3d = ImageViewerWidget(
             allow_rotate=False,
-            empty_hint="尚未生成 3D 预览",
+            empty_hint="暂无 3D 预览",
             palette=self._theme_palette,
         )
-        self.center_tabs.addTab(self.viewer_3d, "3D 模型预览")
+        v3d.addWidget(self.viewer_3d, stretch=1)
+        self.center_tabs.addTab(tab_3d, "3D 预览")
 
         self.viewer_drw = ImageViewerWidget(
             allow_rotate=False,
-            empty_hint="尚未生成工程图预览",
+            empty_hint="暂无工程图预览",
             palette=self._theme_palette,
         )
-        self.center_tabs.addTab(self.viewer_drw, "国标工程图预览")
+        self.center_tabs.addTab(self.viewer_drw, "工程图")
 
         tab_cmp = QWidget()
         vcmp = QVBoxLayout(tab_cmp)
@@ -1445,7 +1605,7 @@ class MainWindow(QMainWindow):
         )
         self.viewer_cmp_right = ImageViewerWidget(
             allow_rotate=False,
-            empty_hint="SolidWorks 生成工程图",
+            empty_hint="SW 工程图",
             palette=self._theme_palette,
         )
         cmp_split.addWidget(self.viewer_cmp_left)
@@ -1482,7 +1642,7 @@ class MainWindow(QMainWindow):
         self.txt_qa_report.setMaximumHeight(130)
         self.txt_qa_report.setPlaceholderText("视觉质检比对结果将显示在这里...")
         vcmp.addWidget(self.txt_qa_report, stretch=1)
-        self.center_tabs.addTab(tab_cmp, "对照与质检")
+        self.center_tabs.addTab(tab_cmp, "质检对照")
         self.center_tabs.currentChanged.connect(self._on_center_tab_changed)
 
         self.center_tabs.setMinimumWidth(240)
@@ -1496,40 +1656,46 @@ class MainWindow(QMainWindow):
         right_vbox.setSpacing(6)
 
         grp_info = QGroupBox("当前零件摘要与物理校验")
-        grp_info.setMinimumHeight(128)
+        grp_info.setMinimumHeight(140)
         info_v = QVBoxLayout(grp_info)
-        info_v.setSpacing(8)
+        info_v.setContentsMargins(8, 6, 8, 6)
+        info_v.setSpacing(6)
         self.lbl_summary = QLabel("未选择任务")
         self.lbl_summary.setObjectName("summaryLabel")
         self.lbl_summary.setWordWrap(True)
         info_v.addWidget(self.lbl_summary)
 
-        chip_row_files = QHBoxLayout()
-        chip_row_files.setSpacing(5)
+        chip_row_files = QGridLayout()
+        chip_row_files.setHorizontalSpacing(5)
+        chip_row_files.setVerticalSpacing(4)
         self.artifact_chips: Dict[str, QPushButton] = {}
-        for key, label in (
+        file_chip_defs = (
             ("sldprt", "SLDPRT"),
             ("step", "STEP"),
             ("slddrw", "SLDDRW"),
             ("pdf", "PDF"),
             ("dwg", "DWG"),
-        ):
+        )
+        for idx, (key, label) in enumerate(file_chip_defs):
             chip = QPushButton(label)
             chip.setObjectName("artifactChip")
             chip.setFixedHeight(24)
+            chip.setMinimumWidth(0)
             chip.setEnabled(False)
             chip.clicked.connect(lambda _checked=False, k=key: self._open_current_artifact(k))
             self.artifact_chips[key] = chip
-            chip_row_files.addWidget(chip)
+            chip_row_files.addWidget(chip, idx // 3, idx % 3)
 
         self.btn_chip_dir = QPushButton("目录")
         self.btn_chip_dir.setObjectName("artifactChip")
         self.btn_chip_dir.setIconSize(QSize(13, 13))
         self.btn_chip_dir.setFixedHeight(24)
+        self.btn_chip_dir.setMinimumWidth(0)
         self.btn_chip_dir.setToolTip("打开输出目录")
         self.btn_chip_dir.clicked.connect(self._open_output_folder)
-        chip_row_files.addWidget(self.btn_chip_dir)
-        chip_row_files.addStretch(1)
+        chip_row_files.addWidget(self.btn_chip_dir, 1, 2)
+        for col in range(3):
+            chip_row_files.setColumnStretch(col, 1)
         info_v.addLayout(chip_row_files)
 
         chip_row_meta = QHBoxLayout()
@@ -1537,6 +1703,7 @@ class MainWindow(QMainWindow):
         self.btn_quick_group = QPushButton("设分组")
         self.btn_quick_group.setObjectName("artifactChip")
         self.btn_quick_group.setFixedHeight(24)
+        self.btn_quick_group.setMinimumWidth(0)
         self.btn_quick_group.setEnabled(False)
         self.btn_quick_group.setToolTip("设置当前零件的自定义分组")
         self.btn_quick_group.clicked.connect(self._prompt_set_custom_group_for_current)
@@ -1545,6 +1712,7 @@ class MainWindow(QMainWindow):
         self.btn_quick_tags = QPushButton("改标签")
         self.btn_quick_tags.setObjectName("artifactChip")
         self.btn_quick_tags.setFixedHeight(24)
+        self.btn_quick_tags.setMinimumWidth(0)
         self.btn_quick_tags.setEnabled(False)
         self.btn_quick_tags.setToolTip("管理当前零件的文档标记 / 标签")
         self.btn_quick_tags.clicked.connect(self._prompt_edit_tags_for_current)
@@ -1553,6 +1721,7 @@ class MainWindow(QMainWindow):
         self.btn_quick_qa_detail = QPushButton("质检详情")
         self.btn_quick_qa_detail.setObjectName("artifactChip")
         self.btn_quick_qa_detail.setFixedHeight(24)
+        self.btn_quick_qa_detail.setMinimumWidth(0)
         self.btn_quick_qa_detail.setEnabled(False)
         self.btn_quick_qa_detail.setToolTip("打开视觉质检与 3D/2D 质量评分详情窗口")
         self.btn_quick_qa_detail.clicked.connect(self._open_current_qa_detail_dialog)
@@ -1613,7 +1782,7 @@ class MainWindow(QMainWindow):
         right_vbox.addWidget(self.spec_tabs, stretch=1)
         h_split.addWidget(right_panel)
 
-        h_split.setSizes([240, 390, 510, 400])
+        h_split.setSizes([205, 330, 420, 305])
         self._set_project_panel_visible(self.cfg.show_project_panel, save=False)
         self.v_split.addWidget(h_split)
 
@@ -1697,11 +1866,18 @@ class MainWindow(QMainWindow):
         )
         sync_row.addWidget(self.lbl_quote_sync_status, stretch=1)
 
-        self.btn_sync_to_quote = QPushButton("从 SW 工作台同步当前零件 (0)")
+        self.chk_auto_sync_quote = QCheckBox("切页自动同步已识图零件")
+        self.chk_auto_sync_quote.setChecked(False)
+        self.chk_auto_sync_quote.setToolTip(
+            "默认关闭：仅在点击按钮或勾选后自动将已识图零件同步到工艺/报价工作台，避免未识图零件产生占位估算"
+        )
+        sync_row.addWidget(self.chk_auto_sync_quote)
+
+        self.btn_sync_to_quote = QPushButton("同步已识图零件生成工艺 (0)")
         self.btn_sync_to_quote.setObjectName("primaryBtn")
         self.btn_sync_to_quote.setFixedHeight(28)
         self.btn_sync_to_quote.setIconSize(QSize(14, 14))
-        self.btn_sync_to_quote.setToolTip("将蓝图转 SW 工作台中的零件规格与实测质量同步到制造工艺与成本报价工作台")
+        self.btn_sync_to_quote.setToolTip("将蓝图转 SW 工作台中已识图完成的零件规格与实测质量同步到制造工艺与成本报价工作台")
         self.btn_sync_to_quote.clicked.connect(self.sync_tasks_to_quote_workspace)
         sync_row.addWidget(self.btn_sync_to_quote)
 
@@ -1727,14 +1903,12 @@ class MainWindow(QMainWindow):
         sb = QStatusBar(self)
         self.setStatusBar(sb)
 
-        self.btn_sw_status = QPushButton(
-            "SolidWorks: 正在连接... [无头]" if self.cfg.sw_headless_mode else "SolidWorks: 正在连接..."
-        )
+        self.btn_sw_status = QPushButton(self._initial_sw_status_text())
         self.btn_sw_status.setObjectName("statusFlatBtn")
         self.btn_sw_status.setIconSize(QSize(14, 14))
         self.btn_sw_status.setFixedHeight(24)
         self._update_sw_status_tooltip()
-        self.btn_sw_status.clicked.connect(self.sw_worker.enqueue_check_connection)
+        self.btn_sw_status.clicked.connect(self._on_sw_status_clicked)
 
         self.lbl_bridge_status = QLabel("Antigravity 桥接监听中")
         self.lbl_bridge_status.setObjectName("bridgeStatus")
@@ -1828,7 +2002,24 @@ class MainWindow(QMainWindow):
         else:
             self.btn_version.setIcon(QIcon())
 
-    def _apply_theme(self, theme_id: str, save: bool = True):
+    def _save_cfg(self) -> None:
+        if self.embedded_in_shell:
+            self.cfg.save_preserving_shell_session()
+        else:
+            self.cfg.save()
+
+    def _reset_project_cancel_for_new_run(self) -> None:
+        if not self.embedded_in_shell:
+            AntigravityCLIAgent.reset_cancel()
+            CodexCLIAgent.reset_cancel()
+        if self._project_cancel_event.is_set():
+            self._project_cancel_event = threading.Event()
+
+    def sync_theme(self, theme_id: str) -> None:
+        """Apply a theme synced from MultiProjectShellWindow without re-emitting theme_changed."""
+        self._apply_theme(theme_id, save=False, emit_signal=False)
+
+    def _apply_theme(self, theme_id: str, save: bool = True, emit_signal: bool = True):
         palette = get_theme_palette(theme_id)
         self._theme_palette = palette
         self.cfg.theme = palette.id
@@ -1866,8 +2057,10 @@ class MainWindow(QMainWindow):
         self._rebuild_table(refresh_fs=False)
 
         if save:
-            self.cfg.save()
+            self._save_cfg()
             self.log(f"已切换界面主题：{palette.label}")
+        if emit_signal:
+            self.theme_changed.emit(palette.id)
 
     def _set_activity_running_style(self, running: bool):
         self._activity_running = running
@@ -1948,7 +2141,7 @@ class MainWindow(QMainWindow):
         eng = self.cb_engine_bar.itemData(idx)
         if eng:
             self.cfg.ai_engine = eng
-            self.cfg.save()
+            self._save_cfg()
             if hasattr(self, "sw_worker"):
                 self.sw_worker.update_config(dataclasses.replace(self.cfg))
             self._sync_bridge_timer()
@@ -1957,7 +2150,7 @@ class MainWindow(QMainWindow):
 
     def _on_auto_chain_toggled(self, checked: bool):
         self.cfg.auto_build_sw_after_analyze = checked
-        self.cfg.save()
+        self._save_cfg()
         self.log(f"已{'开启' if checked else '关闭'}【识图完成自动排入 SolidWorks 建模出图】全自动流水线。")
 
     # ------------------------------------------------------------------
@@ -1977,10 +2170,12 @@ class MainWindow(QMainWindow):
         else:
             self._running_jobs[key] = (stage, self._running_jobs[key][1])
         self._tick_running_progress()
+        self._emit_tab_meta()
 
     def _clear_job_running(self, kind: str, tid: str):
         self._running_jobs.pop((kind, tid), None)
         self._tick_running_progress()
+        self._emit_tab_meta()
 
     def _has_active_or_queued_jobs(self) -> bool:
         if self._running_jobs:
@@ -1998,11 +2193,17 @@ class MainWindow(QMainWindow):
         return False
 
     def _refresh_stop_button_state(self):
-        if hasattr(self, "btn_stop"):
+        if self._closing or not shiboken6.isValid(self):
+            return
+        if hasattr(self, "btn_stop") and shiboken6.isValid(self.btn_stop):
             self.btn_stop.setEnabled(self._has_active_or_queued_jobs())
 
     def _tick_running_progress(self):
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._refresh_stop_button_state()
+        if not (hasattr(self, "progress_bar") and shiboken6.isValid(self.progress_bar)):
+            return
         if not self._running_jobs:
             if self.progress_bar.maximum() == 0:
                 self.progress_bar.setRange(0, 100)
@@ -2081,7 +2282,7 @@ class MainWindow(QMainWindow):
             self.btn_toggle_project_panel.blockSignals(False)
         if save:
             self.cfg.show_project_panel = show
-            self.cfg.save()
+            self._save_cfg()
 
     def _refresh_duplicate_report(self) -> DuplicateReport:
         self._duplicate_report = find_duplicate_tasks(self.tasks)
@@ -2170,6 +2371,11 @@ class MainWindow(QMainWindow):
             self.act_pkg_restore,
             self.act_pkg_open_backups,
             self.act_pkg_switch_folder,
+            self.act_file_export_zip,
+            self.act_file_merge_pkg,
+            self.act_file_backup_now,
+            self.act_file_restore_backup,
+            self.act_file_open_backups,
         ):
             act.setEnabled(is_pkg)
 
@@ -2244,12 +2450,150 @@ class MainWindow(QMainWindow):
         if refresh_panel:
             self._refresh_project_panel(refresh_fs=True)
         self._refresh_quote_sync_bar()
+        self._emit_tab_meta()
+
+    # ------------------------------------------------------------------
+    # Multi-Project Shell Helpers & Complete File Menu Handlers
+    # ------------------------------------------------------------------
+    def get_tab_meta(self) -> Tuple[str, str, str, str]:
+        """Return (project_id, title, badge_text, tooltip_path) for shell tab strip."""
+        if self._active_package is not None:
+            title = self._active_package.root.name
+            tooltip = str(self._active_package.root)
+        else:
+            out_name = Path(self.cfg.output_dir).name or "临时工作区"
+            title = f"临时: {out_name}"
+            tooltip = str(self.cfg.output_dir)
+
+        ai_cnt = sum(1 for k, _t in self._running_jobs if k == "ai")
+        sw_cnt = sum(1 for k, _t in self._running_jobs if k == "sw")
+        qa_cnt = sum(1 for k, _t in self._running_jobs if k == "qa")
+        if ai_cnt > 0:
+            badge = f"识图 {ai_cnt}"
+        elif sw_cnt > 0:
+            badge = f"建模 {sw_cnt}"
+        elif qa_cnt > 0:
+            badge = f"质检 {qa_cnt}"
+        else:
+            badge = f"{len(self.tasks)} 项" if self.tasks else ""
+        return (self.project_id, title, badge, tooltip)
+
+    def _emit_tab_meta(self) -> None:
+        if not shiboken6.isValid(self):
+            return
+        self.project_tab_meta_changed.emit(*self.get_tab_meta())
+
+    def has_running_jobs(self) -> bool:
+        return self._has_active_or_queued_jobs()
+
+    def _populate_recent_packages_menu(self) -> None:
+        if not hasattr(self, "menu_recent_packages"):
+            return
+        self.menu_recent_packages.clear()
+        recents = list(self.cfg.recent_packages or [])
+        if not recents:
+            empty_act = QAction("(暂无最近项目)", self)
+            empty_act.setEnabled(False)
+            self.menu_recent_packages.addAction(empty_act)
+            return
+        for raw_p in recents:
+            p = Path(raw_p)
+            label = f"{p.name}  ({p.parent})"
+            act = QAction(label, self)
+            act.setToolTip(str(p))
+            act.triggered.connect(lambda _c=False, _path=str(p): self._open_recent_from_file_menu(_path))
+            self.menu_recent_packages.addAction(act)
+
+    def _open_recent_from_file_menu(self, pkg_path: str) -> None:
+        if self.embedded_in_shell:
+            self.open_project_in_new_tab_requested.emit(pkg_path)
+            return
+        self._ui_open_recent_package(pkg_path)
+
+    def _ui_open_project_package_in_new_tab(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "选择要在新标签页打开的设备项目包 (.bp2sw)",
+            self.cfg.last_import_dir,
+        )
+        if not folder:
+            return
+        if self.embedded_in_shell:
+            self.open_project_in_new_tab_requested.emit(folder)
+            return
+        try:
+            self.open_project_package(folder)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "打开项目包失败", str(exc))
+
+    def _ui_new_temp_workspace_tab(self) -> None:
+        if self.embedded_in_shell:
+            self.new_project_tab_requested.emit("")
+            return
+        self._ui_switch_to_folder_mode()
+
+    def _ui_close_current_tab(self) -> None:
+        if self.embedded_in_shell:
+            self.close_current_tab_requested.emit()
+            return
+        self.close()
+
+    def _ui_save_project_now(self) -> None:
+        self._save_state()
+        self.log("已立即保存当前项目状态。")
+
+    def _open_current_project_or_output_folder(self) -> None:
+        if self._active_package is not None:
+            self._open_active_package_folder()
+            return
+        self._open_output_folder()
+
+    def _ui_exit_application(self) -> None:
+        if self.embedded_in_shell:
+            self.exit_application_requested.emit()
+            return
+        self.close()
+
+    def _ui_import_package_zip(self) -> None:
+        zip_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择要导入的项目包压缩档 (.zip)",
+            self.cfg.last_import_dir,
+            "ZIP Archive (*.zip)",
+        )
+        if not zip_path:
+            return
+        dest_parent = QFileDialog.getExistingDirectory(
+            self,
+            "选择项目包解压存放目录",
+            self.cfg.last_import_dir,
+        )
+        if not dest_parent:
+            return
+        parent_p = Path(dest_parent).resolve()
+        try:
+            pkg_dir = EquipmentProjectPackage.import_zip(zip_path, parent_p)
+        except (zipfile.BadZipFile, ProjectStoreError, OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导入项目包失败", str(exc))
+            return
+
+        self.cfg.last_import_dir = str(parent_p)
+        self.cfg.record_recent_package(pkg_dir)
+        self._save_cfg()
+        if self.embedded_in_shell:
+            self.open_project_in_new_tab_requested.emit(str(pkg_dir))
+            return
+        try:
+            self.open_project_package(pkg_dir)
+        except (ProjectStoreError, OSError) as exc:
+            QMessageBox.warning(self, "打开导入的项目包失败", str(exc))
 
     # ------------------------------------------------------------------
     # Dual-Workspace Quote Tab Integration (Lazy Embedded mfg_quote)
     # ------------------------------------------------------------------
     def _eligible_quote_task_count(self) -> int:
-        return sum(1 for t in self.tasks if not is_task_non_part(t))
+        ready, _skipped = partition_quote_ready_tasks(self.tasks, bom_data=self.bom_data)
+        return len(ready)
 
     def _compute_quote_sync_signature(self) -> Tuple[object, ...]:
         pkg_root = str(self._active_package.root) if self._active_package is not None else ""
@@ -2289,8 +2633,9 @@ class MainWindow(QMainWindow):
     def _refresh_quote_sync_bar(self) -> None:
         if not hasattr(self, "btn_sync_to_quote"):
             return
-        eligible = self._eligible_quote_task_count()
-        self.btn_sync_to_quote.setText(f"从 SW 工作台同步当前零件 ({eligible})")
+        ready, skipped_cnt = partition_quote_ready_tasks(self.tasks, bom_data=self.bom_data)
+        eligible = len(ready)
+        self.btn_sync_to_quote.setText(f"同步已识图零件生成工艺 ({eligible})")
 
         pkg_root = self._active_package.root if self._active_package is not None else None
         export_dir = resolve_quote_workspace_dir(
@@ -2303,12 +2648,13 @@ class MainWindow(QMainWindow):
             out_name = Path(self.cfg.output_dir).name or self.cfg.output_dir
             linked = f"已关联输出目录：{out_name}"
 
+        skip_note = f"（已跳过未识图 {skipped_cnt} 项）" if skipped_cnt > 0 else ""
         wb = self.quote_workbench
         if wb is not None and wb._external_mode and wb.result is not None:
             synced_n = wb.result.total_part_types
-            text = f"{linked} | 报价归档：{export_dir.name} | 已同步 {synced_n} 项 / 可同步 {eligible} 项"
+            text = f"{linked} | 报价归档：{export_dir.name} | 已同步 {synced_n} 项 / 可同步 {eligible} 项{skip_note}"
         else:
-            text = f"{linked} | 报价归档：{export_dir.name} | 可同步零件 {eligible} 项"
+            text = f"{linked} | 报价归档：{export_dir.name} | 可同步已识图 {eligible} 项{skip_note}"
         self.lbl_quote_sync_status.setText(text)
         self.lbl_quote_sync_status.setToolTip(str(export_dir))
 
@@ -2328,14 +2674,16 @@ class MainWindow(QMainWindow):
             )
             self.quote_workbench_layout.addWidget(wb)
             wb.apply_embedded_theme(self._theme_palette.id)
+            wb.set_process_only_mode(True)
             self.quote_workbench = wb
             self._refresh_quote_sync_bar()
         return self.quote_workbench
 
     def sync_tasks_to_quote_workspace(self) -> Optional[ProjectAnalysisResult]:
-        """Convert current bp2sw part tasks and push them live into the embedded mfg_quote workbench."""
+        """Convert analyzed bp2sw part tasks and push them live into the embedded mfg_quote workbench."""
         wb = self.ensure_quote_workbench()
-        parts = task_records_to_part_items(self.tasks, bom_data=self.bom_data)
+        ready_tasks, skipped_cnt = partition_quote_ready_tasks(self.tasks, bom_data=self.bom_data)
+        parts = task_records_to_part_items(ready_tasks, bom_data=self.bom_data)
         pkg_root = self._active_package.root if self._active_package is not None else None
         export_dir = resolve_quote_workspace_dir(
             active_package_root=pkg_root,
@@ -2352,10 +2700,14 @@ class MainWindow(QMainWindow):
             export_dir=export_dir,
             source_label="蓝图转 SW 工作台",
             bom_path=self._last_bom_path or None,
+            skipped_unanalyzed_count=skipped_cnt,
         )
         self._last_quote_sync_sig = self._compute_quote_sync_signature()
         self._refresh_quote_sync_bar()
-        self.log(f"[工艺报价同步] 已向制造工艺与成本报价工作台同步 {len(parts)} 项零件（目录：{export_dir}）")
+        self.log(
+            f"[工艺报价同步] 已向制造工艺与成本报价工作台同步 {len(parts)} 项已识图零件"
+            f"（跳过未识图 {skipped_cnt} 项，目录：{export_dir}）"
+        )
         return res
 
     def _on_workspace_tab_changed(self, index: int) -> None:
@@ -2365,10 +2717,32 @@ class MainWindow(QMainWindow):
         wb.apply_embedded_theme(self._theme_palette.id)
         self._refresh_quote_sync_bar()
 
-        eligible = self._eligible_quote_task_count()
+        ready_tasks, skipped_cnt = partition_quote_ready_tasks(self.tasks, bom_data=self.bom_data)
         cur_sig = self._compute_quote_sync_signature()
         has_separate_standalone = (not wb._external_mode) and (wb.result is not None)
-        if eligible > 0 and cur_sig != self._last_quote_sync_sig and not has_separate_standalone:
+        if has_separate_standalone:
+            return
+
+        if len(ready_tasks) == 0:
+            pkg_root = self._active_package.root if self._active_package is not None else None
+            export_dir = resolve_quote_workspace_dir(
+                active_package_root=pkg_root,
+                output_dir=self.cfg.output_dir,
+            )
+            proj_name = (pkg_root.stem or pkg_root.name) if pkg_root is not None else (Path(self.cfg.output_dir).name or "蓝图转SW项目")
+            wb.load_external_parts(
+                [],
+                project_name=proj_name,
+                export_dir=export_dir,
+                source_label="蓝图转 SW 工作台",
+                bom_path=self._last_bom_path or None,
+                skipped_unanalyzed_count=skipped_cnt,
+            )
+            self._last_quote_sync_sig = cur_sig
+            self._refresh_quote_sync_bar()
+            return
+
+        if self.chk_auto_sync_quote.isChecked() and cur_sig != self._last_quote_sync_sig:
             self.sync_tasks_to_quote_workspace()
 
     def _popup_project_menu_from_status(self) -> None:
@@ -2387,7 +2761,7 @@ class MainWindow(QMainWindow):
         self.cfg.use_type_subfolders = True
         self.cfg.parts_output_dir = ""
         self.cfg.drawings_output_dir = ""
-        self.cfg.save()
+        self._save_cfg()
         self.sw_worker.update_config(dataclasses.replace(self.cfg))
         self._refresh_engine_label()
 
@@ -2398,7 +2772,7 @@ class MainWindow(QMainWindow):
             self.cfg.use_type_subfolders = self.cfg.standalone_use_type_subfolders
             self.cfg.parts_output_dir = self.cfg.standalone_parts_output_dir
             self.cfg.drawings_output_dir = self.cfg.standalone_drawings_output_dir
-        self.cfg.save()
+        self._save_cfg()
         self.sw_worker.update_config(dataclasses.replace(self.cfg))
         self._refresh_engine_label()
 
@@ -2679,7 +3053,14 @@ class MainWindow(QMainWindow):
 
     def _load_saved_state(self):
         self._qa_repair_pending_build.clear()
-        pkg_path = (self.cfg.active_package_path or "").strip()
+        if self._initial_package_path:
+            pkg_path = self._initial_package_path
+        elif self._skip_startup_restore:
+            self._refresh_project_mode_ui(refresh_panel=False)
+            self._refresh_project_panel(refresh_fs=True)
+            return
+        else:
+            pkg_path = (self.cfg.active_package_path or "").strip()
         if pkg_path:
             pkg: Optional[EquipmentProjectPackage] = None
             try:
@@ -2858,9 +3239,15 @@ class MainWindow(QMainWindow):
     ) -> EquipmentProjectPackage:
         """Validate and open an existing `.bp2sw` project package, restoring tasks & BOM."""
         target_root = Path(pkg_root).resolve()
-        if self._active_package is not None and self._active_package.root == target_root:
+        active_key = (
+            os.path.normcase(canonicalize_path(self._active_package.root))
+            if self._active_package is not None
+            else ""
+        )
+        target_key = os.path.normcase(canonicalize_path(target_root))
+        if active_key and target_key and active_key == target_key:
             self.cfg.record_recent_package(target_root)
-            self.cfg.save()
+            self._save_cfg()
             self._refresh_project_panel()
             return self._active_package
         new_pkg = EquipmentProjectPackage(
@@ -3097,7 +3484,7 @@ class MainWindow(QMainWindow):
             )
             return None
         self.cfg.last_import_dir = parent_dir
-        self.cfg.save()
+        self._save_cfg()
         return pkg_root, name.strip()
 
     def _ui_create_project_package(self, *, offer_import_prompt: bool = True) -> bool:
@@ -3155,7 +3542,7 @@ class MainWindow(QMainWindow):
                     for p in self.cfg.recent_packages
                     if os.path.normcase(canonicalize_path(p)) != target_key
                 ]
-                self.cfg.save()
+                self._save_cfg()
                 self._refresh_project_panel()
             return
         try:
@@ -3183,7 +3570,7 @@ class MainWindow(QMainWindow):
             new_show = dlg.show_on_startup()
             if new_show != self.cfg.show_startup_wizard:
                 self.cfg.show_startup_wizard = new_show
-                self.cfg.save()
+                self._save_cfg()
             action = dlg.selected_action
             recent_path = dlg.selected_recent_path
         finally:
@@ -3223,6 +3610,7 @@ class MainWindow(QMainWindow):
         return (
             bool(self.cfg.show_startup_wizard)
             and not self._closing
+            and not self.embedded_in_shell
             and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen"
         )
 
@@ -3240,11 +3628,14 @@ class MainWindow(QMainWindow):
             self.open_workspace_wizard()
 
     def _ui_open_project_package(self) -> None:
-        if self._has_active_or_queued_jobs():
+        if not self.embedded_in_shell and self._has_active_or_queued_jobs():
             QMessageBox.warning(self, "任务运行中", "请先等待或停止当前后台任务后再打开其他项目包。")
             return
         folder = QFileDialog.getExistingDirectory(self, "选择设备项目包文件夹 (.bp2sw)", self.cfg.last_import_dir)
         if not folder:
+            return
+        if self.embedded_in_shell:
+            self.open_project_in_new_tab_requested.emit(folder)
             return
         try:
             self.open_project_package(folder)
@@ -4474,7 +4865,7 @@ class MainWindow(QMainWindow):
 
             if roots:
                 self.cfg.last_import_dir = roots[-1]
-                self.cfg.save()
+                self._save_cfg()
 
             groups_changed = False
             for t in self.tasks:
@@ -4513,7 +4904,7 @@ class MainWindow(QMainWindow):
         )
         if files:
             self.cfg.last_import_dir = str(Path(files[0]).parent)
-            self.cfg.save()
+            self._save_cfg()
             self._add_image_paths(files)
 
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -4637,7 +5028,7 @@ class MainWindow(QMainWindow):
                 return
 
         self.cfg.last_import_dir = folder
-        self.cfg.save()
+        self._save_cfg()
 
         auto_bom = scan.bom_candidates[0] if scan.bom_candidates else None
         if auto_bom and (replace_outside or not self.bom_data):
@@ -5115,8 +5506,12 @@ class MainWindow(QMainWindow):
             self.cb_group_filter.clear()
             if not counts:
                 self.group_filter_bar.setVisible(False)
+                if hasattr(self, "_group_row_spacer"):
+                    self._group_row_spacer.setVisible(True)
                 return
             self.group_filter_bar.setVisible(True)
+            if hasattr(self, "_group_row_spacer"):
+                self._group_row_spacer.setVisible(False)
             self.cb_group_filter.addItem(f"全部分组 ({len(self.tasks)})", "")
             restore_idx = 0
             for idx, grp in enumerate(sorted(counts.keys()), start=1):
@@ -6255,6 +6650,15 @@ class MainWindow(QMainWindow):
             self._preview_debounce_timer.stop()
         self._pending_tab_images.clear()
         self._rendered_tab_specs.clear()
+        if hasattr(self, "btn_3d_back"):
+            self._show_3d_back = False
+            self.btn_3d_back.setEnabled(False)
+            self.btn_3d_back.blockSignals(True)
+            self.btn_3d_back.setChecked(False)
+            self.btn_3d_back.blockSignals(False)
+            self.btn_3d_front.blockSignals(True)
+            self.btn_3d_front.setChecked(True)
+            self.btn_3d_front.blockSignals(False)
         self.viewer_orig.clear()
         self.viewer_3d.clear()
         self.viewer_drw.clear()
@@ -6292,10 +6696,47 @@ class MainWindow(QMainWindow):
             or is_qa_failed(t.qa_status)
         )
 
+    def _set_3d_preview_side(self, show_back: bool) -> None:
+        self._show_3d_back = bool(show_back)
+        if hasattr(self, "btn_3d_front"):
+            self.btn_3d_front.blockSignals(True)
+            self.btn_3d_front.setChecked(not self._show_3d_back)
+            self.btn_3d_front.blockSignals(False)
+        if hasattr(self, "btn_3d_back"):
+            self.btn_3d_back.blockSignals(True)
+            self.btn_3d_back.setChecked(self._show_3d_back)
+            self.btn_3d_back.blockSignals(False)
+        if self.current_task_id and self.current_task_id in self.task_map:
+            t = self.task_map[self.current_task_id]
+            target_path = (
+                t.preview_3d_back_path
+                if (self._show_3d_back and t.preview_3d_back_path)
+                else t.preview_3d_path
+            )
+            tab1_items = [(self.viewer_3d, target_path, 0)]
+            self._pending_tab_images[1] = tab1_items
+            self._rendered_tab_specs.pop(1, None)
+            if self.center_tabs.currentIndex() == 1:
+                self._load_tab_images(1, force=True)
+
     def _show_task_details(self, t: TaskRecord):
+        has_back = bool(t.preview_3d_back_path and os.path.isfile(t.preview_3d_back_path))
+        if hasattr(self, "btn_3d_back"):
+            self.btn_3d_back.setEnabled(has_back)
+            if not has_back and self._show_3d_back:
+                self._show_3d_back = False
+                self.btn_3d_back.blockSignals(True)
+                self.btn_3d_back.setChecked(False)
+                self.btn_3d_back.blockSignals(False)
+                self.btn_3d_front.blockSignals(True)
+                self.btn_3d_front.setChecked(True)
+                self.btn_3d_front.blockSignals(False)
+        preview_3d_display = (
+            t.preview_3d_back_path if (self._show_3d_back and has_back) else t.preview_3d_path
+        )
         pending: Dict[int, List[Tuple[ImageViewerWidget, str, int]]] = {
             0: [(self.viewer_orig, t.image_path, t.rotation_deg)],
-            1: [(self.viewer_3d, t.preview_3d_path, 0)],
+            1: [(self.viewer_3d, preview_3d_display, 0)],
             2: [(self.viewer_drw, t.preview_drw_path, 0)],
             3: [
                 (self.viewer_cmp_left, t.image_path, t.rotation_deg),
@@ -6541,6 +6982,10 @@ class MainWindow(QMainWindow):
     # Concurrent Blueprint Analysis & Visual QA (Antigravity Bridge / CLI / Gemini API)
     # ------------------------------------------------------------------
     def _is_cli_engine_cancelled(self) -> bool:
+        if self._project_cancel_event.is_set():
+            return True
+        if self.embedded_in_shell:
+            return False
         return (
             (self.cfg.ai_engine == "antigravity_cli" and AntigravityCLIAgent.is_cancelled())
             or (self.cfg.ai_engine == "codex_cli" and CodexCLIAgent.is_cancelled())
@@ -6671,10 +7116,10 @@ class MainWindow(QMainWindow):
             return
 
         # Mode 2 & 3: Concurrent QThreadPool (Antigravity CLI / Codex CLI / OpenAI API / Gemini API)
-        AntigravityCLIAgent.reset_cancel()
-        CodexCLIAgent.reset_cancel()
-        batch_cancel = threading.Event()
-        self._batch_cancel_events.append(batch_cancel)
+        self._reset_project_cancel_for_new_run()
+        batch_cancel = self._project_cancel_event
+        if batch_cancel not in self._batch_cancel_events:
+            self._batch_cancel_events.append(batch_cancel)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
         for t in valid:
             self._snapshot_task_if_recoverable(t)
@@ -6690,6 +7135,7 @@ class MainWindow(QMainWindow):
                 t.model_copy(deep=True),
                 bom_hint=bom_hint,
                 cancel_event=batch_cancel,
+                ignore_global_cancel=True,
             )
             runnable.signals.started.connect(self._on_ai_started)
             runnable.signals.progress.connect(self._on_ai_progress)
@@ -6776,6 +7222,8 @@ class MainWindow(QMainWindow):
 
     def _handle_ai_finished(self, runnable, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
         self._release_runnable(runnable)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._clear_job_running("ai", tid)
         self._record_runnable_usage(runnable, tid)
         if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
@@ -7060,10 +7508,10 @@ class MainWindow(QMainWindow):
             return
 
         if interactive:
-            AntigravityCLIAgent.reset_cancel()
-            CodexCLIAgent.reset_cancel()
-        batch_cancel = threading.Event()
-        self._batch_cancel_events.append(batch_cancel)
+            self._reset_project_cancel_for_new_run()
+        batch_cancel = self._project_cancel_event
+        if batch_cancel not in self._batch_cancel_events:
+            self._batch_cancel_events.append(batch_cancel)
         for t in ready:
             t.qa_status = "质检中..."
             r = row_by_id.get(t.task_id)
@@ -7074,6 +7522,7 @@ class MainWindow(QMainWindow):
                 dataclasses.replace(self.cfg),
                 t.model_copy(deep=True),
                 cancel_event=batch_cancel,
+                ignore_global_cancel=True,
             )
             runnable.signals.progress.connect(lambda tid, msg: self._set_job_running("qa", tid, msg))
             runnable.signals.finished.connect(lambda tid, rep, _r=runnable: self._handle_qa_finished(_r, tid, rep))
@@ -7144,8 +7593,7 @@ class MainWindow(QMainWindow):
                 feedback = "视觉质检未通过，请逐像素复核原蓝图与 3D 模型几何特征并修正。"
             self._queues_cancelled = False
             self._quota_breaker_tripped = False
-            AntigravityCLIAgent.reset_cancel()
-            CodexCLIAgent.reset_cancel()
+            self._reset_project_cancel_for_new_run()
             self._snapshot_task_if_recoverable(t)
             t.qa_repair_round = int(t.qa_repair_round or 0) + 1
             t.qa_last_issues = feedback
@@ -7182,8 +7630,7 @@ class MainWindow(QMainWindow):
             self._rework_tasks([fresh])
         elif action == "reannotate_2d":
             self._queues_cancelled = False
-            AntigravityCLIAgent.reset_cancel()
-            CodexCLIAgent.reset_cancel()
+            self._reset_project_cancel_for_new_run()
             fresh.qa_repair_round = 0
             fresh.rework_pending = False
             self._qa_repair_pending_build.discard(fresh.task_id)
@@ -7212,8 +7659,11 @@ class MainWindow(QMainWindow):
 
     def _dispatch_qa_repair_analyze(self, task: TaskRecord, feedback: str) -> None:
         """Dispatch an autonomous QA closed-loop re-analyze + forced SW rebuild pass."""
-        batch_cancel = threading.Event()
-        self._batch_cancel_events.append(batch_cancel)
+        if self._project_cancel_event.is_set():
+            self._project_cancel_event = threading.Event()
+        batch_cancel = self._project_cancel_event
+        if batch_cancel not in self._batch_cancel_events:
+            self._batch_cancel_events.append(batch_cancel)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
         bom_hint = self.bom_data.get(normalize_drawing_no(task.drawing_number))
         runnable = GeminiAnalyzeRunnable(
@@ -7225,6 +7675,7 @@ class MainWindow(QMainWindow):
             previous_spec=task.get_spec(),
             previous_script=task.custom_script,
             force_auto_build=True,
+            ignore_global_cancel=True,
         )
         runnable.signals.started.connect(self._on_ai_started)
         runnable.signals.progress.connect(self._on_ai_progress)
@@ -7292,7 +7743,13 @@ class MainWindow(QMainWindow):
             and os.path.exists(t.image_path)
             and self._check_engine_ready(interactive=False)
         ):
-            repair_action = classify_qa_repair_action(report, threshold=self.cfg.qa_pass_score_threshold)
+            repair_action = classify_qa_repair_action(
+                report,
+                threshold=self.cfg.qa_pass_score_threshold,
+                mass_diff_pct=t.mass_diff_pct,
+                failed_cut_count=t.failed_cut_count,
+                unconsumed_sketch_count=t.unconsumed_sketch_count,
+            )
             if repair_action == "reannotate_2d":
                 t.qa_repair_round += 1
                 t.qa_status = f"重出2D({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
@@ -7341,6 +7798,86 @@ class MainWindow(QMainWindow):
             and bool(self.sw_worker.is_busy_with_builds())
         ) or any(kind == "sw" for kind, _ in self._running_jobs)
 
+    def _initial_sw_status_text(self) -> str:
+        mode = self.cfg.sw_execution_mode
+        if mode == "disabled":
+            return "仅识图与工艺 (免SW)"
+        if mode == "remote":
+            target = (self.cfg.sw_remote_url or "").strip() or "未配置地址"
+            return f"远程 SW 建模机: {target}"
+        if self.cfg.sw_connect_on_startup:
+            return "SolidWorks: 正在连接... [无头]" if self.cfg.sw_headless_mode else "SolidWorks: 正在连接..."
+        return "SolidWorks: 按需连接 [无头]" if self.cfg.sw_headless_mode else "SolidWorks: 按需连接"
+
+    def _on_sw_status_clicked(self) -> None:
+        mode = self.cfg.sw_execution_mode
+        if mode == "disabled":
+            self._open_settings(tab_index=2)
+            return
+        if mode == "remote" and not (self.cfg.sw_remote_url or "").strip():
+            self._open_settings(tab_index=2)
+            return
+        self.sw_worker.enqueue_check_connection()
+
+    def _ensure_sw_mode_ready_for_build(self) -> bool:
+        if self.cfg.sw_execution_mode != "disabled":
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("当前为仅识图与工艺模式")
+        box.setText(
+            "当前 SW 执行模式为「仅识图与工艺模式（免 SW / 不连接）」，无法直接执行 3D 建模与出图。\n\n"
+            "是否打开【系统设置 -> SolidWorks 建模机与输出】切换为「本机 SolidWorks」或「远程 SW 建模机」？"
+        )
+        btn_open = box.addButton("打开建模机设置", QMessageBox.ButtonRole.AcceptRole)
+        btn_cancel = box.addButton("暂不建模", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_open)
+        box.setEscapeButton(btn_cancel)
+        box.exec()
+        if box.clickedButton() == btn_open:
+            self._open_settings(tab_index=2)
+        return False
+
+    def _get_sw_remote_server_holder(self):
+        parent_obj = self.parent()
+        while parent_obj is not None:
+            getter = getattr(parent_obj, "get_sw_remote_server", None)
+            setter = getattr(parent_obj, "set_sw_remote_server", None)
+            if callable(getter) and callable(setter):
+                return getter, setter
+            parent_obj = parent_obj.parent()
+        return (
+            lambda: self._sw_remote_server,
+            lambda srv: setattr(self, "_sw_remote_server", srv),
+        )
+
+    def _sync_shared_sw_config_to_shell(self) -> None:
+        if not self.embedded_in_shell:
+            return
+        parent_obj = self.parent()
+        while parent_obj is not None:
+            sync_fn = getattr(parent_obj, "sync_shared_sw_config", None)
+            if callable(sync_fn):
+                sync_fn(self.cfg, exclude_project_id=self.project_id)
+                return
+            parent_obj = parent_obj.parent()
+
+    def _open_sw_remote_server_dialog(self) -> None:
+        getter, setter = self._get_sw_remote_server_holder()
+        dlg = SWRemoteServerDialog(
+            server_getter=getter,
+            server_setter=setter,
+            default_headless=bool(self.cfg.sw_headless_mode),
+            default_parallel=int(self.cfg.sw_parallel_workers),
+            theme=self.cfg.theme,
+            parent=self,
+            palette=self._theme_palette,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
     def _dispatch_sw(
         self,
         task_list: List[TaskRecord],
@@ -7348,6 +7885,8 @@ class MainWindow(QMainWindow):
         high_priority: bool = False,
         repair_mode: str = "rebuild_3d",
     ):
+        if not self._ensure_sw_mode_ready_for_build():
+            return
         non_parts = [t for t in task_list if is_task_non_part(t)]
         if non_parts:
             for np_t in non_parts:
@@ -7381,16 +7920,24 @@ class MainWindow(QMainWindow):
         first_was_pending = False
         row_by_id = {t.task_id: r for r, t in enumerate(self.tasks)}
         any_row_updated = False
+        try:
+            enq_params = inspect.signature(self.sw_worker.enqueue_build).parameters
+            supports_cfg_snap = (
+                "cfg_snapshot" in enq_params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in enq_params.values())
+            )
+        except (TypeError, ValueError):
+            supports_cfg_snap = False
         for t in to_queue:
             was_pending = t.sw_status == "排队中"
+            enq_kw: Dict[str, object] = {}
+            if high_priority:
+                enq_kw["high_priority"] = True
             if repair_mode == "reannotate_2d":
-                queued = self.sw_worker.enqueue_build(
-                    t, high_priority=high_priority, repair_mode="reannotate_2d"
-                )
-            elif high_priority:
-                queued = self.sw_worker.enqueue_build(t, high_priority=True)
-            else:
-                queued = self.sw_worker.enqueue_build(t)
+                enq_kw["repair_mode"] = "reannotate_2d"
+            if supports_cfg_snap:
+                enq_kw["cfg_snapshot"] = dataclasses.replace(self.cfg)
+            queued = self.sw_worker.enqueue_build(t, **enq_kw)
             if first_queued is None:
                 first_queued = queued
                 first_was_pending = was_pending
@@ -7447,6 +7994,8 @@ class MainWindow(QMainWindow):
                 self.log("SolidWorks 队列不可用（可能正在关闭），未能加入选中任务。")
 
     def _run_batch_sw(self):
+        if not self._ensure_sw_mode_ready_for_build():
+            return
         checked = self._get_checked_tasks()
         ready = [t for t in checked if t.get_spec() is not None and not is_task_non_part(t)]
         if not ready:
@@ -7470,16 +8019,14 @@ class MainWindow(QMainWindow):
             clicked = box.clickedButton()
             if clicked == btn_todo:
                 self._queues_cancelled = False
-                AntigravityCLIAgent.reset_cancel()
-                CodexCLIAgent.reset_cancel()
+                self._reset_project_cancel_for_new_run()
                 for t in todo:
                     t.qa_repair_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(todo)
             elif clicked == btn_all:
                 self._queues_cancelled = False
-                AntigravityCLIAgent.reset_cancel()
-                CodexCLIAgent.reset_cancel()
+                self._reset_project_cancel_for_new_run()
                 for t in ready:
                     t.qa_repair_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
@@ -7495,25 +8042,24 @@ class MainWindow(QMainWindow):
             )
             if ans == QMessageBox.StandardButton.Yes:
                 self._queues_cancelled = False
-                AntigravityCLIAgent.reset_cancel()
-                CodexCLIAgent.reset_cancel()
+                self._reset_project_cancel_for_new_run()
                 for t in ready:
                     t.qa_repair_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(ready)
             return
         self._queues_cancelled = False
-        AntigravityCLIAgent.reset_cancel()
-        CodexCLIAgent.reset_cancel()
+        self._reset_project_cancel_for_new_run()
         for t in ready:
             t.qa_repair_round = 0
             self._qa_repair_pending_build.discard(t.task_id)
         self._dispatch_sw(ready)
 
     def _run_single_sw_for_task(self, t: TaskRecord) -> None:
+        if not self._ensure_sw_mode_ready_for_build():
+            return
         self._queues_cancelled = False
-        AntigravityCLIAgent.reset_cancel()
-        CodexCLIAgent.reset_cancel()
+        self._reset_project_cancel_for_new_run()
         t.qa_repair_round = 0
         t.rework_pending = False
         self._qa_repair_pending_build.discard(t.task_id)
@@ -7524,6 +8070,20 @@ class MainWindow(QMainWindow):
             self._run_single_sw_for_task(self.task_map[self.current_task_id])
 
     def _update_sw_status_tooltip(self):
+        mode = self.cfg.sw_execution_mode
+        if mode == "disabled":
+            self.btn_sw_status.setToolTip(
+                "当前为「仅识图与工艺模式（免 SW / 不连接）」，不启动或连接本机 SolidWorks。\n"
+                "点击打开【系统设置 -> SolidWorks 建模机与输出】切换执行模式。"
+            )
+            return
+        if mode == "remote":
+            target = (self.cfg.sw_remote_url or "").strip() or "未配置地址"
+            self.btn_sw_status.setToolTip(
+                f"当前通过局域网 HTTP 派发至远程 SW 建模机：{target}\n"
+                "点击测试远程建模机连通性（若未配置地址则打开设置）。"
+            )
+            return
         pool_hint = ""
         if self._sw_target_workers > 1:
             if self._sw_aux_fallback:
@@ -7540,7 +8100,20 @@ class MainWindow(QMainWindow):
             self.btn_sw_status.setToolTip(f"点击重新检测并连接 SolidWorks{pool_hint}")
 
     def _refresh_sw_status_display(self):
-        base = getattr(self, "_sw_conn_msg", "") or "SolidWorks: 正在连接..."
+        mode = self.cfg.sw_execution_mode
+        if mode == "disabled":
+            self.btn_sw_status.setText("仅识图与工艺 (免SW)")
+            self._update_sw_status_tooltip()
+            return
+        if mode == "remote":
+            base = getattr(self, "_sw_conn_msg", "") or ""
+            if not base or "远程" not in base:
+                target = (self.cfg.sw_remote_url or "").strip() or "未配置地址"
+                base = f"远程 SW 建模机: {target}"
+            self.btn_sw_status.setText(base)
+            self._update_sw_status_tooltip()
+            return
+        base = getattr(self, "_sw_conn_msg", "") or self._initial_sw_status_text()
         display_msg = f"{base} [无头]" if (self.cfg.sw_headless_mode and "无头" not in base) else base
         if self._sw_state is True and self._sw_target_workers > 1:
             if self._sw_aux_fallback:
@@ -7651,7 +8224,10 @@ class MainWindow(QMainWindow):
             t.pdf_path = out.pdf_path
             t.dwg_path = out.dwg_path
             t.preview_3d_path = out.preview_3d_path
+            t.preview_3d_back_path = str(getattr(out, "preview_3d_back_path", "") or "")
             t.preview_drw_path = out.preview_drw_path
+            t.failed_cut_count = int(getattr(out, "failed_cut_count", 0) or 0)
+            t.unconsumed_sketch_count = int(getattr(out, "unconsumed_sketch_count", 0) or 0)
             t.calculated_mass_kg = out.calculated_mass_kg
             if t.bom_weight_kg and t.bom_weight_kg > 0:
                 t.mass_diff_pct = round((out.calculated_mass_kg - t.bom_weight_kg) / t.bom_weight_kg * 100.0, 1)
@@ -7723,6 +8299,7 @@ class MainWindow(QMainWindow):
         if self._archive_worker is not None:
             self._archive_worker.cancel()
         self.sw_worker.clear_pending_builds()
+        self._project_cancel_event.set()
         for ev in self._batch_cancel_events:
             ev.set()
         self._batch_cancel_events.clear()
@@ -7736,8 +8313,8 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 self._release_runnable(r)
         self.thread_pool.clear()
-        AntigravityCLIAgent.cancel_all_running(blocking=False)
-        CodexCLIAgent.cancel_all_running(blocking=False)
+        AntigravityCLIAgent.cancel_for_event(self._project_cancel_event, blocking=False)
+        CodexCLIAgent.cancel_for_event(self._project_cancel_event, blocking=False)
         active_sw_tid = (
             self.sw_worker.active_build_task_id()
             if callable(getattr(self.sw_worker, "active_build_task_id", None))
@@ -7855,6 +8432,9 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self, tab_index: int = 0):
         old_theme = self.cfg.theme
+        old_sw_mode = self.cfg.sw_execution_mode
+        old_sw_remote_url = self.cfg.sw_remote_url
+        old_sw_remote_token = self.cfg.sw_remote_token
         old_sw_headless = self.cfg.sw_headless_mode
         old_sw_policy = self.cfg.sw_launch_policy
         old_sw_parallel = self.cfg.sw_parallel_workers
@@ -7880,7 +8460,10 @@ class MainWindow(QMainWindow):
                 cfg_copy.use_type_subfolders = True
                 cfg_copy.parts_output_dir = ""
                 cfg_copy.drawings_output_dir = ""
-                cfg_copy.save()
+                if self.embedded_in_shell:
+                    cfg_copy.save_preserving_shell_session()
+                else:
+                    cfg_copy.save()
                 self._active_package.max_backups = cfg_copy.max_db_backups
             self.cfg = cfg_copy
             self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
@@ -7896,13 +8479,24 @@ class MainWindow(QMainWindow):
             self._refresh_engine_label()
             self._refresh_project_mode_ui(refresh_panel=(self.cfg.theme == old_theme))
             self._sw_target_workers = max(1, int(self.cfg.sw_parallel_workers))
-            if self._sw_state is True:
-                self._refresh_sw_status_display()
-            else:
-                self._update_sw_status_tooltip()
+            self._refresh_sw_status_display()
+            self._sync_shared_sw_config_to_shell()
             if self.cfg.theme != old_theme:
                 self._apply_theme(self.cfg.theme, save=False)
-            if (
+            sw_remote_changed = (
+                self.cfg.sw_execution_mode != old_sw_mode
+                or self.cfg.sw_remote_url != old_sw_remote_url
+                or self.cfg.sw_remote_token != old_sw_remote_token
+            )
+            if sw_remote_changed:
+                if self.cfg.sw_execution_mode == "remote":
+                    self.sw_worker.enqueue_check_connection()
+                    self.log(f"已切换为远程 SW 建模机模式（{self.cfg.sw_remote_url}），正在检测连通性...")
+                elif self.cfg.sw_execution_mode == "disabled":
+                    self.log("已切换为仅识图与工艺模式（免 SW / 不连接）。")
+                else:
+                    self.log("已切换为本机 SolidWorks（按需连接）模式。")
+            elif self.cfg.sw_execution_mode == "local" and (
                 self.cfg.sw_headless_mode != old_sw_headless
                 or self.cfg.sw_launch_policy != old_sw_policy
             ):
@@ -7977,7 +8571,8 @@ class MainWindow(QMainWindow):
         self.close()
         QApplication.quit()
 
-    def closeEvent(self, event):
+    def save_and_prepare_close(self) -> bool:
+        """Stop timers/jobs, cancel only this project's work, and flush persistence safely."""
         self._closing = True
         self._package_scope_generation += 1
         self._qa_repair_pending_build.clear()
@@ -7988,7 +8583,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_deferred_ui_refresh_timer"):
             self._deferred_ui_refresh_timer.stop()
         self._deferred_ui_refresh_fs = False
-        ImageViewerWidget.shutdown_preview_pool(timeout_ms=1500)
+        if not self.embedded_in_shell:
+            ImageViewerWidget.shutdown_preview_pool(timeout_ms=1500)
         if hasattr(self, "_save_state_timer"):
             self._save_state_timer.stop()
         if hasattr(self, "_excel_export_timer"):
@@ -8011,12 +8607,17 @@ class MainWindow(QMainWindow):
             if upd_thread.isRunning():
                 if not upd_thread.wait(1500):
                     _retire_qthread(upd_thread)
+        self._project_cancel_event.set()
         for ev in self._batch_cancel_events:
             ev.set()
         self._batch_cancel_events.clear()
         self.thread_pool.clear()
-        AntigravityCLIAgent.cancel_all_running()
-        CodexCLIAgent.cancel_all_running()
+        if self.embedded_in_shell or self._uses_shared_sw_worker:
+            AntigravityCLIAgent.cancel_for_event(self._project_cancel_event, blocking=True)
+            CodexCLIAgent.cancel_for_event(self._project_cancel_event, blocking=True)
+        else:
+            AntigravityCLIAgent.cancel_all_running()
+            CodexCLIAgent.cancel_all_running()
         if self.thread_pool.waitForDone(3000):
             self._active_runnables.clear()
         self._save_state()
@@ -8026,13 +8627,23 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._active_package = None
-        sw_shutdown = self.sw_worker.shutdown
-        if len(inspect.signature(sw_shutdown).parameters) >= 1:
-            sw_stopped = sw_shutdown(4000)
+        if not self.embedded_in_shell and self._sw_remote_server is not None:
+            try:
+                self._sw_remote_server.stop(timeout=4.0)
+            except Exception as exc:
+                logger.warning("Failed stopping standalone remote SW modeling server: %s", exc)
+            self._sw_remote_server = None
+        if self._uses_shared_sw_worker and self._sw_proxy is not None:
+            self._sw_proxy.cancel_project()
+            self._sw_proxy.detach()
         else:
-            sw_stopped = sw_shutdown()
-        if sw_stopped is False:
-            _retire_qthread(self.sw_worker)
+            sw_shutdown = self.sw_worker.shutdown
+            if len(inspect.signature(sw_shutdown).parameters) >= 1:
+                sw_stopped = sw_shutdown(4000)
+            else:
+                sw_stopped = sw_shutdown()
+            if sw_stopped is False:
+                _retire_qthread(self.sw_worker)
         with self._excel_export_lock:
             self._excel_pending_snapshot = None
             need_final_excel = bool(self._excel_dirty and self.cfg.export_progress_xlsx)
@@ -8062,4 +8673,15 @@ class MainWindow(QMainWindow):
                 self.quote_workbench.shutdown_workers()
             except Exception as exc:
                 logger.warning("Failed shutting down embedded quote workbench on close: %s", exc)
+        return True
+
+    def close_for_shell(self) -> bool:
+        """Close this embedded project tab without stopping shared SW worker or preview pool."""
+        ok = self.save_and_prepare_close()
+        if ok:
+            self.deleteLater()
+        return ok
+
+    def closeEvent(self, event):
+        self.save_and_prepare_close()
         super().closeEvent(event)

@@ -410,6 +410,150 @@ def _load_sheet_label_font(size: int = 20) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _load_cjk_label_font(size: int = 20) -> Tuple[ImageFont.ImageFont, bool]:
+    """Load a CJK-capable TTF/TTC font when available; returns (font, supports_cjk)."""
+    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    cjk_candidates = [
+        fonts_dir / "msyhbd.ttc",
+        fonts_dir / "msyh.ttc",
+        fonts_dir / "simhei.ttf",
+        fonts_dir / "Dengb.ttf",
+        fonts_dir / "Deng.ttf",
+        fonts_dir / "simsun.ttc",
+    ]
+    for cand in cjk_candidates:
+        try:
+            if cand.is_file():
+                return ImageFont.truetype(str(cand), size), True
+        except OSError:
+            continue
+    return _load_sheet_label_font(size), False
+
+
+def _render_dual_3d_canvas(
+    front_3d_path: str,
+    back_3d_path: str,
+    *,
+    cell_w: int = 1280,
+    cell_h: int = 920,
+) -> Image.Image:
+    """Build an in-memory side-by-side dual-angle 3D preview canvas."""
+    has_front = bool(front_3d_path and os.path.isfile(front_3d_path))
+    has_back = bool(back_3d_path and os.path.isfile(back_3d_path))
+    if has_front and has_back:
+        if os.path.normcase(os.path.abspath(front_3d_path)) == os.path.normcase(
+            os.path.abspath(back_3d_path)
+        ):
+            has_back = False
+    if not has_front and not has_back:
+        raise FileNotFoundError("Dual 3D preview requires at least one existing 3D preview image.")
+
+    cw = max(64, int(cell_w))
+    ch = max(64, int(cell_h))
+    header_h = 36
+    pad = 8
+    font, has_cjk = _load_cjk_label_font(20)
+
+    panels: List[Tuple[str, Image.Image]] = []
+    try:
+        if has_front:
+            f_im = load_oriented_pil_image(front_3d_path, rotation_cw_deg=0, max_side=None)
+            f_label = "3D 主视角" if has_cjk else "3D Front View"
+            panels.append((f_label, f_im))
+        if has_back:
+            b_im = load_oriented_pil_image(back_3d_path, rotation_cw_deg=0, max_side=None)
+            b_label = "3D 背面视角" if has_cjk else "3D Back View"
+            panels.append((b_label, b_im))
+
+        cols = len(panels)
+        slot_h = ch + header_h
+        canvas_w = cols * cw + (cols + 1) * pad
+        canvas_h = slot_h + 2 * pad
+        canvas = Image.new("RGB", (canvas_w, canvas_h), (255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+
+        for idx, (label, panel_im) in enumerate(panels):
+            x0 = pad + idx * (cw + pad)
+            y0 = pad
+            draw.rectangle([x0, y0, x0 + cw - 1, y0 + header_h - 1], fill=(35, 45, 60))
+            tb = draw.textbbox((0, 0), label, font=font)
+            th = max(1, tb[3] - tb[1])
+            ty = y0 + max(0, (header_h - th) // 2 - tb[1])
+            draw.text((x0 + 12, ty), label, fill=(255, 255, 255), font=font)
+
+            scale = min(cw / float(max(1, panel_im.width)), ch / float(max(1, panel_im.height)))
+            nw = max(1, int(round(panel_im.width * scale)))
+            nh = max(1, int(round(panel_im.height * scale)))
+            if (nw, nh) != (panel_im.width, panel_im.height):
+                fitted = panel_im.resize((nw, nh), Image.Resampling.LANCZOS)
+                try:
+                    canvas.paste(fitted, (x0 + (cw - nw) // 2, y0 + header_h + (ch - nh) // 2))
+                finally:
+                    fitted.close()
+            else:
+                canvas.paste(panel_im, (x0 + (cw - nw) // 2, y0 + header_h + (ch - nh) // 2))
+
+            draw.rectangle(
+                [x0, y0 + header_h, x0 + cw - 1, y0 + slot_h - 1],
+                outline=(205, 212, 222),
+                width=1,
+            )
+        return canvas
+    finally:
+        for _label, im in panels:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+
+def compose_dual_3d_preview(
+    front_3d_path: str,
+    back_3d_path: str,
+    dst_path: str,
+    *,
+    cell_w: int = 1280,
+    cell_h: int = 920,
+) -> str:
+    """Compose a high-res side-by-side [Front | Back] 3D preview PNG atomically.
+
+    Handles missing or identical back images gracefully by rendering a single labeled panel.
+    """
+    canvas: Optional[Image.Image] = None
+    tmp_path: Optional[str] = None
+    try:
+        canvas = _render_dual_3d_canvas(
+            front_3d_path=front_3d_path,
+            back_3d_path=back_3d_path,
+            cell_w=cell_w,
+            cell_h=cell_h,
+        )
+        dst_p = Path(dst_path)
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=str(dst_p.parent),
+            prefix=f".{dst_p.stem}_",
+            suffix=".tmp.png",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+        canvas.save(tmp_path, format="PNG", optimize=True)
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+        return dst_path
+    finally:
+        if canvas is not None:
+            try:
+                canvas.close()
+            except Exception:
+                pass
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def compose_qa_comparison_sheet(
     orig_image_path: str,
     orig_rotation_deg: int,
@@ -417,6 +561,7 @@ def compose_qa_comparison_sheet(
     dst_path: str,
     part_crop_path: str = "",
     generated_3d_png_path: str = "",
+    generated_3d_back_png_path: str = "",
     cell_w: int = 1280,
     cell_h: int = 920,
 ) -> str:
@@ -464,15 +609,36 @@ def compose_qa_comparison_sheet(
             drw_im = load_oriented_pil_image(generated_drw_png_path, rotation_cw_deg=0, max_side=None)
             panels.append(("3. SolidWorks Generated GB Drawing", drw_im))
 
+        norm_drw = (
+            os.path.normcase(os.path.abspath(generated_drw_png_path))
+            if has_drw
+            else ""
+        )
         has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
-        if has_drw and has_3d:
-            if os.path.normcase(os.path.abspath(generated_3d_png_path)) == os.path.normcase(
-                os.path.abspath(generated_drw_png_path)
-            ):
-                has_3d = False
-        if has_3d:
+        if has_drw and has_3d and os.path.normcase(os.path.abspath(generated_3d_png_path)) == norm_drw:
+            has_3d = False
+        has_3d_back = bool(generated_3d_back_png_path and os.path.isfile(generated_3d_back_png_path))
+        if has_3d_back:
+            norm_back = os.path.normcase(os.path.abspath(generated_3d_back_png_path))
+            if has_drw and norm_back == norm_drw:
+                has_3d_back = False
+            elif has_3d and norm_back == os.path.normcase(os.path.abspath(generated_3d_png_path)):
+                has_3d_back = False
+
+        if has_3d and has_3d_back:
+            dual_im = _render_dual_3d_canvas(
+                generated_3d_png_path,
+                generated_3d_back_png_path,
+                cell_w=max(64, cw // 2),
+                cell_h=max(64, ch),
+            )
+            panels.append(("4. SolidWorks 3D Dual-Angle (Front | Back)", dual_im))
+        elif has_3d:
             p3d_im = load_oriented_pil_image(generated_3d_png_path, rotation_cw_deg=0, max_side=None)
             panels.append(("4. SolidWorks 3D Model Preview", p3d_im))
+        elif has_3d_back:
+            p3d_back_im = load_oriented_pil_image(generated_3d_back_png_path, rotation_cw_deg=0, max_side=None)
+            panels.append(("4. SolidWorks 3D Model Preview (Back)", p3d_back_im))
 
         cols = 2 if len(panels) >= 2 else 1
         rows = 2 if len(panels) >= 3 else 1

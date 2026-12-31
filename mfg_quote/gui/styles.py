@@ -3,7 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+from pathlib import Path
+import tempfile
 from typing import Dict, Tuple
+
+logger = logging.getLogger(__name__)
+
+_CHECK_WHITE_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
+    "<path d='M3.2 8.4l3 3 6.6-6.8' fill='none' stroke='#ffffff' "
+    "stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/>"
+    "</svg>"
+)
+
+
+def _ensure_checkmark_svg_path() -> str:
+    """Return a local SVG path for crisp QSS checkbox checkmarks across Qt backends."""
+    asset_path = Path(tempfile.gettempdir()) / "mfg_quote_ui_assets" / "check_white.svg"
+    try:
+        if not asset_path.is_file() or asset_path.read_text(encoding="utf-8") != _CHECK_WHITE_SVG:
+            asset_path.parent.mkdir(parents=True, exist_ok=True)
+            asset_path.write_text(_CHECK_WHITE_SVG, encoding="utf-8")
+        return asset_path.as_posix()
+    except OSError as exc:
+        logger.warning("Failed to materialize checkbox checkmark SVG asset: %s", exc)
+        return ""
 
 
 @dataclass(frozen=True)
@@ -444,6 +469,22 @@ def get_theme_palette(theme_id: str) -> ThemePalette:
 def get_theme_qss(theme_id: str) -> str:
     """Build complete PySide6 QSS stylesheet dynamically from ThemePalette."""
     p = get_theme_palette(theme_id)
+    check_svg_url = _ensure_checkmark_svg_path()
+    check_img_rule = f'\n    image: url("{check_svg_url}");' if check_svg_url else ""
+    if p.is_light:
+        chk_bg = "#ffffff"
+        chk_border = "#64748b"
+        chk_hover_border = p.primary
+        chk_checked_bg = p.primary
+        chk_checked_border = p.primary_hover
+        chk_checked_hover_bg = p.primary_hover
+    else:
+        chk_bg = p.btn_bg
+        chk_border = "#64748b"
+        chk_hover_border = "#94a3b8"
+        chk_checked_bg = "#3b82f6"
+        chk_checked_border = "#60a5fa"
+        chk_checked_hover_bg = "#2563eb"
     return f"""
 QMainWindow, QDialog {{
     background-color: {p.window_bg};
@@ -705,20 +746,43 @@ QCheckBox {{
     spacing: 6px;
     color: {p.text_secondary};
 }}
-QCheckBox::indicator {{
+QCheckBox::indicator,
+QTableWidget::indicator,
+QTableView::indicator {{
     width: 15px;
     height: 15px;
-    border: 1px solid {p.border_strong};
+    border: 1px solid {chk_border};
     border-radius: 3px;
-    background-color: {p.editor_bg};
+    background-color: {chk_bg};
 }}
-QCheckBox::indicator:checked {{
-    background-color: {p.primary};
-    border-color: {p.primary_border};
+QCheckBox::indicator:hover,
+QTableWidget::indicator:hover,
+QTableView::indicator:hover {{
+    border-color: {chk_hover_border};
 }}
-QCheckBox::indicator:disabled {{
+QCheckBox::indicator:checked,
+QTableWidget::indicator:checked,
+QTableView::indicator:checked {{
+    background-color: {chk_checked_bg};
+    border-color: {chk_checked_border};{check_img_rule}
+}}
+QCheckBox::indicator:checked:hover,
+QTableWidget::indicator:checked:hover,
+QTableView::indicator:checked:hover {{
+    background-color: {chk_checked_hover_bg};
+    border-color: {chk_checked_border};{check_img_rule}
+}}
+QCheckBox::indicator:disabled,
+QTableWidget::indicator:disabled,
+QTableView::indicator:disabled {{
     background-color: {p.btn_disabled_bg};
     border-color: {p.btn_disabled_border};
+}}
+QCheckBox::indicator:checked:disabled,
+QTableWidget::indicator:checked:disabled,
+QTableView::indicator:checked:disabled {{
+    background-color: {p.border_strong};
+    border-color: {p.btn_disabled_border};{check_img_rule}
 }}
 
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
@@ -744,7 +808,7 @@ QComboBox QAbstractItemView {{
     outline: 0;
 }}
 
-QTableWidget, QTreeWidget {{
+QTableWidget, QTableView, QTreeWidget {{
     background-color: {p.surface_bg};
     alternate-background-color: {p.surface_alt_bg};
     gridline-color: {p.divider};
@@ -755,9 +819,23 @@ QTableWidget, QTreeWidget {{
     selection-color: {p.selection_fg};
 }}
 
-QTableWidget::item:selected, QTreeWidget::item:selected {{
+QTableWidget::item:selected, QTableView::item:selected, QTreeWidget::item:selected {{
     background-color: {p.selection_bg};
     color: {p.selection_fg};
+}}
+
+QHeaderView {{
+    background-color: {p.surface_bg};
+    color: {p.text_secondary};
+    border: none;
+}}
+
+QHeaderView:horizontal {{
+    background-color: {p.chrome_bg};
+}}
+
+QHeaderView:vertical {{
+    background-color: {p.surface_bg};
 }}
 
 QHeaderView::section {{

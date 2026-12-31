@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from mfg_quote import ALL_STEP_WORKCENTERS, CONFIG_DIR
 from mfg_quote.gui.icons import make_icon
 from mfg_quote.gui.styles import ThemePalette, get_theme_palette
-from mfg_quote.models import PartItem, ProcessStep
+from mfg_quote.models import PartItem, ProcessStep, ShopRatesConfig
 
 
 class ProcessStepDialog(QDialog):
@@ -146,16 +146,22 @@ class ProcessEditorWidget(QWidget):
         config_dir: Optional[Path] = None,
         parent: QWidget | None = None,
         palette: Optional[ThemePalette] = None,
+        rates: Optional[ShopRatesConfig] = None,
     ) -> None:
         super().__init__(parent)
         self.config_dir = config_dir or CONFIG_DIR
         self._parts_by_dno: Dict[str, PartItem] = {}
         self._overrides: Dict[str, List[ProcessStep]] = {}
+        self._rates: ShopRatesConfig = rates or ShopRatesConfig.workshop_standard_rates()
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self._updating = False
 
         self._build_ui()
         self.apply_theme(self._palette)
+
+    def set_rates(self, rates: ShopRatesConfig) -> None:
+        self._rates = rates
+        self._refresh_current_table()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -213,17 +219,15 @@ class ProcessEditorWidget(QWidget):
         btn_row.addStretch(1)
         root.addLayout(btn_row)
 
-        self.steps_table = QTableWidget(0, 9)
+        self.steps_table = QTableWidget(0, 7)
         self.steps_table.setHorizontalHeaderLabels([
             "工序号",
             "工序名称",
-            "工种",
-            "推荐设备",
-            "工序内容与工艺要求",
-            "准备(分)",
-            "单件(分)",
-            "合计(h)",
-            "工序费用(元)",
+            "工种/设备",
+            "工步说明",
+            "工时(h)",
+            "工单价(元/h)",
+            "工时价(元)",
         ])
         self.steps_table.setAlternatingRowColors(True)
         self.steps_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -231,8 +235,8 @@ class ProcessEditorWidget(QWidget):
         self.steps_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.steps_table.doubleClicked.connect(self._on_edit_clicked)
         hdr = self.steps_table.horizontalHeader()
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        for col in (0, 1, 2, 3, 5, 6, 7, 8):
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for col in (0, 1, 2, 4, 5, 6):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         root.addWidget(self.steps_table, 1)
 
@@ -313,27 +317,33 @@ class ProcessEditorWidget(QWidget):
         steps = part.process_steps
         self.steps_table.setRowCount(len(steps))
         for r, st in enumerate(steps):
+            is_inhouse = st.step_type == "inhouse"
+            wc_eq = f"{st.workcenter} / {st.equipment}" if st.equipment else st.workcenter
+            eff_rate = st.effective_rate(self._rates) if is_inhouse else 0.0
             vals = [
                 str(st.step_no),
                 st.name,
-                st.workcenter,
-                st.equipment,
+                wc_eq,
                 st.description,
-                f"{st.setup_minutes:.1f}",
-                f"{st.run_minutes_per_unit:.1f}",
-                f"{st.total_hours:.2f}",
-                f"¥{st.cost_rmb:,.2f}",
+                f"{st.total_hours:.2f}" if is_inhouse else "-",
+                f"{eff_rate:.2f}" if is_inhouse else "外协",
+                f"{st.cost_rmb:,.2f}",
             ]
             for c, txt in enumerate(vals):
                 item = QTableWidgetItem(txt)
-                if c in (0, 5, 6, 7, 8):
+                if c in (0, 4, 5, 6):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.steps_table.setItem(r, c, item)
 
+        tot_h = part.total_process_hours
+        mach_weld = part.machining_cost + part.welding_cost
+        blended_rate = round(mach_weld / tot_h, 2) if tot_h > 0 else 0.0
+        ht_sf = part.heat_treat_cost + part.surface_treat_cost
         self.summary_label.setText(
-            f"当前零件工序合计：{len(steps)} 道 | 总工时：{part.total_process_hours:.2f} h | "
-            f"材料/辅料费：¥{part.material_cost:,.2f} | 加工+铆焊费：¥{part.machining_cost + part.welding_cost:,.2f} | "
-            f"核算批次成本：¥{part.batch_cost:,.2f}"
+            f"材料成本：¥{part.material_cost:,.2f} | 工序总工时：{tot_h:.2f} h | "
+            f"综合工单价：¥{blended_rate:,.2f}/h | 加工工时价：¥{mach_weld:,.2f} | "
+            f"热/表外协：¥{ht_sf:,.2f} | 单件总成本：¥{part.unit_cost:,.2f} | "
+            f"小计总成本：¥{part.batch_cost:,.2f}"
         )
 
     def _editable_steps_for_current(self) -> Optional[List[ProcessStep]]:

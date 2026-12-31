@@ -445,9 +445,9 @@ QToolTip {{
 QMenuBar {{
     background-color: {p.menubar_bg};
     color: {p.text_secondary};
-    border-bottom: 1px solid {p.divider};
-    padding: 2px 6px;
-    spacing: 2px;
+    border-bottom: 1px solid {p.border};
+    padding: 3px 6px;
+    spacing: 3px;
 }}
 
 QMenuBar::item {{
@@ -459,6 +459,11 @@ QMenuBar::item {{
 
 QMenuBar::item:selected {{
     background-color: {p.hover_subtle};
+    color: {p.text};
+}}
+
+QMenuBar::item:pressed {{
+    background-color: {p.btn_pressed};
     color: {p.text};
 }}
 
@@ -623,7 +628,7 @@ QPushButton#artifactChip {{
     color: {p.chip_fg};
     border: 1px solid {p.chip_border};
     border-radius: 4px;
-    padding: 2px 8px;
+    padding: 2px 6px;
     font-size: 11px;
     font-weight: 600;
 }}
@@ -665,6 +670,11 @@ QPushButton#statusFlatBtn[hasUpdate="true"] {{
     color: {p.update_badge_fg};
     border: 1px solid {p.update_badge_border};
     font-weight: 700;
+}}
+
+QPushButton#viewerToolBtn {{
+    padding: 3px 7px;
+    font-size: 12px;
 }}
 
 QPushButton#logToggleBtn {{
@@ -1196,6 +1206,16 @@ QListWidget#recentPackageList::item:selected {{
     color: {p.selection_fg};
 }}
 
+QTabWidget#centerTabs > QTabBar::tab {{
+    padding: 5px 10px;
+    margin-right: 2px;
+}}
+
+QToolButton#newProjectTabBtn::menu-indicator {{
+    subcontrol-position: right center;
+    padding-right: 4px;
+}}
+
 QTabWidget#workspaceTabs::pane {{
     border: none;
     border-top: 1px solid {p.border};
@@ -1204,16 +1224,20 @@ QTabWidget#workspaceTabs::pane {{
     top: 0px;
 }}
 
+QTabWidget#workspaceTabs::tab-bar {{
+    left: 8px;
+}}
+
 QTabWidget#workspaceTabs > QTabBar::tab {{
-    background-color: {p.chrome_bg};
+    background-color: transparent;
     color: {p.text_muted};
-    border: 1px solid {p.border};
-    border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    padding: 6px 16px;
-    margin-right: 3px;
-    font-weight: 600;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    padding: 5px 14px;
+    margin-right: 6px;
+    font-weight: 500;
 }}
 
 QTabWidget#workspaceTabs > QTabBar::tab:hover {{
@@ -1222,9 +1246,10 @@ QTabWidget#workspaceTabs > QTabBar::tab:hover {{
 }}
 
 QTabWidget#workspaceTabs > QTabBar::tab:selected {{
-    background-color: {p.surface_bg};
+    background-color: transparent;
     color: {p.text};
     border-bottom: 2px solid {p.primary_border};
+    font-weight: 600;
 }}
 
 QFrame#quoteSyncBar {{

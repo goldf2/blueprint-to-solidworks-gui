@@ -66,6 +66,11 @@ def _safe_print(text: str) -> None:
 def main() -> int:
     os.environ.setdefault("PYTHONUTF8", "1")
 
+    if "--sw-server" in sys.argv[1:]:
+        from bp2sw.sw_remote import run_sw_server_cli
+
+        return run_sw_server_cli([a for a in sys.argv[1:] if a != "--sw-server"])
+
     if "--headless" in sys.argv[1:]:
         from bp2sw.headless_runner import run_headless_cli
 
@@ -100,9 +105,12 @@ def main() -> int:
             from bp2sw.gui.folder_import_dialog import MultiFolderImportDialog  # noqa: F401
             from bp2sw.gui.icons import ICONS  # noqa: F401
             from bp2sw.gui.main_window import MainWindow  # noqa: F401
+            from bp2sw.gui.multi_project_window import MultiProjectShellWindow  # noqa: F401
+            from bp2sw.gui.sw_server_dialog import SWRemoteServerDialog  # noqa: F401
             from bp2sw.headless_runner import HeadlessCADRunner, run_headless_cli  # noqa: F401
             from bp2sw.quote_bridge import task_records_to_part_items  # noqa: F401
             from bp2sw.sw_engine import SolidWorksEngine  # noqa: F401
+            from bp2sw.sw_remote import RemoteSWClient, RemoteSWModelingServer, run_sw_server_cli  # noqa: F401
             from bp2sw.updater import check_for_updates  # noqa: F401
             import mfg_quote  # noqa: F401
             from mfg_quote.gui.main_window import MainWindow as QuoteMainWindow  # noqa: F401
@@ -144,7 +152,7 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from bp2sw.config import AppConfig
-    from bp2sw.gui.main_window import MainWindow
+    from bp2sw.gui.multi_project_window import MultiProjectShellWindow
     from bp2sw.gui.styles import get_theme_qss
 
     def _global_excepthook(exc_type, exc_value, exc_tb):
@@ -191,7 +199,7 @@ def main() -> int:
         return 0
 
     try:
-        win = MainWindow()
+        win = MultiProjectShellWindow()
         win.show()
         return app.exec()
     finally:

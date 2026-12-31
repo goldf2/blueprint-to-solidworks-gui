@@ -217,13 +217,22 @@ def compute_task_quality_score(task: TaskRecord) -> QualityScoreResult:
                 raw_score -= float(warn_pen)
                 basis.append(f"识图警告 {len(spec.warnings)} 条 -{warn_pen}")
 
+        failed_cuts = max(0, int(task.failed_cut_count or 0))
+        unconsumed_sketches = max(0, int(task.unconsumed_sketch_count or 0))
+
+        mass_within_8pct = False
         if task.mass_diff_pct is not None and math.isfinite(task.mass_diff_pct):
             abs_diff = abs(float(task.mass_diff_pct))
             if abs_diff <= 5.0:
                 raw_score += 8.0
+                mass_within_8pct = True
                 basis.append(f"重量偏差 {task.mass_diff_pct:+.1f}% (<=5%) +8")
+            elif abs_diff <= 8.0:
+                raw_score += 4.0
+                mass_within_8pct = True
+                basis.append(f"重量偏差 {task.mass_diff_pct:+.1f}% (5%~8%) +4")
             elif abs_diff <= 15.0:
-                basis.append(f"重量偏差 {task.mass_diff_pct:+.1f}% (5%~15%) +0")
+                basis.append(f"重量偏差 {task.mass_diff_pct:+.1f}% (8%~15%) +0")
             elif abs_diff <= 25.0:
                 raw_score -= 12.0
                 basis.append(f"重量偏差 {task.mass_diff_pct:+.1f}% (15%~25%) -12")
@@ -233,6 +242,19 @@ def compute_task_quality_score(task: TaskRecord) -> QualityScoreResult:
             else:
                 raw_score -= 42.0
                 basis.append(f"重量偏差异常 {task.mass_diff_pct:+.1f}% (>50%) -42")
+
+        if failed_cuts > 0:
+            fc_pen = min(30, 10 * failed_cuts)
+            raw_score -= float(fc_pen)
+            basis.append(f"切除特征失败 {failed_cuts} 处 -{fc_pen}")
+        elif mass_within_8pct:
+            raw_score += 3.0
+            basis.append("0 失败切除且重量偏差<=8% +3")
+
+        if unconsumed_sketches > 0:
+            us_pen = min(20, 6 * unconsumed_sketches)
+            raw_score -= float(us_pen)
+            basis.append(f"未消耗草图 {unconsumed_sketches} 个 -{us_pen}")
 
         has_3d = any(bool(p) and os.path.exists(p) for p in (task.part_path, task.step_path))
         has_2d = any(bool(p) and os.path.exists(p) for p in (task.drawing_path, task.pdf_path, task.dwg_path))

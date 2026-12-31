@@ -3216,13 +3216,13 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                     with patch.object(win.thread_pool, "clear", side_effect=lambda: stop_calls.append("tp_clear")), \
                          patch.object(
                              AntigravityCLIAgent,
-                             "cancel_all_running",
-                             side_effect=lambda *_a, **_kw: stop_calls.append("cancel_all_running"),
+                             "cancel_for_event",
+                             side_effect=lambda *_a, **_kw: stop_calls.append("cancel_for_event"),
                          ):
                         win._stop_queues()
                     self.assertTrue(ev_stop.is_set())
                     self.assertEqual(win._batch_cancel_events, [])
-                    self.assertEqual(stop_calls, ["tp_clear", "cancel_all_running"])
+                    self.assertEqual(stop_calls, ["tp_clear", "cancel_for_event"])
 
                     ev_close = threading.Event()
                     win._batch_cancel_events.append(ev_close)
@@ -3435,7 +3435,7 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                     self.assertFalse(win._active_runnables[0].autoDelete())
                     self.assertTrue(win.thread_pool.waitForDone(2000))
 
-                    with patch.object(AntigravityCLIAgent, "cancel_all_running") as mock_cancel:
+                    with patch.object(AntigravityCLIAgent, "cancel_for_event") as mock_cancel:
                         win._stop_queues()
                         mock_cancel.assert_called_once()
                     self.app.processEvents()
@@ -3446,7 +3446,7 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                     shiboken6.delete(r_deleted)
                     win._active_runnables.append(r_deleted)
                     with patch.object(win.thread_pool, "clear") as mock_clear, \
-                         patch.object(AntigravityCLIAgent, "cancel_all_running") as mock_cancel:
+                         patch.object(AntigravityCLIAgent, "cancel_for_event") as mock_cancel:
                         win._stop_queues()
                         mock_clear.assert_called_once()
                         mock_cancel.assert_called_once()
@@ -10604,39 +10604,30 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
             self.assertIn("CL-100", an_prompt)
             self.assertIn("custom_script", an_prompt)
 
-            # 4-panel composite sheet: single read_file prompt, 2x2 PNG (2584x1936), add_dirs=[tmp]
+            # Multi-image-first QA: separate high-res images (orig, crop, drw, 3d) without composite sheet
             qa4_prompt, qa4_dirs, qa4_sheets = captured_calls[1]
-            self.assertEqual(len(qa4_sheets), 1)
-            self.assertEqual(qa4_sheets[0][1], (2584, 1936))
-            self.assertIn(qa4_sheets[0][0], qa4_prompt)
+            self.assertEqual(len(qa4_sheets), 0)
             self.assertIn("read_file", qa4_prompt)
             self.assertIn("finish", qa4_prompt)
-            self.assertIn("1. Original Full Blueprint", qa4_prompt)
-            self.assertIn("2. Original Part-Entity Zoom", qa4_prompt)
-            self.assertIn("3. SolidWorks Generated GB Drawing", qa4_prompt)
-            self.assertIn("4. SolidWorks 3D Model Preview", qa4_prompt)
-            self.assertNotIn(str(drw_img), qa4_prompt)
-            self.assertNotIn(str(p3d_img), qa4_prompt)
-            self.assertEqual(
-                [os.path.normcase(os.path.abspath(d)) for d in qa4_dirs],
-                [os.path.normcase(os.path.abspath(str(tmp_dir)))],
-            )
+            self.assertIn(str(crop_img), qa4_prompt)
+            self.assertIn(str(drw_img), qa4_prompt)
+            self.assertIn(str(p3d_img), qa4_prompt)
+            norm_qa4_dirs = [os.path.normcase(os.path.abspath(d)) for d in qa4_dirs]
+            for expected_d in (tmp_dir, dir_crop, dir_drw, dir_3d):
+                self.assertIn(os.path.normcase(os.path.abspath(str(expected_d))), norm_qa4_dirs)
 
-            # 3D-only + auto-crop: 3 panels (orig + auto-crop + 3D) -> 2x2 PNG (2584x1936), add_dirs=[tmp]
+            # 3D-only + auto-crop: multi-image-first (orig + auto-crop + 3D) without composite sheet
             qa3d_prompt, qa3d_dirs, qa3d_sheets = captured_calls[2]
-            self.assertEqual(len(qa3d_sheets), 1)
-            self.assertEqual(qa3d_sheets[0][1], (2584, 1936))
-            self.assertIn(qa3d_sheets[0][0], qa3d_prompt)
-            self.assertIn("4. SolidWorks 3D Model Preview", qa3d_prompt)
-            self.assertNotIn("3. SolidWorks Generated GB Drawing", qa3d_prompt)
-            self.assertEqual(
-                [os.path.normcase(os.path.abspath(d)) for d in qa3d_dirs],
-                [os.path.normcase(os.path.abspath(str(tmp_dir)))],
-            )
+            self.assertEqual(len(qa3d_sheets), 0)
+            self.assertIn(str(p3d_img), qa3d_prompt)
+            self.assertNotIn(str(drw_img), qa3d_prompt)
+            norm_qa3d_dirs = [os.path.normcase(os.path.abspath(d)) for d in qa3d_dirs]
+            self.assertIn(os.path.normcase(os.path.abspath(str(tmp_dir))), norm_qa3d_dirs)
+            self.assertIn(os.path.normcase(os.path.abspath(str(dir_3d))), norm_qa3d_dirs)
 
             self.assertEqual(list(tmp_dir.glob("*.png")), [])
 
-            # Cleanup on _run_agy failure after composite sheet creation
+            # Cleanup on _run_agy failure after temp image preparation
             with patch.object(agy_agent, "_run_agy", side_effect=RuntimeError("agy boom")):
                 with self.assertRaises(RuntimeError):
                     agy_agent.qa_compare_drawing(
@@ -10649,19 +10640,15 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
                     )
             self.assertEqual(list(tmp_dir.glob("*.png")), [])
 
-            # Graceful fallback to multi-path prompt when compose_qa_comparison_sheet raises (including partial write)
+            # Graceful fallback to composite sheet when multi-image prep fails
             fallback_calls = []
-
-            def partial_fail_sheet(**kwargs):
-                Path(kwargs["dst_path"]).write_bytes(b"partial-sheet")
-                raise RuntimeError("sheet compose boom")
 
             def fake_run_agy_fallback(prompt, schema_path, add_dirs, **_kw):
                 fallback_calls.append((prompt, list(add_dirs)))
                 return {"passed": True, "score": 91, "summary": "fallback ok", "issues": []}
 
             with self.assertLogs("bp2sw.antigravity_agent", level="DEBUG") as fb_log_cm:
-                with patch("bp2sw.antigravity_agent.compose_qa_comparison_sheet", side_effect=partial_fail_sheet), \
+                with patch("bp2sw.antigravity_agent.save_oriented_copy", side_effect=RuntimeError("multi prep boom")), \
                      patch.object(agy_agent, "_run_agy", side_effect=fake_run_agy_fallback):
                     fb_rep = agy_agent.qa_compare_drawing(
                         str(orig_img),
@@ -10672,15 +10659,15 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
                         part_crop_path=str(crop_img),
                     )
             self.assertTrue(fb_rep.passed)
-            self.assertIn("sheet compose boom", "\n".join(fb_log_cm.output))
+            self.assertIn("multi prep boom", "\n".join(fb_log_cm.output))
             fb_prompt, fb_dirs = fallback_calls[0]
-            self.assertIn(str(crop_img), fb_prompt)
-            self.assertIn(str(drw_img), fb_prompt)
-            self.assertIn(str(p3d_img), fb_prompt)
-            norm_fb_dirs = [os.path.normcase(os.path.abspath(d)) for d in fb_dirs]
-            self.assertEqual(len(norm_fb_dirs), len(set(norm_fb_dirs)))
-            for expected_d in (dir_crop, dir_drw, dir_3d):
-                self.assertIn(os.path.normcase(os.path.abspath(str(expected_d))), norm_fb_dirs)
+            self.assertIn("1. Original Full Blueprint", fb_prompt)
+            self.assertIn("3. SolidWorks Generated GB Drawing", fb_prompt)
+            self.assertIn("4. SolidWorks 3D Model Preview", fb_prompt)
+            self.assertEqual(
+                [os.path.normcase(os.path.abspath(d)) for d in fb_dirs],
+                [os.path.normcase(os.path.abspath(str(tmp_dir)))],
+            )
             self.assertEqual(list(tmp_dir.glob("*.png")), [])
 
             # Partial temp file cleanup when save_oriented_copy fails mid-write (including fallback path)
@@ -10695,7 +10682,7 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
                     "bp2sw.antigravity_agent.compose_qa_comparison_sheet",
                     side_effect=RuntimeError("force fallback"),
                 ):
-                    with self.assertRaises(OSError):
+                    with self.assertRaisesRegex(RuntimeError, "force fallback"):
                         agy_agent.qa_compare_drawing(str(orig_img), 0, str(drw_img))
                 with self.assertRaises(OSError):
                     agy_agent.generate_custom_sw_script(prev_spec, image_path=str(orig_img))
@@ -11542,7 +11529,8 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         win._batch_cancel_events.append(cancel_ev)
                         win._stop_queues()
                         self.assertTrue(win._queues_cancelled)
-                        self.assertTrue(AntigravityCLIAgent.is_cancelled())
+                        self.assertTrue(cancel_ev.is_set())
+                        self.assertTrue(win._project_cancel_event.is_set())
 
                         # Queued finished/failed signals delivered AFTER Stop must be ignored completely!
                         count_before = len(started_runnables)
@@ -11563,14 +11551,14 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertEqual(len(win.sw_worker.build_calls), builds_before)
                         self.assertEqual(t.get_spec().category, "plate_with_holes")
                         self.assertEqual(t.qa_status, "未质检")
-                        self.assertTrue(AntigravityCLIAgent.is_cancelled())
+                        self.assertTrue(win._project_cancel_event.is_set())
 
                         # Even a direct _on_qa_finished while _queues_cancelled=True must NOT launch repair or reset cancel
                         t.qa_repair_round = 0
                         win._on_qa_finished("t_iso", QAReport(passed=False, score=52, summary="停后回调", issues=[]))
                         self.assertEqual(len(started_runnables), count_before)
                         self.assertEqual(t.qa_repair_round, 0)
-                        self.assertTrue(AntigravityCLIAgent.is_cancelled())
+                        self.assertTrue(win._project_cancel_event.is_set())
 
                         # With antigravity_cli + global cancel latch set (even if _queues_cancelled=False), no auto-repair
                         win.cfg.ai_engine = "antigravity_cli"
@@ -12653,7 +12641,7 @@ class TestFix3CustomScriptDrawingRefPlanesAndNotes(unittest.TestCase):
                  patch.object(eng2, "_hide_reference_planes", side_effect=lambda _d: order.append("hide")), \
                  patch.object(eng2, "_export_preview_png", side_effect=lambda *_a: order.append("preview_3d") or "p3d.png"):
                 eng2.build_part_and_drawing(spec)
-            self.assertEqual(order, ["hide", "save", "preview_3d"])
+            self.assertEqual(order, ["hide", "save", "preview_3d", "preview_3d"])
 
     def test_custom_script_non_revolved_revolved_trailing_zeros_and_corner_note_dedup(self):
         from types import SimpleNamespace
@@ -18833,7 +18821,7 @@ class TestOpenAICompatibleAgent(unittest.TestCase):
             self.assertEqual(posted_bodies[-1][1]["model"], "gpt-5.2")
             self.assertEqual(agent.consume_usage().model_used, "gpt-5.2")
 
-            # QA with 2x2 sheet
+            # QA prefers separate high-res images (orig + crop + drw + 3d)
             with patch.object(
                 oai_mod.httpx,
                 "Client",
@@ -18850,10 +18838,10 @@ class TestOpenAICompatibleAgent(unittest.TestCase):
             self.assertEqual(qa_rep.score, 95)
             self.assertEqual(posted_bodies[-1][1]["model"], "gpt-4.1-mini")
             qa_imgs = [b for b in posted_bodies[-1][1]["messages"][1]["content"] if b.get("type") == "image_url"]
-            self.assertEqual(len(qa_imgs), 1)
+            self.assertGreaterEqual(len(qa_imgs), 3)
 
-            # QA fallback when compose_qa_comparison_sheet fails
-            with patch.object(oai_mod, "compose_qa_comparison_sheet", side_effect=RuntimeError("compose fail")), \
+            # QA fallback to single composite sheet when multi-image prep fails
+            with patch.object(oai_mod, "image_to_base64_png", side_effect=[RuntimeError("multi fail"), ("b64", "image/png")]), \
                  patch.object(
                      oai_mod.httpx,
                      "Client",
@@ -18868,7 +18856,7 @@ class TestOpenAICompatibleAgent(unittest.TestCase):
                 )
             self.assertFalse(qa_fb.passed)
             fb_imgs = [b for b in posted_bodies[-1][1]["messages"][1]["content"] if b.get("type") == "image_url"]
-            self.assertGreaterEqual(len(fb_imgs), 3)
+            self.assertEqual(len(fb_imgs), 1)
 
             # Missing both drw and 3d raises FileNotFoundError
             with self.assertRaises(FileNotFoundError):
@@ -19144,6 +19132,11 @@ class TestOpenAICompatibleAgent(unittest.TestCase):
 class TestCodexCLIAgent(unittest.TestCase):
     """Part B: CodexCLIAgent binary resolution, argv/stdin, NDJSON parsing, timeout, and cancel."""
 
+    def setUp(self):
+        import bp2sw.openai_agent as oai_mod
+
+        oai_mod.CodexCLIAgent.reset_cancel()
+
     def tearDown(self):
         import bp2sw.openai_agent as oai_mod
 
@@ -19289,12 +19282,12 @@ class TestCodexCLIAgent(unittest.TestCase):
             self.assertIn("drawing_number", invocations[0]["stdin"] or "")
             self.assertIn("SolidWorks", invocations[0]["stdin"] or "")
 
-            # Model routing checks for script & qa
+            # Model routing checks for script & qa (multi-image-first sends >=2 images)
             cmd2 = invocations[2]["cmd"]
             self.assertEqual(cmd2[cmd2.index("-m") + 1], "gpt-5.3-codex")
             cmd3 = invocations[3]["cmd"]
             self.assertEqual(cmd3[cmd3.index("-m") + 1], "o4-mini")
-            self.assertEqual(cmd3.count("--image"), 1)
+            self.assertGreaterEqual(cmd3.count("--image"), 2)
 
             # Usage merged cleanly across upright retry
             self.assertEqual(u_an.input_tokens, 1500)
@@ -19922,10 +19915,10 @@ class TestOpenAIAndCodexAppWiringAndGui(unittest.TestCase):
                         mock_rep_skip.assert_not_called()
                     oai_mod.CodexCLIAgent.reset_cancel()
 
-                    # 5) _stop_queues and _dispatch_analyze / _run_single_sw wire CodexCLIAgent cancel/reset
-                    with patch.object(oai_mod.CodexCLIAgent, "cancel_all_running") as mock_cancel_all:
+                    # 5) _stop_queues cancels per-project event; _dispatch_analyze / _run_single_sw wire CodexCLIAgent reset
+                    with patch.object(oai_mod.CodexCLIAgent, "cancel_for_event") as mock_cancel_ev:
                         win._stop_queues()
-                        mock_cancel_all.assert_called_once()
+                        mock_cancel_ev.assert_called_once()
 
                     with patch.object(oai_mod.CodexCLIAgent, "reset_cancel") as mock_reset, \
                          patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=r"C:\npm\codex.cmd"), \
@@ -20054,7 +20047,9 @@ class TestV130Stage3QuoteBridgeAndConfig(unittest.TestCase):
                 ),
             ]
 
-            parts = task_records_to_part_items(tasks, bom_data=bom_data)
+            parts_default = task_records_to_part_items(tasks, bom_data=bom_data)
+            self.assertEqual(len(parts_default), 4)
+            parts = task_records_to_part_items(tasks, bom_data=bom_data, include_unanalyzed=True)
             self.assertEqual(len(parts), 5)
 
             p1, p2, p3, p4, p5 = parts
@@ -20724,7 +20719,9 @@ class TestV130Stage3EmbeddedQuoteWorkbench(unittest.TestCase):
                     self.assertIn("(3)", win1.btn_sync_to_quote.text())
                     self.assertIn("DemoMachine.bp2sw", win1.lbl_quote_sync_status.text())
 
-                    # 2. Switch to Tab 1 via Ctrl+2 action -> lazy creation & auto-sync
+                    # 2. Switch to Tab 1 via Ctrl+2 action -> lazy creation (process-only default, auto-sync OFF)
+                    self.assertFalse(win1.chk_auto_sync_quote.isChecked())
+                    win1.chk_auto_sync_quote.setChecked(True)
                     win1.act_switch_quote_tab.trigger()
                     self.app.processEvents()
                     self.assertEqual(win1.workspace_tabs.currentIndex(), 1)
@@ -21041,7 +21038,7 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
             parse_version,
         )
 
-        self.assertEqual(APP_VERSION, "1.3.2-rc.1")
+        self.assertEqual(APP_VERSION, "1.3.2-rc.2")
         self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
 
         # Backward-compatible parse_version ignoring +build and -prerelease

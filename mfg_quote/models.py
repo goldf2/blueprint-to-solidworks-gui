@@ -180,7 +180,33 @@ class MaterialPreset(BaseModel):
     density_g_cm3: float = Field(gt=0.0, default=7.85, description="Material density in g/cm³.")
     price_per_kg: float = Field(ge=0.0, description="Blank/stock unit price in RMB/kg.")
     blank_ratio: float = Field(ge=1.0, le=3.0, default=1.18, description="Default blank allowance ratio.")
+    machinability_factor: float = Field(
+        default=1.0, ge=0.3, le=3.0, description="切削/机加工时难度系数"
+    )
+    default_blank_form: str = Field(default="", description="默认毛坯形式")
+    default_pre_process: str = Field(default="", description="默认备料/前道基础工艺")
+    default_heat_treatment: str = Field(
+        default="", description="默认推荐热处理代码/名称（图纸未显式指定时生效）"
+    )
+    default_surface_finish: str = Field(
+        default="", description="默认推荐表面处理代码/名称（图纸未显式指定时生效）"
+    )
+    base_machining_notes: str = Field(
+        default="", description="常见材料基础加工工艺说明（写入工艺卡）"
+    )
     notes: str = Field(default="", description="Application scope and procurement notes.")
+
+    @field_validator(
+        "default_blank_form",
+        "default_pre_process",
+        "default_heat_treatment",
+        "default_surface_finish",
+        "base_machining_notes",
+        mode="before",
+    )
+    @classmethod
+    def normalize_machining_text_fields(cls, value: object) -> str:
+        return str(value or "").strip()
 
     @field_validator("code", mode="before")
     @classmethod
@@ -427,6 +453,9 @@ class ShopRatesConfig(BaseModel):
             "shaft_revolve": 1.28,
             "plate": 1.12,
             "housing": 1.30,
+            "cast_housing": 1.25,
+            "slide_guide": 1.22,
+            "cam_rocker": 1.25,
             "gear": 1.30,
             "tube": 1.05,
         }
@@ -1025,6 +1054,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=5.0,
                 blank_ratio=1.15,
+                machinability_factor=1.00,
+                default_blank_form="钢板/扁钢下料",
+                default_pre_process="激光切割/带锯定尺下料",
+                base_machining_notes="常规碳钢切削参数；薄板注意校平与割渣清理，焊接件焊后需清理飞溅。",
                 notes="常用碳素钢板、扁钢、支架及一般结构焊接件",
             ),
             MaterialPreset(
@@ -1035,6 +1068,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=5.6,
                 blank_ratio=1.15,
+                machinability_factor=1.08,
+                default_blank_form="中厚钢板下料",
+                default_pre_process="数控激光/火焰定尺下料",
+                base_machining_notes="低合金高强钢切削抗力略高，厚板焊接前宜预热并注意焊后去应力。",
                 notes="重载机架、承力侧板与高强度焊接结构件",
             ),
             MaterialPreset(
@@ -1045,6 +1082,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=5.8,
                 blank_ratio=1.20,
+                machinability_factor=1.05,
+                default_blank_form="圆钢/厚板毛坯",
+                default_pre_process="带锯定尺下料与粗加工留量",
+                base_machining_notes="调质件遵循粗加工→热处理→精加工/磨削顺序，单边精磨留量 0.25~0.35mm。",
                 notes="传动轴、套筒、导轨板、紧固螺栓与调质机加件",
             ),
             MaterialPreset(
@@ -1055,6 +1096,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=7.5,
                 blank_ratio=1.22,
+                machinability_factor=1.15,
+                default_blank_form="圆钢/锻坯毛坯",
+                default_pre_process="带锯定尺下料（必要时正火软化）",
+                base_machining_notes="合金调质钢切削韧性较高，宜选用涂层硬质合金刀片并充分乳化液冷却，热后精磨。",
                 notes="重载主轴、齿轮、滑板头与耐磨淬火件",
             ),
             MaterialPreset(
@@ -1065,7 +1110,39 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=10.5,
                 blank_ratio=1.25,
+                machinability_factor=1.22,
+                default_blank_form="锻坯/圆钢棒料",
+                default_pre_process="带锯下料与粗车/粗铣留精量",
+                base_machining_notes="高强合金钢进给宜稳、切深适中，重切削防让刀；调质后精加工需控热变形。",
                 notes="高载荷传动轴、大模数齿轮与高强度精密紧固件",
+            ),
+            MaterialPreset(
+                code="20CrMo",
+                name="20CrMo 渗碳合金钢",
+                category="钢件",
+                keywords="20CrMo,20CRMO,20CrMnTi,SCM420",
+                density_g_cm3=7.85,
+                price_per_kg=10.8,
+                blank_ratio=1.28,
+                machinability_factor=1.20,
+                default_blank_form="模锻件/圆钢锻坯",
+                default_pre_process="正火检验与粗车定位基准",
+                base_machining_notes="渗碳钢齿坯/凸轮渗碳前留单边磨量 0.15~0.25mm，非渗碳区预留防渗余量或涂防渗层。",
+                notes="弧齿锥齿轮、蜗线斜齿轮、重载渗碳齿轮与凸轮件",
+            ),
+            MaterialPreset(
+                code="Cr12MoV",
+                name="Cr12MoV 冷作模具钢",
+                category="钢件",
+                keywords="Cr12MoV,CR12MOV,SKD11,D2,Cr12,模具钢",
+                density_g_cm3=7.85,
+                price_per_kg=24.0,
+                blank_ratio=1.28,
+                machinability_factor=1.45,
+                default_blank_form="退火模块/锻件毛坯",
+                default_pre_process="球化退火料带锯下料与六面粗铣",
+                base_machining_notes="冷镦机切刀/模具镶块常用料；淬火前完成钻攻/粗轮廓，热后采用线切割或精密磨削成形。",
+                notes="冷镦机切刀、模具镶块、高耐磨凸轮与重载导板",
             ),
             MaterialPreset(
                 code="GCr15",
@@ -1075,27 +1152,39 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=11.5,
                 blank_ratio=1.25,
+                machinability_factor=1.30,
+                default_blank_form="球化退火圆钢/管坯",
+                default_pre_process="带锯定尺下料",
+                base_machining_notes="高碳铬轴承钢淬火硬度高（60~62HRC），热后精加工仅安排精密磨削并防磨削烧伤。",
                 notes="高耐磨导柱、滚轮、精密衬套与耐磨轴套",
             ),
             MaterialPreset(
                 code="HT250",
                 name="HT250 灰铸铁毛坯",
                 category="铸铁件",
-                keywords="HT250,HT200,灰铸铁,铸铁",
+                keywords="HT150,HT200,HT250,HT300,FC150,FC200,FC250,FC300,GA350,GG25,灰铸铁,铸铁",
                 density_g_cm3=7.25,
                 price_per_kg=8.5,
                 blank_ratio=1.25,
-                notes="V型皮带轮、箱体、端盖等砂型铸造毛坯",
+                machinability_factor=0.92,
+                default_blank_form="砂型铸造毛坯",
+                default_pre_process="铸坯喷丸清砂、去飞边与时效去应力",
+                base_machining_notes="灰铸铁断屑性能好，粗精加工分开并控制夹紧变形，非加工面喷涂防锈底漆。",
+                notes="V型皮带轮、刹车座、箱体、端盖等灰铸铁砂型铸造毛坯",
             ),
             MaterialPreset(
                 code="QT450",
                 name="QT450 球墨铸铁毛坯",
                 category="铸铁件",
-                keywords="QT450,QT500,球墨铸铁,球铁",
+                keywords="QT400,QT450,QT500,QT600,FCD400,FCD450,FCD500,FCD600,FCD700,GGG50,球墨铸铁,球铁",
                 density_g_cm3=7.30,
                 price_per_kg=10.0,
                 blank_ratio=1.25,
-                notes="高韧性轴承座、曲柄与重载铸造支架",
+                machinability_factor=1.10,
+                default_blank_form="砂型铸造毛坯",
+                default_pre_process="铸坯清砂检验、去飞边与人工时效",
+                base_machining_notes="球墨铸铁/FCD600 强度与韧性较高，切速较灰铁降低 15%~20%，大型滑板/箱体须分粗精铣与时效稳定。",
+                notes="高韧性主滑板、大齿轮、轴承座、曲柄与重载球铁铸造件",
             ),
             MaterialPreset(
                 code="304",
@@ -1105,6 +1194,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.93,
                 price_per_kg=18.5,
                 blank_ratio=1.18,
+                machinability_factor=1.35,
+                default_blank_form="不锈钢板/圆棒下料",
+                default_pre_process="激光切割/带锯下料与去毛刺",
+                base_machining_notes="奥氏体不锈钢加工硬化严重、导热差，宜低切速、锋利正前角刀具、足量极压切削液防粘刀。",
                 notes="耐腐蚀护罩、洁净机构板件与不锈钢轴套",
             ),
             MaterialPreset(
@@ -1115,6 +1208,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=2.70,
                 price_per_kg=24.0,
                 blank_ratio=1.20,
+                machinability_factor=0.72,
+                default_blank_form="铝板/铝棒定尺下料",
+                default_pre_process="精密锯切下料",
+                base_machining_notes="铝合金高转速轻切深加工，采用铝用大前角立铣刀并防压伤与装夹回弹。",
                 notes="轻量化夹具板、气动安装块与精密CNC铝件",
             ),
             MaterialPreset(
@@ -1125,6 +1222,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=8.40,
                 price_per_kg=52.0,
                 blank_ratio=1.25,
+                machinability_factor=0.78,
+                default_blank_form="黄铜棒/铜套管坯",
+                default_pre_process="带锯定尺下料",
+                base_machining_notes="黄铜易切削、延展性好，精车/精镗采用锋利小圆弧刀尖控制毛刺与内孔圆度。",
                 notes="滑动轴承衬套、耐磨滑块、蜗轮与导电件",
             ),
             MaterialPreset(
@@ -1135,6 +1236,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=5.5,
                 blank_ratio=1.05,
+                machinability_factor=1.00,
+                default_blank_form="型材定尺毛坯",
+                default_pre_process="型材带锯定尺锯切与去毛刺",
+                base_machining_notes="方矩管/槽钢下料控制端面垂直度与总长公差，薄壁钻孔防塌边。",
                 notes="机架焊接方管、矩形管、槽钢及定尺型材",
             ),
             MaterialPreset(
@@ -1145,6 +1250,10 @@ class ShopRatesConfig(BaseModel):
                 density_g_cm3=7.85,
                 price_per_kg=14.0,
                 blank_ratio=1.00,
+                machinability_factor=1.00,
+                default_blank_form="焊接辅料消耗",
+                default_pre_process="焊丝/保护气领料核验",
+                base_machining_notes="仅用于焊接组合件辅料折算，不参与切削工时系数缩放。",
                 notes="焊接组合件焊丝、焊条与CO2/氩气保护耗材",
             ),
         ]
@@ -1529,6 +1638,8 @@ class ShopRatesConfig(BaseModel):
             "45": 6.0,
             "40Cr": 7.0,
             "42CrMo": 9.8,
+            "20CrMo": 9.8,
+            "Cr12MoV": 22.0,
             "GCr15": 10.5,
             "HT250": 5.0,
             "QT450": 7.5,
@@ -1628,6 +1739,8 @@ class ShopRatesConfig(BaseModel):
             "45": 6.8,
             "40Cr": 8.8,
             "42CrMo": 12.2,
+            "20CrMo": 12.5,
+            "Cr12MoV": 28.0,
             "GCr15": 13.5,
             "HT250": 9.5,
             "QT450": 11.5,

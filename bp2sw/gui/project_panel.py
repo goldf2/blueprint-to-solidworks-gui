@@ -341,14 +341,16 @@ class ProjectExplorerPanel(QWidget):
         card_v.setContentsMargins(10, 8, 10, 8)
         card_v.setSpacing(5)
 
-        pill_row = QHBoxLayout()
+        self._mode_pill_row = QWidget()
+        pill_row = QHBoxLayout(self._mode_pill_row)
+        pill_row.setContentsMargins(0, 0, 0, 0)
         pill_row.setSpacing(6)
         self.lbl_mode_pill = QLabel("临时/目录模式")
         self.lbl_mode_pill.setObjectName("modePill")
         self.lbl_mode_pill.setProperty("mode", "folder")
         pill_row.addWidget(self.lbl_mode_pill)
         pill_row.addStretch(1)
-        card_v.addLayout(pill_row)
+        card_v.addWidget(self._mode_pill_row)
 
         self.lbl_project_name = QLabel("临时工作区")
         self.lbl_project_name.setObjectName("projectCardTitle")
@@ -433,6 +435,10 @@ class ProjectExplorerPanel(QWidget):
         tmp_f_row.addWidget(self.btn_pack_to_pkg)
         self.temp_footer.setVisible(True)
         root.addWidget(self.temp_footer)
+
+    def set_mode_pill_visible(self, visible: bool) -> None:
+        """Show or hide the mode pill row (hidden when host window already displays a mode banner)."""
+        self._mode_pill_row.setVisible(bool(visible))
 
     def _repolish(self, widget: QWidget) -> None:
         widget.style().unpolish(widget)

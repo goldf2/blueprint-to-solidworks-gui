@@ -67,9 +67,17 @@ from mfg_quote.database import (
 )
 from mfg_quote.engine import analyze_project
 from mfg_quote.exporters import (
+    export_batch_part_process_details,
     export_customer_quote,
     export_master_workbook,
+    export_per_part_process_excel,
+    export_per_part_process_json,
+    export_printable_process_cards_html,
+    export_printable_process_cards_pdf,
     export_process_cards,
+    import_batch_process_details,
+    import_per_part_process_file,
+    parsed_record_to_override,
 )
 from mfg_quote.gui.all_steps_table import AllStepsTableWidget
 from mfg_quote.gui.charts import CostAnalysisChartsWidget, ScheduleChartsWidget
@@ -383,6 +391,9 @@ class MainWindow(QMainWindow):
         self.result: Optional[ProjectAnalysisResult] = None
 
         self._selected_drawing_no: Optional[str] = None
+        self._checked_drawing_nos: set[str] = set()
+        self._process_only_mode: bool = False
+        self._skipped_unanalyzed_count: int = 0
         self._updating_parts_table = False
         self._updating_purchased_table = False
         self._syncing_rate_profile = False
@@ -510,6 +521,23 @@ class MainWindow(QMainWindow):
         self.act_exp_all = QAction("一键全部导出", self)
         self.act_exp_all.triggered.connect(self._on_export_all_clicked)
 
+        self.act_batch_exp_folder = QAction("批量导出工艺明细 (文件夹)", self)
+        self.act_batch_exp_folder.triggered.connect(self._on_batch_export_folder_clicked)
+
+        self.act_batch_exp_zip = QAction("批量下载工艺明细 (.ZIP)", self)
+        self.act_batch_exp_zip.triggered.connect(self._on_batch_export_zip_clicked)
+
+        self.act_exp_printable_cards = QAction("导出供打印工艺卡 (.PDF/.HTML)", self)
+        self.act_exp_printable_cards.triggered.connect(self._on_export_printable_cards_clicked)
+
+        self.act_batch_imp_details = QAction("批量导入工艺明细", self)
+        self.act_batch_imp_details.triggered.connect(self._on_batch_import_clicked)
+
+        self.act_toggle_process_only = QAction("仅看加工工艺", self)
+        self.act_toggle_process_only.setCheckable(True)
+        self.act_toggle_process_only.setChecked(False)
+        self.act_toggle_process_only.toggled.connect(self.set_process_only_mode)
+
         self.act_open_export_dir = QAction("打开导出文件夹", self)
         self.act_open_export_dir.triggered.connect(self._on_open_export_dir)
 
@@ -587,6 +615,7 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_open_drawing_folder)
         m_file.addAction(self.act_select_specs)
         m_file.addAction(self.act_import_reviewed)
+        m_file.addAction(self.act_batch_imp_details)
         m_file.addSeparator()
         m_file.addAction(self.act_project_library)
         m_file.addAction(self.act_save_snapshot)
@@ -601,6 +630,9 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_save_reviews)
         m_file.addAction(self.act_exp_master)
         m_file.addAction(self.act_exp_cards)
+        m_file.addAction(self.act_exp_printable_cards)
+        m_file.addAction(self.act_batch_exp_folder)
+        m_file.addAction(self.act_batch_exp_zip)
         m_file.addAction(self.act_exp_quote)
         m_file.addAction(self.act_exp_all)
         m_file.addAction(self.act_open_export_dir)
@@ -618,6 +650,7 @@ class MainWindow(QMainWindow):
         m_view = mb.addMenu("视图(&V)")
         m_view.addAction(self.act_toggle_kpi)
         m_view.addAction(self.act_toggle_log)
+        m_view.addAction(self.act_toggle_process_only)
         m_view.addSeparator()
 
         self.menu_theme = m_view.addMenu("界面主题")
@@ -668,6 +701,7 @@ class MainWindow(QMainWindow):
         import_menu.addAction(self.act_select_specs)
         import_menu.addSeparator()
         import_menu.addAction(self.act_import_reviewed)
+        import_menu.addAction(self.act_batch_imp_details)
 
         self.btn_import_menu = QToolButton(tb)
         self.btn_import_menu.setText("导入")
@@ -708,6 +742,9 @@ class MainWindow(QMainWindow):
         export_menu = QMenu(tb)
         export_menu.addAction(self.act_exp_master)
         export_menu.addAction(self.act_exp_cards)
+        export_menu.addAction(self.act_exp_printable_cards)
+        export_menu.addAction(self.act_batch_exp_folder)
+        export_menu.addAction(self.act_batch_exp_zip)
         export_menu.addAction(self.act_exp_quote)
         export_menu.addSeparator()
         export_menu.addAction(self.act_open_export_dir)
@@ -805,6 +842,9 @@ class MainWindow(QMainWindow):
         c3, _, self.kpi_pur_val, self.kpi_pur_sub = self._make_kpi_card(
             "外购与标准件成本", "kpiValue"
         )
+        self._kpi_card_quote = c1
+        self._kpi_card_self = c2
+        self._kpi_card_pur = c3
         c4, _, self.kpi_hours_val, self.kpi_hours_sub = self._make_kpi_card(
             "总制造工时 / 瓶颈工种", "kpiValue"
         )
@@ -893,58 +933,100 @@ class MainWindow(QMainWindow):
         left_pane = QWidget()
         left_pane.setMinimumWidth(320)
         left_lay = QVBoxLayout(left_pane)
-        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setContentsMargins(0, 0, 4, 0)
         left_lay.setSpacing(5)
 
         f_row1 = QHBoxLayout()
-        f_row1.setSpacing(5)
+        f_row1.setSpacing(6)
         self.search_edit = QLineEdit()
+        self.search_edit.setMinimumWidth(0)
         self.search_edit.setPlaceholderText("搜索图号、名称、材料或路线...")
         self.search_edit.textChanged.connect(self._apply_parts_filter)
         f_row1.addWidget(self.search_edit, 1)
 
         self.filter_count_lbl = QLabel("0 项")
         self.filter_count_lbl.setObjectName("mutedLabel")
-        f_row1.addWidget(self.filter_count_lbl)
+        self.filter_count_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        f_row1.addWidget(self.filter_count_lbl, 0)
         left_lay.addLayout(f_row1)
 
         f_row2 = QHBoxLayout()
         f_row2.setSpacing(4)
         self.cat_filter = QComboBox()
         self.cat_filter.addItems(["全部类别", "仅焊接父件", "仅子件/非焊接父件", "铸铁件", "钢件", "型材件"])
+        self.cat_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cat_filter.setMinimumContentsLength(6)
+        self.cat_filter.setMinimumWidth(0)
+        self.cat_filter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cat_filter.currentIndexChanged.connect(self._apply_parts_filter)
         f_row2.addWidget(self.cat_filter, 1)
 
         self.review_status_filter = QComboBox()
         self.review_status_filter.addItems(["全部复审状态", "仅待复审", "仅存疑待核", "仅已调整", "仅已复审"])
+        self.review_status_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.review_status_filter.setMinimumContentsLength(6)
+        self.review_status_filter.setMinimumWidth(0)
+        self.review_status_filter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.review_status_filter.currentIndexChanged.connect(self._apply_parts_filter)
         f_row2.addWidget(self.review_status_filter, 1)
-
-        self.verified_only_chk = QCheckBox("已核验JSON")
-        self.verified_only_chk.toggled.connect(self._apply_parts_filter)
-        f_row2.addWidget(self.verified_only_chk)
         left_lay.addLayout(f_row2)
 
-        self.parts_table = QTableWidget(0, 18)
+        # Selection, Filter & Mode Toolbar Row
+        f_row3 = QHBoxLayout()
+        f_row3.setSpacing(4)
+        self.btn_select_all = QPushButton("全选")
+        self.btn_select_all.setProperty("compact", "true")
+        self.btn_select_all.setFixedHeight(25)
+        self.btn_select_all.clicked.connect(self._on_select_all_parts)
+        f_row3.addWidget(self.btn_select_all)
+
+        self.btn_select_none = QPushButton("全不选")
+        self.btn_select_none.setProperty("compact", "true")
+        self.btn_select_none.setFixedHeight(25)
+        self.btn_select_none.clicked.connect(self._on_deselect_all_parts)
+        f_row3.addWidget(self.btn_select_none)
+
+        self.btn_process_only_mode = QPushButton("仅看加工工艺")
+        self.btn_process_only_mode.setCheckable(True)
+        self.btn_process_only_mode.setProperty("compact", "true")
+        self.btn_process_only_mode.setFixedHeight(25)
+        self.btn_process_only_mode.setToolTip("切换隐藏/显示成本报价列与成本汇总卡片")
+        self.btn_process_only_mode.toggled.connect(self.set_process_only_mode)
+        f_row3.addWidget(self.btn_process_only_mode)
+
+        self.verified_only_chk = QCheckBox("仅已识图")
+        self.verified_only_chk.setToolTip("仅显示已关联 AI 识图 JSON 规格的零件")
+        self.verified_only_chk.toggled.connect(self._apply_parts_filter)
+        f_row3.addWidget(self.verified_only_chk)
+        f_row3.addStretch(1)
+        left_lay.addLayout(f_row3)
+
+        # Non-blocking info banner for empty/skipped unanalyzed sync state
+        self.empty_parts_banner = QLabel("")
+        self.empty_parts_banner.setObjectName("warnLabel")
+        self.empty_parts_banner.setWordWrap(True)
+        self.empty_parts_banner.setVisible(False)
+        left_lay.addWidget(self.empty_parts_banner)
+
+        self.parts_table = QTableWidget(0, 17)
         self.parts_table.setHorizontalHeaderLabels([
+            "选",
             "复审状态",
             "图号",
             "名称",
-            "模块",
-            "材料",
             "件数",
-            "净重(kg)",
-            "毛坯重(kg)",
-            "材料单价",
+            "材料",
             "工序路线简览",
             "总工时(h)",
-            "材料/辅料(元)",
-            "加工+铆焊(元)",
+            "综合工单价(元/h)",
+            "材料成本(元)",
+            "加工成本(元)",
             "热/表处理(元)",
-            "单件成本(元)",
-            "核算成本(元)",
-            "原表参考(元)",
-            "与原表差额(元)",
+            "单件总成本(元)",
+            "小计总成本(元)",
+            "模块",
+            "净重(kg)",
+            "毛坯重(kg)",
         ])
         self.parts_table.setAlternatingRowColors(True)
         self.parts_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -953,39 +1035,34 @@ class MainWindow(QMainWindow):
         self.parts_table.setSortingEnabled(True)
         self.parts_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.parts_table.customContextMenuRequested.connect(self._show_parts_context_menu)
-        self.parts_table.horizontalHeader().setSortIndicator(1, Qt.SortOrder.AscendingOrder)
+        self.parts_table.horizontalHeader().setSortIndicator(2, Qt.SortOrder.AscendingOrder)
         self.parts_table.itemSelectionChanged.connect(self._on_part_row_selected)
+        self.parts_table.itemChanged.connect(self._on_parts_table_item_changed)
 
         hdr = self.parts_table.horizontalHeader()
         hdr.setStretchLastSection(False)
         initial_widths = {
-            0: 66,
+            0: 36,
             1: 68,
-            2: 106,
-            3: 80,
-            4: 72,
-            5: 44,
-            6: 66,
+            2: 86,
+            3: 112,
+            4: 46,
+            5: 76,
+            6: 140,
             7: 72,
-            8: 68,
-            9: 130,
-            10: 68,
+            8: 98,
+            9: 86,
+            10: 86,
             11: 86,
-            12: 88,
-            13: 86,
-            14: 86,
-            15: 82,
-            16: 86,
-            17: 90,
+            12: 92,
+            13: 92,
+            14: 80,
+            15: 68,
+            16: 74,
         }
         for col, width in initial_widths.items():
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             hdr.resizeSection(col, width)
-        # Reorder visual presentation so priority columns appear up front while preserving logical indices 0..17
-        for visual_pos, logical_col in enumerate((0, 1, 2, 5, 15, 9)):
-            cur_visual = hdr.visualIndex(logical_col)
-            if cur_visual != visual_pos:
-                hdr.moveSection(cur_visual, visual_pos)
         left_lay.addWidget(self.parts_table, 1)
         self.tab1_splitter.addWidget(left_pane)
 
@@ -996,6 +1073,9 @@ class MainWindow(QMainWindow):
         self.review_panel.advance_next_unreviewed.connect(self._on_advance_next_unreviewed)
         self.review_panel.save_requested.connect(self._on_save_all_reviews_clicked)
         self.review_panel.reuse_history_requested.connect(self._on_reuse_history_for_part)
+        self.review_panel.export_part_requested.connect(self._on_export_single_part)
+        self.review_panel.import_part_requested.connect(self._on_import_single_part)
+        self.review_panel.print_card_requested.connect(self._on_print_single_part_card)
         self.tab1_splitter.addWidget(self.review_panel)
 
         self.tab1_splitter.setStretchFactor(0, 3)
@@ -1209,6 +1289,12 @@ class MainWindow(QMainWindow):
         self.lbl_status_version = QLabel(f"v{__version__}")
         self.lbl_status_version.setObjectName("mutedLabel")
         sb.addPermanentWidget(self.lbl_status_version)
+
+        if self._embedded:
+            sb.setObjectName("embeddedStatusBar")
+            sb.setSizeGripEnabled(False)
+            self.btn_status_theme.setVisible(False)
+            self.lbl_status_version.setVisible(False)
 
         sb.showMessage("就绪：通过「导入」菜单载入 Z25-20 项目或直接拖入 BOM / 规格目录开始分析。")
 
@@ -1902,6 +1988,7 @@ class MainWindow(QMainWindow):
         export_dir: Path,
         source_label: str = "蓝图转 SW 工作台",
         bom_path: Optional[str] = None,
+        skipped_unanalyzed_count: int = 0,
     ) -> ProjectAnalysisResult:
         """Load parts pushed live from an external host workbench (e.g. bp2sw) with review persistence."""
         exp_dir = Path(export_dir)
@@ -1953,12 +2040,16 @@ class MainWindow(QMainWindow):
         self.blueprints_dir = None
         self._external_mode = True
         self._external_source_label = source_label
+        self._skipped_unanalyzed_count = max(0, int(skipped_unanalyzed_count))
         self._raw_parts = next_parts
         self._purchased_items = next_purchased
         self._audit_findings = []
         self._part_reviews = loaded_reviews
         self._reviews_dirty = next_reviews_dirty
         self.result = next_result
+
+        valid_dnos = {p.drawing_no for p in next_parts}
+        self._checked_drawing_nos.intersection_update(valid_dnos)
 
         if self.project_key and next_parts:
             self.last_project_id = self.db.save_project_state(
@@ -1974,10 +2065,21 @@ class MainWindow(QMainWindow):
         self._refresh_all_views()
         self._refresh_library_dialog_if_open()
 
-        msg = (
-            f"已从「{source_label}」同步 {len(next_parts)} 种零件"
-            f"（项目：{project_name}，报价目录：{exp_dir.name}）"
+        skip_note = (
+            f"，已跳过 {self._skipped_unanalyzed_count} 项未识图空白图纸"
+            if self._skipped_unanalyzed_count > 0
+            else ""
         )
+        if not next_parts:
+            msg = (
+                "当前项目暂无已识图或含 BOM 的零件，请先在工作台 1 完成 AI 识图或导入 BOM 后再同步计算工艺与成本"
+                + skip_note
+            )
+        else:
+            msg = (
+                f"已从「{source_label}」同步 {len(next_parts)} 种零件"
+                f"（项目：{project_name}，报价目录：{exp_dir.name}）{skip_note}"
+            )
         self.statusBar().showMessage(msg)
         self.append_log(msg)
         return next_result
@@ -2067,10 +2169,13 @@ class MainWindow(QMainWindow):
         self.kpi_pur_sub.setToolTip(pur_sub)
 
         self.kpi_hours_val.setText(f"{res.total_hours:,.1f} h")
-        hours_sub = (
-            f"瓶颈：{res.bottleneck_workcenter} | "
-            f"交期 {res.total_working_days:.1f}天({res.total_calendar_days}日历天)"
-        )
+        if res.total_part_types == 0 and not res.purchased_items:
+            hours_sub = f"瓶颈：{res.bottleneck_workcenter} | 暂无排产交期"
+        else:
+            hours_sub = (
+                f"瓶颈：{res.bottleneck_workcenter} | "
+                f"交期 {res.total_working_days:.1f}天({res.total_calendar_days}日历天)"
+            )
         self.kpi_hours_sub.setText(hours_sub)
         self.kpi_hours_sub.setToolTip(hours_sub)
 
@@ -2087,12 +2192,114 @@ class MainWindow(QMainWindow):
         self.kpi_audit_sub.setToolTip(audit_sub)
 
         self._refresh_status_pills()
+        self._refresh_empty_banner(res)
         self._populate_parts_table()
         self.all_steps_widget.set_result(res)
         self.rate_settings.update_cost_summary(res)
         self._populate_audit_tab(res)
         self._populate_schedule_tab(res)
         self._populate_purchased_table(res.purchased_items)
+
+    def _refresh_empty_banner(self, res: ProjectAnalysisResult) -> None:
+        if not res.parts:
+            base_msg = "当前项目暂无已识图或含 BOM 的零件，请先在工作台 1 完成 AI 识图或导入 BOM 后再同步计算工艺与成本"
+            if self._skipped_unanalyzed_count > 0:
+                base_msg += f"（已自动跳过 {self._skipped_unanalyzed_count} 项未识图空白图纸）"
+            self.empty_parts_banner.setText(base_msg)
+            self.empty_parts_banner.setVisible(True)
+        elif self._skipped_unanalyzed_count > 0:
+            self.empty_parts_banner.setText(
+                f"已自动跳过 {self._skipped_unanalyzed_count} 项未识图且无 BOM 信息的空白图纸（避免产生虚假成本）"
+            )
+            self.empty_parts_banner.setVisible(True)
+        else:
+            self.empty_parts_banner.clear()
+            self.empty_parts_banner.setVisible(False)
+
+    def set_process_only_mode(self, enabled: bool) -> None:
+        """Toggle process-only view hiding monetary columns and cost KPI cards."""
+        flag = bool(enabled)
+        self._process_only_mode = flag
+
+        self.btn_process_only_mode.blockSignals(True)
+        self.btn_process_only_mode.setChecked(flag)
+        self.btn_process_only_mode.setText("显示成本报价" if flag else "仅看加工工艺")
+        self.btn_process_only_mode.blockSignals(False)
+
+        self.act_toggle_process_only.blockSignals(True)
+        self.act_toggle_process_only.setChecked(flag)
+        self.act_toggle_process_only.blockSignals(False)
+
+        # Hide monetary columns: 综合工单价(8), 材料成本(9), 加工成本(10), 热/表处理(11), 单件总成本(12), 小计总成本(13)
+        for col_i in (8, 9, 10, 11, 12, 13):
+            self.parts_table.setColumnHidden(col_i, flag)
+
+        # Hide cost KPI cards while preserving hours/review/audit cards
+        for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
+            card.setVisible(not flag)
+
+        self.review_panel.set_process_only_mode(flag)
+
+    def _on_parts_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_parts_table or item.column() != 0:
+            return
+        dno = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if not dno:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked_drawing_nos.add(dno)
+        else:
+            self._checked_drawing_nos.discard(dno)
+
+    def _on_select_all_parts(self) -> None:
+        self._updating_parts_table = True
+        try:
+            for r in range(self.parts_table.rowCount()):
+                it = self.parts_table.item(r, 0)
+                if it is not None:
+                    it.setCheckState(Qt.CheckState.Checked)
+                    dno = str(it.data(Qt.ItemDataRole.UserRole) or "").strip()
+                    if dno:
+                        self._checked_drawing_nos.add(dno)
+        finally:
+            self._updating_parts_table = False
+
+    def _on_deselect_all_parts(self) -> None:
+        self._updating_parts_table = True
+        try:
+            for r in range(self.parts_table.rowCount()):
+                it = self.parts_table.item(r, 0)
+                if it is not None:
+                    it.setCheckState(Qt.CheckState.Unchecked)
+                    dno = str(it.data(Qt.ItemDataRole.UserRole) or "").strip()
+                    if dno:
+                        self._checked_drawing_nos.discard(dno)
+        finally:
+            self._updating_parts_table = False
+
+    def selected_or_filtered_drawing_nos(self) -> List[str]:
+        """Return checked drawing numbers if any, else all currently visible/filtered drawing numbers."""
+        checked: List[str] = []
+        visible: List[str] = []
+        for r in range(self.parts_table.rowCount()):
+            chk = self.parts_table.item(r, 0)
+            dno_it = self.parts_table.item(r, 2)
+            dno = str(
+                (dno_it.data(Qt.ItemDataRole.UserRole) if dno_it else "")
+                or (dno_it.text() if dno_it else "")
+            ).strip()
+            if not dno:
+                continue
+            visible.append(dno)
+            if chk is not None and chk.checkState() == Qt.CheckState.Checked:
+                checked.append(dno)
+        if checked:
+            return checked
+        if self._checked_drawing_nos and self.result is not None:
+            valid = [p.drawing_no for p in self.result.parts if p.drawing_no in self._checked_drawing_nos]
+            if valid:
+                return valid
+        return visible
 
     def _apply_parts_status_cell(self, item: QTableWidgetItem, status: str) -> None:
         p = self._theme_palette
@@ -2111,23 +2318,13 @@ class MainWindow(QMainWindow):
             item.setForeground(QColor(p.text_muted))
 
     def _restyle_parts_table(self) -> None:
-        """Update theme-dependent status and diff cell colors in-place without disturbing active edits."""
-        pal = self._theme_palette
+        """Update theme-dependent status cell colors in-place without disturbing active edits."""
         self._updating_parts_table = True
         try:
             for r in range(self.parts_table.rowCount()):
-                st_item = self.parts_table.item(r, 0)
+                st_item = self.parts_table.item(r, 1)
                 if st_item is not None:
                     self._apply_parts_status_cell(st_item, st_item.text())
-                diff_item = self.parts_table.item(r, 17)
-                if diff_item is not None:
-                    val = diff_item._sort_value if isinstance(diff_item, _NumericItem) else 0.0
-                    if val > 100:
-                        diff_item.setForeground(QColor(pal.kpi_danger_fg))
-                    elif val < -100:
-                        diff_item.setForeground(QColor(pal.kpi_success_fg))
-                    else:
-                        diff_item.setForeground(QBrush())
         finally:
             self._updating_parts_table = False
 
@@ -2140,7 +2337,6 @@ class MainWindow(QMainWindow):
         cat_mode = self.cat_filter.currentText()
         rev_mode = self.review_status_filter.currentText()
         verified_only = self.verified_only_chk.isChecked()
-        pal = self._theme_palette
 
         rev_map = {
             "仅待复审": "待复审",
@@ -2175,39 +2371,40 @@ class MainWindow(QMainWindow):
             batch_sets = res.rates.batch_sets
 
             for r, p in enumerate(filtered):
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                chk_item.setCheckState(
+                    Qt.CheckState.Checked if p.drawing_no in self._checked_drawing_nos else Qt.CheckState.Unchecked
+                )
+                chk_item.setData(Qt.ItemDataRole.UserRole, p.drawing_no)
+                self.parts_table.setItem(r, 0, chk_item)
+
                 st_item = QTableWidgetItem(p.review_status)
                 self._apply_parts_status_cell(st_item, p.review_status)
-                self.parts_table.setItem(r, 0, st_item)
+                self.parts_table.setItem(r, 1, st_item)
 
                 dno_item = QTableWidgetItem(p.drawing_no)
                 dno_item.setData(Qt.ItemDataRole.UserRole, p.drawing_no)
-                self.parts_table.setItem(r, 1, dno_item)
-                self.parts_table.setItem(r, 2, QTableWidgetItem(p.name))
-                self.parts_table.setItem(r, 3, QTableWidgetItem(p.module))
-                self.parts_table.setItem(r, 4, QTableWidgetItem(p.material))
-                self.parts_table.setItem(r, 5, _NumericItem(str(p.qty * batch_sets), float(p.qty * batch_sets)))
-                self.parts_table.setItem(r, 6, _NumericItem(f"{p.effective_weight_kg:.2f}", p.effective_weight_kg))
-                self.parts_table.setItem(r, 7, _NumericItem(f"{p.blank_weight_kg:.2f}", p.blank_weight_kg))
-                self.parts_table.setItem(r, 8, _NumericItem(f"{p.material_unit_price:.2f}", p.material_unit_price))
-                self.parts_table.setItem(r, 9, QTableWidgetItem(p.route_summary))
-                self.parts_table.setItem(r, 10, _NumericItem(f"{p.total_process_hours:.2f}", p.total_process_hours))
-                self.parts_table.setItem(r, 11, _NumericItem(f"{p.material_cost:,.1f}", p.material_cost))
+                self.parts_table.setItem(r, 2, dno_item)
+                self.parts_table.setItem(r, 3, QTableWidgetItem(p.name))
+                total_qty = p.qty * batch_sets
+                self.parts_table.setItem(r, 4, _NumericItem(str(total_qty), float(total_qty)))
+                self.parts_table.setItem(r, 5, QTableWidgetItem(p.material))
+                self.parts_table.setItem(r, 6, QTableWidgetItem(p.route_summary))
+                tot_h = p.total_process_hours
+                self.parts_table.setItem(r, 7, _NumericItem(f"{tot_h:.2f}", tot_h))
                 mach_weld = p.machining_cost + p.welding_cost
-                self.parts_table.setItem(r, 12, _NumericItem(f"{mach_weld:,.1f}", mach_weld))
+                blended_rate = round(mach_weld / tot_h, 2) if tot_h > 0 else 0.0
+                self.parts_table.setItem(r, 8, _NumericItem(f"{blended_rate:,.2f}", blended_rate))
+                self.parts_table.setItem(r, 9, _NumericItem(f"{p.material_cost:,.2f}", p.material_cost))
+                self.parts_table.setItem(r, 10, _NumericItem(f"{mach_weld:,.2f}", mach_weld))
                 ht_sf = p.heat_treat_cost + p.surface_treat_cost
-                self.parts_table.setItem(r, 13, _NumericItem(f"{ht_sf:,.1f}", ht_sf))
-                self.parts_table.setItem(r, 14, _NumericItem(f"{p.unit_cost:,.2f}", p.unit_cost))
-                self.parts_table.setItem(r, 15, _NumericItem(f"{p.batch_cost:,.2f}", p.batch_cost))
-
-                orig_ref = round((p.orig_total_cost or 0.0) * batch_sets, 2)
-                self.parts_table.setItem(r, 16, _NumericItem(f"{orig_ref:,.1f}", orig_ref))
-
-                diff_item = _NumericItem(f"{p.orig_diff:+,.1f}", p.orig_diff)
-                if p.orig_diff > 100:
-                    diff_item.setForeground(QColor(pal.kpi_danger_fg))
-                elif p.orig_diff < -100:
-                    diff_item.setForeground(QColor(pal.kpi_success_fg))
-                self.parts_table.setItem(r, 17, diff_item)
+                self.parts_table.setItem(r, 11, _NumericItem(f"{ht_sf:,.2f}", ht_sf))
+                self.parts_table.setItem(r, 12, _NumericItem(f"{p.unit_cost:,.2f}", p.unit_cost))
+                self.parts_table.setItem(r, 13, _NumericItem(f"{p.batch_cost:,.2f}", p.batch_cost))
+                self.parts_table.setItem(r, 14, QTableWidgetItem(p.module))
+                self.parts_table.setItem(r, 15, _NumericItem(f"{p.effective_weight_kg:.2f}", p.effective_weight_kg))
+                self.parts_table.setItem(r, 16, _NumericItem(f"{p.blank_weight_kg:.2f}", p.blank_weight_kg))
 
             self.parts_table.setSortingEnabled(True)
             self.filter_count_lbl.setText(f"{len(filtered)} / {len(res.parts)} 项")
@@ -2215,7 +2412,7 @@ class MainWindow(QMainWindow):
             target_row = 0 if filtered else -1
             if prev_dno:
                 for row_i in range(self.parts_table.rowCount()):
-                    it = self.parts_table.item(row_i, 1)
+                    it = self.parts_table.item(row_i, 2)
                     if it and (it.data(Qt.ItemDataRole.UserRole) or it.text()) == prev_dno:
                         target_row = row_i
                         break
@@ -2229,7 +2426,7 @@ class MainWindow(QMainWindow):
     def _part_for_table_row(self, row: int) -> Optional[PartItem]:
         if self.result is None or not (0 <= row < self.parts_table.rowCount()):
             return None
-        item = self.parts_table.item(row, 1)
+        item = self.parts_table.item(row, 2)
         if item is None:
             return None
         dno = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
@@ -2341,7 +2538,7 @@ class MainWindow(QMainWindow):
     def select_part_by_drawing_no(self, drawing_no: str) -> bool:
         """Select a part row in Tab 1 by drawing_no and load it into the review panel."""
         for r in range(self.parts_table.rowCount()):
-            it = self.parts_table.item(r, 1)
+            it = self.parts_table.item(r, 2)
             if it and (it.data(Qt.ItemDataRole.UserRole) or it.text()) == drawing_no:
                 self.parts_table.selectRow(r)
                 self._sync_review_panel_from_selection()
@@ -2567,7 +2764,7 @@ class MainWindow(QMainWindow):
             return
         row_dnos: List[str] = []
         for r in range(self.parts_table.rowCount()):
-            it = self.parts_table.item(r, 1)
+            it = self.parts_table.item(r, 2)
             if it:
                 row_dnos.append(str(it.data(Qt.ItemDataRole.UserRole) or it.text()))
         if not row_dnos:
@@ -3419,6 +3616,302 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.append_log(f"[导出失败] {exc}")
             QMessageBox.critical(self, "导出失败", f"导出工艺过程卡失败:\n{exc}")
+
+    # ------------------------------------------------------------------
+    # Single & Batch Per-Part Export / Import / Printable A4 Cards
+    # ------------------------------------------------------------------
+    def _find_part_by_dno(self, drawing_no: str) -> Optional[PartItem]:
+        if self.result is None:
+            return None
+        return next((p for p in self.result.parts if p.drawing_no == drawing_no), None)
+
+    def _on_export_single_part(self, drawing_no: str) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        part = self._find_part_by_dno(drawing_no)
+        if part is None:
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        safe_dno = drawing_no.replace("/", "-").replace("\\", "-")
+        default_name = f"{safe_dno}_{part.name}_工艺明细.xlsx"
+        out_str, sel_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出本件工艺明细",
+            str(self.export_dir / default_name),
+            "Excel 工艺明细 (*.xlsx);;JSON 工艺明细 (*.json)",
+        )
+        if not out_str:
+            return
+        out_p = Path(out_str)
+        if not out_p.suffix:
+            out_p = out_p.with_suffix(".json" if "json" in sel_filter.lower() else ".xlsx")
+        try:
+            if out_p.suffix.lower() == ".json":
+                saved = export_per_part_process_json(part, res.rates, res.rates.batch_sets, out_p)
+            else:
+                saved = export_per_part_process_excel(part, res.rates, res.rates.batch_sets, out_p)
+            self.export_dir = saved.parent
+            self._refresh_status_pills()
+            self.append_log(f"已导出单件工艺明细 ({drawing_no})：{saved}")
+            QMessageBox.information(self, "导出成功", f"已导出 {drawing_no} 工艺明细：\n{saved}")
+        except Exception as exc:
+            self.append_log(f"[单件导出失败] {exc}")
+            QMessageBox.critical(self, "导出失败", f"导出单件工艺明细失败：\n{exc}")
+
+    def _on_import_single_part(self, drawing_no: str) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        file_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入本件工艺明细",
+            str(self.export_dir if self.export_dir.exists() else Path.home()),
+            "工艺明细文件 (*.xlsx *.json)",
+        )
+        if not file_str:
+            return
+        try:
+            parsed = import_per_part_process_file(file_str)
+            target_part = self._find_part_by_dno(drawing_no) or self._find_part_by_dno(parsed["drawing_no"])
+            if target_part is None:
+                raise ValueError(f"未找到匹配的零件图号：{drawing_no}")
+            ov = parsed_record_to_override(parsed, self._rates, base_part=target_part)
+            step_cnt = len(ov.custom_steps or [])
+            self._part_reviews[target_part.drawing_no] = ov
+            self._reviews_dirty = True
+            self._selected_drawing_no = target_part.drawing_no
+            self.recalculate()
+            self.append_log(f"已导入单件工艺明细 ({target_part.drawing_no})，共 {step_cnt} 道工序。")
+            QMessageBox.information(
+                self,
+                "导入成功",
+                f"已更新零件 {target_part.drawing_no}（{step_cnt} 道工序）并重新核算成本。",
+            )
+        except Exception as exc:
+            self.append_log(f"[单件导入失败] {exc}")
+            QMessageBox.critical(self, "导入失败", f"导入单件工艺明细失败：\n{exc}")
+
+    def _on_print_single_part_card(self, drawing_no: str) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        part = self._find_part_by_dno(drawing_no)
+        if part is None:
+            return
+        include_costs = not self._process_only_mode
+        if not self._process_only_mode:
+            ans = QMessageBox.question(
+                self,
+                "选择打印版本",
+                "是否包含金额与单价信息？\n点击「是」导出含金额版；点击「否」导出车间无金额打印版。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            include_costs = ans == QMessageBox.StandardButton.Yes
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        safe_dno = drawing_no.replace("/", "-").replace("\\", "-")
+        default_name = f"{safe_dno}_{part.name}_工艺卡.pdf"
+        out_str, sel_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出单件供打印 A4 工艺过程卡",
+            str(self.export_dir / default_name),
+            "PDF 矢量工艺卡 (*.pdf);;HTML 可打印工艺卡 (*.html)",
+        )
+        if not out_str:
+            return
+        out_p = Path(out_str)
+        if not out_p.suffix:
+            out_p = out_p.with_suffix(".html" if "html" in sel_filter.lower() else ".pdf")
+        try:
+            if out_p.suffix.lower() == ".html":
+                saved = export_printable_process_cards_html(
+                    res, out_p, selected_drawing_nos=[drawing_no], include_costs=include_costs
+                )
+            else:
+                saved = export_printable_process_cards_pdf(
+                    res, out_p, selected_drawing_nos=[drawing_no], include_costs=include_costs
+                )
+            self.export_dir = saved.parent
+            self._refresh_status_pills()
+            self.append_log(f"已导出单件供打印工艺卡 ({drawing_no})：{saved}")
+            QMessageBox.information(self, "导出成功", f"供打印工艺过程卡已保存至：\n{saved}")
+        except Exception as exc:
+            self.append_log(f"[工艺卡导出失败] {exc}")
+            QMessageBox.critical(self, "导出失败", f"导出单件工艺过程卡失败：\n{exc}")
+
+    def batch_export_process_details(
+        self,
+        target_path: Path,
+        *,
+        as_zip: bool = False,
+        selected_drawing_nos: Optional[List[str]] = None,
+        include_costs: Optional[bool] = None,
+    ) -> Dict[str, object]:
+        """Headless-friendly batch export wrapper operating on checked or filtered parts."""
+        if self.result is None:
+            raise RuntimeError("项目尚未载入，无法批量导出。")
+        chosen = selected_drawing_nos if selected_drawing_nos is not None else self.selected_or_filtered_drawing_nos()
+        inc_cost = (not self._process_only_mode) if include_costs is None else bool(include_costs)
+        return export_batch_part_process_details(
+            self.result,
+            target_path,
+            selected_drawing_nos=chosen,
+            as_zip=as_zip,
+            include_printable_pdf=True,
+            include_printable_html=True,
+            include_master_xlsx=True,
+            include_costs=inc_cost,
+        )
+
+    def batch_import_process_details_from(self, source: Path) -> Dict[str, object]:
+        """Headless-friendly batch import wrapper updating reviews and recalculating."""
+        if self.result is None:
+            raise RuntimeError("项目尚未载入，无法批量导入。")
+        ov_map, stats = import_batch_process_details(source, self.result.parts, self._rates)
+        if ov_map:
+            self._part_reviews.update(ov_map)
+            self._reviews_dirty = True
+            self.recalculate()
+        return stats
+
+    def _on_batch_export_folder_clicked(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        dir_str = QFileDialog.getExistingDirectory(self, "选择批量导出目标文件夹", str(self.export_dir))
+        if not dir_str:
+            return
+        try:
+            summary = self.batch_export_process_details(Path(dir_str), as_zip=False)
+            self.append_log(
+                f"已批量导出 {summary['part_count']} 项零件工艺明细（共 {summary['file_count']} 个文件）至：{dir_str}"
+            )
+            QMessageBox.information(
+                self,
+                "批量导出完成",
+                f"已导出 {summary['part_count']} 项零件（共 {summary['file_count']} 个文件）：\n{dir_str}",
+            )
+        except Exception as exc:
+            self.append_log(f"[批量导出失败] {exc}")
+            QMessageBox.critical(self, "批量导出失败", f"批量导出失败：\n{exc}")
+
+    def _on_batch_export_zip_clicked(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        default_zip = f"{self.project_name or 'project'}_工艺明细打包.zip"
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "批量下载工艺明细 (.ZIP)",
+            str(self.export_dir / default_zip),
+            "ZIP 压缩包 (*.zip)",
+        )
+        if not out_str:
+            return
+        try:
+            summary = self.batch_export_process_details(Path(out_str), as_zip=True)
+            self.append_log(
+                f"已批量打包下载 {summary['part_count']} 项零件（共 {summary['file_count']} 个文件）：{summary['target_path']}"
+            )
+            QMessageBox.information(
+                self,
+                "批量打包完成",
+                f"已打包 {summary['part_count']} 项零件（共 {summary['file_count']} 个文件）：\n{summary['target_path']}",
+            )
+        except Exception as exc:
+            self.append_log(f"[批量打包失败] {exc}")
+            QMessageBox.critical(self, "批量打包失败", f"批量打包失败：\n{exc}")
+
+    def _on_export_printable_cards_clicked(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        include_costs = not self._process_only_mode
+        if not self._process_only_mode:
+            ans = QMessageBox.question(
+                self,
+                "选择打印版本",
+                "导出的供打印工艺过程卡是否包含金额与单价？\n点击「是」导出含金额版；点击「否」导出车间无金额打印版。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            include_costs = ans == QMessageBox.StandardButton.Yes
+        chosen = self.selected_or_filtered_drawing_nos()
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        out_str, sel_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出供打印工艺过程卡",
+            str(self.export_dir / "供打印工艺过程卡合集.pdf"),
+            "PDF 矢量工艺卡 (*.pdf);;HTML 可打印工艺卡 (*.html)",
+        )
+        if not out_str:
+            return
+        out_p = Path(out_str)
+        if not out_p.suffix:
+            out_p = out_p.with_suffix(".html" if "html" in sel_filter.lower() else ".pdf")
+        try:
+            if out_p.suffix.lower() == ".html":
+                saved = export_printable_process_cards_html(
+                    res, out_p, selected_drawing_nos=chosen, include_costs=include_costs
+                )
+            else:
+                saved = export_printable_process_cards_pdf(
+                    res, out_p, selected_drawing_nos=chosen, include_costs=include_costs
+                )
+            self.append_log(f"已导出供打印工艺过程卡（{len(chosen)} 项）：{saved}")
+            QMessageBox.information(
+                self,
+                "导出成功",
+                f"已生成 {len(chosen)} 项零件的供打印 A4 工艺过程卡：\n{saved}",
+            )
+        except Exception as exc:
+            self.append_log(f"[工艺卡导出失败] {exc}")
+            QMessageBox.critical(self, "导出失败", f"导出供打印工艺过程卡失败：\n{exc}")
+
+    def _on_batch_import_clicked(self) -> None:
+        res = self._require_result()
+        if res is None:
+            return
+        choice, ok = QInputDialog.getItem(
+            self,
+            "选择批量导入方式",
+            "请选择导入来源类型：",
+            ["选择 ZIP 压缩包 (.zip)", "选择文件夹"],
+            0,
+            False,
+        )
+        if not ok:
+            return
+        if "ZIP" in choice:
+            src_str, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择批量工艺明细 ZIP 压缩包",
+                str(self.export_dir if self.export_dir.exists() else Path.home()),
+                "ZIP 压缩包 (*.zip)",
+            )
+        else:
+            src_str = QFileDialog.getExistingDirectory(
+                self,
+                "选择包含单件工艺明细的文件夹",
+                str(self.export_dir if self.export_dir.exists() else Path.home()),
+            )
+        if not src_str:
+            return
+        try:
+            stats = self.batch_import_process_details_from(Path(src_str))
+            msg = (
+                f"匹配并更新零件：{stats['matched_count']} 项\n"
+                f"未匹配文件：{len(stats['unmatched_files'])} 个\n"
+                f"解析失败：{len(stats['errors'])} 个"
+            )
+            self.append_log(f"批量导入完成：匹配 {stats['matched_count']} 项，未匹配 {len(stats['unmatched_files'])} 个，错误 {len(stats['errors'])} 个。")
+            QMessageBox.information(self, "批量导入完成", msg)
+        except Exception as exc:
+            self.append_log(f"[批量导入失败] {exc}")
+            QMessageBox.critical(self, "批量导入失败", f"批量导入失败：\n{exc}")
 
     def _on_export_customer_quote(self) -> None:
         res = self._require_result()

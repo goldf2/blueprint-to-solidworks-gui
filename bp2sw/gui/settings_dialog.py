@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Optional
 
-from PySide6.QtCore import QSize, Qt
+import shiboken6
+from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -40,11 +43,13 @@ from ..config import (
     AVAILABLE_OPENAI_MODELS,
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
+    SW_EXECUTION_MODES,
     SW_LAUNCH_POLICIES,
     AppConfig,
     detect_solidworks_templates,
 )
 from ..openai_agent import CodexCLIAgent
+from ..sw_remote import RemoteSWClient, validate_remote_url
 from .icons import make_icon
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette
 
@@ -89,11 +94,30 @@ def _configure_wide_combo(cb: QComboBox) -> None:
     cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
 
+_RETIRED_PROBE_THREADS: set[QThread] = set()
+
+
+class _RemoteHealthProbeThread(QThread):
+    """Background probe thread so checking remote SW health never blocks the GUI."""
+
+    result_ready = Signal(bool, str)
+
+    def __init__(self, cfg: AppConfig, parent=None) -> None:
+        super().__init__(parent)
+        self._cfg = dataclasses.replace(cfg)
+
+    def run(self) -> None:
+        ok, msg = RemoteSWClient(self._cfg).check_health(timeout=8.0)
+        self.result_ready.emit(bool(ok), str(msg))
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg: AppConfig, parent=None, palette: Optional[ThemePalette] = None):
         super().__init__(parent)
         self.cfg = cfg
         self._palette = palette or get_theme_palette(cfg.theme)
+        self._remote_probe_thread: Optional[_RemoteHealthProbeThread] = None
+        self.finished.connect(self._detach_remote_probe)
         self.setWindowTitle("系统设置 - 智能体引擎、保存路径与生成类型")
         self.setMinimumSize(680, 540)
         target_w, target_h = 820, 740
@@ -411,6 +435,75 @@ class SettingsDialog(QDialog):
         form_sw = QFormLayout(tab_sw)
         _configure_form(form_sw)
 
+        # ---- SW Modeling Machine Decoupling Mode ----
+        grp_sw_mode = QGroupBox("SW 建模机解耦与执行模式")
+        mode_form = QFormLayout(grp_sw_mode)
+        _configure_form(mode_form, nested=True)
+
+        self.cb_sw_execution_mode = QComboBox()
+        _configure_wide_combo(self.cb_sw_execution_mode)
+        self._sw_mode_keys = list(SW_EXECUTION_MODES.keys())
+        for mode_key in self._sw_mode_keys:
+            self.cb_sw_execution_mode.addItem(SW_EXECUTION_MODES[mode_key], mode_key)
+        m_idx = (
+            self._sw_mode_keys.index(cfg.sw_execution_mode)
+            if cfg.sw_execution_mode in self._sw_mode_keys
+            else 0
+        )
+        self.cb_sw_execution_mode.setCurrentIndex(m_idx)
+        mode_form.addRow("SW 执行模式:", self.cb_sw_execution_mode)
+
+        self.chk_sw_connect_on_startup = QCheckBox(
+            "启动软件时自动连接 SolidWorks（默认关闭，推荐按需连接）"
+        )
+        self.chk_sw_connect_on_startup.setChecked(bool(cfg.sw_connect_on_startup))
+        mode_form.addRow(self.chk_sw_connect_on_startup)
+
+        self.grp_sw_remote = QGroupBox("远程 SW 建模机 (局域网 HTTP 派发)")
+        remote_form = QFormLayout(self.grp_sw_remote)
+        _configure_form(remote_form, nested=True)
+
+        self.ed_sw_remote_url = QLineEdit(cfg.sw_remote_url)
+        self.ed_sw_remote_url.setPlaceholderText("例如：http://192.168.1.100:8765")
+        remote_form.addRow("建模机地址:", self.ed_sw_remote_url)
+
+        rtok_row = QHBoxLayout()
+        self.ed_sw_remote_token = QLineEdit(cfg.sw_remote_token)
+        self.ed_sw_remote_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_sw_remote_token.setPlaceholderText("与建模机服务端的 Bearer Token 一致")
+        btn_toggle_rtok = QPushButton("显示")
+        btn_toggle_rtok.setCheckable(True)
+        btn_toggle_rtok.toggled.connect(
+            lambda checked: self.ed_sw_remote_token.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        rtok_row.addWidget(self.ed_sw_remote_token, stretch=1)
+        rtok_row.addWidget(btn_toggle_rtok)
+        remote_form.addRow("访问密钥:", rtok_row)
+
+        rto_row = QHBoxLayout()
+        self.sp_sw_remote_timeout = QSpinBox()
+        self.sp_sw_remote_timeout.setRange(30, 3600)
+        self.sp_sw_remote_timeout.setSingleStep(30)
+        self.sp_sw_remote_timeout.setSuffix(" 秒")
+        self.sp_sw_remote_timeout.setValue(max(30, min(3600, int(cfg.sw_remote_timeout_sec))))
+        self.btn_test_sw_remote = QPushButton("测试远程建模机连通")
+        self.btn_test_sw_remote.clicked.connect(self._test_sw_remote)
+        rto_row.addWidget(self.sp_sw_remote_timeout)
+        rto_row.addStretch()
+        rto_row.addWidget(self.btn_test_sw_remote)
+        remote_form.addRow("请求超时:", rto_row)
+
+        mode_form.addRow(self.grp_sw_remote)
+        form_sw.addRow(grp_sw_mode)
+        self.cb_sw_execution_mode.currentIndexChanged.connect(self._sync_sw_mode_groups)
+        self._sync_sw_mode_groups()
+
+        mode_spacer = QWidget()
+        mode_spacer.setFixedHeight(6)
+        form_sw.addRow(mode_spacer)
+
         self.ed_out_dir = QLineEdit(cfg.output_dir)
         form_sw.addRow("主输出文件夹:", self._browse_row(self.ed_out_dir, is_dir=True))
 
@@ -426,36 +519,35 @@ class SettingsDialog(QDialog):
         self.ed_drws_dir.setPlaceholderText("可选：单独指定工程图(.SLDDRW/.pdf/.dwg)保存位置，留空跟随主输出文件夹")
         form_sw.addRow("工程图/PDF 独立目录:", self._browse_row(self.ed_drws_dir, is_dir=True))
 
+        export_spacer = QWidget()
+        export_spacer.setFixedHeight(6)
+        form_sw.addRow(export_spacer)
+
         # Export file types checkboxes
         grp_export = QGroupBox("生成文件类型")
-        exp_box = QVBoxLayout(grp_export)
-        exp_box.setContentsMargins(10, 10, 12, 10)
-        exp_box.setSpacing(6)
-        exp_row1 = QHBoxLayout()
+        exp_grid = QGridLayout(grp_export)
+        exp_grid.setContentsMargins(12, 10, 12, 10)
+        exp_grid.setHorizontalSpacing(18)
+        exp_grid.setVerticalSpacing(8)
         self.chk_exp_prt = QCheckBox("3D 建模 (.SLDPRT)")
         self.chk_exp_prt.setChecked(cfg.export_sldprt)
         self.chk_exp_step = QCheckBox("通用 3D (.STEP)")
         self.chk_exp_step.setChecked(cfg.export_step)
         self.chk_exp_xlsx = QCheckBox("自动更新进度表 (.xlsx)")
         self.chk_exp_xlsx.setChecked(cfg.export_progress_xlsx)
-        exp_row1.addWidget(self.chk_exp_prt)
-        exp_row1.addWidget(self.chk_exp_step)
-        exp_row1.addWidget(self.chk_exp_xlsx)
-        exp_row1.addStretch()
-
-        exp_row2 = QHBoxLayout()
         self.chk_exp_drw = QCheckBox("国标工程图 (.SLDDRW)")
         self.chk_exp_drw.setChecked(cfg.export_slddrw)
         self.chk_exp_pdf = QCheckBox("工程图 PDF (.pdf)")
         self.chk_exp_pdf.setChecked(cfg.export_pdf)
         self.chk_exp_dwg = QCheckBox("AutoCAD 图纸 (.dwg)")
         self.chk_exp_dwg.setChecked(cfg.export_dwg)
-        exp_row2.addWidget(self.chk_exp_drw)
-        exp_row2.addWidget(self.chk_exp_pdf)
-        exp_row2.addWidget(self.chk_exp_dwg)
-        exp_row2.addStretch()
-        exp_box.addLayout(exp_row1)
-        exp_box.addLayout(exp_row2)
+        exp_grid.addWidget(self.chk_exp_prt, 0, 0)
+        exp_grid.addWidget(self.chk_exp_drw, 0, 1)
+        exp_grid.addWidget(self.chk_exp_step, 1, 0)
+        exp_grid.addWidget(self.chk_exp_pdf, 1, 1)
+        exp_grid.addWidget(self.chk_exp_xlsx, 2, 0)
+        exp_grid.addWidget(self.chk_exp_dwg, 2, 1)
+        exp_grid.setColumnStretch(2, 1)
         form_sw.addRow(grp_export)
 
         tip_exp = QLabel(
@@ -496,9 +588,19 @@ class SettingsDialog(QDialog):
         form_sw.addRow("标题栏默认型号:", self.ed_machine)
 
         # Headless SolidWorks & SaaS worker options
-        self.chk_sw_headless = QCheckBox("启用 SolidWorks 无头静默模式（隐藏新建文档、屏蔽弹窗，面向 SaaS 批量化）")
+        headless_box = QVBoxLayout()
+        headless_box.setContentsMargins(0, 0, 0, 0)
+        headless_box.setSpacing(2)
+        self.chk_sw_headless = QCheckBox("启用 SolidWorks 无头静默模式")
         self.chk_sw_headless.setChecked(cfg.sw_headless_mode)
-        form_sw.addRow(self.chk_sw_headless)
+        self.chk_sw_headless.setToolTip("隐藏新建文档、屏蔽弹窗，面向 SaaS 批量化。")
+        headless_hint = QLabel("隐藏新建文档、屏蔽弹窗，面向 SaaS 批量化。")
+        headless_hint.setObjectName("mutedLabel")
+        headless_hint.setWordWrap(True)
+        headless_hint.setContentsMargins(22, 0, 0, 0)
+        headless_box.addWidget(self.chk_sw_headless)
+        headless_box.addWidget(headless_hint)
+        form_sw.addRow(headless_box)
 
         self.cb_sw_launch_policy = QComboBox()
         _configure_wide_combo(self.cb_sw_launch_policy)
@@ -552,9 +654,15 @@ class SettingsDialog(QDialog):
         self.chk_sw_prefetch.setChecked(cfg.sw_prefetch_custom_scripts)
         form_sw.addRow(self.chk_sw_prefetch)
 
-        tabs.addTab(_wrap_scroll(tab_sw), "保存位置与生成类型")
+        tabs.addTab(_wrap_scroll(tab_sw), "SolidWorks 建模机与输出")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("确定")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("取消")
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -588,6 +696,61 @@ class SettingsDialog(QDialog):
                 "未在 ProgramData\\SOLIDWORKS 下检测到可用的 .prtdot / .drwdot 模板文件。\n"
                 "请确认已安装 SolidWorks，或手动点击【浏览...】选择模板。",
             )
+
+    def _sync_sw_mode_groups(self) -> None:
+        mode = str(self.cb_sw_execution_mode.currentData() or "local")
+        self.grp_sw_remote.setVisible(mode == "remote")
+
+    def _detach_remote_probe(self) -> None:
+        th = self._remote_probe_thread
+        if th is None:
+            return
+        self._remote_probe_thread = None
+        try:
+            th.result_ready.disconnect(self._on_sw_remote_probe_done)
+        except (TypeError, RuntimeError):
+            pass
+        if th.isRunning():
+            th.setParent(None)
+            _RETIRED_PROBE_THREADS.add(th)
+            th.finished.connect(lambda _t=th: _RETIRED_PROBE_THREADS.discard(_t))
+        else:
+            th.deleteLater()
+
+    def _on_sw_remote_probe_done(self, ok: bool, msg: str) -> None:
+        self._remote_probe_thread = None
+        if not shiboken6.isValid(self):
+            return
+        self.btn_test_sw_remote.setEnabled(True)
+        self.btn_test_sw_remote.setText("测试远程建模机连通")
+        if ok:
+            QMessageBox.information(self, "连通测试成功", msg)
+        else:
+            QMessageBox.warning(self, "连通测试失败", msg)
+
+    def _test_sw_remote(self) -> None:
+        if self._remote_probe_thread is not None and self._remote_probe_thread.isRunning():
+            return
+        raw_url = self.ed_sw_remote_url.text().strip()
+        try:
+            norm_url = validate_remote_url(raw_url, require_non_empty=True)
+        except ValueError as exc:
+            QMessageBox.warning(self, "远程建模机地址无效", str(exc))
+            self.ed_sw_remote_url.setFocus()
+            return
+        tmp = AppConfig(
+            sw_execution_mode="remote",
+            sw_remote_url=norm_url,
+            sw_remote_token=self.ed_sw_remote_token.text().strip(),
+            sw_remote_timeout_sec=self.sp_sw_remote_timeout.value(),
+        )
+        self.btn_test_sw_remote.setEnabled(False)
+        self.btn_test_sw_remote.setText("正在测试...")
+        th = _RemoteHealthProbeThread(tmp, parent=self)
+        self._remote_probe_thread = th
+        th.result_ready.connect(self._on_sw_remote_probe_done)
+        th.finished.connect(th.deleteLater)
+        th.start()
 
     def _sync_engine_groups(self) -> None:
         engine = str(self.cb_engine.currentData() or "")
@@ -718,6 +881,27 @@ class SettingsDialog(QDialog):
         self.cfg.drawing_a4_template = self.ed_a4_tpl.text().strip()
         self.cfg.machine_model_default = self.ed_machine.text().strip() or "DEMO-100"
 
+        selected_sw_mode = str(self.cb_sw_execution_mode.currentData() or "local")
+        raw_sw_remote_url = self.ed_sw_remote_url.text().strip()
+        if selected_sw_mode == "remote" or raw_sw_remote_url:
+            try:
+                resolved_sw_remote_url = validate_remote_url(
+                    raw_sw_remote_url,
+                    require_non_empty=(selected_sw_mode == "remote"),
+                )
+            except ValueError as exc:
+                QMessageBox.warning(self, "远程 SW 建模机地址无效", str(exc))
+                self.tabs.setCurrentIndex(2)
+                self.ed_sw_remote_url.setFocus()
+                return
+        else:
+            resolved_sw_remote_url = ""
+
+        self.cfg.sw_execution_mode = selected_sw_mode
+        self.cfg.sw_connect_on_startup = self.chk_sw_connect_on_startup.isChecked()
+        self.cfg.sw_remote_url = resolved_sw_remote_url
+        self.cfg.sw_remote_token = self.ed_sw_remote_token.text().strip()
+        self.cfg.sw_remote_timeout_sec = self.sp_sw_remote_timeout.value()
         self.cfg.sw_headless_mode = self.chk_sw_headless.isChecked()
         self.cfg.sw_launch_policy = self.cb_sw_launch_policy.currentData() or "attach_or_spawn"
         self.cfg.sw_hide_documents = self.chk_sw_hide_docs.isChecked()
@@ -728,5 +912,5 @@ class SettingsDialog(QDialog):
         self.cfg.sw_task_timeout_sec = 0 if raw_timeout <= 0 else max(60, min(1800, raw_timeout))
         self.cfg.sw_prefetch_custom_scripts = self.chk_sw_prefetch.isChecked()
 
-        self.cfg.save()
+        self.cfg.save_preserving_shell_session()
         self.accept()

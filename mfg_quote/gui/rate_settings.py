@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -83,6 +85,8 @@ class RateSettingsWidget(QWidget):
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self._loading = False
         self._syncing_op_row = False
+        self._syncing_mat_card = False
+        self._mat_card_loaded_row = -1
 
         self._build_ui()
         self.apply_theme(self._palette)
@@ -143,7 +147,7 @@ class RateSettingsWidget(QWidget):
         self.sub_tabs = QTabWidget()
         self.sub_tabs.setIconSize(QSize(14, 14))
         self.sub_tabs.addTab(self._build_subtab_equipment(), "设备与机时库")
-        self.sub_tabs.addTab(self._build_subtab_materials(), "材料与毛坯单价库")
+        self.sub_tabs.addTab(self._build_subtab_materials(), "材料与基础加工库")
         self.sub_tabs.addTab(self._build_subtab_treatments(), "热处理与表面处理库")
         self.sub_tabs.addTab(self._build_subtab_operations(), "标准工序模板库")
         self.sub_tabs.addTab(self._build_subtab_capacity_summary(), "工种产能与总报价汇总")
@@ -206,6 +210,7 @@ class RateSettingsWidget(QWidget):
         self.equip_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.equip_table.setIconSize(QSize(68, 50))
         self.equip_table.verticalHeader().setDefaultSectionSize(58)
+        self.equip_table.verticalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         self.equip_table.itemChanged.connect(self._on_equip_table_item_changed)
         self.equip_table.itemSelectionChanged.connect(self._refresh_equip_preview_card)
         self.equip_table.cellDoubleClicked.connect(self._on_equip_cell_double_clicked)
@@ -326,7 +331,7 @@ class RateSettingsWidget(QWidget):
             btn.setProperty("compact", "true")
             btn.setIconSize(QSize(14, 14))
             bar.addWidget(btn)
-        hint = QLabel("支持自动识别 BOM 材料牌号及关键词（如 Q355B、304、6061、42CrMo、QT450、H59 等）。")
+        hint = QLabel("可维护工时难度系数、默认毛坯形式、备料工艺与基础加工要点（选中行在右侧设定）。")
         hint.setObjectName("mutedLabel")
         hint.setMinimumWidth(0)
         hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -335,7 +340,9 @@ class RateSettingsWidget(QWidget):
         bar.addWidget(hint, 1)
         lay.addLayout(bar)
 
-        self.mat_table = QTableWidget(0, 8)
+        self.mat_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.mat_table = QTableWidget(0, 9)
         self.mat_table.setHorizontalHeaderLabels([
             "材料编码",
             "材料名称",
@@ -343,21 +350,115 @@ class RateSettingsWidget(QWidget):
             "匹配关键词",
             "密度(g/cm³)",
             "单价(元/kg)",
-            "默认毛坯系数",
-            "说明",
+            "毛坯系数",
+            "工时系数",
+            "默认毛坯形式",
         ])
         self.mat_table.setAlternatingRowColors(True)
         self.mat_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.mat_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.mat_table.verticalHeader().setDefaultSectionSize(32)
+        self.mat_table.verticalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mat_table.itemSelectionChanged.connect(self._refresh_mat_machining_card)
+        self.mat_table.itemChanged.connect(self._on_mat_table_item_changed)
 
         hdr = self.mat_table.horizontalHeader()
-        for c in (0, 2, 4, 5, 6):
+        for c in (0, 2):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        for c, w in ((1, 175), (3, 185)):
+        for c, w in ((1, 155), (3, 150), (4, 86), (5, 86), (6, 74), (7, 74)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
-            hdr.resizeSection(c, w)
-        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
-        lay.addWidget(self.mat_table, 1)
+            hdr_item = self.mat_table.horizontalHeaderItem(c)
+            hdr_need = (hdr.fontMetrics().horizontalAdvance(hdr_item.text()) + 16) if hdr_item else w
+            hdr.resizeSection(c, max(w, hdr_need))
+        hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        self.mat_splitter.addWidget(self.mat_table)
+
+        # Right base machining inspector card wrapped in QScrollArea
+        self.mat_card_scroll = QScrollArea()
+        self.mat_card_scroll.setWidgetResizable(True)
+        self.mat_card_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.mat_card_scroll.setMinimumWidth(320)
+        self.mat_card_scroll.setMaximumWidth(400)
+
+        self.mat_machining_card = QFrame()
+        self.mat_machining_card.setObjectName("inspectorPanel")
+        self.mat_machining_card.setMinimumWidth(296)
+        card_lay = QVBoxLayout(self.mat_machining_card)
+        card_lay.setContentsMargins(10, 10, 10, 10)
+        card_lay.setSpacing(8)
+
+        self.mat_card_title = QLabel("选中材料基础加工设定")
+        self.mat_card_title.setObjectName("sectionHint")
+        card_lay.addWidget(self.mat_card_title)
+
+        badge_row = QHBoxLayout()
+        self.mat_card_badge = QLabel("")
+        self.mat_card_badge.setObjectName("badgeAuto")
+        badge_row.addWidget(self.mat_card_badge)
+        badge_row.addStretch(1)
+        card_lay.addLayout(badge_row)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(6)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self.mat_blank_form_edit = QLineEdit()
+        self.mat_blank_form_edit.setPlaceholderText("如：圆钢/锻坯毛坯、砂型铸造毛坯")
+        self.mat_blank_form_edit.textChanged.connect(self._on_mat_card_edited)
+
+        self.mat_pre_process_edit = QLineEdit()
+        self.mat_pre_process_edit.setPlaceholderText("如：带锯定尺下料与粗加工留量")
+        self.mat_pre_process_edit.textChanged.connect(self._on_mat_card_edited)
+
+        self.mat_default_ht_combo = QComboBox()
+        self.mat_default_ht_combo.setEditable(True)
+        self.mat_default_ht_combo.addItem("按图纸/无默认", "")
+        self.mat_default_ht_combo.currentTextChanged.connect(self._on_mat_card_edited)
+        self.mat_default_ht_combo.editTextChanged.connect(self._on_mat_card_edited)
+
+        self.mat_default_sf_combo = QComboBox()
+        self.mat_default_sf_combo.setEditable(True)
+        self.mat_default_sf_combo.addItem("按图纸/无默认", "")
+        self.mat_default_sf_combo.currentTextChanged.connect(self._on_mat_card_edited)
+        self.mat_default_sf_combo.editTextChanged.connect(self._on_mat_card_edited)
+
+        self.mat_machining_notes_edit = QPlainTextEdit()
+        self.mat_machining_notes_edit.setPlaceholderText("填写该材料的切削、冷却、磨削或防变形要点（将写入工艺卡）")
+        self.mat_machining_notes_edit.setFixedHeight(88)
+        self.mat_machining_notes_edit.textChanged.connect(self._on_mat_card_edited)
+
+        self.mat_notes_edit = QLineEdit()
+        self.mat_notes_edit.setPlaceholderText("典型适用零件与采购备注")
+        self.mat_notes_edit.textChanged.connect(self._on_mat_card_edited)
+
+        form.addRow("默认毛坯形式:", self.mat_blank_form_edit)
+        form.addRow("备料/前道工艺:", self.mat_pre_process_edit)
+        form.addRow("默认热处理:", self.mat_default_ht_combo)
+        form.addRow("默认表面处理:", self.mat_default_sf_combo)
+        form.addRow("采购/适用备注:", self.mat_notes_edit)
+        card_lay.addLayout(form)
+
+        notes_hdr = QLabel("基础加工工艺要点（写入工艺卡）:")
+        notes_hdr.setObjectName("mutedLabel")
+        card_lay.addWidget(notes_hdr)
+        card_lay.addWidget(self.mat_machining_notes_edit)
+
+        card_hint = QLabel(
+            "说明：修改后点击「应用并重算总成本」或「保存材料库」立即生效。"
+            "默认热处理/表面处理仅在图纸未显式指定且未标注免处理时自动套用。"
+        )
+        card_hint.setObjectName("mutedLabel")
+        card_hint.setWordWrap(True)
+        card_lay.addWidget(card_hint)
+        card_lay.addStretch(1)
+
+        self.mat_card_scroll.setWidget(self.mat_machining_card)
+        self.mat_splitter.addWidget(self.mat_card_scroll)
+        self.mat_splitter.setStretchFactor(0, 1)
+        self.mat_splitter.setStretchFactor(1, 0)
+        self.mat_splitter.setSizes([1020, 330])
+        lay.addWidget(self.mat_splitter, 1)
         return tab
 
     def _build_subtab_treatments(self) -> QWidget:
@@ -415,6 +516,9 @@ class RateSettingsWidget(QWidget):
         self.treat_table.setAlternatingRowColors(True)
         self.treat_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.treat_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.treat_table.verticalHeader().setDefaultSectionSize(32)
+        self.treat_table.verticalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.treat_table.itemChanged.connect(self._on_treat_table_item_changed)
 
         hdr = self.treat_table.horizontalHeader()
         for c in (0, 2, 4, 5, 6):
@@ -481,6 +585,8 @@ class RateSettingsWidget(QWidget):
         self.op_table.setAlternatingRowColors(True)
         self.op_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.op_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.op_table.verticalHeader().setDefaultSectionSize(32)
+        self.op_table.verticalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
 
         hdr = self.op_table.horizontalHeader()
         for c in (0, 2, 3, 5, 6):
@@ -1035,12 +1141,234 @@ class RateSettingsWidget(QWidget):
         self.emit_current_rates()
 
     # ------------------------------------------------------------------
-    # Sub-tab 2: Material Table Helpers
+    # Sub-tab 2: Material & Base Machining Card Helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _empty_mat_meta() -> Dict[str, str]:
+        return {
+            "default_pre_process": "",
+            "default_heat_treatment": "",
+            "default_surface_finish": "",
+            "base_machining_notes": "",
+            "notes": "",
+        }
+
+    def _read_mat_row_meta(self, row: int) -> Dict[str, str]:
+        meta = self._empty_mat_meta()
+        code_it = self.mat_table.item(row, 0)
+        raw = code_it.data(Qt.ItemDataRole.UserRole) if code_it is not None else None
+        if isinstance(raw, dict):
+            for k in meta:
+                meta[k] = str(raw.get(k) or "").strip()
+        return meta
+
+    def _current_treat_codes(self, target_kind: str) -> List[Tuple[str, str]]:
+        """Return (code, name) tuples currently in treat_table matching target_kind."""
+        if not hasattr(self, "treat_table"):
+            return []
+        items: List[Tuple[str, str]] = []
+        for r in range(self.treat_table.rowCount()):
+            code_it = self.treat_table.item(r, 0)
+            name_it = self.treat_table.item(r, 1)
+            kind_w = self.treat_table.cellWidget(r, 2)
+            code = code_it.text().strip() if code_it else ""
+            name = name_it.text().strip() if name_it else ""
+            kind = str(kind_w.currentData() or "") if isinstance(kind_w, QComboBox) else ""
+            if code and kind == target_kind:
+                items.append((code, name or code))
+        return items
+
+    @staticmethod
+    def _read_treat_combo_value(combo: QComboBox) -> str:
+        txt = combo.currentText().strip()
+        if not txt or txt == "按图纸/无默认":
+            return ""
+        idx = combo.currentIndex()
+        if idx >= 0 and combo.itemText(idx).strip() == txt:
+            return str(combo.currentData() or "").strip()
+        return txt
+
+    @staticmethod
+    def _set_treat_combo_value(combo: QComboBox, value: str) -> None:
+        clean = str(value or "").strip()
+        if not clean:
+            combo.setCurrentIndex(0)
+            return
+        pos = combo.findData(clean)
+        if pos >= 0:
+            combo.setCurrentIndex(pos)
+            return
+        combo.setCurrentIndex(-1)
+        combo.setEditText(clean)
+
+    def _refresh_mat_treatment_combos(self) -> None:
+        if not hasattr(self, "mat_default_ht_combo") or not hasattr(self, "mat_default_sf_combo"):
+            return
+        prev_sync = self._syncing_mat_card
+        self._syncing_mat_card = True
+        try:
+            for combo, kind in (
+                (self.mat_default_ht_combo, "heat_treat"),
+                (self.mat_default_sf_combo, "surface_treat"),
+            ):
+                cur_val = self._read_treat_combo_value(combo)
+                combo.blockSignals(True)
+                try:
+                    combo.clear()
+                    combo.addItem("按图纸/无默认", "")
+                    for code, name in self._current_treat_codes(kind):
+                        combo.addItem(f"{code} | {name}", code)
+                    self._set_treat_combo_value(combo, cur_val)
+                finally:
+                    combo.blockSignals(False)
+        finally:
+            self._syncing_mat_card = prev_sync
+
+    def _update_mat_card_badge(self, row: int) -> None:
+        if not hasattr(self, "mat_card_badge"):
+            return
+        if not (0 <= row < self.mat_table.rowCount()):
+            self.mat_card_badge.setText("")
+            self.mat_card_badge.setVisible(False)
+            return
+        code_it = self.mat_table.item(row, 0)
+        factor_w = self.mat_table.cellWidget(row, 7)
+        code = code_it.text().strip() if code_it else "未填编码"
+        factor = factor_w.value() if isinstance(factor_w, QDoubleSpinBox) else 1.0
+        self.mat_card_badge.setText(f"{code or '未填编码'} | 工时系数 ×{factor:.2f}")
+        self.mat_card_badge.setVisible(True)
+
+    def _set_mat_card_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.mat_blank_form_edit,
+            self.mat_pre_process_edit,
+            self.mat_default_ht_combo,
+            self.mat_default_sf_combo,
+            self.mat_machining_notes_edit,
+            self.mat_notes_edit,
+        ):
+            w.setEnabled(enabled)
+
+    def _flush_mat_card_to_row(self, row: int) -> None:
+        if not hasattr(self, "mat_machining_card"):
+            return
+        if not (0 <= row < self.mat_table.rowCount()):
+            return
+        if self._mat_card_loaded_row != row:
+            return
+        prev_sync = self._syncing_mat_card
+        self._syncing_mat_card = True
+        try:
+            blank_item = self.mat_table.item(row, 8)
+            blank_text = self.mat_blank_form_edit.text().strip()
+            if blank_item is None:
+                blank_item = QTableWidgetItem(blank_text)
+                self.mat_table.setItem(row, 8, blank_item)
+            elif blank_item.text() != blank_text:
+                blank_item.setText(blank_text)
+
+            code_it = self.mat_table.item(row, 0)
+            if code_it is not None:
+                meta = self._read_mat_row_meta(row)
+                meta["default_pre_process"] = self.mat_pre_process_edit.text().strip()
+                meta["default_heat_treatment"] = self._read_treat_combo_value(
+                    self.mat_default_ht_combo
+                )
+                meta["default_surface_finish"] = self._read_treat_combo_value(
+                    self.mat_default_sf_combo
+                )
+                meta["base_machining_notes"] = self.mat_machining_notes_edit.toPlainText().strip()
+                meta["notes"] = self.mat_notes_edit.text().strip()
+                code_it.setData(Qt.ItemDataRole.UserRole, meta)
+        finally:
+            self._syncing_mat_card = prev_sync
+
+    def _refresh_mat_machining_card(self) -> None:
+        if not hasattr(self, "mat_machining_card"):
+            return
+        row = self.mat_table.currentRow()
+        prev_sync = self._syncing_mat_card
+        self._syncing_mat_card = True
+        try:
+            if not (0 <= row < self.mat_table.rowCount()):
+                self._mat_card_loaded_row = -1
+                self.mat_card_badge.setText("")
+                self.mat_card_badge.setVisible(False)
+                self.mat_blank_form_edit.setText("")
+                self.mat_pre_process_edit.setText("")
+                self._set_treat_combo_value(self.mat_default_ht_combo, "")
+                self._set_treat_combo_value(self.mat_default_sf_combo, "")
+                self.mat_machining_notes_edit.setPlainText("")
+                self.mat_notes_edit.setText("")
+                self._set_mat_card_enabled(False)
+                return
+
+            meta = self._read_mat_row_meta(row)
+            blank_it = self.mat_table.item(row, 8)
+            self._mat_card_loaded_row = row
+            self._set_mat_card_enabled(True)
+            self._update_mat_card_badge(row)
+            self.mat_blank_form_edit.setText(blank_it.text() if blank_it else "")
+            self.mat_pre_process_edit.setText(meta["default_pre_process"])
+            self._set_treat_combo_value(self.mat_default_ht_combo, meta["default_heat_treatment"])
+            self._set_treat_combo_value(self.mat_default_sf_combo, meta["default_surface_finish"])
+            self.mat_machining_notes_edit.setPlainText(meta["base_machining_notes"])
+            self.mat_notes_edit.setText(meta["notes"])
+        finally:
+            self._syncing_mat_card = prev_sync
+
+    def _on_mat_card_edited(self) -> None:
+        if self._syncing_mat_card or self._loading:
+            return
+        row = self.mat_table.currentRow()
+        self._flush_mat_card_to_row(row)
+
+    def _on_mat_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._syncing_mat_card or self._loading:
+            return
+        if item.row() != self.mat_table.currentRow():
+            return
+        if item.column() == 0:
+            self._update_mat_card_badge(item.row())
+        elif item.column() == 8 and hasattr(self, "mat_blank_form_edit"):
+            prev_sync = self._syncing_mat_card
+            self._syncing_mat_card = True
+            try:
+                self.mat_blank_form_edit.setText(item.text())
+            finally:
+                self._syncing_mat_card = prev_sync
+
+    def _on_mat_factor_changed(self, _value: float) -> None:
+        if self._loading or self._syncing_mat_card:
+            return
+        src = self.sender()
+        if src is None:
+            return
+        owner_row = -1
+        for r in range(self.mat_table.rowCount()):
+            if self.mat_table.cellWidget(r, 7) is src:
+                owner_row = r
+                break
+        if owner_row < 0:
+            return
+        if owner_row == self.mat_table.currentRow():
+            self._update_mat_card_badge(owner_row)
+
     def _append_material_table_row(self, mat: MaterialPreset) -> int:
         row = self.mat_table.rowCount()
         self.mat_table.insertRow(row)
-        self.mat_table.setItem(row, 0, QTableWidgetItem(mat.code))
+        code_item = QTableWidgetItem(mat.code)
+        code_item.setData(
+            Qt.ItemDataRole.UserRole,
+            {
+                "default_pre_process": mat.default_pre_process,
+                "default_heat_treatment": mat.default_heat_treatment,
+                "default_surface_finish": mat.default_surface_finish,
+                "base_machining_notes": mat.base_machining_notes,
+                "notes": mat.notes,
+            },
+        )
+        self.mat_table.setItem(row, 0, code_item)
         self.mat_table.setItem(row, 1, QTableWidgetItem(mat.name))
 
         cat_combo = QComboBox()
@@ -1056,6 +1384,8 @@ class RateSettingsWidget(QWidget):
         dens_sp.setDecimals(2)
         dens_sp.setSingleStep(0.05)
         dens_sp.setKeyboardTracking(False)
+        dens_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        dens_sp.setMinimumWidth(62)
         dens_sp.setValue(mat.density_g_cm3)
         self.mat_table.setCellWidget(row, 4, dens_sp)
 
@@ -1064,6 +1394,8 @@ class RateSettingsWidget(QWidget):
         price_sp.setDecimals(2)
         price_sp.setSingleStep(0.5)
         price_sp.setKeyboardTracking(False)
+        price_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        price_sp.setMinimumWidth(62)
         price_sp.setValue(mat.price_per_kg)
         self.mat_table.setCellWidget(row, 5, price_sp)
 
@@ -1072,16 +1404,39 @@ class RateSettingsWidget(QWidget):
         ratio_sp.setDecimals(2)
         ratio_sp.setSingleStep(0.05)
         ratio_sp.setKeyboardTracking(False)
+        ratio_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ratio_sp.setMinimumWidth(62)
         ratio_sp.setValue(mat.blank_ratio)
         self.mat_table.setCellWidget(row, 6, ratio_sp)
 
-        self.mat_table.setItem(row, 7, QTableWidgetItem(mat.notes))
+        factor_sp = QDoubleSpinBox()
+        factor_sp.setRange(0.30, 3.00)
+        factor_sp.setDecimals(2)
+        factor_sp.setSingleStep(0.05)
+        factor_sp.setKeyboardTracking(False)
+        factor_sp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        factor_sp.setMinimumWidth(62)
+        factor_sp.setValue(mat.machinability_factor)
+        factor_sp.valueChanged.connect(self._on_mat_factor_changed)
+        self.mat_table.setCellWidget(row, 7, factor_sp)
+
+        self.mat_table.setItem(row, 8, QTableWidgetItem(mat.default_blank_form))
         return row
 
     def _populate_material_table(self, catalog: List[MaterialPreset]) -> None:
-        self.mat_table.setRowCount(0)
-        for mat in catalog:
-            self._append_material_table_row(mat)
+        prev = self._loading
+        self._loading = True
+        try:
+            self._mat_card_loaded_row = -1
+            self.mat_table.setRowCount(0)
+            for mat in catalog:
+                self._append_material_table_row(mat)
+            if self.mat_table.rowCount() > 0:
+                self.mat_table.selectRow(0)
+        finally:
+            self._loading = prev
+        self._refresh_mat_treatment_combos()
+        self._refresh_mat_machining_card()
 
     def add_material_row(self) -> int:
         existing_codes = {
@@ -1099,21 +1454,30 @@ class RateSettingsWidget(QWidget):
             density_g_cm3=7.85,
             price_per_kg=8.0,
             blank_ratio=1.18,
+            machinability_factor=1.00,
+            default_blank_form="钢板/圆钢下料",
+            default_pre_process="带锯定尺下料",
+            base_machining_notes="",
             notes="自定义材料参数",
         )
         row = self._append_material_table_row(new_mat)
         self.mat_table.selectRow(row)
+        self._refresh_mat_machining_card()
         return row
 
     def delete_selected_material_row(self) -> bool:
         if self.mat_table.rowCount() <= 1:
-            QMessageBox.warning(self, "无法删除", "材料与毛坯单价库至少需要保留 1 种材料。")
+            QMessageBox.warning(self, "无法删除", "材料与基础加工库至少需要保留 1 种材料。")
             return False
         row = self.mat_table.currentRow()
         if row < 0:
             QMessageBox.warning(self, "未选中材料", "请先选中要删除的材料行。")
             return False
+        self._mat_card_loaded_row = -1
         self.mat_table.removeRow(row)
+        if self.mat_table.rowCount() > 0:
+            self.mat_table.selectRow(min(row, self.mat_table.rowCount() - 1))
+        self._refresh_mat_machining_card()
         return True
 
     def reset_default_material_catalog(self) -> None:
@@ -1135,6 +1499,9 @@ class RateSettingsWidget(QWidget):
             kind_combo.addItem(label, val)
         pos = kind_combo.findData(tr.kind)
         kind_combo.setCurrentIndex(pos if pos >= 0 else 0)
+        kind_combo.currentIndexChanged.connect(
+            lambda _idx: self._refresh_mat_treatment_combos() if not self._loading else None
+        )
         self.treat_table.setCellWidget(row, 2, kind_combo)
 
         self.treat_table.setItem(row, 3, QTableWidgetItem(tr.keywords))
@@ -1166,10 +1533,22 @@ class RateSettingsWidget(QWidget):
         self.treat_table.setItem(row, 7, QTableWidgetItem(tr.notes))
         return row
 
+    def _on_treat_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._loading:
+            return
+        if item.column() in (0, 1):
+            self._refresh_mat_treatment_combos()
+
     def _populate_treatment_table(self, catalog: List[TreatmentPreset]) -> None:
-        self.treat_table.setRowCount(0)
-        for tr in catalog:
-            self._append_treatment_table_row(tr)
+        prev = self._loading
+        self._loading = True
+        try:
+            self.treat_table.setRowCount(0)
+            for tr in catalog:
+                self._append_treatment_table_row(tr)
+        finally:
+            self._loading = prev
+        self._refresh_mat_treatment_combos()
 
     def add_treatment_row(self) -> int:
         existing_codes = {
@@ -1189,8 +1568,14 @@ class RateSettingsWidget(QWidget):
             lead_days=2.0,
             notes="自定义热处理/表面处理参数",
         )
-        row = self._append_treatment_table_row(new_tr)
-        self.treat_table.selectRow(row)
+        prev = self._loading
+        self._loading = True
+        try:
+            row = self._append_treatment_table_row(new_tr)
+            self.treat_table.selectRow(row)
+        finally:
+            self._loading = prev
+        self._refresh_mat_treatment_combos()
         return row
 
     def delete_selected_treatment_row(self) -> bool:
@@ -1202,6 +1587,7 @@ class RateSettingsWidget(QWidget):
             QMessageBox.warning(self, "未选中工艺", "请先选中要删除的工艺行。")
             return False
         self.treat_table.removeRow(row)
+        self._refresh_mat_treatment_combos()
         return True
 
     def reset_default_treatment_catalog(self) -> None:
@@ -1426,8 +1812,8 @@ class RateSettingsWidget(QWidget):
             self.preset_label.setText(f"当前方案：{cfg.preset_name}")
 
             self._populate_equip_table(cfg.equipment_catalog)
-            self._populate_material_table(cfg.material_catalog)
             self._populate_treatment_table(cfg.treatment_catalog)
+            self._populate_material_table(cfg.material_catalog)
             self._populate_operation_table(cfg.operation_presets)
 
             self.ht_min_spin.setValue(cfg.heat_treat_batch_min_rmb)
@@ -1527,7 +1913,9 @@ class RateSettingsWidget(QWidget):
 
     def collect_material_catalog(self) -> List[MaterialPreset]:
         if self.mat_table.rowCount() == 0:
-            raise ValueError("材料与毛坯单价库不能为空，至少需保留 1 种材料。")
+            raise ValueError("材料与基础加工库不能为空，至少需保留 1 种材料。")
+        if 0 <= self.mat_table.currentRow() < self.mat_table.rowCount():
+            self._flush_mat_card_to_row(self.mat_table.currentRow())
         materials: List[MaterialPreset] = []
         seen: set[str] = set()
         for row in range(self.mat_table.rowCount()):
@@ -1538,7 +1926,8 @@ class RateSettingsWidget(QWidget):
             dens_w = self.mat_table.cellWidget(row, 4)
             price_w = self.mat_table.cellWidget(row, 5)
             ratio_w = self.mat_table.cellWidget(row, 6)
-            note_it = self.mat_table.item(row, 7)
+            factor_w = self.mat_table.cellWidget(row, 7)
+            blank_it = self.mat_table.item(row, 8)
 
             code = code_it.text().strip() if code_it else ""
             name = name_it.text().strip() if name_it else ""
@@ -1559,7 +1948,13 @@ class RateSettingsWidget(QWidget):
                 ratio = ratio_w.value()
             else:
                 ratio = 1.18
-            notes = note_it.text().strip() if note_it else ""
+            if isinstance(factor_w, QDoubleSpinBox):
+                factor_w.interpretText()
+                machinability_factor = factor_w.value()
+            else:
+                machinability_factor = 1.0
+            default_blank_form = blank_it.text().strip() if blank_it else ""
+            meta = self._read_mat_row_meta(row)
 
             if not code:
                 raise ValueError(f"材料库第 {row + 1} 行「材料编码」不能为空。")
@@ -1577,7 +1972,13 @@ class RateSettingsWidget(QWidget):
                     density_g_cm3=round(density, 3),
                     price_per_kg=round(price, 3),
                     blank_ratio=round(ratio, 3),
-                    notes=notes,
+                    machinability_factor=round(machinability_factor, 2),
+                    default_blank_form=default_blank_form,
+                    default_pre_process=meta["default_pre_process"],
+                    default_heat_treatment=meta["default_heat_treatment"],
+                    default_surface_finish=meta["default_surface_finish"],
+                    base_machining_notes=meta["base_machining_notes"],
+                    notes=meta["notes"],
                 )
             )
         return materials
@@ -1923,7 +2324,7 @@ class RateSettingsWidget(QWidget):
         self.config_dir.mkdir(parents=True, exist_ok=True)
         out_str, _ = QFileDialog.getSaveFileName(
             self,
-            "保存材料与毛坯单价库",
+            "保存材料与基础加工库",
             str(self.config_dir / "material_catalog.json"),
             "JSON 文件 (*.json)",
         )
@@ -1931,14 +2332,14 @@ class RateSettingsWidget(QWidget):
             return
         try:
             saved = self.save_material_catalog(Path(out_str))
-            QMessageBox.information(self, "保存成功", f"材料与毛坯单价库已保存并应用重算：\n{saved}")
+            QMessageBox.information(self, "保存成功", f"材料与基础加工库已保存并应用重算：\n{saved}")
         except Exception as exc:
             QMessageBox.critical(self, "保存失败", f"保存材料库失败:\n{exc}")
 
     def _on_import_mat_clicked(self) -> None:
         in_str, _ = QFileDialog.getOpenFileName(
             self,
-            "导入材料与毛坯单价库",
+            "导入材料与基础加工库",
             str(self.config_dir if self.config_dir.exists() else Path.home()),
             "JSON 文件 (*.json)",
         )
