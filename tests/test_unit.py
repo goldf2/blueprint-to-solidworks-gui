@@ -18486,11 +18486,11 @@ class TestOpenAIAndCodexConfigAndQuota(unittest.TestCase):
         self.assertEqual(AI_ENGINES["codex_cli"], "Codex CLI 自动并发 (ChatGPT 订阅·免 Key)")
         self.assertEqual(
             AVAILABLE_OPENAI_MODELS,
-            ["gpt-5.4", "gpt-5.2", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"],
+            ["auto", "gpt-5.4", "gpt-5.2", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"],
         )
         self.assertEqual(
             AVAILABLE_CODEX_MODELS,
-            ["", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2", "o4-mini"],
+            ["auto", "", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2", "o4-mini"],
         )
 
         cfg = AppConfig()
@@ -21038,7 +21038,7 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
             parse_version,
         )
 
-        self.assertEqual(APP_VERSION, "1.3.3-rc.3")
+        self.assertEqual(APP_VERSION, "1.3.3-rc.4")
         self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
 
         # Backward-compatible parse_version ignoring +build and -prerelease

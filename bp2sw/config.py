@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .model_router import AUTO_MODEL_SENTINEL, normalize_model_setting
 from .platform_utils import default_sw_execution_mode
 
 
@@ -83,6 +84,7 @@ SW_EXECUTION_MODES: Dict[str, str] = {
 }
 
 AVAILABLE_GEMINI_MODELS: List[str] = [
+    AUTO_MODEL_SENTINEL,
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-helium",
@@ -90,6 +92,7 @@ AVAILABLE_GEMINI_MODELS: List[str] = [
 ]
 
 AVAILABLE_OPENAI_MODELS: List[str] = [
+    AUTO_MODEL_SENTINEL,
     "gpt-5.4",
     "gpt-5.2",
     "gpt-4.1",
@@ -99,6 +102,7 @@ AVAILABLE_OPENAI_MODELS: List[str] = [
 ]
 
 AVAILABLE_CODEX_MODELS: List[str] = [
+    AUTO_MODEL_SENTINEL,
     "",
     "gpt-5.4",
     "gpt-5.3-codex",
@@ -109,6 +113,7 @@ AVAILABLE_CODEX_MODELS: List[str] = [
 DEFAULT_AGY_MODEL: str = "gemini-helium-medium"
 
 AVAILABLE_AGY_MODELS: List[str] = [
+    AUTO_MODEL_SENTINEL,
     "gemini-helium-medium",
     "gemini-helium-low",
     "gemini-4-neon-low",
@@ -445,6 +450,13 @@ class AppConfig:
         self.sw_task_timeout_sec = _normalize_sw_task_timeout(self.sw_task_timeout_sec, 240)
         self.auto_skip_non_part_by_filename = bool(self.auto_skip_non_part_by_filename)
         self.include_prerelease_updates = bool(self.include_prerelease_updates)
+        self.agy_model = normalize_model_setting(self.agy_model)
+        self.agy_script_model = normalize_model_setting(self.agy_script_model)
+        self.codex_model = normalize_model_setting(self.codex_model)
+        self.codex_script_model = normalize_model_setting(self.codex_script_model)
+        self.openai_model = normalize_model_setting(self.openai_model)
+        self.openai_script_model = normalize_model_setting(self.openai_script_model)
+        self.gemini_model = normalize_model_setting(self.gemini_model)
 
     def record_recent_package(self, pkg_path: str | Path, max_items: int = 8) -> None:
         """Record a project package path at the top of recent_packages, deduplicated and capped."""

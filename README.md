@@ -183,6 +183,7 @@ GitHub Actions 会自动在云端运行单元测试 → PyInstaller 打包 `.exe
 
 本项目支持 **macOS (`arm64`) 桌面客户端 + Windows SolidWorks 远程建模机** 解耦工作模式，并提供了完整的一键脚本与迁移文档：
 
+- **[docs/HANDOFF_MAC_CONTINUATION.md](docs/HANDOFF_MAC_CONTINUATION.md)**：Mac 接续开发上下文移交文档（分支基线、架构地图、已验证避坑点与待办路线图，已脱敏）；
 - **[docs/MAC_MIGRATION_AND_REMOTE_SW.md](docs/MAC_MIGRATION_AND_REMOTE_SW.md)**：Apple Silicon Mac 环境迁移、跨平台边界矩阵、数据/WAL 安全拷贝、局域网/Tailscale 远程配对与排障指南；
 - **[scripts/setup_macos_dev.sh](scripts/setup_macos_dev.sh)**：Mac (`arm64`) 一键开发环境初始化脚本；
 - **[scripts/start_sw_server.ps1](scripts/start_sw_server.ps1)**：Windows SolidWorks 建模机服务端一键启动脚本；

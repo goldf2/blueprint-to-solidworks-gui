@@ -13,6 +13,12 @@ from typing import Optional
 from google import genai
 
 from .config import AppConfig
+from .model_router import (
+    is_auto_model,
+    resolve_model_for_tier,
+    route_model_for_analyze,
+    route_model_for_script,
+)
 from .image_utils import compose_dual_3d_preview, image_to_base64_png, save_part_region_crop
 from .schemas import (
     BlueprintSpec,
@@ -84,9 +90,14 @@ CRITICAL SolidWorks 2025/2026 COM 规则：
 2. 严禁直接调用无参 COM 属性加括号（如 `doc.EditRebuild3()` 会报 `'bool' object is not callable`），必须用 `unwrap(doc.EditRebuild3)`！
 3. 草图绘制完必须调用 `sm.InsertSketch(True)` 退出草图，再调用 `extrude_boss` / `revolve_boss` / `extrude_cut_through_all`。
 4. **拉伸与切除方向陷阱**：`extrude_boss(..., mid_plane=False)` 沿草图法向 `+Normal` 拉伸，而 SolidWorks 盲孔切除（`FeatureCut3`）默认沿 `-Normal`（反方向）切除！对于通孔、通窗、贯穿开口请**优先使用 `extrude_cut_through_all`**；仅对盲孔/盲槽使用 `extrude_cut_blind`（已内置 `allow_auto_flip=True` 在未切入时自动翻转重试）。
-5. 旋转特征必须在草图内用 `sm.CreateCenterLine(...)` 画一条中心线作为旋转轴，且轮廓严格位于中心线一侧不自交。
-6. 请同步在返回 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。
-7. 只输出纯 Python 代码到 `python_code` 字段，不要包含 markdown 代码块标记。
+5. **基准面坐标系与禁止 SelectByRay**：严禁调用 `SelectByRay` 选任意实体面直接草绘孔或凸台（反向实体面局部坐标轴与标准基准面相反，极易把孔画到实体外空气中导致悬空）；统一在三大标准基准面或用 `fm.InsertRefPlane(8 / 264, dist_m, 0, 0, 0, 0)` 偏置标准基准面上草绘。三大标准基准面草图局部 `(u, v)` 与模型 `(X, Y, Z)` 精确对照：
+   - `前视基准面` (XY): `u = +X, v = +Y, +Normal = +Z`
+   - `上视基准面` (XZ): `u = +X, v = -Z, +Normal = +Y`（注意局部 `v` 轴指向模型 `-Z`！）
+   - `右视基准面` (YZ): `u = -Z, v = +Y, +Normal = +X`（注意局部 `u` 轴指向模型 `-Z`！）
+6. **钣金/薄板接缝防零厚度**：相邻折板/补强板与主壳交接处请重叠 `0.1~0.5mm` 或保证实体面重合，避免仅边线接触触发零厚度拉伸失败。
+7. 旋转特征必须在草图内用 `sm.CreateCenterLine(...)` 画一条中心线作为旋转轴，且轮廓严格位于中心线一侧不自交。
+8. 请同步在返回 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。
+9. 只输出纯 Python 代码到 `python_code` 字段，不要包含 markdown 代码块标记。
 """
 
 QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
@@ -253,6 +264,23 @@ class GeminiBlueprintAgent:
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
         cleaned_feedback = (repair_feedback or "").strip()
 
+        raw_model = self.cfg.gemini_model
+        if is_auto_model(raw_model):
+            decision = route_model_for_analyze(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                image_path=image_path,
+                bom_hint=bom_hint,
+                vector_summary=str((bom_hint or {}).get("vector_summary") or ""),
+                repair_feedback=cleaned_feedback,
+                previous_spec=previous_spec,
+            )
+            effective_model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+
         def _call_once(rot_deg: int, stage: str) -> BlueprintSpec:
             if progress_cb:
                 progress_cb(stage)
@@ -317,7 +345,7 @@ class GeminiBlueprintAgent:
                 )
             t0 = time.monotonic()
             interaction = client.interactions.create(
-                model=self.cfg.gemini_model,
+                model=effective_model,
                 system_instruction=BLUEPRINT_SYSTEM_PROMPT,
                 input=inputs,
                 response_format={
@@ -329,7 +357,7 @@ class GeminiBlueprintAgent:
                     "thinking_level": self.cfg.thinking_level,
                 },
             )
-            self._record_interaction_usage(interaction, time.monotonic() - t0, self.cfg.gemini_model)
+            self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
             return BlueprintSpec.model_validate_json(interaction.output_text)
 
         first_stage = "Gemini根据自检/QA反馈重读修正蓝图尺寸中..." if cleaned_feedback else "Gemini读取蓝图尺寸中..."
@@ -427,9 +455,26 @@ class GeminiBlueprintAgent:
                 }
             )
 
+        raw_model = self.cfg.gemini_model
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_error,
+                previous_code=previous_code,
+                image_path=image_path or "",
+            )
+            effective_model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+
         t0 = time.monotonic()
         interaction = client.interactions.create(
-            model=self.cfg.gemini_model,
+            model=effective_model,
             system_instruction=CUSTOM_SCRIPT_SYSTEM_PROMPT,
             input=inputs,
             response_format={
@@ -439,7 +484,7 @@ class GeminiBlueprintAgent:
             },
             generation_config={"thinking_level": self.cfg.thinking_level},
         )
-        self._record_interaction_usage(interaction, time.monotonic() - t0, self.cfg.gemini_model)
+        self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
         return CustomScriptResponse.model_validate_json(interaction.output_text)
 
     def qa_compare_drawing(
@@ -553,7 +598,9 @@ class GeminiBlueprintAgent:
             "并为每条 `issues` 注明 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
         )
 
-        qa_model = self.cfg.qa_model or self.cfg.gemini_model
+        qa_model = (self.cfg.qa_model or self.cfg.gemini_model).strip()
+        if is_auto_model(qa_model):
+            qa_model = resolve_model_for_tier("gemini_api", "fast")
         t0 = time.monotonic()
         interaction = client.interactions.create(
             model=qa_model,

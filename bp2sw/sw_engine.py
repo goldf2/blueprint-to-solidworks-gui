@@ -25,7 +25,7 @@ import threading
 import time
 import traceback
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
@@ -1210,7 +1210,9 @@ class BuildOutput:
     step_path: str = ""
     dwg_path: str = ""
     preview_3d_back_path: str = ""
+    failed_boss_count: int = 0
     failed_cut_count: int = 0
+    failed_feature_details: List[str] = field(default_factory=list)
     unconsumed_sketch_count: int = 0
     drawing_only: bool = False
 
@@ -1235,7 +1237,9 @@ class SolidWorksEngine:
         self._spawned_proc: Optional[subprocess.Popen] = None
         self._coinitialized: bool = False
         self._active_logs: List[str] = []
+        self._failed_boss_count: int = 0
         self._failed_cut_count: int = 0
+        self._failed_feature_details: List[str] = []
         self._in_build: bool = False
         self._active_assoc_dim_count: int = 0
 
@@ -2112,17 +2116,45 @@ class SolidWorksEngine:
                 last_ref.Select2(False, 0)
         return ref_plane
 
-    def _extrude_boss(self, doc, sk_name: str, depth_mm: float, mid_plane: bool = False):
+    def _extrude_boss(
+        self,
+        doc,
+        sk_name: str,
+        depth_mm: float,
+        mid_plane: bool = False,
+        merge: bool = True,
+    ):
         doc.ClearSelection2(True)
         doc.Extension.SelectByID2(sk_name, "SKETCH", 0, 0, 0, False, 0, self._empty, 0)
         end_cond = 6 if mid_plane else 0
-        return doc.FeatureManager.FeatureExtrusion2(
+        merge_flag = bool(merge)
+        feat = doc.FeatureManager.FeatureExtrusion2(
             True, False, False, end_cond, 0,
             depth_mm / 1000.0, 0.0,
             False, False, False, False, 0.0, 0.0,
             False, False, False, False,
-            True, True, True, 0, 0.0, False,
+            merge_flag, True, True, 0, 0.0, False,
         )
+        if feat is None and merge_flag:
+            doc.ClearSelection2(True)
+            doc.Extension.SelectByID2(sk_name, "SKETCH", 0, 0, 0, False, 0, self._empty, 0)
+            feat = doc.FeatureManager.FeatureExtrusion2(
+                True, False, False, end_cond, 0,
+                depth_mm / 1000.0, 0.0,
+                False, False, False, False, 0.0, 0.0,
+                False, False, False, False,
+                False, True, True, 0, 0.0, False,
+            )
+            if feat is not None:
+                self._active_logs.append(
+                    f"提示：凸台拉伸 {sk_name} 合并实体失败（可能存在零厚度接缝），已自动改用独立实体(merge=False)重建成功"
+                )
+        if feat is None:
+            self._failed_boss_count += 1
+            detail = f"凸台拉伸失败: {sk_name} (depth={depth_mm:g}mm, mid_plane={mid_plane})"
+            self._failed_feature_details.append(detail)
+            self._active_logs.append(f"警告：{detail}，FeatureExtrusion2 返回 None。")
+        return feat
 
     def _extrude_cut_through_all(self, doc, sk_name: str):
         doc.ClearSelection2(True)
@@ -2146,6 +2178,11 @@ class SolidWorksEngine:
                 False, False, False,
                 0, 0.0, False,
             )
+        if feat is None:
+            self._failed_cut_count += 1
+            detail = f"贯穿切除失败: {sk_name}"
+            self._failed_feature_details.append(detail)
+            self._active_logs.append(f"警告：{detail}，FeatureCut3 返回 None。")
         return feat
 
     def _extrude_cut_blind(
@@ -2183,6 +2220,8 @@ class SolidWorksEngine:
                 )
         if feat is None:
             self._failed_cut_count += 1
+            detail = f"盲孔切除失败: {sk_name} (depth={depth_mm:g}mm)"
+            self._failed_feature_details.append(detail)
             dir_desc = "双向" if allow_auto_flip else f"单向(flip_dir={flip_dir})"
             self._active_logs.append(
                 f"警告：盲孔切除失败 {sk_name} (depth={depth_mm:g}mm, {dir_desc})，FeatureCut3 返回 None。"
@@ -3059,7 +3098,9 @@ class SolidWorksEngine:
         _validate_custom_script_ast(code)
         if not self._in_build:
             self._active_logs = logs
+            self._failed_boss_count = 0
             self._failed_cut_count = 0
+            self._failed_feature_details = []
 
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "math" and level == 0:
@@ -3351,6 +3392,134 @@ class SolidWorksEngine:
             unconsumed += 1
         return unconsumed
 
+    def _collect_unconsumed_sketch_features(self, doc, max_iters: int = 500) -> List[object]:
+        """Return top-level ProfileFeature objects not consumed under a solid feature."""
+        if doc is None:
+            return []
+        try:
+            first_raw = getattr(doc, "FirstFeature", None)
+            f = unwrap(first_raw) if first_raw is not None else None
+        except Exception:
+            return []
+
+        visited: Set[int] = set()
+        sketches: List[Tuple[object, str]] = []
+        consumed_ids: Set[int] = set()
+        consumed_names: Set[str] = set()
+
+        def _mark_consumed(child_feat) -> None:
+            if child_feat is None:
+                return
+            consumed_ids.add(id(child_feat))
+            cname = self._read_feature_name(child_feat)
+            if cname:
+                consumed_names.add(cname)
+
+        iters = 0
+        while f is not None and iters < max_iters:
+            fid = id(f)
+            if fid in visited:
+                break
+            visited.add(fid)
+            iters += 1
+            ft = self._read_feature_type_name(f)
+            if ft == "ProfileFeature":
+                sketches.append((f, self._read_feature_name(f)))
+            elif ft and ft not in _NON_SOLID_FEATURE_TYPES:
+                gc_attr = getattr(f, "GetChildren", None)
+                if gc_attr is not None:
+                    try:
+                        children = self._safe_call_zero_arg(gc_attr)
+                    except Exception:
+                        children = None
+                    if isinstance(children, (list, tuple)):
+                        for ch in children:
+                            if ch is not None and self._read_feature_type_name(ch) in ("ProfileFeature", ""):
+                                _mark_consumed(ch)
+                sub_attr = getattr(f, "GetFirstSubFeature", None)
+                if sub_attr is not None:
+                    try:
+                        sub = unwrap(sub_attr)
+                    except Exception:
+                        sub = None
+                    sub_visited: Set[int] = set()
+                    sub_iters = 0
+                    while sub is not None and sub_iters < 100:
+                        if id(sub) in sub_visited:
+                            break
+                        sub_visited.add(id(sub))
+                        sub_iters += 1
+                        sub_t = self._read_feature_type_name(sub)
+                        if not sub_t:
+                            break
+                        if sub_t == "ProfileFeature":
+                            _mark_consumed(sub)
+                        nxt_sub_attr = getattr(sub, "GetNextSubFeature", None)
+                        if nxt_sub_attr is None:
+                            break
+                        try:
+                            sub = unwrap(nxt_sub_attr)
+                        except Exception:
+                            break
+            nxt_attr = getattr(f, "GetNextFeature", None)
+            if nxt_attr is None:
+                break
+            try:
+                f = unwrap(nxt_attr)
+            except Exception:
+                break
+
+        out: List[object] = []
+        for sk_obj, sk_name in sketches:
+            if id(sk_obj) in consumed_ids or (sk_name and sk_name in consumed_names):
+                continue
+            owner_attr = getattr(sk_obj, "GetOwnerFeature", None)
+            if owner_attr is not None:
+                try:
+                    owner = unwrap(owner_attr)
+                except Exception:
+                    owner = None
+                if owner is not None and owner is not sk_obj:
+                    owner_t = self._read_feature_type_name(owner)
+                    if owner_t and owner_t != "ProfileFeature" and owner_t not in _NON_SOLID_FEATURE_TYPES:
+                        continue
+            out.append(sk_obj)
+        return out
+
+    def _hide_unconsumed_sketches(self, doc, max_iters: int = 500) -> int:
+        """Blank each unconsumed ProfileFeature sketch so orphan sketches do not clutter renders."""
+        if doc is None:
+            return 0
+        hidden = 0
+        for sk_obj in self._collect_unconsumed_sketch_features(doc, max_iters=max_iters):
+            try:
+                doc.ClearSelection2(True)
+            except Exception:
+                pass
+            selected = False
+            sel2 = getattr(sk_obj, "Select2", None)
+            if callable(sel2):
+                try:
+                    selected = bool(sel2(False, 0))
+                except Exception:
+                    selected = False
+            if not selected:
+                sk_name = self._read_feature_name(sk_obj)
+                if sk_name:
+                    try:
+                        selected = bool(
+                            doc.Extension.SelectByID2(sk_name, "SKETCH", 0, 0, 0, False, 0, self._empty, 0)
+                        )
+                    except Exception:
+                        selected = False
+            if selected:
+                try:
+                    doc.BlankSketch()
+                    hidden += 1
+                except Exception as exc:
+                    logger.debug("BlankSketch skipped: %s", exc)
+        return hidden
+
     @staticmethod
     def _hide_reference_planes(doc) -> None:
         """Hide reference planes (toggle global visibility off + blank extra RefPlane features)."""
@@ -3593,6 +3762,43 @@ class SolidWorksEngine:
                 return True
         return False
 
+    def _select_view_entity(
+        self,
+        drw,
+        view,
+        ent,
+        append: bool = False,
+        fallback_pt_mm: Optional[Tuple[float, float]] = None,
+    ) -> bool:
+        """Select a drawing view entity preferring view.SelectEntity, then ent.Select4, then SelectByID2."""
+        if view is not None:
+            sel_fn = getattr(view, "SelectEntity", None)
+            if callable(sel_fn):
+                try:
+                    res = sel_fn(ent, append)
+                    if (isinstance(res, bool) and res) or (
+                        isinstance(res, int) and not isinstance(res, bool) and res != 0
+                    ):
+                        return True
+                except Exception as exc:
+                    logger.debug("view.SelectEntity skipped: %s", exc)
+        sel4 = getattr(ent, "Select4", None)
+        if callable(sel4):
+            try:
+                if bool(sel4(append, None)):
+                    return True
+            except Exception as exc:
+                logger.debug("ent.Select4 skipped: %s", exc)
+        if fallback_pt_mm is not None and drw is not None:
+            try:
+                px_m = float(fallback_pt_mm[0]) / 1000.0
+                py_m = float(fallback_pt_mm[1]) / 1000.0
+                if bool(drw.Extension.SelectByID2("", "EDGE", px_m, py_m, 0.0, append, 0, self._empty, 0)):
+                    return True
+            except Exception as exc:
+                logger.debug("SelectByID2 fallback skipped: %s", exc)
+        return False
+
     def _dimension_visible_view_entities(
         self,
         drw,
@@ -3694,7 +3900,7 @@ class SolidWorksEngine:
                     rim_key = (round(sx_mm, 1), round(sy_mm, 1), round(d_mm, 1))
                     prev = rim_best.get(rim_key)
                     if prev is None or zs_mm > prev[4]:
-                        rim_best[rim_key] = (ent, d_mm, cx_m * 1000.0, cy_m * 1000.0, zs_mm, dist, axis_bucket)
+                        rim_best[rim_key] = (ent, d_mm, sx_mm, sy_mm, zs_mm, dist, axis_bucket)
         except Exception as exc:
             logger.debug("_dimension_visible_view_entities entity scan skipped: %s", exc)
             return (0, set())
@@ -3703,8 +3909,8 @@ class SolidWorksEngine:
             return (0, set())
 
         circles: List[Tuple[object, float, float, float, float, Tuple[int, int, int]]] = [
-            (ent, d_mm, cx_mm, cy_mm, dist, axis_bucket)
-            for ent, d_mm, cx_mm, cy_mm, _zs_mm, dist, axis_bucket in rim_best.values()
+            (ent, d_mm, sx_mm, sy_mm, dist, axis_bucket)
+            for ent, d_mm, sx_mm, sy_mm, _zs_mm, dist, axis_bucket in rim_best.values()
         ]
 
         # Group identical/concentric diameters within 0.15 mm (per axis bucket)
@@ -3749,13 +3955,18 @@ class SolidWorksEngine:
         for grp in selected_groups:
             rep_d = round(sum(x[1] for x in grp) / len(grp), 2)
             grp_axis = grp[0][5]
-            # Pick entity closest to outer perimeter (farthest from view center)
-            chosen_ent = max(grp, key=lambda x: x[4])[0]
+            chosen_entry = max(grp, key=lambda x: x[4])
+            chosen_ent = chosen_entry[0]
+            sx_c_mm = chosen_entry[2]
+            sy_c_mm = chosen_entry[3]
+            rim_fallback_mm = (sx_c_mm + (rep_d / 2.0) * scale_m2v, sy_c_mm)
             try:
                 drw.ClearSelection2(True)
-                sel_ok = bool(chosen_ent.Select4(False, None))
+                sel_ok = self._select_view_entity(
+                    drw, view, chosen_ent, append=False, fallback_pt_mm=rim_fallback_mm
+                )
             except Exception as exc:
-                logger.debug("Entity Select4 failed for D=%g: %s", rep_d, exc)
+                logger.debug("Entity selection failed for D=%g: %s", rep_d, exc)
                 continue
             if not sel_ok:
                 continue
@@ -3800,13 +4011,195 @@ class SolidWorksEngine:
             if centermark_count < max_centermarks:
                 try:
                     drw.ClearSelection2(True)
-                    if bool(chosen_ent.Select4(False, None)):
+                    if self._select_view_entity(
+                        drw, view, chosen_ent, append=False, fallback_pt_mm=rim_fallback_mm
+                    ):
                         drw.InsertCenterMark3(0, False, False)
                         centermark_count += 1
                 except Exception as exc:
                     logger.debug("InsertCenterMark3 skipped for D=%g: %s", rep_d, exc)
 
         return (created, dimmed_dias)
+
+    @classmethod
+    def _extract_edge_endpoints_m(cls, ent, curve) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+        """Extract 3D start/end points (in meters) for a straight line edge."""
+        sv_attr = getattr(ent, "GetStartVertex", None)
+        ev_attr = getattr(ent, "GetEndVertex", None)
+        if sv_attr is not None and ev_attr is not None:
+            try:
+                sv = cls._safe_call_zero_arg(sv_attr)
+                ev = cls._safe_call_zero_arg(ev_attr)
+                if sv is not None and ev is not None:
+                    p1 = cls._safe_call_zero_arg(getattr(sv, "GetPoint", None))
+                    p2 = cls._safe_call_zero_arg(getattr(ev, "GetPoint", None))
+                    if (
+                        isinstance(p1, (tuple, list))
+                        and len(p1) >= 3
+                        and isinstance(p2, (tuple, list))
+                        and len(p2) >= 3
+                    ):
+                        pts = (
+                            (float(p1[0]), float(p1[1]), float(p1[2])),
+                            (float(p2[0]), float(p2[1]), float(p2[2])),
+                        )
+                        if all(math.isfinite(c) for p in pts for c in p):
+                            return pts
+            except Exception:
+                pass
+        cp_attr = getattr(ent, "GetCurveParams2", None)
+        if cp_attr is not None:
+            try:
+                cp = cls._safe_call_zero_arg(cp_attr)
+                if isinstance(cp, (tuple, list)) and len(cp) >= 6:
+                    pts = (
+                        (float(cp[0]), float(cp[1]), float(cp[2])),
+                        (float(cp[3]), float(cp[4]), float(cp[5])),
+                    )
+                    if all(math.isfinite(c) for p in pts for c in p):
+                        return pts
+            except Exception:
+                pass
+        _ = curve
+        return None
+
+    def _dimension_visible_view_linear_edges(
+        self,
+        drw,
+        view,
+        view_rect_mm: Tuple[float, float, float, float],
+        allocator: _DimensionSlotAllocator,
+        spec: BlueprintSpec,
+        *,
+        seen_spans_mm: Optional[List[float]] = None,
+    ) -> int:
+        """Create overall horizontal/vertical associative linear dims from visible straight edges."""
+        _ = spec
+        if view is None or drw is None:
+            return 0
+        m2v = self._extract_view_projection_matrix(view)
+        if m2v is None:
+            return 0
+        scale_m2v = m2v[12]
+
+        def _proj(pt_m: Tuple[float, float, float]) -> Tuple[float, float]:
+            x_m, y_m, z_m = pt_m
+            sx = (scale_m2v * (x_m * m2v[0] + y_m * m2v[3] + z_m * m2v[6]) + m2v[9]) * 1000.0
+            sy = (scale_m2v * (x_m * m2v[1] + y_m * m2v[4] + z_m * m2v[7]) + m2v[10]) * 1000.0
+            return (sx, sy)
+
+        vert_edges: List[Tuple[float, float, float, object]] = []
+        horiz_edges: List[Tuple[float, float, float, object]] = []
+        seen_ent_ids: Set[int] = set()
+
+        try:
+            comps_raw = getattr(view, "GetVisibleComponents", None)
+            comps = self._safe_call_zero_arg(comps_raw) if comps_raw is not None else None
+            if not comps:
+                return 0
+            for comp in comps:
+                if comp is None:
+                    continue
+                ents_fn = getattr(view, "GetVisibleEntities2", None)
+                if ents_fn is None:
+                    continue
+                ents = ents_fn(comp, 1)
+                if not ents:
+                    continue
+                for ent in ents:
+                    if ent is None or id(ent) in seen_ent_ids:
+                        continue
+                    curve_raw = getattr(ent, "GetCurve", None)
+                    if curve_raw is None:
+                        continue
+                    curve = self._safe_call_zero_arg(curve_raw)
+                    if curve is None:
+                        continue
+                    is_line_raw = getattr(curve, "IsLine", None)
+                    if is_line_raw is None or not bool(self._safe_call_zero_arg(is_line_raw)):
+                        continue
+                    pts = self._extract_edge_endpoints_m(ent, curve)
+                    if pts is None:
+                        continue
+                    seen_ent_ids.add(id(ent))
+                    sx1, sy1 = _proj(pts[0])
+                    sx2, sy2 = _proj(pts[1])
+                    dx = abs(sx2 - sx1)
+                    dy = abs(sy2 - sy1)
+                    if dx <= 0.15 and dy >= 1.5:
+                        vert_edges.append(((sx1 + sx2) * 0.5, (sy1 + sy2) * 0.5, dy, ent))
+                    elif dy <= 0.15 and dx >= 1.5:
+                        horiz_edges.append(((sy1 + sy2) * 0.5, (sx1 + sx2) * 0.5, dx, ent))
+        except Exception as exc:
+            logger.debug("_dimension_visible_view_linear_edges scan skipped: %s", exc)
+            return 0
+
+        if not vert_edges and not horiz_edges:
+            return 0
+
+        view_name = getattr(view, "Name", "")
+        if view_name:
+            try:
+                drw.ActivateView(view_name)
+            except Exception as exc:
+                logger.debug("ActivateView(%s) skipped: %s", view_name, exc)
+
+        spans_tracker = seen_spans_mm if seen_spans_mm is not None else []
+        created = 0
+
+        candidates: List[Tuple[str, float, Tuple[object, Tuple[float, float]], Tuple[object, Tuple[float, float]]]] = []
+        if len(vert_edges) >= 2:
+            left_e = min(vert_edges, key=lambda e: (e[0], -e[2]))
+            right_e = max(vert_edges, key=lambda e: (e[0], e[2]))
+            span_h = right_e[0] - left_e[0]
+            if span_h >= 1.5:
+                candidates.append(("bottom", span_h, (left_e[3], (left_e[0], left_e[1])), (right_e[3], (right_e[0], right_e[1]))))
+        if len(horiz_edges) >= 2:
+            bot_e = min(horiz_edges, key=lambda e: (e[0], -e[2]))
+            top_e = max(horiz_edges, key=lambda e: (e[0], e[2]))
+            span_v = top_e[0] - bot_e[0]
+            if span_v >= 1.5:
+                candidates.append(("left", span_v, (bot_e[3], (bot_e[1], bot_e[0])), (top_e[3], (top_e[1], top_e[0]))))
+
+        for side, span_mm, (ent1, pt1), (ent2, pt2) in candidates:
+            model_span_mm = span_mm / scale_m2v if scale_m2v > 1e-6 else span_mm
+            if any(abs(prev - model_span_mm) <= 0.5 for prev in spans_tracker):
+                continue
+            try:
+                drw.ClearSelection2(True)
+                ok1 = self._select_view_entity(drw, view, ent1, append=False, fallback_pt_mm=pt1)
+                ok2 = self._select_view_entity(drw, view, ent2, append=True, fallback_pt_mm=pt2) if ok1 else False
+            except Exception as exc:
+                logger.debug("Linear edge pair selection failed: %s", exc)
+                continue
+            if not (ok1 and ok2):
+                continue
+            bw, bh = allocator.estimate_box(f"{model_span_mm:g}", font_mm=3.0)
+            ax, ay = allocator.allocate(
+                view_rect_mm,
+                side,
+                bw,
+                bh,
+                gap_mm=8.0,
+                lane_step_mm=7.0,
+            )
+            tx_m = (ax + bw / 2.0) / 1000.0
+            ty_m = (ay - bh / 2.0) / 1000.0
+            try:
+                dd = drw.AddDimension2(tx_m, ty_m, 0.0)
+            except Exception as exc:
+                logger.debug("AddDimension2 linear failed for span=%g: %s", model_span_mm, exc)
+                dd = None
+            if dd is None:
+                continue
+            if self._is_bogus_angular_display_dim(dd):
+                self._delete_display_dim(drw, dd)
+                continue
+            self._active_assoc_dim_count += 1
+            created += 1
+            spans_tracker.append(model_span_mm)
+
+        return created
 
     def _create_gb_drawing(
         self,
@@ -5049,6 +5442,7 @@ class SolidWorksEngine:
             dimmed_entity_dias: Set[float] = set()
             seen_feature_keys: List[Tuple[Tuple[int, int, int], float]] = []
             if spec.category == "custom_script":
+                seen_linear_spans_mm: List[float] = []
                 for vk_dim, vobj_dim, pref_side in (
                     ("front", v_front, "top"),
                     ("top", v_top, "bottom"),
@@ -5068,6 +5462,14 @@ class SolidWorksEngine:
                         seen_feature_keys=seen_feature_keys,
                     )
                     dimmed_entity_dias.update(dset)
+                    self._dimension_visible_view_linear_edges(
+                        drw,
+                        vobj_dim,
+                        vrect_dim,
+                        allocator,
+                        spec,
+                        seen_spans_mm=seen_linear_spans_mm,
+                    )
 
             callout_lines: List[Tuple[str, str, str, Optional[float]]] = []
             for item in ann_items:
@@ -5234,7 +5636,9 @@ class SolidWorksEngine:
         self.ensure_connected()
         logs: List[str] = []
         self._active_logs = logs
+        self._failed_boss_count = 0
         self._failed_cut_count = 0
+        self._failed_feature_details = []
         self._in_build = True
 
         def emit(msg: str):
@@ -5369,6 +5773,8 @@ class SolidWorksEngine:
                     self._hide_reference_planes(doc)
                     self._hide_sketches(doc)
                     unconsumed_sketches = self._count_unconsumed_sketches(doc)
+                    if unconsumed_sketches > 0:
+                        self._hide_unconsumed_sketches(doc)
                     if unconsumed_sketches > 0 and not any("未消耗草图" in ln for ln in logs):
                         emit(f"警告：检测到 {unconsumed_sketches} 个未消耗草图（可能有切除/拉伸未切入实体）")
                     self._save_doc_silent(doc, actual_part_path, logs)
@@ -5493,7 +5899,9 @@ class SolidWorksEngine:
             calculated_mass_kg=mass_kg,
             features=feats,
             log_lines=logs,
+            failed_boss_count=self._failed_boss_count,
             failed_cut_count=self._failed_cut_count,
+            failed_feature_details=list(self._failed_feature_details),
             unconsumed_sketch_count=unconsumed_sketches,
         )
 
@@ -5523,7 +5931,9 @@ class SolidWorksEngine:
         self.ensure_connected()
         logs: List[str] = []
         self._active_logs = logs
+        self._failed_boss_count = 0
         self._failed_cut_count = 0
+        self._failed_feature_details = []
         self._in_build = True
 
         def emit(msg: str) -> None:
@@ -5569,6 +5979,8 @@ class SolidWorksEngine:
                     self._hide_reference_planes(doc)
                     self._hide_sketches(doc)
                     unconsumed_sketches = self._count_unconsumed_sketches(doc)
+                    if unconsumed_sketches > 0:
+                        self._hide_unconsumed_sketches(doc)
 
                     try:
                         mp = unwrap(doc.Extension.CreateMassProperty2)
@@ -5653,7 +6065,9 @@ class SolidWorksEngine:
             calculated_mass_kg=mass_kg,
             features=feats,
             log_lines=logs,
+            failed_boss_count=0,
             failed_cut_count=0,
+            failed_feature_details=[],
             unconsumed_sketch_count=unconsumed_sketches,
             drawing_only=True,
         )

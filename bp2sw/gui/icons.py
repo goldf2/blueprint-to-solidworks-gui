@@ -169,6 +169,39 @@ ICONS: Dict[str, str] = {
         '<circle cx="12" cy="12" r="9"/>'
         '<path d="m5.64 5.64 12.72 12.72"/>'
     ),
+    "pause": (
+        '<rect x="6" y="4" width="4" height="16" rx="1"/>'
+        '<rect x="14" y="4" width="4" height="16" rx="1"/>'
+    ),
+    "play": (
+        '<polygon points="6 4 20 12 6 20 6 4"/>'
+    ),
+    "arrow-up": (
+        '<path d="M12 19V5"/>'
+        '<path d="m5 12 7-7 7 7"/>'
+    ),
+    "arrow-down": (
+        '<path d="M12 5v14"/>'
+        '<path d="m19 12-7 7-7-7"/>'
+    ),
+    "arrow-up-to-line": (
+        '<path d="M5 3h14"/>'
+        '<path d="m18 13-6-6-6 6"/>'
+        '<path d="M12 7v14"/>'
+    ),
+    "list-ordered": (
+        '<path d="M10 6h11"/>'
+        '<path d="M10 12h11"/>'
+        '<path d="M10 18h11"/>'
+        '<path d="M4 6h1v4"/>'
+        '<path d="M4 10h2"/>'
+        '<path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/>'
+    ),
+    "layers": (
+        '<polygon points="12 2 2 7 12 12 22 7 12 2"/>'
+        '<polyline points="2 12 12 17 22 12"/>'
+        '<polyline points="2 17 12 22 22 17"/>'
+    ),
 }
 
 _ICON_CACHE: Dict[Tuple[str, str, Optional[str], int], QIcon] = {}

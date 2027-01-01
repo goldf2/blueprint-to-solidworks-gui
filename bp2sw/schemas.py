@@ -858,6 +858,7 @@ class TaskRecord(BaseModel):
     preview_3d_path: str = ""
     preview_3d_back_path: str = ""
     preview_drw_path: str = ""
+    failed_boss_count: int = 0
     failed_cut_count: int = 0
     unconsumed_sketch_count: int = 0
     qa_score: Optional[int] = None
@@ -891,6 +892,7 @@ class TaskRecord(BaseModel):
 
     @field_validator(
         "qa_repair_round",
+        "failed_boss_count",
         "failed_cut_count",
         "unconsumed_sketch_count",
         "ai_input_tokens",

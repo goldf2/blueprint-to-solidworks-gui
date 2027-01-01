@@ -49,6 +49,11 @@ from ..config import (
     AppConfig,
     detect_solidworks_templates,
 )
+from ..model_router import (
+    AUTO_MODEL_DISPLAY,
+    AUTO_MODEL_SENTINEL,
+    normalize_model_setting,
+)
 from ..openai_agent import CodexCLIAgent
 from ..sw_remote import RemoteSWClient, validate_remote_url
 from .icons import make_icon
@@ -93,6 +98,15 @@ def _configure_wide_combo(cb: QComboBox) -> None:
     cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     cb.setMinimumContentsLength(18)
     cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+
+def _format_model_display(value: str) -> str:
+    return AUTO_MODEL_DISPLAY if normalize_model_setting(value) == AUTO_MODEL_SENTINEL else value
+
+
+def _populate_model_combo(cb: QComboBox, items: list[str], current_value: str) -> None:
+    cb.addItems([_format_model_display(item) for item in items])
+    cb.setCurrentText(_format_model_display(current_value))
 
 
 _RETIRED_PROBE_THREADS: set[QThread] = set()
@@ -223,20 +237,24 @@ class SettingsDialog(QDialog):
         self.cb_agy_model = QComboBox()
         _configure_wide_combo(self.cb_agy_model)
         self.cb_agy_model.setEditable(True)
-        self.cb_agy_model.addItems(AVAILABLE_AGY_MODELS)
-        self.cb_agy_model.setCurrentText(cfg.agy_model)
+        _populate_model_combo(self.cb_agy_model, AVAILABLE_AGY_MODELS, cfg.agy_model)
         self.cb_agy_model.setToolTip(
-            "留空时默认使用 gemini-helium-medium（约 50s，快速稳定）；\n"
-            "gemini-4-neon-medium 为深度思考慢速模型，复杂铸件可能超过 240s 超时。"
+            "选择 auto (自动挡) 时按图纸复杂度自动分级路由：\n"
+            "轻量件 -> gemini-helium-medium；中等件 -> gemini-4-neon-medium；\n"
+            "高复杂件 -> gemini-4-neon-high；并支持反馈/报错自动升档与超时自动放宽。\n"
+            "留空时默认使用 gemini-helium-medium。"
         )
-        form_agy.addRow("agy CLI 模型 (留空默认 helium):", self.cb_agy_model)
+        form_agy.addRow("agy CLI 模型 (推荐 auto):", self.cb_agy_model)
 
         self.cb_agy_script_model = QComboBox()
         _configure_wide_combo(self.cb_agy_script_model)
         self.cb_agy_script_model.setEditable(True)
-        self.cb_agy_script_model.addItems(AVAILABLE_AGY_MODELS)
-        self.cb_agy_script_model.setCurrentText(cfg.agy_script_model)
-        self.cb_agy_script_model.setToolTip("分层模型路由：留空则继承上方主模型；可为异形件 SW 脚本单独指定模型以优化 Token 成本与质量。")
+        _populate_model_combo(self.cb_agy_script_model, AVAILABLE_AGY_MODELS, cfg.agy_script_model)
+        self.cb_agy_script_model.setToolTip(
+            "异形件脚本模型分层路由：选择 auto (自动挡) 按规格标注量、视图数、孔/螺孔/铸件/钣金特征\n"
+            "自动选择 gemini-helium-medium -> gemini-4-neon-medium -> gemini-4-neon-high，\n"
+            "并在脚本执行报错或静默拉伸失败返工时自动升档且放宽超时；留空则继承上方主模型。"
+        )
         form_agy.addRow("异形件脚本模型 (留空同主模型):", self.cb_agy_script_model)
 
         self.cb_agy_agent = QComboBox()
@@ -290,22 +308,20 @@ class SettingsDialog(QDialog):
         self.cb_openai_model = QComboBox()
         _configure_wide_combo(self.cb_openai_model)
         self.cb_openai_model.setEditable(True)
-        self.cb_openai_model.addItems(AVAILABLE_OPENAI_MODELS)
-        self.cb_openai_model.setCurrentText(cfg.openai_model)
+        _populate_model_combo(self.cb_openai_model, AVAILABLE_OPENAI_MODELS, cfg.openai_model)
         form_oai.addRow("主识图模型:", self.cb_openai_model)
 
         self.cb_openai_script_model = QComboBox()
         _configure_wide_combo(self.cb_openai_script_model)
         self.cb_openai_script_model.setEditable(True)
-        self.cb_openai_script_model.addItems([""] + AVAILABLE_OPENAI_MODELS)
-        self.cb_openai_script_model.setCurrentText(cfg.openai_script_model)
+        _populate_model_combo(self.cb_openai_script_model, [""] + AVAILABLE_OPENAI_MODELS, cfg.openai_script_model)
         self.cb_openai_script_model.setToolTip("留空则沿用上方主识图模型。")
         form_oai.addRow("异形件脚本模型 (留空同主模型):", self.cb_openai_script_model)
 
         self.cb_openai_qa_model = QComboBox()
         _configure_wide_combo(self.cb_openai_qa_model)
         self.cb_openai_qa_model.setEditable(True)
-        self.cb_openai_qa_model.addItems([""] + AVAILABLE_OPENAI_MODELS)
+        self.cb_openai_qa_model.addItems([""] + [m for m in AVAILABLE_OPENAI_MODELS if m != AUTO_MODEL_SENTINEL])
         self.cb_openai_qa_model.setCurrentText(cfg.openai_qa_model)
         self.cb_openai_qa_model.setToolTip("留空则沿用上方主识图模型。")
         form_oai.addRow("视觉质检模型 (留空同主模型):", self.cb_openai_qa_model)
@@ -335,23 +351,21 @@ class SettingsDialog(QDialog):
         self.cb_codex_model = QComboBox()
         _configure_wide_combo(self.cb_codex_model)
         self.cb_codex_model.setEditable(True)
-        self.cb_codex_model.addItems(AVAILABLE_CODEX_MODELS)
-        self.cb_codex_model.setCurrentText(cfg.codex_model)
-        self.cb_codex_model.setToolTip("留空则使用 Codex CLI 默认账号模型。")
+        _populate_model_combo(self.cb_codex_model, AVAILABLE_CODEX_MODELS, cfg.codex_model)
+        self.cb_codex_model.setToolTip("选择 auto 按复杂度分级路由；留空则使用 Codex CLI 默认账号模型。")
         form_cdx.addRow("Codex 主识图模型 (留空默认):", self.cb_codex_model)
 
         self.cb_codex_script_model = QComboBox()
         _configure_wide_combo(self.cb_codex_script_model)
         self.cb_codex_script_model.setEditable(True)
-        self.cb_codex_script_model.addItems(AVAILABLE_CODEX_MODELS)
-        self.cb_codex_script_model.setCurrentText(cfg.codex_script_model)
-        self.cb_codex_script_model.setToolTip("留空则沿用上方 Codex 主识图模型。")
+        _populate_model_combo(self.cb_codex_script_model, AVAILABLE_CODEX_MODELS, cfg.codex_script_model)
+        self.cb_codex_script_model.setToolTip("选择 auto 按复杂度分级路由；留空则沿用上方 Codex 主识图模型。")
         form_cdx.addRow("Codex 脚本模型 (留空同主模型):", self.cb_codex_script_model)
 
         self.cb_codex_qa_model = QComboBox()
         _configure_wide_combo(self.cb_codex_qa_model)
         self.cb_codex_qa_model.setEditable(True)
-        self.cb_codex_qa_model.addItems(AVAILABLE_CODEX_MODELS)
+        self.cb_codex_qa_model.addItems([m for m in AVAILABLE_CODEX_MODELS if m != AUTO_MODEL_SENTINEL])
         self.cb_codex_qa_model.setCurrentText(cfg.codex_qa_model)
         self.cb_codex_qa_model.setToolTip("留空则沿用上方 Codex 主识图模型。")
         form_cdx.addRow("Codex 质检模型 (留空同主模型):", self.cb_codex_qa_model)
@@ -394,14 +408,13 @@ class SettingsDialog(QDialog):
         self.cb_model = QComboBox()
         _configure_wide_combo(self.cb_model)
         self.cb_model.setEditable(True)
-        self.cb_model.addItems(AVAILABLE_GEMINI_MODELS)
-        self.cb_model.setCurrentText(cfg.gemini_model)
+        _populate_model_combo(self.cb_model, AVAILABLE_GEMINI_MODELS, cfg.gemini_model)
         form_ai.addRow("主识图/建模模型:", self.cb_model)
 
         self.cb_qa_model = QComboBox()
         _configure_wide_combo(self.cb_qa_model)
         self.cb_qa_model.setEditable(True)
-        self.cb_qa_model.addItems(AVAILABLE_GEMINI_MODELS)
+        self.cb_qa_model.addItems([m for m in AVAILABLE_GEMINI_MODELS if m != AUTO_MODEL_SENTINEL])
         self.cb_qa_model.setCurrentText(cfg.qa_model)
         form_ai.addRow("视觉质检模型:", self.cb_qa_model)
 
@@ -836,19 +849,19 @@ class SettingsDialog(QDialog):
         self.cfg.theme = self.cb_theme.currentData() or "dark_cad"
         self.cfg.ai_engine = selected_engine
         self.cfg.agy_cli_path = self.ed_agy_path.text().strip() or "agy"
-        self.cfg.agy_model = self.cb_agy_model.currentText().strip()
-        self.cfg.agy_script_model = self.cb_agy_script_model.currentText().strip()
+        self.cfg.agy_model = normalize_model_setting(self.cb_agy_model.currentText())
+        self.cfg.agy_script_model = normalize_model_setting(self.cb_agy_script_model.currentText())
         self.cfg.agy_agent = self.cb_agy_agent.currentText().strip()
         self.cfg.agy_script_agent = self.cb_agy_script_agent.currentText().strip()
         self.cfg.agy_qa_agent = self.cb_agy_qa_agent.currentText().strip()
         self.cfg.openai_api_key = self.ed_openai_api_key.text().strip()
         self.cfg.openai_base_url = resolved_oai_url
-        self.cfg.openai_model = self.cb_openai_model.currentText().strip() or "gpt-5.4"
-        self.cfg.openai_script_model = self.cb_openai_script_model.currentText().strip()
+        self.cfg.openai_model = normalize_model_setting(self.cb_openai_model.currentText()) or "gpt-5.4"
+        self.cfg.openai_script_model = normalize_model_setting(self.cb_openai_script_model.currentText())
         self.cfg.openai_qa_model = self.cb_openai_qa_model.currentText().strip()
         self.cfg.codex_cli_path = self.ed_codex_cli_path.text().strip() or "codex"
-        self.cfg.codex_model = self.cb_codex_model.currentText().strip()
-        self.cfg.codex_script_model = self.cb_codex_script_model.currentText().strip()
+        self.cfg.codex_model = normalize_model_setting(self.cb_codex_model.currentText())
+        self.cfg.codex_script_model = normalize_model_setting(self.cb_codex_script_model.currentText())
         self.cfg.codex_qa_model = self.cb_codex_qa_model.currentText().strip()
         self.cfg.auto_build_sw_after_analyze = self.chk_auto_sw.isChecked()
         self.cfg.pregenerate_custom_script_on_analyze = self.chk_pregen_script.isChecked()
@@ -861,7 +874,7 @@ class SettingsDialog(QDialog):
         self.cfg.include_prerelease_updates = self.chk_include_prerelease.isChecked()
 
         self.cfg.gemini_api_key = self.ed_api_key.text().strip()
-        self.cfg.gemini_model = self.cb_model.currentText().strip() or "gemini-4-neon"
+        self.cfg.gemini_model = normalize_model_setting(self.cb_model.currentText()) or "gemini-4-neon"
         self.cfg.qa_model = self.cb_qa_model.currentText().strip() or "gemini-helium"
         self.cfg.media_resolution = self.cb_res.currentText()
         self.cfg.thinking_level = self.cb_think.currentText()

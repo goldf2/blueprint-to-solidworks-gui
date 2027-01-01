@@ -392,19 +392,24 @@ def classify_qa_repair_action(
     threshold: float = 85.0,
     *,
     mass_diff_pct: Optional[float] = None,
+    failed_boss_count: int = 0,
     failed_cut_count: int = 0,
     unconsumed_sketch_count: int = 0,
 ) -> Literal["none", "reannotate_2d", "rebuild_3d"]:
     """Classify the minimal QA repair action for a QAReport.
 
     Returns:
-      - "none": report passes threshold with no critical defects.
+      - "none": report passes threshold with no critical defects and no failed solid features.
       - "reannotate_2d": 3D geometry is sound (score >= threshold with no critical 3D defects,
         only 2D annotation/view defects with no critical 3D defects, or objective 3D metrics
         confirm an accurate solid while 2D score is below threshold) so only the 2D drawing
         needs regeneration.
       - "rebuild_3d": 3D geometry rebuild is required.
     """
+    safe_failed_bosses = int(failed_boss_count or 0)
+    if safe_failed_bosses > 0:
+        return "rebuild_3d"
+
     has_critical = any(issue.severity == "critical" for issue in report.issues)
     if report.passed and report.score >= threshold and not has_critical:
         return "none"
@@ -417,6 +422,7 @@ def classify_qa_repair_action(
         mass_diff_pct is not None
         and math.isfinite(float(mass_diff_pct))
         and abs(float(mass_diff_pct)) <= 8.0
+        and safe_failed_bosses == 0
         and safe_failed_cuts == 0
         and safe_unconsumed == 0
     )

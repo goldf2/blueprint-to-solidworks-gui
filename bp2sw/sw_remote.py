@@ -1185,7 +1185,9 @@ class RemoteSWModelingServer:
                 "calculated_mass_kg": float(out.calculated_mass_kg or 0.0),
                 "features": list(out.features or []),
                 "log_lines": list(out.log_lines or []),
+                "failed_boss_count": int(getattr(out, "failed_boss_count", 0) or 0),
                 "failed_cut_count": int(out.failed_cut_count or 0),
+                "failed_feature_details": list(getattr(out, "failed_feature_details", None) or []),
                 "unconsumed_sketch_count": int(out.unconsumed_sketch_count or 0),
                 "drawing_only": bool(out.drawing_only),
             }
@@ -1587,7 +1589,9 @@ class RemoteSWClient:
                 calculated_mass_kg=float(result_meta.get("calculated_mass_kg", 0.0) or 0.0),
                 features=list(result_meta.get("features") or []),
                 log_lines=list(result_meta.get("log_lines") or []),
+                failed_boss_count=int(result_meta.get("failed_boss_count", 0) or 0),
                 failed_cut_count=int(result_meta.get("failed_cut_count", 0) or 0),
+                failed_feature_details=list(result_meta.get("failed_feature_details") or []),
                 unconsumed_sketch_count=int(result_meta.get("unconsumed_sketch_count", 0) or 0),
                 drawing_only=bool(result_meta.get("drawing_only", False)),
             )

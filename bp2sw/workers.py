@@ -15,7 +15,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
@@ -387,12 +387,26 @@ def _emit_build_quality_warnings(
     out: BuildOutput,
     project_id: str = "",
 ) -> None:
-    """Surface failed blind cuts and unconsumed sketch warnings in worker logs."""
+    """Surface failed boss/cut features and unconsumed sketch warnings in worker logs."""
+    failed_bosses = int(getattr(out, "failed_boss_count", 0) or 0)
+    if failed_bosses > 0:
+        worker._emit_task_log(
+            tid,
+            f"{log_prefix}[警告] 检测到 {failed_bosses} 处凸台拉伸特征失败，请核对 3D 模型。",
+            project_id=project_id,
+        )
     failed_cuts = int(getattr(out, "failed_cut_count", 0) or 0)
     if failed_cuts > 0:
         worker._emit_task_log(
             tid,
             f"{log_prefix}[警告] 检测到 {failed_cuts} 处盲孔/切除特征失败，请核对 3D 模型。",
+            project_id=project_id,
+        )
+    details = list(getattr(out, "failed_feature_details", None) or [])
+    if details:
+        worker._emit_task_log(
+            tid,
+            f"{log_prefix}[失败明细] {'；'.join(str(d) for d in details[:6])}",
             project_id=project_id,
         )
     unconsumed = int(getattr(out, "unconsumed_sketch_count", 0) or 0)
@@ -783,6 +797,7 @@ class SolidWorksQueueWorker(QThread):
 
     PRIORITY_QUIT: int = 0
     PRIORITY_INTERACTIVE: int = 10
+    PRIORITY_BUILD_HIGH: int = 15
     PRIORITY_SINGLE_BUILD: int = 20
     PRIORITY_BATCH_BUILD: int = 30
 
@@ -853,7 +868,10 @@ class SolidWorksQueueWorker(QThread):
         self._build_generation: int = 0
         self._primary_active_cmd: Optional[str] = None
         self._active_builds: Dict[str, Tuple[int, threading.Event]] = {}
+        self._active_build_meta: Dict[str, Tuple[TaskRecord, str]] = {}
         self._build_projects: Dict[str, str] = {}
+        self._paused_projects: Set[str] = set()
+        self._paused_all: bool = False
         self._project_cfgs: Dict[str, AppConfig] = {}
         self._primary_connected: bool = False
         self._claimed_sw_pids: Dict[int, int] = {}
@@ -1031,6 +1049,12 @@ class SolidWorksQueueWorker(QThread):
                 if cur is not None and cur[1] is cancel_ev:
                     self._prefetch_inflight.pop(bkey, None)
 
+    def _is_project_paused_locked(self, proj_id: str) -> bool:
+        if self._paused_all:
+            return True
+        p = str(proj_id or "")
+        return bool(p and p in self._paused_projects)
+
     def _schedule_prefetches_locked(self) -> None:
         if self._stop_flag or not self.cfg.sw_prefetch_custom_scripts:
             return
@@ -1051,6 +1075,8 @@ class SolidWorksQueueWorker(QThread):
                 unpacked = _unpack_build_payload(payload)
                 if unpacked is not None:
                     gen, task, proj_id, cfg_snap = unpacked
+                    if self._is_project_paused_locked(proj_id):
+                        continue
                     pending_builds.append((prio, seq, gen, task, proj_id, cfg_snap))
 
         if len(self._active_builds) + len(pending_builds) < 2:
@@ -1427,6 +1453,7 @@ class SolidWorksQueueWorker(QThread):
                 if bkey not in self._active_builds:
                     self._build_projects.pop(bkey, None)
 
+            self._paused_projects.discard(target)
             self._cond.notify_all()
 
         seen_ev_ids: Set[int] = set()
@@ -1452,6 +1479,8 @@ class SolidWorksQueueWorker(QThread):
             self._prefetch_meta.clear()
             self._prefetch_failed_timeouts.clear()
             self._task_repair_modes.clear()
+            self._paused_all = False
+            self._paused_projects.clear()
             before = len(self._pending)
             self._pending = [item for item in self._pending if item[2] != "build"]
             removed = before - len(self._pending)
@@ -1459,6 +1488,260 @@ class SolidWorksQueueWorker(QThread):
                 heapq.heapify(self._pending)
             self._cond.notify_all()
             return removed
+
+    def pause_builds(self, project_id: Optional[str] = None) -> None:
+        with self._cond:
+            target = str(project_id or "")
+            if target:
+                self._paused_projects.add(target)
+            else:
+                self._paused_all = True
+            self._cond.notify_all()
+
+    def resume_builds(self, project_id: Optional[str] = None) -> None:
+        with self._cond:
+            target = str(project_id or "")
+            if target:
+                self._paused_projects.discard(target)
+            else:
+                self._paused_all = False
+                self._paused_projects.clear()
+            self._ensure_aux_workers_locked()
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
+
+    def is_builds_paused(self, project_id: Optional[str] = None) -> bool:
+        with self._cond:
+            if project_id is None or not str(project_id):
+                return self._paused_all
+            return self._is_project_paused_locked(str(project_id))
+
+    def list_queue_snapshot(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        proj_filter = None if (project_id is None or not str(project_id)) else str(project_id)
+        rows: List[Dict[str, Any]] = []
+        with self._cond:
+            for bkey in list(self._active_builds.keys()):
+                b_proj = self._build_projects.get(bkey, "")
+                if proj_filter is not None and b_proj != proj_filter:
+                    continue
+                meta = self._active_build_meta.get(bkey)
+                if meta is not None:
+                    t_rec, repair_mode = meta
+                    tid = t_rec.task_id
+                    dno = t_rec.drawing_number
+                    pname = t_rec.part_name
+                    sgrp = t_rec.source_group
+                else:
+                    tid = bkey.split("::", 1)[1] if "::" in bkey else bkey
+                    dno = ""
+                    pname = ""
+                    sgrp = ""
+                    repair_mode = self._task_repair_modes.get(bkey, "rebuild_3d")
+                rows.append(
+                    {
+                        "task_id": tid,
+                        "drawing_number": dno,
+                        "part_name": pname,
+                        "source_group": sgrp,
+                        "state": "running",
+                        "priority": self.PRIORITY_SINGLE_BUILD,
+                        "repair_mode": repair_mode,
+                        "project_id": b_proj,
+                    }
+                )
+
+            pending_items: List[Tuple[int, int, TaskRecord, str]] = []
+            for prio, seq, cmd, payload in self._pending:
+                if cmd != "build":
+                    continue
+                unpacked = _unpack_build_payload(payload)
+                if unpacked is None:
+                    continue
+                gen, task, b_proj, _cfg_snap = unpacked
+                if gen != self._build_generation:
+                    continue
+                if proj_filter is not None and b_proj != proj_filter:
+                    continue
+                pending_items.append((prio, seq, task, b_proj))
+            pending_items.sort(key=lambda x: (x[0], x[1]))
+            for prio, _seq, task, b_proj in pending_items:
+                bkey = _build_key(b_proj, task.task_id)
+                rows.append(
+                    {
+                        "task_id": task.task_id,
+                        "drawing_number": task.drawing_number,
+                        "part_name": task.part_name,
+                        "source_group": task.source_group,
+                        "state": "queued",
+                        "priority": prio,
+                        "repair_mode": self._task_repair_modes.get(bkey, "rebuild_3d"),
+                        "project_id": b_proj,
+                    }
+                )
+        return rows
+
+    def promote_pending_build(self, task_id: str, project_id: Optional[str] = None) -> bool:
+        proj_filter = None if (project_id is None or not str(project_id)) else str(project_id)
+        with self._cond:
+            min_seq = min((item[1] for item in self._pending if item[2] == "build"), default=0)
+            target_idx = -1
+            for idx, (_prio, _seq, cmd, payload) in enumerate(self._pending):
+                if cmd != "build":
+                    continue
+                unpacked = _unpack_build_payload(payload)
+                if unpacked is None:
+                    continue
+                gen, task, b_proj, _cfg_snap = unpacked
+                if gen != self._build_generation:
+                    continue
+                if task.task_id != task_id:
+                    continue
+                if proj_filter is not None and b_proj != proj_filter:
+                    continue
+                target_idx = idx
+                break
+            if target_idx < 0:
+                return False
+            _old_prio, _old_seq, cmd, payload = self._pending[target_idx]
+            self._pending[target_idx] = (self.PRIORITY_BUILD_HIGH, min_seq - 1, cmd, payload)
+            heapq.heapify(self._pending)
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
+            return True
+
+    def move_pending_build(self, task_id: str, delta: int, project_id: Optional[str] = None) -> bool:
+        step = int(delta)
+        if step == 0:
+            return False
+        proj_filter = None if (project_id is None or not str(project_id)) else str(project_id)
+        with self._cond:
+            matching: List[Tuple[int, int, str, object, str]] = []
+            others: List[Tuple[int, int, str, object]] = []
+            for prio, seq, cmd, payload in self._pending:
+                if cmd == "build":
+                    unpacked = _unpack_build_payload(payload)
+                    if (
+                        unpacked is not None
+                        and unpacked[0] == self._build_generation
+                        and (proj_filter is None or unpacked[2] == proj_filter)
+                    ):
+                        matching.append((prio, seq, cmd, payload, unpacked[1].task_id))
+                        continue
+                others.append((prio, seq, cmd, payload))
+            matching.sort(key=lambda x: (x[0], x[1]))
+            slots = [(x[0], x[1]) for x in matching]
+            cur_idx = -1
+            for i, item in enumerate(matching):
+                if item[4] == task_id:
+                    cur_idx = i
+                    break
+            if cur_idx < 0:
+                return False
+            dst_idx = max(0, min(len(matching) - 1, cur_idx + step))
+            if dst_idx == cur_idx:
+                return False
+            moved = matching.pop(cur_idx)
+            matching.insert(dst_idx, moved)
+            rebuilt: List[Tuple[int, int, str, object]] = list(others)
+            for (new_prio, new_seq), (_old_prio, _old_seq, cmd, payload, _tid) in zip(slots, matching):
+                rebuilt.append((new_prio, new_seq, cmd, payload))
+            self._pending = rebuilt
+            heapq.heapify(self._pending)
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
+            return True
+
+    def remove_pending_build(self, task_id: str, project_id: Optional[str] = None) -> bool:
+        proj_filter = None if (project_id is None or not str(project_id)) else str(project_id)
+        with self._cond:
+            removed_bkey: Optional[str] = None
+            kept: List[Tuple[int, int, str, object]] = []
+            for item in self._pending:
+                if removed_bkey is None and item[2] == "build":
+                    unpacked = _unpack_build_payload(item[3])
+                    if (
+                        unpacked is not None
+                        and unpacked[1].task_id == task_id
+                        and (proj_filter is None or unpacked[2] == proj_filter)
+                    ):
+                        removed_bkey = _build_key(unpacked[2], unpacked[1].task_id)
+                        continue
+                kept.append(item)
+            if removed_bkey is None:
+                return False
+            self._pending = kept
+            heapq.heapify(self._pending)
+            self._invalidate_prefetch_locked(removed_bkey)
+            self._task_repair_modes.pop(removed_bkey, None)
+            if removed_bkey not in self._active_builds:
+                self._build_projects.pop(removed_bkey, None)
+            self._cond.notify_all()
+            return True
+
+    def clear_pending_builds_only(self, project_id: Optional[str] = None) -> List[str]:
+        proj_filter = None if (project_id is None or not str(project_id)) else str(project_id)
+        removed_ids: List[str] = []
+        removed_bkeys: List[str] = []
+        with self._cond:
+            kept: List[Tuple[int, int, str, object]] = []
+            for item in self._pending:
+                if item[2] == "build":
+                    unpacked = _unpack_build_payload(item[3])
+                    if unpacked is not None and (proj_filter is None or unpacked[2] == proj_filter):
+                        removed_ids.append(unpacked[1].task_id)
+                        removed_bkeys.append(_build_key(unpacked[2], unpacked[1].task_id))
+                        continue
+                kept.append(item)
+            if removed_bkeys:
+                self._pending = kept
+                heapq.heapify(self._pending)
+                for bkey in removed_bkeys:
+                    self._invalidate_prefetch_locked(bkey)
+                    self._task_repair_modes.pop(bkey, None)
+                    if bkey not in self._active_builds:
+                        self._build_projects.pop(bkey, None)
+                self._cond.notify_all()
+        return removed_ids
+
+    def reorder_pending_builds(
+        self,
+        ordered_task_ids: Sequence[str],
+        project_id: Optional[str] = None,
+    ) -> int:
+        proj_filter = None if (project_id is None or not str(project_id)) else str(project_id)
+        order_map = {str(tid): i for i, tid in enumerate(ordered_task_ids)}
+        with self._cond:
+            matching: List[Tuple[int, int, str, object, str]] = []
+            others: List[Tuple[int, int, str, object]] = []
+            for prio, seq, cmd, payload in self._pending:
+                if cmd == "build":
+                    unpacked = _unpack_build_payload(payload)
+                    if (
+                        unpacked is not None
+                        and unpacked[0] == self._build_generation
+                        and (proj_filter is None or unpacked[2] == proj_filter)
+                    ):
+                        matching.append((prio, seq, cmd, payload, unpacked[1].task_id))
+                        continue
+                others.append((prio, seq, cmd, payload))
+            if not matching:
+                return 0
+            matching.sort(key=lambda x: (x[0], x[1]))
+            slots = [(x[0], x[1]) for x in matching]
+            matching.sort(
+                key=lambda x: (
+                    0 if x[4] in order_map else 1,
+                    order_map.get(x[4], 0),
+                )
+            )
+            rebuilt: List[Tuple[int, int, str, object]] = list(others)
+            for (new_prio, new_seq), (_old_prio, _old_seq, cmd, payload, _tid) in zip(slots, matching):
+                rebuilt.append((new_prio, new_seq, cmd, payload))
+            self._pending = rebuilt
+            heapq.heapify(self._pending)
+            self._schedule_prefetches_locked()
+            self._cond.notify_all()
+            return len(matching)
 
     def is_building(self) -> bool:
         with self._cond:
@@ -1581,7 +1864,23 @@ class SolidWorksQueueWorker(QThread):
         self, timeout: float = 0.3
     ) -> Optional[Tuple[str, object, AppConfig, Optional[int], Optional[threading.Event]]]:
         with self._cond:
-            if not self._pending and not self._stop_flag:
+            def _has_eligible_locked() -> bool:
+                for _prio, _seq, c, p in self._pending:
+                    if c != "build":
+                        return True
+                    unp = _unpack_build_payload(p)
+                    if unp is None:
+                        return True
+                    g, t, prj, _cs = unp
+                    if g != self._build_generation:
+                        return True
+                    if self._is_project_paused_locked(prj):
+                        continue
+                    if _build_key(prj, t.task_id) not in self._active_builds:
+                        return True
+                return False
+
+            if not self._stop_flag and not _has_eligible_locked():
                 self._cond.wait(timeout=timeout)
             if self._stop_flag:
                 return ("quit", None, dataclasses.replace(self.cfg), None, None)
@@ -1598,6 +1897,9 @@ class SolidWorksQueueWorker(QThread):
                         gen, task, proj_id, cfg_snap = unpacked
                         if gen != self._build_generation:
                             continue
+                        if self._is_project_paused_locked(proj_id):
+                            deferred.append((prio, seq, cmd, payload))
+                            continue
                         bkey = _build_key(proj_id, task.task_id)
                         if bkey in self._active_builds:
                             deferred.append((prio, seq, cmd, payload))
@@ -1605,6 +1907,10 @@ class SolidWorksQueueWorker(QThread):
                         cancel_ev = threading.Event()
                         self._primary_active_cmd = "build"
                         self._active_builds[bkey] = (gen, cancel_ev)
+                        self._active_build_meta[bkey] = (
+                            task.model_copy(deep=True),
+                            self._task_repair_modes.get(bkey, "rebuild_3d"),
+                        )
                         if proj_id:
                             self._build_projects[bkey] = proj_id
                         eff_cfg = _merge_build_cfg(self.cfg, cfg_snap or self._project_cfgs.get(proj_id))
@@ -1629,7 +1935,12 @@ class SolidWorksQueueWorker(QThread):
             for item in self._pending:
                 if item[2] == "build":
                     unpacked = _unpack_build_payload(item[3])
-                    if unpacked is not None and _build_key(unpacked[2], unpacked[1].task_id) not in self._active_builds:
+                    if (
+                        unpacked is not None
+                        and unpacked[0] == self._build_generation
+                        and not self._is_project_paused_locked(unpacked[2])
+                        and _build_key(unpacked[2], unpacked[1].task_id) not in self._active_builds
+                    ):
                         has_eligible = True
                         break
             if not has_eligible:
@@ -1644,7 +1955,11 @@ class SolidWorksQueueWorker(QThread):
                 unpacked = _unpack_build_payload(payload)
                 if unpacked is None:
                     continue
-                _gen, task, proj_id, _cfg_snap = unpacked
+                gen, task, proj_id, _cfg_snap = unpacked
+                if gen != self._build_generation:
+                    continue
+                if self._is_project_paused_locked(proj_id):
+                    continue
                 if _build_key(proj_id, task.task_id) in self._active_builds:
                     continue
                 key = (prio, seq)
@@ -1664,6 +1979,10 @@ class SolidWorksQueueWorker(QThread):
             bkey = _build_key(proj_id, task.task_id)
             cancel_ev = threading.Event()
             self._active_builds[bkey] = (gen, cancel_ev)
+            self._active_build_meta[bkey] = (
+                task.model_copy(deep=True),
+                self._task_repair_modes.get(bkey, "rebuild_3d"),
+            )
             if proj_id:
                 self._build_projects[bkey] = proj_id
             eff_cfg = _merge_build_cfg(self.cfg, cfg_snap or self._project_cfgs.get(proj_id))
@@ -2007,6 +2326,74 @@ class SolidWorksQueueWorker(QThread):
                                 preview_tag=task.task_id,
                             ),
                         )
+                    failed_boss_cnt = int(getattr(out, "failed_boss_count", 0) or 0)
+                    failed_cut_cnt = int(getattr(out, "failed_cut_count", 0) or 0)
+                    if (
+                        spec.category == "custom_script"
+                        and attempt < retries
+                        and can_repair
+                        and (failed_boss_cnt > 0 or failed_cut_cnt > 0)
+                    ):
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+                        feat_details = list(getattr(out, "failed_feature_details", None) or [])
+                        detail_lines = (
+                            "\n".join(f"- {d}" for d in feat_details)
+                            if feat_details
+                            else f"- 凸台拉伸失败 {failed_boss_cnt} 处 / 切除失败 {failed_cut_cnt} 处"
+                        )
+                        silent_err = (
+                            f"SolidWorks 静默特征失败检测（未抛异常但实体缺失）：\n{detail_lines}\n"
+                            "请重点排查：\n"
+                            "1. 禁止使用 SelectByRay 选实体面草绘；统一在标准基准面或偏置基准面上草绘；\n"
+                            "2. 核对三大标准基准面局部 (u, v) 与模型 (X, Y, Z) 符号对照："
+                            "前视(XY): u=+X, v=+Y；上视(XZ): u=+X, v=-Z；右视(YZ): u=-Z, v=+Y；\n"
+                            "3. 相邻薄板/折板/补强板与主壳交接处请重叠 0.1~0.5mm 避免零厚度接缝导致拉伸返回 None。\n"
+                            "请输出修复后的完整 python_code。"
+                        )
+                        self._emit_task_log(
+                            tid,
+                            f"{log_prefix}[自动修复] 检测到 {failed_boss_cnt} 处凸台拉伸失败 / {failed_cut_cnt} 处切除失败，立即触发脚本自动修复（第 {attempt+1}/{retries} 次）...",
+                            project_id=project_id,
+                        )
+                        agent = None
+                        try:
+                            agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                            cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
+                            fixed = _call_generate_custom_sw_script(
+                                agent,
+                                spec,
+                                image_path=task.image_path,
+                                rotation_deg=task.rotation_deg,
+                                previous_error=silent_err,
+                                previous_code=script,
+                                source_dxf_path=task.dxf_path,
+                                vector_summary=task.vector_summary,
+                                part_crop_path=task.part_crop_path,
+                                progress_cb=lambda stage, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                    _t, f"{_p}[脚本生成] {stage}", project_id=_pid
+                                ),
+                                **cancel_kw,
+                            )
+                        except Exception as repair_exc:
+                            if self._is_build_cancelled(cmd_cancel, cmd_gen) or "任务已被用户取消" in str(repair_exc):
+                                raise
+                            self._emit_task_log(
+                                tid,
+                                f"{log_prefix}[警告] 静默特征失败自动修复调用失败，已保留当前已完成建模结果：{repair_exc}",
+                                project_id=project_id,
+                            )
+                            break
+                        finally:
+                            if agent is not None:
+                                u = _drain_usage(agent)
+                                if u.has_usage():
+                                    self._emit_task_usage(tid, u, project_id=project_id)
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+                        script = fixed.python_code
+                        spec = _merge_script_drawing_metadata(spec, fixed)
+                        continue
                     break
                 except _SWBuildTimeoutError:
                     raise
@@ -2223,6 +2610,7 @@ class SolidWorksQueueWorker(QThread):
                                 cur = self._active_builds.get(bkey)
                                 if cur is not None and cur[1] is cmd_cancel:
                                     self._active_builds.pop(bkey, None)
+                                    self._active_build_meta.pop(bkey, None)
                                     self._build_projects.pop(bkey, None)
                                 self._cond.notify_all()
                         is_timeout_err = bool(err_msg) and _SW_TIMEOUT_ERROR_PREFIX in err_msg
@@ -2584,6 +2972,7 @@ class SolidWorksQueueWorker(QThread):
                                 cur = self._active_builds.get(bkey)
                                 if cur is not None and cur[1] is cmd_cancel:
                                     self._active_builds.pop(bkey, None)
+                                    self._active_build_meta.pop(bkey, None)
                                     self._build_projects.pop(bkey, None)
                         self._cond.notify_all()
         finally:
@@ -3045,4 +3434,31 @@ class ProjectSWProxy(QObject):
 
     def is_stopping(self) -> bool:
         return self._worker.is_stopping()
+
+    def pause_builds(self) -> None:
+        self._worker.pause_builds(self.project_id)
+
+    def resume_builds(self) -> None:
+        self._worker.resume_builds(self.project_id)
+
+    def is_builds_paused(self) -> bool:
+        return self._worker.is_builds_paused(self.project_id)
+
+    def list_queue_snapshot(self) -> List[Dict[str, Any]]:
+        return self._worker.list_queue_snapshot(self.project_id)
+
+    def promote_pending_build(self, task_id: str) -> bool:
+        return self._worker.promote_pending_build(task_id, self.project_id)
+
+    def move_pending_build(self, task_id: str, delta: int) -> bool:
+        return self._worker.move_pending_build(task_id, delta, self.project_id)
+
+    def remove_pending_build(self, task_id: str) -> bool:
+        return self._worker.remove_pending_build(task_id, self.project_id)
+
+    def clear_pending_builds_only(self) -> List[str]:
+        return self._worker.clear_pending_builds_only(self.project_id)
+
+    def reorder_pending_builds(self, ordered_task_ids: Sequence[str]) -> int:
+        return self._worker.reorder_pending_builds(ordered_task_ids, self.project_id)
 

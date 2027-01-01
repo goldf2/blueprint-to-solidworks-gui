@@ -15,7 +15,7 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 if TYPE_CHECKING:
     from mfg_quote.gui.main_window import MainWindow as MfgQuoteMainWindow
@@ -104,6 +104,7 @@ from ..excel_tracker import (
     resolve_best_drawing_no,
 )
 from ..folder_scanner import is_ignored_dir_name, is_ignored_file_name, scan_folders
+from ..model_router import is_auto_model, route_model_for_analyze, route_model_for_script
 from ..openai_agent import CodexCLIAgent
 from ..physics_validator import (
     ValidationResult,
@@ -151,6 +152,7 @@ from ..schemas import (
 )
 from ..sw_engine import BuildOutput
 from ..sw_remote import RemoteSWModelingServer
+from ..task_queue import ManagedRunQueue, QueueEntryView, format_auto_tier_label
 from ..updater import UpdateInfo
 from ..version import APP_NAME, APP_VERSION
 from ..workers import (
@@ -182,6 +184,7 @@ from .project_panel import (
 from .qa_detail_dialog import QADetailDialog
 from .settings_dialog import SettingsDialog
 from .sw_server_dialog import SWRemoteServerDialog
+from .task_queue_dialog import TaskQueueDialog
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette, get_theme_qss
 from .update_dialog import UpdateCheckThread, UpdateDialog
 from .workspace_wizard import WorkspaceWizardDialog
@@ -897,6 +900,9 @@ class MainWindow(QMainWindow):
 
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
+        self._run_queue = ManagedRunQueue()
+        self._queue_dialog: Optional[TaskQueueDialog] = None
+        self._runnable_queue_keys: Dict[int, Tuple[str, str]] = {}
 
         if shared_sw_worker is not None:
             self._sw_proxy = ProjectSWProxy(shared_sw_worker, project_id=self.project_id, parent=self)
@@ -1200,6 +1206,11 @@ class MainWindow(QMainWindow):
         act_open_bridge = QAction("打开 Antigravity 桥接目录", self)
         act_open_bridge.triggered.connect(self._open_bridge_folder)
         m_tools.addAction(act_open_bridge)
+
+        self.act_task_queue_mgr = QAction("任务队列管理器...", self)
+        self.act_task_queue_mgr.setShortcut(QKeySequence("Ctrl+Shift+Q"))
+        self.act_task_queue_mgr.triggered.connect(self._open_task_queue_dialog)
+        m_tools.addAction(self.act_task_queue_mgr)
 
         m_tools.addSeparator()
 
@@ -1850,6 +1861,21 @@ class MainWindow(QMainWindow):
 
         prog_row.addStretch(1)
 
+        self.btn_queue_mgr = QPushButton("任务队列")
+        self.btn_queue_mgr.setIconSize(QSize(14, 14))
+        self.btn_queue_mgr.setFixedHeight(26)
+        self.btn_queue_mgr.setToolTip("打开统一任务队列管理器（Ctrl+Shift+Q）")
+        self.btn_queue_mgr.clicked.connect(self._open_task_queue_dialog)
+        prog_row.addWidget(self.btn_queue_mgr)
+
+        self.btn_pause_queue = QPushButton("暂停队列")
+        self.btn_pause_queue.setIconSize(QSize(14, 14))
+        self.btn_pause_queue.setFixedHeight(26)
+        self.btn_pause_queue.setEnabled(False)
+        self.btn_pause_queue.setToolTip("暂停或恢复等待队列派发（不会中断运行中的任务）")
+        self.btn_pause_queue.clicked.connect(self._toggle_queue_pause)
+        prog_row.addWidget(self.btn_pause_queue)
+
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setObjectName("dangerBtn")
         self.btn_stop.setIconSize(QSize(14, 14))
@@ -2037,6 +2063,11 @@ class MainWindow(QMainWindow):
 
         chevron = "chevron-down" if self._log_expanded else "chevron-right"
         self.btn_toggle_log.setIcon(make_icon(chevron, fg, disabled_color=dis, size=14))
+        if hasattr(self, "btn_queue_mgr") and shiboken6.isValid(self.btn_queue_mgr):
+            self.btn_queue_mgr.setIcon(make_icon("layers", fg, disabled_color=dis, size=14))
+        if hasattr(self, "btn_pause_queue") and shiboken6.isValid(self.btn_pause_queue):
+            pq_icon = "play" if self._is_any_queue_paused() else "pause"
+            self.btn_pause_queue.setIcon(make_icon(pq_icon, fg, disabled_color=dis, size=14))
         self.btn_stop.setIcon(make_icon("stop", white, disabled_color=dis, size=14))
 
         sw_dot_color = p.sw_idle if self._sw_state is None else (p.sw_ok if self._sw_state else p.sw_err)
@@ -2095,6 +2126,9 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "project_panel"):
             self.project_panel.apply_theme(palette)
+
+        if self._queue_dialog is not None and shiboken6.isValid(self._queue_dialog):
+            self._queue_dialog.apply_theme(palette)
 
         if self.quote_workbench is not None:
             self.quote_workbench.apply_embedded_theme(palette.id)
@@ -2228,6 +2262,8 @@ class MainWindow(QMainWindow):
     def _has_active_or_queued_jobs(self) -> bool:
         if self._running_jobs:
             return True
+        if self._run_queue.counts() != (0, 0):
+            return True
         if self._import_worker is not None and self._import_worker.isRunning():
             return True
         if self._archive_worker is not None and self._archive_worker.isRunning():
@@ -2245,6 +2281,7 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "btn_stop") and shiboken6.isValid(self.btn_stop):
             self.btn_stop.setEnabled(self._has_active_or_queued_jobs())
+        self._refresh_queue_ui()
 
     def _tick_running_progress(self):
         if self._closing or not shiboken6.isValid(self):
@@ -6986,6 +7023,20 @@ class MainWindow(QMainWindow):
             )
 
         menu.addSeparator()
+        queue_prio_elig = [x for x in sel_tasks if not is_task_non_part(x)]
+        act_q_prio = menu.addAction(
+            f"加入队列 (置顶优先) ({len(queue_prio_elig)})" if len(sel_tasks) > 1 else "加入队列 (置顶优先)",
+            lambda _c=False, ts=list(queue_prio_elig): self._enqueue_selected_priority(ts),
+        )
+        act_q_prio.setEnabled(bool(queue_prio_elig))
+        pending_q_items = self._find_pending_queue_items_for_tasks({x.task_id for x in sel_tasks})
+        act_q_rem = menu.addAction(
+            f"移出等待队列 ({len(pending_q_items)})" if len(pending_q_items) > 1 else "移出等待队列",
+            lambda _c=False, its=list(pending_q_items): self._remove_queue_items(its),
+        )
+        act_q_rem.setEnabled(bool(pending_q_items))
+
+        menu.addSeparator()
         rem_lbl = f"从列表移除 ({n_sel})" if n_sel > 1 else "从列表移除"
         menu.addAction(rem_lbl, self._remove_selected_task)
 
@@ -7514,13 +7565,37 @@ class MainWindow(QMainWindow):
             dlg.exec()
             return
 
-        # Mode 2 & 3: Concurrent QThreadPool (Antigravity CLI / Codex CLI / OpenAI API / Gemini API)
+        # Mode 2 & 3: Concurrent QThreadPool routed via ManagedRunQueue
         self._reset_project_cancel_for_new_run()
         batch_cancel = self._project_cancel_event
         if batch_cancel not in self._batch_cancel_events:
             self._batch_cancel_events.append(batch_cancel)
         self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
         for t in valid:
+            if self._run_queue.is_active("ai", t.task_id):
+                continue
+            was_pending = self._run_queue.is_pending("ai", t.task_id)
+            score, tier_lbl = self._estimate_task_complexity_and_tier(t, "analyze")
+            added = self._run_queue.enqueue(
+                "ai",
+                t.task_id,
+                {
+                    "cancel_event": batch_cancel,
+                    "repair_feedback": "",
+                    "force_auto_build": False,
+                    "previous_spec_json": "",
+                    "previous_script": "",
+                },
+                priority=10,
+                drawing_number=t.drawing_number,
+                part_name=t.part_name,
+                source_group=t.source_group,
+                complexity_score=score,
+                tier_label=tier_lbl,
+                detail="常规",
+            )
+            if not added:
+                continue
             self._snapshot_task_if_recoverable(t)
             t.qa_repair_round = 0
             self._qa_repair_pending_build.discard(t.task_id)
@@ -7528,34 +7603,17 @@ class MainWindow(QMainWindow):
             r = row_by_id.get(t.task_id)
             if r is not None:
                 self._populate_row(r, t, keep_checked=True)
-            bom_hint = self.bom_data.get(normalize_drawing_no(t.drawing_number))
-            runnable = GeminiAnalyzeRunnable(
-                dataclasses.replace(self.cfg),
-                t.model_copy(deep=True),
-                bom_hint=bom_hint,
-                cancel_event=batch_cancel,
-                ignore_global_cancel=True,
-            )
-            runnable.signals.started.connect(self._on_ai_started)
-            runnable.signals.progress.connect(self._on_ai_progress)
-            runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
-            runnable.signals.finished.connect(
-                lambda tid, sj, rot, val, scr, _r=runnable: self._handle_ai_finished(_r, tid, sj, rot, val, scr)
-            )
-            runnable.signals.failed.connect(
-                lambda tid, err, _r=runnable: self._handle_ai_failed(_r, tid, err)
-            )
-            runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
-            runnable.setAutoDelete(False)
-            self._active_runnables.append(runnable)
-            self.thread_pool.start(runnable)
+        self._drain_run_queue()
         if self.current_task_id and self.current_task_id in self.task_map:
             self._show_task_details(self.task_map[self.current_task_id])
         self._update_stats()
         self._refresh_stop_button_state()
         self._refresh_quote_sync_bar()
         self._save_state()
-        self.log(f"已派发 {len(valid)} 项并发识图任务（引擎={AI_ENGINES.get(self.cfg.ai_engine)}，并发={self.cfg.max_gemini_workers}）。")
+        if self._run_queue.is_paused():
+            self.log(f"队列当前已暂停，已将 {len(valid)} 项识图任务加入等待队列（恢复队列后自动派发）。")
+        else:
+            self.log(f"已派发 {len(valid)} 项并发识图任务（引擎={AI_ENGINES.get(self.cfg.ai_engine)}，并发={self.cfg.max_gemini_workers}）。")
 
     def _run_batch_analyze(self):
         checked = self._get_checked_tasks()
@@ -7608,6 +7666,76 @@ class MainWindow(QMainWindow):
     def _release_runnable(self, runnable):
         if runnable in self._active_runnables:
             self._active_runnables.remove(runnable)
+        q_key = self._runnable_queue_keys.pop(id(runnable), None)
+        if q_key is not None:
+            self._run_queue.mark_finished(q_key[0], q_key[1])
+            self._drain_run_queue()
+            self._refresh_queue_ui()
+
+    def _drain_run_queue(self) -> int:
+        if self._closing or not shiboken6.isValid(self):
+            return 0
+        max_workers = max(1, int(self.cfg.max_gemini_workers))
+        self.thread_pool.setMaxThreadCount(max_workers)
+        launched = self._run_queue.pop_ready(max_workers)
+        if not launched:
+            return 0
+        row_by_id = {t.task_id: r for r, t in enumerate(self.tasks)}
+        started_count = 0
+        for kind, tid, payload in launched:
+            t = self.task_map.get(tid)
+            if t is None:
+                self._run_queue.mark_finished(kind, tid)
+                continue
+            p_dict = payload if isinstance(payload, dict) else {}
+            cancel_ev = p_dict.get("cancel_event") or self._project_cancel_event
+            if kind == "ai":
+                bom_hint = self.bom_data.get(normalize_drawing_no(t.drawing_number))
+                prev_spec_obj: Optional[BlueprintSpec] = p_dict.get("previous_spec")
+                runnable = GeminiAnalyzeRunnable(
+                    dataclasses.replace(self.cfg),
+                    t.model_copy(deep=True),
+                    bom_hint=bom_hint,
+                    cancel_event=cancel_ev,
+                    repair_feedback=str(p_dict.get("repair_feedback") or ""),
+                    previous_spec=prev_spec_obj,
+                    previous_script=str(p_dict.get("previous_script") or ""),
+                    force_auto_build=bool(p_dict.get("force_auto_build", False)),
+                    ignore_global_cancel=True,
+                )
+                runnable.signals.started.connect(self._on_ai_started)
+                runnable.signals.progress.connect(self._on_ai_progress)
+                runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
+                runnable.signals.finished.connect(
+                    lambda _tid, sj, rot, val, scr, _r=runnable: self._handle_ai_finished(_r, _tid, sj, rot, val, scr)
+                )
+                runnable.signals.failed.connect(
+                    lambda _tid, err, _r=runnable: self._handle_ai_failed(_r, _tid, err)
+                )
+                runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+            else:
+                t.qa_status = "质检中..."
+                r_idx = row_by_id.get(t.task_id)
+                if r_idx is not None:
+                    self._populate_row(r_idx, t, keep_checked=True)
+                self._set_job_running("qa", t.task_id, "AI视觉对比质检中...", reset_start=True)
+                runnable = GeminiQARunnable(
+                    dataclasses.replace(self.cfg),
+                    t.model_copy(deep=True),
+                    cancel_event=cancel_ev,
+                    ignore_global_cancel=True,
+                )
+                runnable.signals.progress.connect(lambda _tid, msg: self._set_job_running("qa", _tid, msg))
+                runnable.signals.finished.connect(lambda _tid, rep, _r=runnable: self._handle_qa_finished(_r, _tid, rep))
+                runnable.signals.failed.connect(lambda _tid, err, _r=runnable: self._handle_qa_failed(_r, _tid, err))
+                runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+
+            runnable.setAutoDelete(False)
+            self._active_runnables.append(runnable)
+            self._runnable_queue_keys[id(runnable)] = (kind, tid)
+            self.thread_pool.start(runnable)
+            started_count += 1
+        return started_count
 
     def _record_runnable_usage(self, runnable, tid: str) -> None:
         usage = getattr(runnable, "last_usage", None)
@@ -7747,6 +7875,7 @@ class MainWindow(QMainWindow):
     ):
         if self._closing or not shiboken6.isValid(self):
             return
+        self._run_queue.mark_finished("ai", tid)
         if force_auto_build is None:
             is_qa_repair = tid in self._qa_repair_pending_build
             self._qa_repair_pending_build.discard(tid)
@@ -7803,6 +7932,7 @@ class MainWindow(QMainWindow):
     def _on_ai_failed(self, tid: str, err: str, *, is_qa_repair: Optional[bool] = None):
         if self._closing or not shiboken6.isValid(self):
             return
+        self._run_queue.mark_finished("ai", tid)
         if is_qa_repair is None:
             was_qa_repair = tid in self._qa_repair_pending_build
             self._qa_repair_pending_build.discard(tid)
@@ -7912,31 +8042,39 @@ class MainWindow(QMainWindow):
         if batch_cancel not in self._batch_cancel_events:
             self._batch_cancel_events.append(batch_cancel)
         for t in ready:
-            t.qa_status = "质检中..."
+            if self._run_queue.is_active("qa", t.task_id) or self._run_queue.is_pending("qa", t.task_id):
+                continue
+            prev_qa_status = t.qa_status
+            score, tier_lbl = self._estimate_task_complexity_and_tier(t, "analyze")
+            added = self._run_queue.enqueue(
+                "qa",
+                t.task_id,
+                {"cancel_event": batch_cancel, "prev_qa_status": prev_qa_status},
+                priority=10,
+                drawing_number=t.drawing_number,
+                part_name=t.part_name,
+                source_group=t.source_group,
+                complexity_score=score,
+                tier_label=tier_lbl,
+                detail="常规",
+            )
+            if not added:
+                continue
+            t.qa_status = "排队中"
             r = row_by_id.get(t.task_id)
             if r is not None:
                 self._populate_row(r, t, keep_checked=True)
-            self._set_job_running("qa", t.task_id, "AI视觉对比质检中...", reset_start=True)
-            runnable = GeminiQARunnable(
-                dataclasses.replace(self.cfg),
-                t.model_copy(deep=True),
-                cancel_event=batch_cancel,
-                ignore_global_cancel=True,
-            )
-            runnable.signals.progress.connect(lambda tid, msg: self._set_job_running("qa", tid, msg))
-            runnable.signals.finished.connect(lambda tid, rep, _r=runnable: self._handle_qa_finished(_r, tid, rep))
-            runnable.signals.failed.connect(lambda tid, err, _r=runnable: self._handle_qa_failed(_r, tid, err))
-            runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
-            runnable.setAutoDelete(False)
-            self._active_runnables.append(runnable)
-            self.thread_pool.start(runnable)
+        self._drain_run_queue()
         if self.current_task_id and self.current_task_id in self.task_map:
             self._show_task_details(self.task_map[self.current_task_id])
         self._update_stats()
         self._refresh_stop_button_state()
         self._refresh_quote_sync_bar()
         self._save_state()
-        self.log(f"已派发 {len(ready)} 项并发视觉质检任务。")
+        if self._run_queue.is_paused():
+            self.log(f"队列当前已暂停，已将 {len(ready)} 项视觉质检任务加入等待队列。")
+        else:
+            self.log(f"已派发 {len(ready)} 项并发视觉质检任务。")
 
     def _handle_qa_finished(self, runnable, tid: str, report: QAReport):
         self._release_runnable(runnable)
@@ -8063,37 +8201,35 @@ class MainWindow(QMainWindow):
         batch_cancel = self._project_cancel_event
         if batch_cancel not in self._batch_cancel_events:
             self._batch_cancel_events.append(batch_cancel)
-        self.thread_pool.setMaxThreadCount(max(1, self.cfg.max_gemini_workers))
-        bom_hint = self.bom_data.get(normalize_drawing_no(task.drawing_number))
-        runnable = GeminiAnalyzeRunnable(
-            dataclasses.replace(self.cfg),
-            task.model_copy(deep=True),
-            bom_hint=bom_hint,
-            cancel_event=batch_cancel,
-            repair_feedback=feedback,
-            previous_spec=task.get_spec(),
-            previous_script=task.custom_script,
-            force_auto_build=True,
-            ignore_global_cancel=True,
+        score, tier_lbl = self._estimate_task_complexity_and_tier(
+            task, "analyze", repair_feedback=feedback
         )
-        runnable.signals.started.connect(self._on_ai_started)
-        runnable.signals.progress.connect(self._on_ai_progress)
-        runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
-        runnable.signals.finished.connect(
-            lambda tid, sj, rot, val, scr, _r=runnable: self._handle_ai_finished(_r, tid, sj, rot, val, scr)
+        self._run_queue.enqueue(
+            "ai",
+            task.task_id,
+            {
+                "cancel_event": batch_cancel,
+                "repair_feedback": feedback,
+                "previous_spec": task.get_spec(),
+                "previous_script": task.custom_script,
+                "force_auto_build": True,
+            },
+            priority=5,
+            front=True,
+            drawing_number=task.drawing_number,
+            part_name=task.part_name,
+            source_group=task.source_group,
+            complexity_score=score,
+            tier_label=tier_lbl,
+            detail="返工纠错",
         )
-        runnable.signals.failed.connect(
-            lambda tid, err, _r=runnable: self._handle_ai_failed(_r, tid, err)
-        )
-        runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
-        runnable.setAutoDelete(False)
-        self._active_runnables.append(runnable)
-        self.thread_pool.start(runnable)
+        self._drain_run_queue()
         self._refresh_stop_button_state()
 
     def _on_qa_finished(self, tid: str, report: QAReport):
         if self._closing or not shiboken6.isValid(self):
             return
+        self._run_queue.mark_finished("qa", tid)
         t = self.task_map.get(tid)
         if not t:
             return
@@ -8146,14 +8282,20 @@ class MainWindow(QMainWindow):
                 report,
                 threshold=self.cfg.qa_pass_score_threshold,
                 mass_diff_pct=t.mass_diff_pct,
+                failed_boss_count=t.failed_boss_count,
                 failed_cut_count=t.failed_cut_count,
                 unconsumed_sketch_count=t.unconsumed_sketch_count,
             )
             if repair_action == "reannotate_2d":
+                s3_txt = str(report.geometry_3d_score) if report.geometry_3d_score is not None else "-"
+                if t.qa_repair_round >= 1:
+                    self.log(
+                        f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，2D 工程图已重出 1 轮，停止重复重出图。"
+                    )
+                    return
                 t.qa_repair_round += 1
                 t.qa_status = f"重出2D({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
                 self._refresh_task_row(tid)
-                s3_txt = str(report.geometry_3d_score) if report.geometry_3d_score is not None else "-"
                 self.log(
                     f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，仅对 2D 工程图执行第 {t.qa_repair_round} 轮重标注/重出图（跳过 3D 重建）。"
                 )
@@ -8175,6 +8317,7 @@ class MainWindow(QMainWindow):
     def _on_qa_failed(self, tid: str, err: str):
         if self._closing or not shiboken6.isValid(self):
             return
+        self._run_queue.mark_finished("qa", tid)
         self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
@@ -8665,6 +8808,7 @@ class MainWindow(QMainWindow):
             t.preview_3d_path = out.preview_3d_path
             t.preview_3d_back_path = str(getattr(out, "preview_3d_back_path", "") or "")
             t.preview_drw_path = out.preview_drw_path
+            t.failed_boss_count = int(getattr(out, "failed_boss_count", 0) or 0)
             t.failed_cut_count = int(getattr(out, "failed_cut_count", 0) or 0)
             t.unconsumed_sketch_count = int(getattr(out, "unconsumed_sketch_count", 0) or 0)
             t.calculated_mass_kg = out.calculated_mass_kg
@@ -8726,9 +8870,364 @@ class MainWindow(QMainWindow):
         self._refresh_task_row(tid)
         self.log(f"[SW失败] {t.drawing_number}: {err}")
 
+    def _is_any_queue_paused(self) -> bool:
+        sw_paused = (
+            callable(getattr(self.sw_worker, "is_builds_paused", None))
+            and bool(self.sw_worker.is_builds_paused())
+        )
+        return self._run_queue.is_paused() or sw_paused
+
+    def _estimate_task_complexity_and_tier(
+        self,
+        task: Optional[TaskRecord],
+        stage: str,
+        *,
+        repair_feedback: str = "",
+    ) -> Tuple[Optional[int], str]:
+        if task is None:
+            return None, ""
+        try:
+            if stage == "script":
+                spec = task.get_spec()
+                if spec is not None:
+                    eng = self.cfg.ai_engine
+                    dec = route_model_for_script(
+                        eng,
+                        self.cfg.timeout_ms,
+                        spec=spec,
+                        vector_summary=task.vector_summary,
+                        image_path=task.image_path,
+                    )
+                    configured_script_model = {
+                        "antigravity_cli": self.cfg.agy_script_model or self.cfg.agy_model,
+                        "gemini_api": self.cfg.gemini_model,
+                        "openai_api": self.cfg.openai_script_model or self.cfg.openai_model,
+                        "codex_cli": self.cfg.codex_script_model or self.cfg.codex_model,
+                    }.get(self.cfg.ai_engine, "")
+                    tier_lbl = (
+                        format_auto_tier_label(dec.tier, dec.model)
+                        if is_auto_model(configured_script_model)
+                        else ""
+                    )
+                    return dec.score, tier_lbl
+            raw_hint = self.bom_data.get(normalize_drawing_no(task.drawing_number))
+            bom_hint: Dict[str, Any] = dict(raw_hint) if isinstance(raw_hint, dict) else {}
+            if task.drawing_number and not bom_hint.get("drawing_number"):
+                bom_hint["drawing_number"] = task.drawing_number
+            if task.part_name and not bom_hint.get("part_name"):
+                bom_hint["part_name"] = task.part_name
+            if task.material and not bom_hint.get("material"):
+                bom_hint["material"] = task.material
+            if task.bom_weight_kg and not bom_hint.get("weight_kg"):
+                bom_hint["weight_kg"] = task.bom_weight_kg
+            dec = route_model_for_analyze(
+                self.cfg.ai_engine,
+                self.cfg.timeout_ms,
+                image_path=task.image_path,
+                bom_hint=bom_hint,
+                vector_summary=task.vector_summary,
+                repair_feedback=repair_feedback,
+                previous_spec=task.get_spec() if repair_feedback else None,
+            )
+            configured_model = {
+                "antigravity_cli": self.cfg.agy_model,
+                "gemini_api": self.cfg.gemini_model,
+                "openai_api": self.cfg.openai_model,
+                "codex_cli": self.cfg.codex_model,
+            }.get(self.cfg.ai_engine, "")
+            tier_lbl = format_auto_tier_label(dec.tier, dec.model) if is_auto_model(configured_model) else ""
+            return dec.score, tier_lbl
+        except Exception as exc:
+            logger.debug("Complexity estimation skipped for %s: %s", task.task_id, exc)
+            return None, ""
+
+    def _build_queue_snapshot(self) -> Tuple[List[QueueEntryView], bool]:
+        running: List[QueueEntryView] = []
+        queued: List[QueueEntryView] = []
+        for entry in self._run_queue.snapshot():
+            if entry.state == "running":
+                running.append(entry)
+            else:
+                queued.append(entry)
+
+        if callable(getattr(self.sw_worker, "list_queue_snapshot", None)):
+            try:
+                sw_rows = self.sw_worker.list_queue_snapshot()
+            except Exception as exc:
+                logger.debug("Failed reading SW queue snapshot: %s", exc)
+                sw_rows = []
+            for row in sw_rows:
+                tid = str(row.get("task_id") or "")
+                t_obj = self.task_map.get(tid)
+                dno = str(row.get("drawing_number") or (t_obj.drawing_number if t_obj else tid))
+                pname = str(row.get("part_name") or (t_obj.part_name if t_obj else ""))
+                sgrp = str(row.get("source_group") or (t_obj.source_group if t_obj else ""))
+                repair_mode = str(row.get("repair_mode") or "")
+                detail = "重出2D" if repair_mode == "reannotate_2d" else "常规"
+                score, tier_lbl = self._estimate_task_complexity_and_tier(t_obj, "script")
+                view = QueueEntryView(
+                    kind="sw",
+                    task_id=tid,
+                    drawing_number=dno,
+                    part_name=pname,
+                    source_group=sgrp,
+                    state="running" if row.get("state") == "running" else "queued",
+                    priority=int(row.get("priority") or 30),
+                    complexity_score=score,
+                    tier_label=tier_lbl,
+                    detail=detail,
+                )
+                if view.state == "running":
+                    running.append(view)
+                else:
+                    queued.append(view)
+
+        return running + queued, self._is_any_queue_paused()
+
+    def _refresh_queue_ui(self) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        entries, paused = self._build_queue_snapshot()
+        running_cnt = sum(1 for e in entries if e.state == "running")
+        waiting_cnt = sum(1 for e in entries if e.state == "queued")
+        has_any = running_cnt > 0 or waiting_cnt > 0
+
+        if hasattr(self, "btn_queue_mgr") and shiboken6.isValid(self.btn_queue_mgr):
+            if not has_any:
+                lbl = "任务队列"
+            elif paused:
+                lbl = f"任务队列 [已暂停·等{waiting_cnt}]"
+            else:
+                lbl = f"任务队列 (运行{running_cnt}·等{waiting_cnt})"
+            if self.btn_queue_mgr.text() != lbl:
+                self.btn_queue_mgr.setText(lbl)
+
+        if hasattr(self, "btn_pause_queue") and shiboken6.isValid(self.btn_pause_queue):
+            self.btn_pause_queue.setEnabled(has_any or paused)
+            p_lbl = "继续队列" if paused else "暂停队列"
+            if self.btn_pause_queue.text() != p_lbl:
+                self.btn_pause_queue.setText(p_lbl)
+                p = self._theme_palette
+                pq_icon = "play" if paused else "pause"
+                self.btn_pause_queue.setIcon(make_icon(pq_icon, p.text_secondary, disabled_color=p.text_disabled, size=14))
+
+        if self._queue_dialog is not None and shiboken6.isValid(self._queue_dialog) and self._queue_dialog.isVisible():
+            self._queue_dialog.refresh_queue()
+
+    def _open_task_queue_dialog(self) -> None:
+        if self._queue_dialog is None or not shiboken6.isValid(self._queue_dialog):
+            dlg = TaskQueueDialog(
+                snapshot_provider=self._build_queue_snapshot,
+                palette=self._theme_palette,
+                parent=self,
+            )
+            dlg.pause_toggled.connect(self._toggle_queue_pause)
+            dlg.promote_requested.connect(self._promote_queue_items)
+            dlg.move_requested.connect(self._move_queue_item)
+            dlg.remove_requested.connect(self._remove_queue_items)
+            dlg.sort_complexity_requested.connect(self._sort_queue_by_complexity)
+            dlg.clear_waiting_requested.connect(self._clear_waiting_queues)
+            dlg.stop_all_requested.connect(lambda: self._stop_queues())
+            dlg.locate_task_requested.connect(self._locate_task_by_id)
+            self._queue_dialog = dlg
+        self._queue_dialog.refresh_queue()
+        self._queue_dialog.show()
+        self._queue_dialog.raise_()
+        self._queue_dialog.activateWindow()
+
+    def _toggle_queue_pause(self) -> None:
+        should_pause = not self._is_any_queue_paused()
+        if should_pause:
+            self._run_queue.pause()
+            if callable(getattr(self.sw_worker, "pause_builds", None)):
+                self.sw_worker.pause_builds()
+            self.log("[队列控制] 已暂停所有等待队列派发（当前运行中的任务将继续完成）。")
+        else:
+            self._run_queue.resume()
+            if callable(getattr(self.sw_worker, "resume_builds", None)):
+                self.sw_worker.resume_builds()
+            self._drain_run_queue()
+            self.log("[队列控制] 已恢复任务队列派发。")
+        self._refresh_stop_button_state()
+
+    def _promote_queue_items(self, items: List[Tuple[str, str]]) -> None:
+        promoted = 0
+        for kind, tid in reversed(items):
+            if kind in ("ai", "qa"):
+                if self._run_queue.promote(kind, tid):
+                    promoted += 1
+            elif kind == "sw" and callable(getattr(self.sw_worker, "promote_pending_build", None)):
+                if self.sw_worker.promote_pending_build(tid):
+                    promoted += 1
+        if promoted:
+            self.log(f"[队列控制] 已将 {promoted} 项等待任务置顶优先。")
+        self._refresh_queue_ui()
+
+    def _move_queue_item(self, kind: str, tid: str, delta: int) -> None:
+        moved = False
+        if kind in ("ai", "qa"):
+            moved = self._run_queue.move(kind, tid, delta)
+        elif kind == "sw" and callable(getattr(self.sw_worker, "move_pending_build", None)):
+            moved = bool(self.sw_worker.move_pending_build(tid, delta))
+        if moved:
+            self._refresh_queue_ui()
+
+    def _restore_prior_qa_status(self, t: TaskRecord, prev_status: str = "") -> str:
+        cand = (prev_status or "").strip()
+        if cand and not any(k in cand for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
+            return cand
+        if t.qa_score is not None:
+            return f"通过({t.qa_score})" if t.qa_score >= self.cfg.qa_pass_score_threshold else f"未通过({t.qa_score})"
+        return "未质检"
+
+    def _restore_task_status_for_removed_queue_item(self, kind: str, tid: str, payload: Any = None) -> None:
+        t = self.task_map.get(tid)
+        if t is None:
+            return
+        if kind == "ai":
+            if not self._rollback_reanalyze_snapshot(t):
+                if not _restore_prior_complete_status_if_valid(t):
+                    t.analyze_status = "待识图"
+            if t.rework_pending or "自愈纠错" in (t.qa_status or ""):
+                t.rework_pending = False
+                self._qa_repair_pending_build.discard(tid)
+                t.qa_status = self._restore_prior_qa_status(t)
+        elif kind == "sw":
+            t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
+            if "重出2D" in (t.qa_status or "") or "自愈纠错" in (t.qa_status or ""):
+                t.qa_status = self._restore_prior_qa_status(t)
+        elif kind == "qa":
+            prev_qa = payload.get("prev_qa_status", "") if isinstance(payload, dict) else ""
+            t.qa_status = self._restore_prior_qa_status(t, str(prev_qa or ""))
+        self._refresh_task_row(tid, persist=False)
+
+    def _remove_queue_items(self, items: List[Tuple[str, str]]) -> None:
+        removed = 0
+        for kind, tid in items:
+            did_remove = False
+            removed_payload: Any = None
+            if kind in ("ai", "qa"):
+                removed_payload = self._run_queue.remove_pending(kind, tid)
+                did_remove = removed_payload is not None
+            elif kind == "sw" and callable(getattr(self.sw_worker, "remove_pending_build", None)):
+                did_remove = bool(self.sw_worker.remove_pending_build(tid))
+            if did_remove:
+                removed += 1
+                self._restore_task_status_for_removed_queue_item(kind, tid, removed_payload)
+        if removed:
+            self._schedule_save_state()
+            self.log(f"[队列控制] 已从等待队列移出 {removed} 项任务并恢复原状态。")
+        self._refresh_stop_button_state()
+
+    def _sort_queue_by_complexity(self, ascending: bool = True) -> None:
+        def _run_key(slot):
+            score = slot.complexity_score
+            if score is None:
+                score_est, _lbl = self._estimate_task_complexity_and_tier(self.task_map.get(slot.task_id), "analyze")
+                score = score_est if score_est is not None else 50
+            return (score, slot.enqueued_at)
+
+        ai_sorted = self._run_queue.sort_pending(_run_key, reverse=not ascending)
+        sw_sorted = 0
+        if callable(getattr(self.sw_worker, "list_queue_snapshot", None)) and callable(
+            getattr(self.sw_worker, "reorder_pending_builds", None)
+        ):
+            sw_pending = [r for r in self.sw_worker.list_queue_snapshot() if r.get("state") == "queued"]
+            scored_sw: List[Tuple[int, int, str]] = []
+            for idx, row in enumerate(sw_pending):
+                tid = str(row.get("task_id") or "")
+                sc, _lbl = self._estimate_task_complexity_and_tier(self.task_map.get(tid), "script")
+                scored_sw.append((sc if sc is not None else 50, idx, tid))
+            scored_sw.sort(key=lambda x: (x[0], x[1]), reverse=not ascending)
+            sw_sorted = int(self.sw_worker.reorder_pending_builds([x[2] for x in scored_sw]))
+        direction = "由简到难" if ascending else "由难到简"
+        self.log(f"[队列控制] 已按复杂度{direction}排序（AI/质检 {ai_sorted} 项，SW建模 {sw_sorted} 项）。")
+        self._refresh_queue_ui()
+
+    def _clear_waiting_queues(self) -> None:
+        removed_run = self._run_queue.clear_pending()
+        for kind, tid, payload in removed_run:
+            self._restore_task_status_for_removed_queue_item(kind, tid, payload)
+        removed_sw: List[str] = []
+        if callable(getattr(self.sw_worker, "clear_pending_builds_only", None)):
+            removed_sw = list(self.sw_worker.clear_pending_builds_only())
+            for tid in removed_sw:
+                self._restore_task_status_for_removed_queue_item("sw", tid)
+        total = len(removed_run) + len(removed_sw)
+        if total:
+            self._schedule_save_state()
+            self.log(f"[队列控制] 已清空 {total} 项等待排队任务（运行中的任务未受影响）。")
+        self._refresh_stop_button_state()
+
+    def _find_pending_queue_items_for_tasks(self, task_ids: Set[str]) -> List[Tuple[str, str]]:
+        items: List[Tuple[str, str]] = []
+        for entry in self._run_queue.snapshot():
+            if entry.state == "queued" and entry.task_id in task_ids:
+                items.append((entry.kind, entry.task_id))
+        if callable(getattr(self.sw_worker, "list_queue_snapshot", None)):
+            for row in self.sw_worker.list_queue_snapshot():
+                tid = str(row.get("task_id") or "")
+                if row.get("state") == "queued" and tid in task_ids:
+                    items.append(("sw", tid))
+        return items
+
+    def _enqueue_selected_priority(self, tasks: List[TaskRecord]) -> None:
+        to_ai: List[TaskRecord] = []
+        to_sw: List[TaskRecord] = []
+        for t in tasks:
+            if is_task_non_part(t):
+                continue
+            if not is_task_analyzed_complete(t) and t.image_path and os.path.exists(t.image_path):
+                to_ai.append(t)
+            elif t.get_spec() is not None:
+                to_sw.append(t)
+        if to_ai and self._check_engine_ready():
+            self._queues_cancelled = False
+            self._reset_project_cancel_for_new_run()
+            batch_cancel = self._project_cancel_event
+            if batch_cancel not in self._batch_cancel_events:
+                self._batch_cancel_events.append(batch_cancel)
+            for t in reversed(to_ai):
+                if self._run_queue.is_active("ai", t.task_id):
+                    continue
+                was_pending = self._run_queue.is_pending("ai", t.task_id)
+                score, tier_lbl = self._estimate_task_complexity_and_tier(t, "analyze")
+                added = self._run_queue.enqueue(
+                    "ai",
+                    t.task_id,
+                    {
+                        "cancel_event": batch_cancel,
+                        "repair_feedback": "",
+                        "force_auto_build": False,
+                        "previous_spec": None,
+                        "previous_script": "",
+                    },
+                    priority=0,
+                    front=True,
+                    drawing_number=t.drawing_number,
+                    part_name=t.part_name,
+                    source_group=t.source_group,
+                    complexity_score=score,
+                    tier_label=tier_lbl,
+                    detail="置顶优先",
+                )
+                if not added and not was_pending:
+                    continue
+                if added:
+                    self._snapshot_task_if_recoverable(t)
+                    t.analyze_status = "排队中"
+                    self._refresh_task_row(t.task_id, persist=False)
+            self._drain_run_queue()
+        if to_sw:
+            self._dispatch_sw(to_sw, high_priority=True)
+        self._refresh_stop_button_state()
+        self._schedule_save_state()
+
     def _stop_queues(self, reason: Optional[str] = None):
         self._queues_cancelled = True
         self._qa_repair_pending_build.clear()
+        self._run_queue.clear_all()
+        self._runnable_queue_keys.clear()
         self._pending_import_batches.clear()
         self._pending_import_scanned_dirs.clear()
         self._pending_import_extra_modified.clear()
@@ -8772,8 +9271,11 @@ class MainWindow(QMainWindow):
                         t.analyze_status = "待识图"
             if t.sw_status == "排队中":
                 t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
-            if any(k in t.qa_status for k in ("质检中", "等待AGY", "自愈纠错")):
-                t.qa_status = "未质检"
+            if any(k in t.qa_status for k in ("排队", "质检中", "等待AGY", "自愈纠错")):
+                if "自愈纠错" in t.qa_status:
+                    t.qa_status = "未质检"
+                else:
+                    t.qa_status = self._restore_prior_qa_status(t)
         self._rebuild_table()
         self._tick_running_progress()
         if reason:
@@ -9015,6 +9517,12 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._package_scope_generation += 1
         self._qa_repair_pending_build.clear()
+        self._run_queue.clear_all()
+        self._runnable_queue_keys.clear()
+        if self._queue_dialog is not None and shiboken6.isValid(self._queue_dialog):
+            self._queue_dialog.close()
+            self._queue_dialog.deleteLater()
+            self._queue_dialog = None
         self.bridge_timer.stop()
         self.activity_timer.stop()
         if hasattr(self, "_preview_debounce_timer"):

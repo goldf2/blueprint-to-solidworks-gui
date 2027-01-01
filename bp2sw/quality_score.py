@@ -217,6 +217,7 @@ def compute_task_quality_score(task: TaskRecord) -> QualityScoreResult:
                 raw_score -= float(warn_pen)
                 basis.append(f"识图警告 {len(spec.warnings)} 条 -{warn_pen}")
 
+        failed_bosses = max(0, int(getattr(task, "failed_boss_count", 0) or 0))
         failed_cuts = max(0, int(task.failed_cut_count or 0))
         unconsumed_sketches = max(0, int(task.unconsumed_sketch_count or 0))
 
@@ -243,13 +244,17 @@ def compute_task_quality_score(task: TaskRecord) -> QualityScoreResult:
                 raw_score -= 42.0
                 basis.append(f"重量偏差异常 {task.mass_diff_pct:+.1f}% (>50%) -42")
 
+        if failed_bosses > 0:
+            fb_pen = min(45, 15 * failed_bosses)
+            raw_score -= float(fb_pen)
+            basis.append(f"凸台拉伸失败 {failed_bosses} 处 -{fb_pen}")
         if failed_cuts > 0:
             fc_pen = min(30, 10 * failed_cuts)
             raw_score -= float(fc_pen)
             basis.append(f"切除特征失败 {failed_cuts} 处 -{fc_pen}")
-        elif mass_within_8pct:
+        elif failed_bosses == 0 and mass_within_8pct:
             raw_score += 3.0
-            basis.append("0 失败切除且重量偏差<=8% +3")
+            basis.append("0 失败切除/凸台且重量偏差<=8% +3")
 
         if unconsumed_sketches > 0:
             us_pen = min(20, 6 * unconsumed_sketches)

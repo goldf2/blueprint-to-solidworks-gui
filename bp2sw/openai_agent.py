@@ -36,6 +36,13 @@ from .antigravity_agent import (
     inline_json_schema,
 )
 from .config import AppConfig
+from .model_router import (
+    is_auto_model,
+    recommended_timeout_s_for_model,
+    resolve_model_for_tier,
+    route_model_for_analyze,
+    route_model_for_script,
+)
 from .gemini_agent import (
     BLUEPRINT_SYSTEM_PROMPT,
     CUSTOM_SCRIPT_SYSTEM_PROMPT,
@@ -548,7 +555,10 @@ class OpenAICompatibleAgent:
         return self.cfg.openai_script_model.strip() or self._model_for_analyze()
 
     def _model_for_qa(self) -> str:
-        return self.cfg.openai_qa_model.strip() or self._model_for_analyze()
+        raw = self.cfg.openai_qa_model.strip() or self._model_for_analyze()
+        if is_auto_model(raw):
+            return resolve_model_for_tier("openai_api", "fast")
+        return raw
 
     @staticmethod
     def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -709,7 +719,22 @@ class OpenAICompatibleAgent:
     ) -> Tuple[BlueprintSpec, int]:
         applied_rot = current_rotation_deg % 360
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
-        model = self._model_for_analyze()
+        raw_model = self._model_for_analyze()
+        if is_auto_model(raw_model):
+            decision = route_model_for_analyze(
+                "openai_api",
+                self.cfg.timeout_ms,
+                image_path=image_path,
+                bom_hint=bom_hint,
+                vector_summary=str((bom_hint or {}).get("vector_summary") or ""),
+                repair_feedback=repair_feedback,
+                previous_spec=previous_spec,
+            )
+            model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            model = raw_model
 
         def _call_once(rot_deg: int, stage: str) -> BlueprintSpec:
             self._check_cancelled(cancel_event)
@@ -780,7 +805,22 @@ class OpenAICompatibleAgent:
         if progress_cb:
             progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
 
-        model = self._model_for_script()
+        raw_model = self._model_for_script()
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "openai_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_error,
+                previous_code=previous_code,
+                image_path=image_path or "",
+            )
+            model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            model = raw_model
         image_pairs: List[Tuple[str, str]] = []
         has_full_img = False
         has_crop = False
@@ -1261,7 +1301,10 @@ class CodexCLIAgent:
         return self.cfg.codex_script_model.strip() or self.cfg.codex_model.strip()
 
     def _model_for_qa(self) -> str:
-        return self.cfg.codex_qa_model.strip() or self.cfg.codex_model.strip()
+        raw = self.cfg.codex_qa_model.strip() or self.cfg.codex_model.strip()
+        if is_auto_model(raw):
+            return ""
+        return raw
 
     def _build_codex_env(self) -> Dict[str, str]:
         env = os.environ.copy()
@@ -1332,10 +1375,13 @@ class CodexCLIAgent:
         model_name: str,
         work_dir: Path,
         cancel_event: Optional[threading.Event] = None,
+        timeout_floor_s: int = 0,
     ) -> dict:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
         effective_model = (model_name or "").strip()
+        if is_auto_model(effective_model):
+            effective_model = ""
         if effective_model and not _CODEX_SAFE_MODEL_RE.fullmatch(effective_model):
             raise ValueError(f"非法的 Codex 模型名称（仅允许字母、数字及 ._:/@-）：{effective_model!r}")
         exe = self.resolve_codex_binary(self.cfg.codex_cli_path)
@@ -1366,7 +1412,12 @@ class CodexCLIAgent:
             "-",
         ]
 
-        timeout_s = max(30.0, float(self.cfg.timeout_ms) / 1000.0)
+        timeout_s = max(
+            30.0,
+            float(self.cfg.timeout_ms) / 1000.0,
+            float(recommended_timeout_s_for_model(effective_model, self.cfg.timeout_ms)) if effective_model else 0.0,
+            float(timeout_floor_s or 0),
+        )
         codex_env = self._build_codex_env()
 
         cancelled_after_spawn = False
@@ -1469,7 +1520,24 @@ class CodexCLIAgent:
     ) -> Tuple[BlueprintSpec, int]:
         applied_rot = current_rotation_deg % 360
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
-        model = self._model_for_analyze()
+        raw_model = self._model_for_analyze()
+        timeout_floor_s = 0
+        if is_auto_model(raw_model):
+            decision = route_model_for_analyze(
+                "codex_cli",
+                self.cfg.timeout_ms,
+                image_path=image_path,
+                bom_hint=bom_hint,
+                vector_summary=str((bom_hint or {}).get("vector_summary") or ""),
+                repair_feedback=repair_feedback,
+                previous_spec=previous_spec,
+            )
+            model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            model = raw_model
 
         def _once(rot_deg: int, stage: str) -> BlueprintSpec:
             if self._is_cancelled(cancel_event):
@@ -1512,6 +1580,7 @@ class CodexCLIAgent:
                     model_name=model,
                     work_dir=tmp_dir,
                     cancel_event=cancel_event,
+                    timeout_floor_s=timeout_floor_s,
                 )
                 return BlueprintSpec.model_validate(data)
             finally:
@@ -1552,7 +1621,24 @@ class CodexCLIAgent:
         if progress_cb:
             progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
 
-        model = self._model_for_script()
+        raw_model = self._model_for_script()
+        timeout_floor_s = 0
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "codex_cli",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_error,
+                previous_code=previous_code,
+                image_path=image_path or "",
+            )
+            model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            model = raw_model
         tmp_dir = Path(tempfile.mkdtemp(prefix="bp2sw_codex_scr_"))
         try:
             imgs: List[str] = []
@@ -1599,6 +1685,7 @@ class CodexCLIAgent:
                 model_name=model,
                 work_dir=tmp_dir,
                 cancel_event=cancel_event,
+                timeout_floor_s=timeout_floor_s,
             )
             return CustomScriptResponse.model_validate(data)
         finally:

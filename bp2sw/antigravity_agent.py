@@ -31,7 +31,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .config import AVAILABLE_AGY_MODELS, AppConfig, atomic_write_text
+from .config import AVAILABLE_AGY_MODELS, DEFAULT_AGY_MODEL, AppConfig, atomic_write_text
+from .model_router import (
+    is_auto_model,
+    recommended_timeout_s_for_model,
+    route_model_for_analyze,
+    route_model_for_script,
+)
 from .image_utils import (
     compose_dual_3d_preview,
     compose_qa_comparison_sheet,
@@ -1078,6 +1084,7 @@ class AntigravityCLIAgent:
         agent_name: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
         model_override: Optional[str] = None,
+        timeout_floor_s: int = 0,
     ) -> dict:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
@@ -1100,6 +1107,8 @@ class AntigravityCLIAgent:
             effective_model = model_override.strip()
         else:
             effective_model = self.cfg.resolve_agy_model(for_script=False)
+        if is_auto_model(effective_model):
+            effective_model = DEFAULT_AGY_MODEL
         if effective_model:
             cmd.extend(["--model", effective_model])
         effort = (self.cfg.agy_effort or "").strip().lower()
@@ -1134,7 +1143,12 @@ class AntigravityCLIAgent:
             if d and os.path.isdir(d):
                 cmd.extend(["--add-dir", d])
 
-        timeout_s = max(240, int(self.cfg.timeout_ms / 1000))
+        timeout_s = max(
+            240,
+            int(self.cfg.timeout_ms / 1000),
+            recommended_timeout_s_for_model(effective_model, self.cfg.timeout_ms),
+            int(timeout_floor_s or 0),
+        )
         cwd = add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None
         max_retries = 2
         backoff_delays: Tuple[float, ...] = (1.5, 3.5)
@@ -1302,6 +1316,24 @@ class AntigravityCLIAgent:
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
         cleaned_feedback = (repair_feedback or "").strip()
 
+        raw_analyze_model = self.cfg.resolve_agy_model(for_script=False)
+        analyze_model_override: Optional[str] = None
+        analyze_timeout_floor_s = 0
+        if is_auto_model(raw_analyze_model):
+            decision = route_model_for_analyze(
+                "antigravity_cli",
+                self.cfg.timeout_ms,
+                image_path=image_path,
+                bom_hint=bom_hint,
+                vector_summary=str((bom_hint or {}).get("vector_summary") or ""),
+                repair_feedback=cleaned_feedback,
+                previous_spec=previous_spec,
+            )
+            analyze_model_override = decision.model
+            analyze_timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+
         def _once(rot: int, stage_label: str) -> BlueprintSpec:
             if progress_cb:
                 progress_cb(stage_label)
@@ -1375,13 +1407,20 @@ class AntigravityCLIAgent:
                     f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
                     f"{repair_block}"
                 )
+                run_agy_kwargs: Dict[str, object] = {
+                    "progress_cb": progress_cb,
+                    "agent_name": self.cfg.agy_agent,
+                    "cancel_event": cancel_event,
+                }
+                if analyze_model_override is not None:
+                    run_agy_kwargs["model_override"] = analyze_model_override
+                if analyze_timeout_floor_s > 0:
+                    run_agy_kwargs["timeout_floor_s"] = analyze_timeout_floor_s
                 data = self._run_agy(
                     prompt,
                     spec_schema,
                     [str(dirs["tmp"])],
-                    progress_cb=progress_cb,
-                    agent_name=self.cfg.agy_agent,
-                    cancel_event=cancel_event,
+                    **run_agy_kwargs,  # type: ignore[arg-type]
                 )
                 return BlueprintSpec.model_validate(data)
             finally:
@@ -1478,19 +1517,46 @@ class AntigravityCLIAgent:
                 "3. 画半圆弧槽或圆弧请优先使用 sm.Create3PointArc(x1, y1, 0, x2, y2, 0, xm, ym, 0)（起点、终点、弧上中点），绝对不要反转方向！\n"
                 "4. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
                 "5. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
-                "6. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
-                "7. 请同步在提交 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。\n"
-                "8. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation、python_code、drawing_annotations 与 drawing_views（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
+                "6. 基准面坐标系与禁止 SelectByRay：严禁调用 `SelectByRay` 选任意实体面直接草绘孔或凸台（反向实体面局部坐标轴与标准基准面相反，极易把孔画到实体外空气中导致悬空）；统一在三大标准基准面或用 `fm.InsertRefPlane(8 / 264, dist_m, 0, 0, 0, 0)` 偏置标准基准面上草绘。三大标准基准面草图局部 `(u, v)` 与模型 `(X, Y, Z)` 精确对照：\n"
+                "   - `前视基准面` (XY): `u = +X, v = +Y, +Normal = +Z`\n"
+                "   - `上视基准面` (XZ): `u = +X, v = -Z, +Normal = +Y`（注意局部 `v` 轴指向模型 `-Z`！）\n"
+                "   - `右视基准面` (YZ): `u = -Z, v = +Y, +Normal = +X`（注意局部 `u` 轴指向模型 `-Z`！）\n"
+                "7. 钣金/薄板接缝防零厚度：相邻折板/补强板与主壳交接处请重叠 `0.1~0.5mm` 或保证实体面重合，避免仅边线接触触发零厚度拉伸失败。\n"
+                "8. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
+                "9. 请同步在提交 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。\n"
+                "10. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation、python_code、drawing_annotations 与 drawing_views（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
                 f"{img_note}{vec_block}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
+            raw_script_model = self.cfg.resolve_agy_model(for_script=True)
+            script_model_override: str = raw_script_model
+            script_timeout_floor_s = 0
+            if is_auto_model(raw_script_model):
+                decision = route_model_for_script(
+                    "antigravity_cli",
+                    self.cfg.timeout_ms,
+                    spec=spec,
+                    vector_summary=vector_summary,
+                    previous_error=previous_error,
+                    previous_code=previous_code,
+                    image_path=image_path or "",
+                )
+                script_model_override = decision.model
+                script_timeout_floor_s = decision.timeout_floor_s
+                if progress_cb:
+                    progress_cb(decision.summary_line())
+            script_run_kwargs: Dict[str, object] = {
+                "progress_cb": progress_cb,
+                "agent_name": self.cfg.agy_script_agent,
+                "cancel_event": cancel_event,
+                "model_override": script_model_override,
+            }
+            if script_timeout_floor_s > 0:
+                script_run_kwargs["timeout_floor_s"] = script_timeout_floor_s
             data = self._run_agy(
                 prompt,
                 script_schema,
                 add_dirs,
-                progress_cb=progress_cb,
-                agent_name=self.cfg.agy_script_agent,
-                cancel_event=cancel_event,
-                model_override=self.cfg.resolve_agy_model(for_script=True),
+                **script_run_kwargs,  # type: ignore[arg-type]
             )
             return CustomScriptResponse.model_validate(data)
         finally:
