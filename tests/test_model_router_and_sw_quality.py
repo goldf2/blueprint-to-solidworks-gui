@@ -781,7 +781,8 @@ class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
                 drawing_number="D-01",
                 image_path=str(img),
                 mass_diff_pct=1.0,
-                qa_repair_round=1,
+                qa_repair_round=0,
+                qa_reannotate_round=1,
             )
             fake_win = MagicMock()
             fake_win._closing = False
@@ -809,7 +810,8 @@ class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
             )
             MainWindow._on_qa_finished(fake_win, "t1", report)
             fake_win._dispatch_sw.assert_not_called()
-            self.assertEqual(task.qa_repair_round, 1)
+            self.assertEqual(task.qa_reannotate_round, 1)
+            self.assertEqual(task.qa_repair_round, 0)
             self.assertTrue(any("2D 工程图已重出 1 轮，停止重复重出图" in ln for ln in logged))
 
     def test_sw_remote_carries_failed_boss_fields(self):
@@ -841,6 +843,97 @@ class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
             self.assertEqual(got.failed_feature_details, ["凸台拉伸失败: B1", "贯穿切除失败: C1"])
         finally:
             srv.stop()
+
+    def test_sheet_size_regex_matches_basename_only(self):
+        score_dir, _tier_dir, reasons_dir, _esc_dir = assess_analyze_complexity(
+            image_path=r"C:\A3_archive\A1_folder\bolt.png",
+        )
+        self.assertFalse(any("图幅" in r for r in reasons_dir))
+
+        score_file, _tier_file, reasons_file, _esc_file = assess_analyze_complexity(
+            image_path=r"C:\archive\A3_housing.png",
+        )
+        self.assertTrue(any("图幅A3" in r for r in reasons_file))
+        self.assertEqual(score_file, score_dir + 15)
+
+    def test_auto_model_routing_openai_codex_gemini_and_qa_sanitization(self):
+        from bp2sw.gemini_agent import GeminiBlueprintAgent
+        from bp2sw.openai_agent import CodexCLIAgent, OpenAICompatibleAgent
+
+        simple_spec = BlueprintSpec(
+            drawing_number="S-01",
+            part_name="平板",
+            category="custom_script",
+            custom_geometry_summary="平板 40x20x5",
+        )
+        heavy_spec = BlueprintSpec(
+            drawing_number="H-01",
+            part_name="本台床身木模",
+            category="custom_script",
+            custom_geometry_summary="铸件多腔斜筋阶梯轴承孔" * 30,
+            recommended_sheet_size="A3",
+            drawing_views=DrawingViewPlan(need_top_view=True, need_side_view=True, need_section_aa=True),
+            machining_features={"hole_count": 16, "tapped_count": 6, "blank_type": "铸件"},
+            blueprint_weight_kg=80.0,
+        )
+
+        # Tier mapping & escalation across openai_api, codex_cli, gemini_api
+        for engine, expected_fast, expected_balanced, expected_high in (
+            ("openai_api", "gpt-4.1-mini", "gpt-5.2", "gpt-5.4"),
+            ("codex_cli", "gpt-5.2", "gpt-5.3-codex", "gpt-5.4"),
+            ("gemini_api", "gemini-helium", "gemini-4-carbon", "gemini-4-neon"),
+        ):
+            d_fast = route_model_for_analyze(engine, image_path="bolt.png", bom_hint={"part_name": "垫片"})
+            self.assertEqual(d_fast.tier, "fast")
+            self.assertEqual(d_fast.model, expected_fast)
+            self.assertFalse(d_fast.escalated)
+
+            d_esc = route_model_for_analyze(
+                engine,
+                image_path="bolt.png",
+                bom_hint={"part_name": "垫片"},
+                repair_feedback="漏标孔径",
+            )
+            self.assertEqual(d_esc.tier, "balanced")
+            self.assertEqual(d_esc.model, expected_balanced)
+            self.assertTrue(d_esc.escalated)
+
+            d_high = route_model_for_script(engine, spec=heavy_spec)
+            self.assertEqual(d_high.tier, "high")
+            self.assertEqual(d_high.model, expected_high)
+
+            d_s_esc = route_model_for_script(engine, spec=simple_spec, previous_error="rebuild failed")
+            self.assertEqual(d_s_esc.tier, "balanced")
+            self.assertEqual(d_s_esc.model, expected_balanced)
+            self.assertTrue(d_s_esc.escalated)
+
+        # QA "auto" sanitization
+        oai_agent = OpenAICompatibleAgent(AppConfig(ai_engine="openai_api", openai_model="auto", openai_qa_model="auto"))
+        self.assertEqual(oai_agent._model_for_qa(), "gpt-4.1-mini")
+
+        codex_agent = CodexCLIAgent(AppConfig(ai_engine="codex_cli", codex_model="auto", codex_qa_model="auto"))
+        self.assertEqual(codex_agent._model_for_qa(), "")
+
+        # GeminiBlueprintAgent.qa_compare_drawing sanitizes qa_model="auto" -> "gemini-helium"
+        with tempfile.TemporaryDirectory() as tmp:
+            from PIL import Image
+
+            p_img = Path(tmp) / "orig.png"
+            p_drw = Path(tmp) / "drw.png"
+            Image.new("RGB", (8, 8), "white").save(p_img)
+            Image.new("RGB", (8, 8), "white").save(p_drw)
+            fake_interaction = MagicMock()
+            fake_interaction.output_text = QAReport(passed=True, score=95, summary="ok").model_dump_json()
+            fake_interaction.usage = None
+            fake_client = MagicMock()
+            fake_client.interactions.create.return_value = fake_interaction
+            gem_agent = GeminiBlueprintAgent(
+                AppConfig(ai_engine="gemini_api", gemini_api_key="test-key", gemini_model="auto", qa_model="auto")
+            )
+            with patch.object(gem_agent, "_build_client", return_value=fake_client):
+                rep = gem_agent.qa_compare_drawing(str(p_img), 0, str(p_drw), spec=simple_spec)
+            self.assertTrue(rep.passed)
+            self.assertEqual(fake_client.interactions.create.call_args.kwargs["model"], "gemini-helium")
 
 
 if __name__ == "__main__":

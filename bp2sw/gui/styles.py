@@ -515,16 +515,29 @@ QToolBar {{
 }}
 
 QToolBar#mainToolBar {{
-    padding: 4px 6px;
-    spacing: 4px;
+    padding: 3px 4px;
+    spacing: 3px;
 }}
 
 QToolBar#mainToolBar QToolButton, QToolBar#mainToolBar QPushButton {{
-    padding: 4px 7px;
+    padding: 3px 4px;
 }}
 
 QToolBar#mainToolBar QToolButton[popupMode="1"] {{
-    padding-right: 22px;
+    padding-right: 16px;
+}}
+
+QToolBar#mainToolBar QToolButton::menu-button {{
+    width: 15px;
+}}
+
+QToolBar#mainToolBar QComboBox {{
+    padding: 3px 5px;
+}}
+
+QToolBar#mainToolBar::separator {{
+    width: 1px;
+    margin: 4px 1px;
 }}
 
 QToolBar::separator {{

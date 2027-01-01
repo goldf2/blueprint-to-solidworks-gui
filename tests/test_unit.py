@@ -11295,13 +11295,13 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         win._run_single_sw()
                         self.assertEqual(t.qa_repair_round, 0)
 
-                        # 7) Stop queues cleans up in-flight QA repair state & resets 自愈纠错 status
+                        # 7) Stop queues cleans up in-flight QA repair state & restores prior QA status
                         win._on_qa_finished("t_cl", QAReport(passed=False, score=60, summary="偏小", issues=[]))
                         self.assertEqual(t.qa_repair_round, 1)
                         self.assertIn("t_cl", win._qa_repair_pending_build)
                         win._stop_queues()
                         self.assertEqual(win._qa_repair_pending_build, set())
-                        self.assertEqual(t.qa_status, "未质检")
+                        self.assertEqual(t.qa_status, "未通过(60)")
 
                         # 8) Manual _dispatch_analyze and _run_batch_sw reset qa_repair_round to 0
                         t.qa_repair_round = 2
@@ -11550,7 +11550,7 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertEqual(len(started_runnables), count_before)
                         self.assertEqual(len(win.sw_worker.build_calls), builds_before)
                         self.assertEqual(t.get_spec().category, "plate_with_holes")
-                        self.assertEqual(t.qa_status, "未质检")
+                        self.assertEqual(t.qa_status, "未通过(66)")
                         self.assertTrue(win._project_cancel_event.is_set())
 
                         # Even a direct _on_qa_finished while _queues_cancelled=True must NOT launch repair or reset cancel
@@ -26207,7 +26207,7 @@ class TestV132Stage2UnifiedPolishAnd2DEngine(unittest.TestCase):
     def test_rebuild_drawing_only_direct_open_cleanup_and_missing_file(self):
         from bp2sw.config import AppConfig
         from bp2sw.schemas import BlueprintSpec
-        from bp2sw.sw_engine import SolidWorksEngine
+        from bp2sw.sw_engine import NonPartDrawingError, SolidWorksEngine
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -26231,6 +26231,17 @@ class TestV132Stage2UnifiedPolishAnd2DEngine(unittest.TestCase):
             )
             eng = SolidWorksEngine(cfg, manage_com=False)
 
+            # Non-part spec must fail fast BEFORE calling ensure_connected()
+            np_spec = BlueprintSpec(
+                drawing_number="NP-01",
+                part_name="装配总图",
+                category="non_part_drawing",
+            )
+            with patch.object(eng, "ensure_connected") as mock_conn:
+                with self.assertRaises(NonPartDrawingError):
+                    eng.rebuild_drawing_only(prt, np_spec, out_drw, out_pdf, out_dwg, prev_drw)
+                mock_conn.assert_not_called()
+
             with self.assertRaises(FileNotFoundError):
                 eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
 
@@ -26249,14 +26260,25 @@ class TestV132Stage2UnifiedPolishAnd2DEngine(unittest.TestCase):
             mock_sw = MagicMock()
             mock_sw.RevisionNumber = "34.0.0"
             mock_sw.GetDocuments.return_value = []
+            mock_sw.GetOpenDocumentByName.return_value = None
             mock_sw.OpenDoc6.return_value = mock_doc
             mock_sw.CloseDoc.side_effect = lambda title: closed_titles.append(title)
             eng.sw = mock_sw
 
-            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)) as mock_drw:
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)) as mock_drw, \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
                 out = eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
 
             mock_drw.assert_called_once()
+            # Must open with Silent (1) | ReadOnly (2) = 3
+            self.assertEqual(mock_sw.OpenDoc6.call_args.args[1], 1)
+            self.assertEqual(mock_sw.OpenDoc6.call_args.args[2], 3)
+            mock_hp.assert_called_once()
+            mock_hs.assert_called_once()
+            mock_hu.assert_called_once()
             self.assertEqual(out.part_path, str(prt))
             self.assertEqual(out.drawing_path, str(out_drw))
             self.assertEqual(out.pdf_path, str(out_pdf))
@@ -26264,11 +26286,54 @@ class TestV132Stage2UnifiedPolishAnd2DEngine(unittest.TestCase):
             self.assertAlmostEqual(out.calculated_mass_kg, 0.312, places=3)
             self.assertEqual(closed_titles, ["P-01.SLDPRT"])
 
-            # Pre-existing open doc MUST NOT be closed
+            # Pre-existing open doc via GetDocuments MUST NOT be mutated or closed
             closed_titles.clear()
             mock_sw.GetDocuments.return_value = [mock_doc]
-            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)):
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)), \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
                 eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+            mock_hp.assert_not_called()
+            mock_hs.assert_not_called()
+            mock_hu.assert_not_called()
+            self.assertEqual(closed_titles, [])
+
+            # Pre-existing open doc via GetOpenDocumentByName MUST NOT be mutated or closed
+            closed_titles.clear()
+            mock_sw.GetDocuments.return_value = []
+            mock_sw.GetOpenDocumentByName.return_value = mock_doc
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)), \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
+                eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+            mock_hp.assert_not_called()
+            mock_hs.assert_not_called()
+            mock_hu.assert_not_called()
+            self.assertEqual(closed_titles, [])
+
+            # Pre-existing open doc via OpenDoc6 warns & 128 (swFileLoadWarning_AlreadyOpen)
+            closed_titles.clear()
+            mock_sw.GetDocuments.return_value = []
+            mock_sw.GetOpenDocumentByName.return_value = None
+
+            def _open_with_warn(_p, _t, _opt, _cfg, _e, warns_var):
+                warns_var.value = 128
+                return mock_doc
+
+            mock_sw.OpenDoc6.side_effect = _open_with_warn
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)), \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
+                eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+            mock_hp.assert_not_called()
+            mock_hs.assert_not_called()
+            mock_hu.assert_not_called()
             self.assertEqual(closed_titles, [])
 
     def test_classify_qa_repair_action_and_needs_qa_repair_compat(self):
@@ -27302,6 +27367,389 @@ class TestV132Stage2UnifiedPolishAnd2DEngine(unittest.TestCase):
             self.assertFalse(_should_skip_redundant_assoc_callout(item_y, cnt, bbox))
             self.assertFalse(_should_skip_redundant_assoc_callout(item_x_bare, cnt, bbox))
             self.assertFalse(_should_skip_redundant_assoc_callout(item_z, cnt, bbox))
+
+
+class TestV133Rc4P0P1Fixes(unittest.TestCase):
+    """Zero-COM unit tests for P0/P1 fixes (redraw-only, smart QA skip, live-session safety, queue cancel, reannotate round)."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started_patches = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started_patches.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                auto_check_updates=False,
+                sw_parallel_workers=4,
+                export_slddrw=True,
+                export_pdf=True,
+                export_dwg=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started_patches):
+                p.stop()
+            raise
+        win._p_patches = tuple(started_patches)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_redraw_button_placement_counts_and_qa_not_passed_check(self):
+        from PySide6.QtCore import Qt
+        from bp2sw.schemas import BlueprintSpec, TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                tb_actions = win.main_toolbar.actions()
+                tb_widgets = [win.main_toolbar.widgetForAction(a) for a in tb_actions]
+                idx_sw = tb_widgets.index(win.btn_sw_batch)
+                idx_rd = tb_widgets.index(win.btn_redrw_batch)
+                self.assertEqual(idx_rd, idx_sw + 1)
+
+                # Verify 任务(&T) menu has the redraw-only action
+                task_menu = next(
+                    a.menu() for a in win.menuBar().actions() if a.text() == "任务(&T)"
+                )
+                task_labels = [a.text() for a in task_menu.actions()]
+                self.assertIn("仅重出工程图（复用3D·0 Token）", task_labels)
+
+                spec = BlueprintSpec(drawing_number="D-1", part_name="块", category="custom_script")
+                prt = root / "D-1.SLDPRT"
+                prt.write_bytes(b"prt")
+                img = root / "D-1.png"
+                img.write_bytes(b"png")
+
+                t_pass = TaskRecord(
+                    task_id="t_pass", drawing_number="D-1", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    sw_status="完成", qa_status="通过(92)",
+                )
+                t_fail = TaskRecord(
+                    task_id="t_fail", drawing_number="D-2", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    sw_status="完成", qa_status="未通过(65)",
+                )
+                t_none = TaskRecord(
+                    task_id="t_none", drawing_number="D-3", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path="",
+                    sw_status="完成", qa_status="未质检",
+                )
+                t_skip = TaskRecord(
+                    task_id="t_skip", drawing_number="D-4", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    sw_status="已跳过(非零件)", qa_status="未质检",
+                )
+                t_np = TaskRecord(
+                    task_id="t_np", drawing_number="D-5", image_path=str(img),
+                    manual_non_part=True, part_path=str(prt),
+                    sw_status="完成", qa_status="未质检",
+                )
+                win.tasks = [t_pass, t_fail, t_none, t_skip, t_np]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                win._batch_check("all")
+                self.assertEqual(win.btn_redrw_batch.text(), "重出图 (2)")
+
+                win._batch_check("qa_not_passed")
+                states = {
+                    win.tasks[r].task_id: win.tbl.item(r, 0).checkState() == Qt.CheckState.Checked
+                    for r in range(len(win.tasks))
+                }
+                self.assertEqual(
+                    states,
+                    {"t_pass": False, "t_fail": True, "t_none": True, "t_skip": False, "t_np": False},
+                )
+            finally:
+                self._close_window(win)
+
+    def test_run_batch_redraw_only_and_batch_qa_smart_split_and_fail_closed(self):
+        from PySide6.QtWidgets import QMessageBox
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.schemas import BlueprintSpec, TaskRecord
+
+        class _FakeMsgBox:
+            Icon = QMessageBox.Icon
+            ButtonRole = QMessageBox.ButtonRole
+            click_index = 0  # 0=btn_first, 1=btn_second, 2=cancel, None=X close
+
+            def __init__(self, *_a, **_kw):
+                self._buttons = []
+                self._clicked = None
+
+            def setIcon(self, *_a): pass
+            def setWindowTitle(self, *_a): pass
+            def setText(self, *_a): pass
+            def setDefaultButton(self, *_a): pass
+            def setEscapeButton(self, *_a): pass
+
+            def addButton(self, text, role):
+                btn = (text, role)
+                self._buttons.append(btn)
+                return btn
+
+            def exec(self):
+                idx = _FakeMsgBox.click_index
+                self._clicked = self._buttons[idx] if (idx is not None and 0 <= idx < len(self._buttons)) else None
+                return 0
+
+            def clickedButton(self):
+                return self._clicked
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                spec = BlueprintSpec(drawing_number="R-1", part_name="件", category="custom_script")
+                prt = root / "R-1.SLDPRT"
+                prt.write_bytes(b"prt")
+                img = root / "R-1.png"
+                img.write_bytes(b"png")
+                drw_png = root / "R-1_drw.png"
+                drw_png.write_bytes(b"png")
+
+                t_pass = TaskRecord(
+                    task_id="p1", drawing_number="R-1", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    preview_drw_path=str(drw_png), sw_status="完成",
+                    qa_status="通过(95)", qa_repair_round=2, qa_reannotate_round=1, rework_pending=True,
+                )
+                t_fail = TaskRecord(
+                    task_id="f1", drawing_number="R-2", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    preview_drw_path=str(drw_png), sw_status="完成",
+                    qa_status="未通过(60)", qa_repair_round=2, qa_reannotate_round=1, rework_pending=True,
+                )
+                win.tasks = [t_pass, t_fail]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+                win._batch_check("all")
+
+                # 1) Disabled export formats block redraw
+                win.cfg.export_slddrw = False
+                win.cfg.export_pdf = False
+                win.cfg.export_dwg = False
+                with patch.object(QMessageBox, "information") as mock_info, \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_info.assert_called_once()
+                    mock_sw.assert_not_called()
+                win.cfg.export_slddrw = True
+                win.cfg.export_pdf = True
+
+                # 2) Mixed redraw: X close fails closed
+                _FakeMsgBox.click_index = None
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_sw.assert_not_called()
+                self.assertEqual(t_pass.qa_repair_round, 2)
+                self.assertEqual(t_fail.qa_repair_round, 2)
+
+                # 3) Mixed redraw: default button dispatches ONLY need_redraw and leaves passed item untouched
+                _FakeMsgBox.click_index = 0
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_sw.assert_called_once_with([t_fail], high_priority=False, repair_mode="reannotate_2d")
+                self.assertEqual(t_pass.qa_repair_round, 2)
+                self.assertEqual(t_pass.qa_reannotate_round, 1)
+                self.assertTrue(t_pass.rework_pending)
+                self.assertEqual(t_fail.qa_repair_round, 0)
+                self.assertEqual(t_fail.qa_reannotate_round, 0)
+                self.assertFalse(t_fail.rework_pending)
+
+                # 4) All passed redraw defaults to No
+                win.tasks = [t_pass]
+                win.task_map = {t_pass.task_id: t_pass}
+                win._rebuild_table()
+                win._batch_check("all")
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as mock_q, \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_q.assert_called_once()
+                    self.assertEqual(mock_q.call_args.args[4], QMessageBox.StandardButton.No)
+                    mock_sw.assert_not_called()
+
+                # 5) Zero passed single item dispatches directly without confirmation
+                win.tasks = [t_fail]
+                win.task_map = {t_fail.task_id: t_fail}
+                win._rebuild_table()
+                win._batch_check("all")
+                with patch.object(QMessageBox, "question") as mock_q, \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_q.assert_not_called()
+                    mock_sw.assert_called_once_with([t_fail], high_priority=False, repair_mode="reannotate_2d")
+
+                # 6) _run_batch_qa mixed smart split + X fail-closed
+                win.tasks = [t_pass, t_fail]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+                win._batch_check("all")
+                _FakeMsgBox.click_index = None
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_qa") as mock_qa:
+                    win._run_batch_qa()
+                    mock_qa.assert_not_called()
+
+                _FakeMsgBox.click_index = 0
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_qa") as mock_qa:
+                    win._run_batch_qa()
+                    mock_qa.assert_called_once_with([t_fail])
+
+                _FakeMsgBox.click_index = 1
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_qa") as mock_qa:
+                    win._run_batch_qa()
+                    mock_qa.assert_called_once_with([t_pass, t_fail])
+            finally:
+                self._close_window(win)
+
+    def test_sw_conn_pool_display_drawing_only_finish_stop_manual_pass_and_decoupled_reannotate(self):
+        from bp2sw.schemas import BlueprintSpec, QAIssue, QAReport, TaskRecord
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                # 1) _on_sw_connection_changed updates [并发 1/4 实例] and resets on disconnect
+                win.sw_worker.ready_worker_count = MagicMock(return_value=1)
+                win._on_sw_connection_changed(True, "已连接 SolidWorks 2026")
+                self.assertEqual(win._sw_target_workers, 4)
+                self.assertEqual(win._sw_ready_workers, 1)
+                self.assertIn("[并发 1/4 实例]", win.btn_sw_status.text())
+
+                win._on_sw_connection_changed(False, "未连接")
+                self.assertEqual(win._sw_ready_workers, 0)
+                self.assertFalse(win._sw_aux_fallback)
+
+                # 2) _on_sw_finished with drawing_only=True preserves 3D fields & resets failed QA to 待复检
+                t_fail = TaskRecord(
+                    task_id="tf", drawing_number="F-1", image_path="",
+                    part_path="orig.SLDPRT", step_path="orig.STEP",
+                    preview_3d_path="orig_3d.png", custom_script="# keep",
+                    qa_status="未通过(60)", qa_last_issues="缺尺寸",
+                )
+                t_pass = TaskRecord(
+                    task_id="tp", drawing_number="P-1", image_path="",
+                    part_path="p.SLDPRT", step_path="p.STEP",
+                    preview_3d_path="p_3d.png", custom_script="# keep2",
+                    qa_status="通过(92)", qa_last_issues="",
+                )
+                win.tasks = [t_fail, t_pass]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                out_drw = BuildOutput(
+                    part_path="orig.SLDPRT", step_path="", drawing_path="new.SLDDRW",
+                    pdf_path="new.pdf", dwg_path="", preview_3d_path="",
+                    preview_drw_path="new_drw.png", calculated_mass_kg=1.2,
+                    features=["Boss1"], log_lines=[], drawing_only=True,
+                )
+                win.cfg.auto_qa_after_sw = False
+                win._on_sw_finished("tf", out_drw, "")
+                self.assertEqual(t_fail.part_path, "orig.SLDPRT")
+                self.assertEqual(t_fail.step_path, "orig.STEP")
+                self.assertEqual(t_fail.preview_3d_path, "orig_3d.png")
+                self.assertEqual(t_fail.custom_script, "# keep")
+                self.assertEqual(t_fail.qa_status, "待复检")
+                self.assertEqual(t_fail.qa_last_issues, "")
+
+                win._on_sw_finished("tp", out_drw, "")
+                self.assertEqual(t_pass.qa_status, "通过(92)")
+
+                # 3) _stop_queues preserves 通过(人工) across QA and repair/reannotate cancellations
+                t_m1 = TaskRecord(task_id="m1", drawing_number="M-1", image_path="", qa_status="通过(人工)")
+                win._remember_prior_qa_status(t_m1)
+                t_m1.qa_status = "质检中..."
+
+                t_m2 = TaskRecord(task_id="m2", drawing_number="M-2", image_path="", qa_status="通过(人工)")
+                win._remember_prior_qa_status(t_m2)
+                t_m2.qa_status = "自愈纠错(1)"
+
+                t_m3 = TaskRecord(
+                    task_id="m3", drawing_number="M-3", image_path="",
+                    qa_status="重出2D(1/1)", qa_summary="旧摘要\n[人工复核] 已手动标记通过。",
+                )
+                win.tasks = [t_m1, t_m2, t_m3]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+                win._stop_queues()
+                self.assertEqual(t_m1.qa_status, "通过(人工)")
+                self.assertEqual(t_m2.qa_status, "通过(人工)")
+                self.assertEqual(t_m3.qa_status, "通过(人工)")
+
+                # 4) qa_reannotate_round is decoupled from qa_repair_round
+                img = root / "bp.png"
+                img.write_bytes(b"png")
+                spec = BlueprintSpec(drawing_number="DEC-1", part_name="件", category="custom_script")
+                t_dec = TaskRecord(
+                    task_id="dec", drawing_number="DEC-1", image_path=str(img),
+                    spec_json=spec.model_dump_json(), mass_diff_pct=0.5,
+                    qa_repair_round=0, qa_reannotate_round=0,
+                )
+                win.tasks = [t_dec]
+                win.task_map = {"dec": t_dec}
+                win.cfg.auto_qa_after_sw = True
+                win.cfg.auto_qa_repair_rounds = 2
+                win.cfg.qa_pass_score_threshold = 85
+                win._queues_cancelled = False
+                win._project_cancel_event.clear()
+                rep_2d = QAReport(
+                    passed=False, score=70, geometry_3d_score=93, drawing_2d_score=50,
+                    summary="2D漏标", issues=[QAIssue(severity="warning", category="drawing_2d", description="漏标")],
+                )
+                rep_3d = QAReport(
+                    passed=False, score=55, geometry_3d_score=40, drawing_2d_score=70,
+                    summary="3D缺孔", issues=[QAIssue(severity="critical", category="geometry_3d", description="缺孔")],
+                )
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_dispatch_sw") as mock_sw, \
+                     patch.object(win, "_dispatch_qa_repair_analyze") as mock_ra:
+                    win._on_qa_finished("dec", rep_2d)
+                    self.assertEqual(t_dec.qa_reannotate_round, 1)
+                    self.assertEqual(t_dec.qa_repair_round, 0)
+                    mock_sw.assert_called_once_with([t_dec], high_priority=True, repair_mode="reannotate_2d")
+
+                    # Subsequent rebuild_3d still gets full repair rounds!
+                    win._on_qa_finished("dec", rep_3d)
+                    self.assertEqual(t_dec.qa_reannotate_round, 1)
+                    self.assertEqual(t_dec.qa_repair_round, 1)
+                    mock_ra.assert_called_once()
+            finally:
+                self._close_window(win)
 
 
 def tearDownModule() -> None:

@@ -7,6 +7,8 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
+build_*/
+dist_*/
 
 # Local runtime state & caches
 *.log

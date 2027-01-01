@@ -5916,6 +5916,8 @@ class SolidWorksEngine:
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> BuildOutput:
         """Open an existing .SLDPRT directly and regenerate its 2D engineering drawing without rebuilding 3D."""
+        if is_non_part_spec(spec):
+            raise NonPartDrawingError(format_non_part_skip_reason(spec))
         part_path_str = str(part_path or "").strip()
         if not part_path_str or not os.path.isfile(part_path_str):
             raise FileNotFoundError(f"未找到已有 3D 零件文件，无法仅重出 2D 工程图: {part_path_str}")
@@ -5956,6 +5958,15 @@ class SolidWorksEngine:
                             break
                     except Exception:
                         continue
+            if not was_already_open:
+                get_open_fn = getattr(self.sw, "GetOpenDocumentByName", None)
+                if callable(get_open_fn):
+                    try:
+                        open_doc = get_open_fn(part_path_str)
+                        if open_doc is not None:
+                            was_already_open = True
+                    except Exception as exc:
+                        logger.debug("GetOpenDocumentByName skipped in rebuild_drawing_only: %s", exc)
         except Exception:
             was_already_open = False
 
@@ -5969,17 +5980,24 @@ class SolidWorksEngine:
                 errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
                 warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
                 emit(f"正在打开已有 3D 零件重出 2D 工程图: {Path(part_path_str).name}")
-                doc = self.sw.OpenDoc6(part_path_str, 1, 0, "", errs, warns)
+                # swOpenDocOptions_Silent (1) | swOpenDocOptions_ReadOnly (2) = 3
+                doc = self.sw.OpenDoc6(part_path_str, 1, 3, "", errs, warns)
                 if doc is None:
                     raise RuntimeError(
                         f"SolidWorks 未能打开已有零件文件 (err={getattr(errs, 'value', errs)}): {part_path_str}"
                     )
+                try:
+                    if int(getattr(warns, "value", 0) or 0) & 128:  # swFileLoadWarning_AlreadyOpen
+                        was_already_open = True
+                except (TypeError, ValueError):
+                    pass
                 doc_title = self._safe_get_doc_title(doc, fallback=Path(part_path_str).name)
                 try:
-                    self._hide_reference_planes(doc)
-                    self._hide_sketches(doc)
+                    if not was_already_open:
+                        self._hide_reference_planes(doc)
+                        self._hide_sketches(doc)
                     unconsumed_sketches = self._count_unconsumed_sketches(doc)
-                    if unconsumed_sketches > 0:
+                    if (not was_already_open) and unconsumed_sketches > 0:
                         self._hide_unconsumed_sketches(doc)
 
                     try:

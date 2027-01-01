@@ -410,7 +410,7 @@ def assess_analyze_complexity(
             score += 10
             reasons.append(f"较重{weight_kg:g}kg")
 
-    m_sheet = _SHEET_SIZE_RE.search(path_str)
+    m_sheet = _SHEET_SIZE_RE.search(file_name)
     if m_sheet:
         score += 15
         reasons.append(f"图幅{m_sheet.group(1).upper()}")

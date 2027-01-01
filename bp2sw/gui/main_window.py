@@ -825,6 +825,7 @@ class MainWindow(QMainWindow):
         self._batch_cancel_events: List[threading.Event] = []
         self._pending_reanalyze_snapshots: Dict[str, dict] = {}
         self._qa_repair_pending_build: Set[str] = set()
+        self._qa_prev_status: Dict[str, str] = {}
         self._queues_cancelled: bool = False
         self._quota_breaker_tripped: bool = False
         if not self.embedded_in_shell:
@@ -1003,6 +1004,7 @@ class MainWindow(QMainWindow):
 
         m_qa = menu.addMenu("按质检 (QA) 情况")
         m_qa.addAction("待质检 (已建模·未质检)", lambda: self._batch_check("qa_todo"))
+        m_qa.addAction("排除已通过质检（仅选未过/未检）", lambda: self._batch_check("qa_not_passed"))
         m_qa.addAction("质检已通过", lambda: self._batch_check("qa_passed"))
         m_qa.addAction("质检未通过 / 需返工", lambda: self._batch_check("qa_failed"))
 
@@ -1132,6 +1134,12 @@ class MainWindow(QMainWindow):
 
         m_task.addSeparator()
 
+        act_redraw_batch = QAction("仅重出工程图（复用3D·0 Token）", self)
+        act_redraw_batch.triggered.connect(self._run_batch_redraw_only)
+        m_task.addAction(act_redraw_batch)
+
+        m_task.addSeparator()
+
         act_remove = QAction("移除选中任务", self)
         act_remove.setShortcut(QKeySequence(Qt.Key.Key_Delete))
         # Scope to menu widget so Del never hijacks typing inside text editors;
@@ -1251,17 +1259,17 @@ class MainWindow(QMainWindow):
         self.main_toolbar = tb
 
         # Group 1 — Navigation, Wizard & Import
-        self.btn_toggle_project_panel = QPushButton("项目面板", tb)
+        self.btn_toggle_project_panel = QPushButton("面板", tb)
         self.btn_toggle_project_panel.setCheckable(True)
         self.btn_toggle_project_panel.setChecked(self.cfg.show_project_panel)
-        self.btn_toggle_project_panel.setIconSize(QSize(15, 15))
+        self.btn_toggle_project_panel.setIconSize(QSize(14, 14))
         self.btn_toggle_project_panel.setFixedHeight(32)
         self.btn_toggle_project_panel.setToolTip("显示 / 隐藏左侧项目导航面板 (Ctrl+B)")
         self.btn_toggle_project_panel.toggled.connect(self._set_project_panel_visible)
         tb.addWidget(self.btn_toggle_project_panel)
 
         self.btn_workspace_wizard = QPushButton("向导", tb)
-        self.btn_workspace_wizard.setIconSize(QSize(15, 15))
+        self.btn_workspace_wizard.setIconSize(QSize(14, 14))
         self.btn_workspace_wizard.setFixedHeight(32)
         self.btn_workspace_wizard.setToolTip("打开工作区与导入向导：选择项目包模式或临时目录模式")
         self.btn_workspace_wizard.clicked.connect(self.open_workspace_wizard)
@@ -1284,7 +1292,7 @@ class MainWindow(QMainWindow):
         self.btn_import_menu.setText("临时导入")
         self.btn_import_menu.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.btn_import_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.btn_import_menu.setIconSize(QSize(15, 15))
+        self.btn_import_menu.setIconSize(QSize(14, 14))
         self.btn_import_menu.setMenu(import_menu)
         self.btn_import_menu.setToolTip("点击临时导入图纸（原图保留原地不复制，仅写 .bp2sw_folder.json 缓存）")
         self.btn_import_menu.setFixedHeight(32)
@@ -1317,14 +1325,14 @@ class MainWindow(QMainWindow):
         self.btn_project_menu.setText("项目包")
         self.btn_project_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_project_menu.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.btn_project_menu.setIconSize(QSize(15, 15))
+        self.btn_project_menu.setIconSize(QSize(14, 14))
         self.btn_project_menu.setMenu(self.project_menu)
         self.btn_project_menu.setToolTip("管理设备项目包 (.bp2sw) 或文件夹目录清单 (.bp2sw_folder.json)")
         self.btn_project_menu.setFixedHeight(32)
         tb.addWidget(self.btn_project_menu)
 
-        self.btn_file_manager = QPushButton("文件/回收站", tb)
-        self.btn_file_manager.setIconSize(QSize(15, 15))
+        self.btn_file_manager = QPushButton("文件", tb)
+        self.btn_file_manager.setIconSize(QSize(14, 14))
         self.btn_file_manager.setFixedHeight(32)
         self.btn_file_manager.setToolTip("打开项目文件/目录同步管理与回收站 (99_回收站_Trash)")
         self.btn_file_manager.clicked.connect(lambda: self._open_file_manager_dialog(initial_tab=0))
@@ -1335,7 +1343,7 @@ class MainWindow(QMainWindow):
         # Group 2 — Pipeline Execution
         self.btn_analyze_batch = QPushButton("1. 识图 (0)", tb)
         self.btn_analyze_batch.setObjectName("primaryBtn")
-        self.btn_analyze_batch.setIconSize(QSize(15, 15))
+        self.btn_analyze_batch.setIconSize(QSize(14, 14))
         self.btn_analyze_batch.setFixedHeight(32)
         self.btn_analyze_batch.setToolTip("对已勾选且包含有效蓝图图片的任务执行 AI 并发识图")
         self.btn_analyze_batch.clicked.connect(self._run_batch_analyze)
@@ -1343,14 +1351,21 @@ class MainWindow(QMainWindow):
 
         self.btn_sw_batch = QPushButton("2. SW建模出图 (0)", tb)
         self.btn_sw_batch.setObjectName("successBtn")
-        self.btn_sw_batch.setIconSize(QSize(15, 15))
+        self.btn_sw_batch.setIconSize(QSize(14, 14))
         self.btn_sw_batch.setFixedHeight(32)
         self.btn_sw_batch.setToolTip("将已勾选且已有规格 JSON 的任务依次排入 SolidWorks 建模与出图")
         self.btn_sw_batch.clicked.connect(self._run_batch_sw)
         tb.addWidget(self.btn_sw_batch)
 
+        self.btn_redrw_batch = QPushButton("重出图 (0)", tb)
+        self.btn_redrw_batch.setIconSize(QSize(14, 14))
+        self.btn_redrw_batch.setFixedHeight(32)
+        self.btn_redrw_batch.setToolTip("复用硬盘已有 .SLDPRT 用新版引擎重新生成工程图与 PDF（0 Token，支持并发与远程 SW）")
+        self.btn_redrw_batch.clicked.connect(self._run_batch_redraw_only)
+        tb.addWidget(self.btn_redrw_batch)
+
         self.btn_qa_batch = QPushButton("3. 视觉质检 (0)", tb)
-        self.btn_qa_batch.setIconSize(QSize(15, 15))
+        self.btn_qa_batch.setIconSize(QSize(14, 14))
         self.btn_qa_batch.setFixedHeight(32)
         self.btn_qa_batch.setToolTip("对已勾选且已生成工程图预览的任务执行原图 vs 工程图视觉质检")
         self.btn_qa_batch.clicked.connect(self._run_batch_qa)
@@ -1370,8 +1385,10 @@ class MainWindow(QMainWindow):
 
         # Group 3 — Engine & Settings
         self.cb_engine_bar = QComboBox(tb)
+        self.cb_engine_bar.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_engine_bar.setMinimumContentsLength(0)
         self.cb_engine_bar.setFixedHeight(32)
-        self.cb_engine_bar.setFixedWidth(158)
+        self.cb_engine_bar.setFixedWidth(136)
         self._engine_keys = list(AI_ENGINES.keys())
         for idx, k in enumerate(self._engine_keys):
             self.cb_engine_bar.addItem(ENGINE_SHORT_LABELS.get(k, k), k)
@@ -1383,7 +1400,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.cb_engine_bar)
 
         self.btn_settings = QPushButton("设置", tb)
-        self.btn_settings.setIconSize(QSize(15, 15))
+        self.btn_settings.setIconSize(QSize(14, 14))
         self.btn_settings.setFixedHeight(32)
         self.btn_settings.setToolTip("打开系统设置 (Ctrl+,)")
         self.btn_settings.clicked.connect(lambda: self._open_settings(tab_index=0))
@@ -2046,6 +2063,7 @@ class MainWindow(QMainWindow):
             self.btn_file_manager.setIcon(make_icon("folder-open", fg, disabled_color=dis, size=15))
         self.btn_analyze_batch.setIcon(make_icon("scan", white, disabled_color=dis, size=15))
         self.btn_sw_batch.setIcon(make_icon("cube", white, disabled_color=dis, size=15))
+        self.btn_redrw_batch.setIcon(make_icon("drawing", fg, disabled_color=dis, size=15))
         self.btn_qa_batch.setIcon(make_icon("shield-check", fg, disabled_color=dis, size=15))
         self.btn_settings.setIcon(make_icon("settings", fg, disabled_color=dis, size=15))
 
@@ -5653,6 +5671,14 @@ class MainWindow(QMainWindow):
             if t.image_path and self._path_exists_cached(t.image_path) and not self._is_task_non_part_cached(t)
         )
         n_sw = sum(1 for t in checked if self._has_valid_spec(t) and not self._is_task_non_part_cached(t))
+        n_redrw = sum(
+            1
+            for t in checked
+            if self._has_valid_spec(t)
+            and not self._is_task_non_part_cached(t)
+            and bool(t.part_path)
+            and self._path_exists_cached(t.part_path)
+        )
         n_qa = sum(
             1
             for t in checked
@@ -5663,6 +5689,7 @@ class MainWindow(QMainWindow):
         self.lbl_sel_count.setText(f"已选 {len(checked)}/{visible_count}")
         self.btn_analyze_batch.setText(f"1. 识图 ({n_ai})")
         self.btn_sw_batch.setText(f"2. SW建模出图 ({n_sw})")
+        self.btn_redrw_batch.setText(f"重出图 ({n_redrw})")
         self.btn_qa_batch.setText(f"3. 视觉质检 ({n_qa})")
 
     def _should_hide_task_row(
@@ -5816,6 +5843,12 @@ class MainWindow(QMainWindow):
                         and (not is_task_non_part(t))
                         and (not is_qa_passed(t.qa_status))
                         and (not is_qa_failed(t.qa_status))
+                    )
+                elif norm_mode == "qa_not_passed":
+                    should_check = (
+                        (not is_qa_passed(t.qa_status))
+                        and (not is_task_non_part(t))
+                        and ("跳过" not in (t.sw_status or ""))
                     )
                 elif norm_mode == "qa_passed":
                     should_check = is_qa_passed(t.qa_status)
@@ -6944,6 +6977,13 @@ class MainWindow(QMainWindow):
             sw_label = "单张 SW 建模出图（优先插队）" if sw_busy else "单张 SW 建模出图"
             act_sw = menu.addAction(sw_label, self._run_single_sw)
             act_sw.setEnabled(t.get_spec() is not None and not is_task_non_part(t))
+            act_redrw = menu.addAction("仅重出工程图（复用3D·0 Token）", self._run_single_redraw_only)
+            act_redrw.setEnabled(
+                t.get_spec() is not None
+                and not is_task_non_part(t)
+                and bool(t.part_path)
+                and os.path.isfile(t.part_path)
+            )
             act_qa = menu.addAction("单张视觉质检", self._run_single_qa)
             act_qa.setEnabled(
                 bool(t.preview_drw_path) and os.path.exists(t.preview_drw_path)
@@ -7714,6 +7754,7 @@ class MainWindow(QMainWindow):
                 )
                 runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
             else:
+                self._remember_prior_qa_status(t)
                 t.qa_status = "质检中..."
                 r_idx = row_by_id.get(t.task_id)
                 if r_idx is not None:
@@ -8012,6 +8053,7 @@ class MainWindow(QMainWindow):
                 ready, self.cfg.output_dir, max_parallel=self.cfg.max_gemini_workers
             )
             for t in ready:
+                self._remember_prior_qa_status(t)
                 t.qa_status = "等待AGY质检..."
                 r = row_by_id.get(t.task_id)
                 if r is not None:
@@ -8060,6 +8102,7 @@ class MainWindow(QMainWindow):
             )
             if not added:
                 continue
+            self._remember_prior_qa_status(t, prev_qa_status)
             t.qa_status = "排队中"
             r = row_by_id.get(t.task_id)
             if r is not None:
@@ -8094,7 +8137,50 @@ class MainWindow(QMainWindow):
         self._on_qa_failed(tid, err)
 
     def _run_batch_qa(self):
-        self._dispatch_qa(self._get_checked_tasks())
+        checked = self._get_checked_tasks()
+        ready = [
+            t
+            for t in checked
+            if (not is_task_non_part(t))
+            and t.preview_drw_path and os.path.exists(t.preview_drw_path)
+            and t.image_path and os.path.exists(t.image_path)
+        ]
+        if not ready:
+            self._dispatch_qa(checked)
+            return
+        passed = [t for t in ready if is_qa_passed(t.qa_status)]
+        todo = [t for t in ready if not is_qa_passed(t.qa_status)]
+        if passed and todo:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("发现已质检通过项")
+            box.setText(
+                f"已勾选 {len(ready)} 项可质检任务，其中 {len(passed)} 项已通过质检、{len(todo)} 项未过或未检。"
+            )
+            btn_todo = box.addButton(f"仅质检未过/未检 ({len(todo)})", QMessageBox.ButtonRole.AcceptRole)
+            btn_all = box.addButton(f"全部重新质检 ({len(ready)})", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_todo)
+            box.setEscapeButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_todo:
+                self._dispatch_qa(todo)
+            elif clicked == btn_all:
+                self._dispatch_qa(ready)
+            return
+        if passed and not todo:
+            ans = QMessageBox.question(
+                self,
+                "重新质检确认",
+                f"已勾选的 {len(passed)} 项均已通过质检，是否全部重新质检？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._dispatch_qa(ready)
+            return
+        self._dispatch_qa(ready)
 
     def _run_single_qa(self):
         if self.current_task_id and self.current_task_id in self.task_map:
@@ -8135,6 +8221,7 @@ class MainWindow(QMainWindow):
             t.qa_repair_round = int(t.qa_repair_round or 0) + 1
             t.qa_last_issues = feedback
             t.rework_pending = True
+            self._remember_prior_qa_status(t)
             t.qa_status = f"自愈纠错({t.qa_repair_round})"
             t.analyze_status = "排队中"
             self._qa_repair_pending_build.add(t.task_id)
@@ -8169,6 +8256,7 @@ class MainWindow(QMainWindow):
             self._queues_cancelled = False
             self._reset_project_cancel_for_new_run()
             fresh.qa_repair_round = 0
+            fresh.qa_reannotate_round = 0
             fresh.rework_pending = False
             self._qa_repair_pending_build.discard(fresh.task_id)
             self._dispatch_sw([fresh], high_priority=True, repair_mode="reannotate_2d")
@@ -8178,6 +8266,7 @@ class MainWindow(QMainWindow):
             self._open_path_external(fresh.pdf_path, "PDF")
 
     def _mark_task_qa_passed_manually(self, t: TaskRecord) -> None:
+        self._qa_prev_status.pop(t.task_id, None)
         t.qa_status = "通过(人工)"
         t.qa_last_issues = ""
         t.rework_pending = False
@@ -8242,6 +8331,9 @@ class MainWindow(QMainWindow):
             [iss.model_dump() for iss in report.issues],
             ensure_ascii=False,
         )
+        prev_map = getattr(self, "_qa_prev_status", None)
+        if isinstance(prev_map, dict):
+            prev_map.pop(tid, None)
         t.qa_status = f"通过({report.score})" if report.passed else f"未通过({report.score})"
         if report.passed:
             t.qa_last_issues = ""
@@ -8288,16 +8380,17 @@ class MainWindow(QMainWindow):
             )
             if repair_action == "reannotate_2d":
                 s3_txt = str(report.geometry_3d_score) if report.geometry_3d_score is not None else "-"
-                if t.qa_repair_round >= 1:
+                if t.qa_reannotate_round >= 1:
                     self.log(
                         f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，2D 工程图已重出 1 轮，停止重复重出图。"
                     )
                     return
-                t.qa_repair_round += 1
-                t.qa_status = f"重出2D({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
+                t.qa_reannotate_round += 1
+                self._remember_prior_qa_status(t)
+                t.qa_status = f"重出2D({t.qa_reannotate_round}/1)"
                 self._refresh_task_row(tid)
                 self.log(
-                    f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，仅对 2D 工程图执行第 {t.qa_repair_round} 轮重标注/重出图（跳过 3D 重建）。"
+                    f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，仅对 2D 工程图执行第 {t.qa_reannotate_round} 轮重标注/重出图（跳过 3D 重建）。"
                 )
                 self._dispatch_sw([t], high_priority=True, repair_mode="reannotate_2d")
             elif repair_action == "rebuild_3d":
@@ -8305,6 +8398,7 @@ class MainWindow(QMainWindow):
                 if need_repair:
                     self._snapshot_task_if_recoverable(t)
                     t.qa_repair_round += 1
+                    self._remember_prior_qa_status(t)
                     t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
                     t.analyze_status = "排队中"
                     self._qa_repair_pending_build.add(tid)
@@ -8319,6 +8413,7 @@ class MainWindow(QMainWindow):
             return
         self._run_queue.mark_finished("qa", tid)
         self._qa_repair_pending_build.discard(tid)
+        self._qa_prev_status.pop(tid, None)
         t = self.task_map.get(tid)
         if not t:
             return
@@ -8604,6 +8699,7 @@ class MainWindow(QMainWindow):
                 self._reset_project_cancel_for_new_run()
                 for t in todo:
                     t.qa_repair_round = 0
+                    t.qa_reannotate_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(todo)
             elif clicked == btn_all:
@@ -8611,6 +8707,7 @@ class MainWindow(QMainWindow):
                 self._reset_project_cancel_for_new_run()
                 for t in ready:
                     t.qa_repair_round = 0
+                    t.qa_reannotate_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(ready)
             return
@@ -8627,6 +8724,7 @@ class MainWindow(QMainWindow):
                 self._reset_project_cancel_for_new_run()
                 for t in ready:
                     t.qa_repair_round = 0
+                    t.qa_reannotate_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
                 self._dispatch_sw(ready)
             return
@@ -8634,6 +8732,7 @@ class MainWindow(QMainWindow):
         self._reset_project_cancel_for_new_run()
         for t in ready:
             t.qa_repair_round = 0
+            t.qa_reannotate_round = 0
             self._qa_repair_pending_build.discard(t.task_id)
         self._dispatch_sw(ready)
 
@@ -8643,6 +8742,7 @@ class MainWindow(QMainWindow):
         self._queues_cancelled = False
         self._reset_project_cancel_for_new_run()
         t.qa_repair_round = 0
+        t.qa_reannotate_round = 0
         t.rework_pending = False
         self._qa_repair_pending_build.discard(t.task_id)
         self._dispatch_sw([t], high_priority=True)
@@ -8650,6 +8750,128 @@ class MainWindow(QMainWindow):
     def _run_single_sw(self):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._run_single_sw_for_task(self.task_map[self.current_task_id])
+
+    def _has_drawing_export_enabled(self) -> bool:
+        return bool(self.cfg.export_slddrw or self.cfg.export_pdf or self.cfg.export_dwg)
+
+    def _dispatch_redraw_only_targets(self, targets: List[TaskRecord], *, high_priority: bool = False) -> None:
+        self._queues_cancelled = False
+        self._reset_project_cancel_for_new_run()
+        for t in targets:
+            t.qa_repair_round = 0
+            t.qa_reannotate_round = 0
+            t.rework_pending = False
+            self._qa_repair_pending_build.discard(t.task_id)
+        self._dispatch_sw(targets, high_priority=high_priority, repair_mode="reannotate_2d")
+
+    def _run_batch_redraw_only(self):
+        if not self._ensure_sw_mode_ready_for_build():
+            return
+        if not self._has_drawing_export_enabled():
+            QMessageBox.information(
+                self,
+                "未启用工程图输出格式",
+                "当前未勾选任何 2D 工程图输出格式（.SLDDRW / .PDF / .DWG），请先在输出设置中至少启用一项。",
+            )
+            return
+        checked = self._get_checked_tasks()
+        eligible = [
+            t
+            for t in checked
+            if t.get_spec() is not None
+            and not is_task_non_part(t)
+            and bool(t.part_path)
+            and os.path.isfile(t.part_path)
+        ]
+        skipped_cnt = len(checked) - len(eligible)
+        if not eligible:
+            QMessageBox.information(
+                self,
+                "提示",
+                "已勾选中没有可复用已有 .SLDPRT 的零件（需已有规格 JSON、非零件图跳过且硬盘存在 .SLDPRT）。",
+            )
+            return
+        skip_note = f"\n（另有 {skipped_cnt} 项因无规格/非零件/缺少 .SLDPRT 已跳过）" if skipped_cnt > 0 else ""
+        passed = [t for t in eligible if is_qa_passed(t.qa_status)]
+        need_redraw = [t for t in eligible if not is_qa_passed(t.qa_status)]
+        if passed and need_redraw:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("发现已质检通过项")
+            box.setText(
+                f"已勾选 {len(eligible)} 项可重出工程图，其中 {len(passed)} 项已通过质检、{len(need_redraw)} 项未过或未检。{skip_note}"
+            )
+            btn_need = box.addButton(f"仅重出未过/未检 ({len(need_redraw)})", QMessageBox.ButtonRole.AcceptRole)
+            btn_all = box.addButton(f"全部重出 ({len(eligible)})", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_need)
+            box.setEscapeButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_need:
+                self._dispatch_redraw_only_targets(need_redraw)
+            elif clicked == btn_all:
+                self._dispatch_redraw_only_targets(eligible)
+            return
+        if passed and not need_redraw:
+            ans = QMessageBox.question(
+                self,
+                "重出工程图确认",
+                f"已勾选的 {len(passed)} 项均已通过质检，是否全部重新生成工程图（复用已有 3D）？{skip_note}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._dispatch_redraw_only_targets(eligible)
+            return
+        if len(eligible) > 1:
+            ans = QMessageBox.question(
+                self,
+                "批量重出工程图确认",
+                f"确定复用硬盘已有 .SLDPRT 为 {len(eligible)} 项零件重新生成 2D 工程图（0 Token）？{skip_note}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._dispatch_redraw_only_targets(eligible)
+
+    def _run_single_redraw_only(self):
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        if not self._ensure_sw_mode_ready_for_build():
+            return
+        if not self._has_drawing_export_enabled():
+            QMessageBox.information(
+                self,
+                "未启用工程图输出格式",
+                "当前未勾选任何 2D 工程图输出格式（.SLDDRW / .PDF / .DWG），请先在输出设置中至少启用一项。",
+            )
+            return
+        t = self.task_map[self.current_task_id]
+        if (
+            t.get_spec() is None
+            or is_task_non_part(t)
+            or not t.part_path
+            or not os.path.isfile(t.part_path)
+        ):
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前零件缺少规格 JSON 或硬盘上的 .SLDPRT 文件，无法仅重出工程图。",
+            )
+            return
+        if is_qa_passed(t.qa_status):
+            ans = QMessageBox.question(
+                self,
+                "重出工程图确认",
+                f"{t.drawing_number or t.task_id} 已通过质检 ({t.qa_status})，确定复用已有 3D 重新生成工程图？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._dispatch_redraw_only_targets([t], high_priority=True)
 
     def _update_sw_status_tooltip(self):
         mode = self.cfg.sw_execution_mode
@@ -8749,6 +8971,19 @@ class MainWindow(QMainWindow):
             return
         self._sw_state = ok
         self._sw_conn_msg = msg
+        if ok:
+            self._sw_target_workers = max(1, int(self.cfg.sw_parallel_workers))
+            ready_fn = getattr(self.sw_worker, "ready_worker_count", None)
+            if callable(ready_fn):
+                try:
+                    self._sw_ready_workers = max(1, int(ready_fn()))
+                except (TypeError, ValueError):
+                    self._sw_ready_workers = 1
+            else:
+                self._sw_ready_workers = 1
+        else:
+            self._sw_ready_workers = 0
+            self._sw_aux_fallback = False
         self._refresh_sw_status_display()
         dot_color = self._theme_palette.sw_ok if ok else self._theme_palette.sw_err
         self.btn_sw_status.setIcon(make_icon("dot", dot_color, size=14))
@@ -8799,6 +9034,9 @@ class MainWindow(QMainWindow):
                     )
             if out.features:
                 t.notes = f"特征: {', '.join(out.features)}"
+            if is_qa_failed(t.qa_status):
+                t.qa_status = "待复检"
+                t.qa_last_issues = ""
         else:
             t.part_path = out.part_path
             t.step_path = out.step_path
@@ -9072,10 +9310,23 @@ class MainWindow(QMainWindow):
         if moved:
             self._refresh_queue_ui()
 
-    def _restore_prior_qa_status(self, t: TaskRecord, prev_status: str = "") -> str:
-        cand = (prev_status or "").strip()
+    def _remember_prior_qa_status(self, t: TaskRecord, status: Optional[str] = None) -> None:
+        raw = t.qa_status if status is None else status
+        cand = (raw or "").strip()
         if cand and not any(k in cand for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
-            return cand
+            prev_map = getattr(self, "_qa_prev_status", None)
+            if isinstance(prev_map, dict):
+                prev_map[t.task_id] = cand
+
+    def _restore_prior_qa_status(self, t: TaskRecord, prev_status: str = "") -> str:
+        prev_map = getattr(self, "_qa_prev_status", None)
+        saved = prev_map.pop(t.task_id, "") if isinstance(prev_map, dict) else ""
+        for raw in (prev_status, saved):
+            cand = (raw or "").strip()
+            if cand and not any(k in cand for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
+                return cand
+        if "[人工复核] 已手动标记通过。" in (t.qa_summary or ""):
+            return "通过(人工)"
         if t.qa_score is not None:
             return f"通过({t.qa_score})" if t.qa_score >= self.cfg.qa_pass_score_threshold else f"未通过({t.qa_score})"
         return "未质检"
@@ -9271,11 +9522,8 @@ class MainWindow(QMainWindow):
                         t.analyze_status = "待识图"
             if t.sw_status == "排队中":
                 t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
-            if any(k in t.qa_status for k in ("排队", "质检中", "等待AGY", "自愈纠错")):
-                if "自愈纠错" in t.qa_status:
-                    t.qa_status = "未质检"
-                else:
-                    t.qa_status = self._restore_prior_qa_status(t)
+            if any(k in t.qa_status for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
+                t.qa_status = self._restore_prior_qa_status(t)
         self._rebuild_table()
         self._tick_running_progress()
         if reason:

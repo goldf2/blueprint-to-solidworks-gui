@@ -869,6 +869,7 @@ class TaskRecord(BaseModel):
     qa_issues_json: str = ""
     qa_summary: str = ""
     qa_repair_round: int = 0
+    qa_reannotate_round: int = 0
     qa_last_issues: str = ""
     rework_pending: bool = False
     notes: str = ""
@@ -892,6 +893,7 @@ class TaskRecord(BaseModel):
 
     @field_validator(
         "qa_repair_round",
+        "qa_reannotate_round",
         "failed_boss_count",
         "failed_cut_count",
         "unconsumed_sketch_count",
