@@ -29169,6 +29169,431 @@ class TestBatchDispatchPerformanceAndQuotaAlert(unittest.TestCase):
                 self._close_window(win)
 
 
+class TestQAAcceptanceModeAnd3DSelection(unittest.TestCase):
+    """Tests for 3D-first QA acceptance mode, 0-token instant re-evaluation, and 3D score selection."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="antigravity_cli",
+                agy_model="gemini-helium-low",
+                auto_check_updates=False,
+                auto_qa_after_sw=True,
+                auto_qa_repair_rounds=2,
+                qa_pass_score_threshold=85,
+                qa_acceptance_mode="3d_and_2d",
+            ).save()
+            win = mw_mod.MainWindow(skip_startup_restore=True)
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        win._cfg_path = cfg_path
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_config_validation_and_settings_dialog_roundtrip(self):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        self.assertEqual(cfg_mod.AppConfig().qa_acceptance_mode, "3d_and_2d")
+        self.assertEqual(cfg_mod.AppConfig(qa_acceptance_mode="3d_only").qa_acceptance_mode, "3d_only")
+        self.assertEqual(cfg_mod.AppConfig(qa_acceptance_mode="bogus_mode").qa_acceptance_mode, "3d_and_2d")
+        self.assertIn("3d_and_2d", cfg_mod.QA_ACCEPTANCE_MODES)
+        self.assertIn("3d_only", cfg_mod.QA_ACCEPTANCE_MODES)
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = cfg_mod.AppConfig(output_dir=str(out_dir), qa_acceptance_mode="3d_and_2d")
+                dlg = SettingsDialog(cfg)
+                try:
+                    idx_3d = dlg.cb_qa_acceptance_mode.findData("3d_only")
+                    self.assertGreaterEqual(idx_3d, 0)
+                    dlg.cb_qa_acceptance_mode.setCurrentIndex(idx_3d)
+                    dlg._on_accept()
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+
+                loaded = cfg_mod.AppConfig.load()
+                self.assertEqual(loaded.qa_acceptance_mode, "3d_only")
+
+    def test_evaluate_report_and_task_acceptance(self):
+        from bp2sw.physics_validator import (
+            evaluate_qa_report_acceptance,
+            evaluate_task_qa_acceptance,
+        )
+        from bp2sw.schemas import QAIssue
+
+        # 3D:92 / 2D:35 with critical 2D issue
+        rep_2d_crit = QAReport(
+            passed=False,
+            score=58,
+            geometry_3d_score=92,
+            drawing_2d_score=35,
+            summary="3D一致，2D漏标",
+            issues=[
+                QAIssue(
+                    severity="critical",
+                    category="drawing_2d",
+                    description="工程图缺少关键尺寸标注",
+                )
+            ],
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_2d_crit, mode="3d_only", threshold=85),
+            (True, "通过(3D:92)"),
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_2d_crit, mode="3d_and_2d", threshold=85),
+            (False, "未通过(58)"),
+        )
+
+        # 3D:92 with critical geometry_3d issue must fail even in 3d_only
+        rep_3d_crit = QAReport(
+            passed=False,
+            score=70,
+            geometry_3d_score=92,
+            drawing_2d_score=60,
+            summary="3D孔位错误",
+            issues=[
+                QAIssue(
+                    severity="critical",
+                    category="geometry_3d",
+                    description="3D实体少一个安装孔",
+                )
+            ],
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_3d_crit, mode="3d_only", threshold=85),
+            (False, "未通过(3D:92)"),
+        )
+
+        # Legacy report without geometry_3d_score
+        rep_legacy_pass = QAReport(passed=True, score=88, summary="ok", issues=[])
+        rep_legacy_fail = QAReport(passed=False, score=82, summary="bad", issues=[])
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_legacy_pass, mode="3d_only", threshold=85),
+            (True, "通过(88)"),
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_legacy_fail, mode="3d_only", threshold=85),
+            (False, "未通过(82)"),
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_legacy_pass, mode="3d_only", threshold=90),
+            (False, "未通过(88)"),
+        )
+
+        # Task-level evaluation with 2D critical vs 3D critical vs legacy vs malformed JSON
+        t_2d_only = TaskRecord(
+            task_id="t1",
+            drawing_number="P-01",
+            image_path="p1.png",
+            qa_status="未通过(58)",
+            qa_score=58,
+            qa_3d_score=92,
+            qa_2d_score=35,
+            qa_issues_json=json.dumps([{"severity": "critical", "category": "drawing_2d", "description": "2D漏标"}]),
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_2d_only, mode="3d_only", threshold=85), (True, "通过(3D:92)"))
+        self.assertEqual(evaluate_task_qa_acceptance(t_2d_only, mode="3d_and_2d", threshold=85), (False, "未通过(58)"))
+
+        t_3d_crit = TaskRecord(
+            task_id="t2",
+            drawing_number="P-02",
+            image_path="p2.png",
+            qa_status="未通过(70)",
+            qa_score=70,
+            qa_3d_score=92,
+            qa_issues_json=json.dumps([{"severity": "critical", "category": "geometry_3d", "description": "3D少孔"}]),
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_3d_crit, mode="3d_only", threshold=85), (False, "未通过(3D:92)"))
+
+        t_legacy_bad_json = TaskRecord(
+            task_id="t3",
+            drawing_number="P-03",
+            image_path="p3.png",
+            qa_status="未通过(86)",
+            qa_score=86,
+            qa_3d_score=None,
+            qa_issues_json="{not-valid-json",
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_bad_json, mode="3d_only", threshold=85), (True, "通过(86)"))
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_bad_json, mode="3d_and_2d", threshold=85), (True, "通过(86)"))
+
+        t_legacy_3d_crit = TaskRecord(
+            task_id="t3c",
+            drawing_number="P-03C",
+            image_path="p3c.png",
+            qa_status="未通过(86)",
+            qa_score=86,
+            qa_3d_score=None,
+            qa_issues_json='[{"severity":"critical","category":"geometry_3d","description":"3D少孔"}]',
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_3d_crit, mode="3d_only", threshold=85), (False, "未通过(86)"))
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_3d_crit, mode="3d_and_2d", threshold=85), (False, "未通过(86)"))
+
+        # Untouched statuses
+        for st in ("", "未质检", "待复检", "已跳过", "质检失败", "排队中", "质检中...", "等待AGY", "自愈纠错(1/2)", "重出2D(1/1)", "通过(人工)"):
+            t_skip = TaskRecord(task_id="ts", drawing_number="S-01", image_path="s1.png", qa_status=st, qa_score=90, qa_3d_score=95)
+            self.assertIsNone(evaluate_task_qa_acceptance(t_skip, mode="3d_only", threshold=85), f"should skip status {st!r}")
+
+        t_manual_summary = TaskRecord(
+            task_id="tm",
+            drawing_number="M-01",
+            image_path="m1.png",
+            qa_status="未通过(40)",
+            qa_score=40,
+            qa_3d_score=40,
+            qa_summary="[人工复核] 已手动标记通过。",
+        )
+        self.assertIsNone(evaluate_task_qa_acceptance(t_manual_summary, mode="3d_only", threshold=85))
+
+        t_no_scores = TaskRecord(task_id="tn", drawing_number="N-01", image_path="n1.png", qa_status="未通过(0)", qa_score=None, qa_3d_score=None)
+        self.assertIsNone(evaluate_task_qa_acceptance(t_no_scores, mode="3d_only", threshold=85))
+
+    def test_on_qa_finished_3d_only_gating_and_rebuild_priority(self):
+        from bp2sw.schemas import QAIssue
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_img = root / "bp.png"
+            src_img.write_bytes(b"png")
+            win = self._make_window(root)
+            try:
+                win.cfg.qa_acceptance_mode = "3d_only"
+                t_pass = TaskRecord(
+                    task_id="p1",
+                    drawing_number="D-PASS",
+                    image_path=str(src_img),
+                    qa_status="质检中...",
+                    qa_last_issues="old issue",
+                    rework_pending=True,
+                )
+                t_fail = TaskRecord(
+                    task_id="f1",
+                    drawing_number="D-FAIL",
+                    image_path=str(src_img),
+                    qa_status="质检中...",
+                    mass_diff_pct=1.0,  # would otherwise satisfy objective_3d_strong -> reannotate_2d
+                    failed_boss_count=0,
+                    failed_cut_count=0,
+                    unconsumed_sketch_count=0,
+                )
+                win.tasks = [t_pass, t_fail]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                rep_pass = QAReport(
+                    passed=False,
+                    score=58,
+                    geometry_3d_score=92,
+                    drawing_2d_score=35,
+                    summary="3D良好，2D缺标注",
+                    issues=[QAIssue(severity="critical", category="drawing_2d", description="缺少尺寸标注")],
+                )
+                rep_fail = QAReport(
+                    passed=False,
+                    score=55,
+                    geometry_3d_score=55,
+                    drawing_2d_score=50,
+                    summary="3D几何严重偏差",
+                    issues=[QAIssue(severity="warning", category="drawing_2d", description="标注不全")],
+                )
+
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_dispatch_sw") as mock_sw, \
+                     patch.object(win, "_dispatch_qa_repair_analyze") as mock_rebuild, \
+                     patch.object(win, "_schedule_save_state"):
+                    win._on_qa_finished("p1", rep_pass)
+                    self.assertEqual(t_pass.qa_status, "通过(3D:92)")
+                    self.assertIn("通过(3D达标)", t_pass.qa_summary)
+                    self.assertEqual(t_pass.qa_last_issues, "")
+                    self.assertFalse(t_pass.rework_pending)
+                    mock_sw.assert_not_called()
+                    mock_rebuild.assert_not_called()
+
+                    win._on_qa_finished("f1", rep_fail)
+                    self.assertEqual(t_fail.qa_status, "自愈纠错(1/2)")
+                    mock_sw.assert_not_called()
+                    mock_rebuild.assert_called_once()
+
+                # Legacy report (geometry_3d_score=None) with score>=threshold, passed=False, 2D-only warning
+                # must NOT trigger unintended full rebuild_3d or reannotate_2d in 3d_only mode.
+                t_legacy_2d_warn = TaskRecord(
+                    task_id="l1",
+                    drawing_number="D-LEGACY",
+                    image_path=str(src_img),
+                    qa_status="质检中...",
+                )
+                win.tasks.append(t_legacy_2d_warn)
+                win.task_map["l1"] = t_legacy_2d_warn
+                win._rebuild_table()
+                rep_legacy_2d_warn = QAReport(
+                    passed=False,
+                    score=88,
+                    geometry_3d_score=None,
+                    summary="仅2D标注不全",
+                    issues=[QAIssue(severity="warning", category="drawing_2d", description="标注不全")],
+                )
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_dispatch_sw") as mock_sw, \
+                     patch.object(win, "_dispatch_qa_repair_analyze") as mock_rebuild, \
+                     patch.object(win, "_schedule_save_state"):
+                    win._on_qa_finished("l1", rep_legacy_2d_warn)
+                    self.assertEqual(t_legacy_2d_warn.qa_status, "未通过(88)")
+                    mock_sw.assert_not_called()
+                    mock_rebuild.assert_not_called()
+            finally:
+                self._close_window(win)
+
+    def test_mode_switch_lossless_roundtrip_and_action_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                issues_json = json.dumps([{"severity": "warning", "category": "drawing_2d", "description": "2D少标注"}])
+                t_flip = TaskRecord(
+                    task_id="a1",
+                    drawing_number="A-01",
+                    image_path="a1.png",
+                    qa_status="未通过(58)",
+                    qa_score=58,
+                    qa_3d_score=92,
+                    qa_2d_score=35,
+                    qa_summary="原始摘要保留",
+                    qa_issues_json=issues_json,
+                    qa_last_issues="原始返工反馈保留",
+                )
+                t_manual = TaskRecord(
+                    task_id="m1",
+                    drawing_number="M-01",
+                    image_path="m1.png",
+                    qa_status="通过(人工)",
+                    qa_score=40,
+                    qa_3d_score=40,
+                    qa_summary="人工复核说明",
+                )
+                win.tasks = [t_flip, t_manual]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                self.assertFalse(win.act_qa_3d_only_mode.isChecked())
+                self.assertFalse(win.act_sel_qa_3d_only_mode.isChecked())
+
+                # 3d_and_2d -> 3d_only
+                win._set_qa_acceptance_mode("3d_only")
+                self.assertTrue(win.act_qa_3d_only_mode.isChecked())
+                self.assertTrue(win.act_sel_qa_3d_only_mode.isChecked())
+                self.assertEqual(t_flip.qa_status, "通过(3D:92)")
+                self.assertEqual(t_manual.qa_status, "通过(人工)")
+                self.assertEqual(t_flip.qa_summary, "原始摘要保留")
+                self.assertEqual(t_flip.qa_issues_json, issues_json)
+                self.assertEqual(t_flip.qa_last_issues, "原始返工反馈保留")
+
+                # 3d_only -> 3d_and_2d (lossless revert)
+                win._set_qa_acceptance_mode("3d_and_2d")
+                self.assertFalse(win.act_qa_3d_only_mode.isChecked())
+                self.assertFalse(win.act_sel_qa_3d_only_mode.isChecked())
+                self.assertEqual(t_flip.qa_status, "未通过(58)")
+                self.assertEqual(t_manual.qa_status, "通过(人工)")
+                self.assertEqual(t_flip.qa_summary, "原始摘要保留")
+                self.assertEqual(t_flip.qa_issues_json, issues_json)
+                self.assertEqual(t_flip.qa_last_issues, "原始返工反馈保留")
+
+                # _restore_prior_qa_status honors manual pass and 3d_only evaluation
+                self.assertEqual(win._restore_prior_qa_status(t_manual), "通过(人工)")
+                win.cfg.qa_acceptance_mode = "3d_only"
+                t_trans = TaskRecord(
+                    task_id="tr1",
+                    drawing_number="TR-01",
+                    image_path="tr1.png",
+                    qa_status="质检中...",
+                    qa_score=58,
+                    qa_3d_score=92,
+                )
+                self.assertEqual(win._restore_prior_qa_status(t_trans), "通过(3D:92)")
+            finally:
+                self._close_window(win)
+
+    def test_batch_check_3d_score_selection_modes(self):
+        from PySide6.QtCore import Qt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                win.cfg.qa_pass_score_threshold = 85
+                tasks = [
+                    TaskRecord(task_id="s1", drawing_number="S1", image_path="s1.png", qa_3d_score=65, qa_status="未通过(65)"),
+                    TaskRecord(task_id="s2", drawing_number="S2", image_path="s2.png", qa_3d_score=78, qa_status="未通过(78)"),
+                    TaskRecord(task_id="s3", drawing_number="S3", image_path="s3.png", qa_3d_score=90, qa_status="通过(90)"),
+                    TaskRecord(task_id="s4", drawing_number="S4", image_path="s4.png", qa_3d_score=50, qa_status="通过(人工)"),
+                    TaskRecord(task_id="s5", drawing_number="S5", image_path="s5.png", qa_3d_score=55, sw_status="已跳过(非零件图)", manual_non_part=True),
+                    TaskRecord(task_id="s6", drawing_number="S6", image_path="s6.png", qa_3d_score=None, qa_status="未质检"),
+                ]
+                win.tasks = tasks
+                win.task_map = {t.task_id: t for t in tasks}
+                win._rebuild_table()
+
+                def _checked_ids():
+                    return [
+                        win.tasks[r].task_id
+                        for r in range(win.tbl.rowCount())
+                        if win.tbl.item(r, 0).checkState() == Qt.CheckState.Checked
+                    ]
+
+                win._batch_check("qa_3d_severe")
+                self.assertEqual(_checked_ids(), ["s1"])
+
+                win._batch_check("qa_3d_below_pass")
+                self.assertEqual(_checked_ids(), ["s1", "s2"])
+
+                win._batch_check("qa_3d_passed")
+                self.assertEqual(_checked_ids(), ["s3"])
+            finally:
+                self._close_window(win)
+
+
 def tearDownModule() -> None:
     """Deterministically destroy leftover Qt objects before Python/shiboken finalization."""
     if "PySide6.QtWidgets" not in sys.modules:

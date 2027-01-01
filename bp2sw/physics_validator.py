@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
-from .schemas import BlueprintSpec, QAIssue, QAReport
+from .schemas import BlueprintSpec, QAIssue, QAReport, TaskRecord
 
 
 _PARAMETRIC_CATEGORY_ATTR: Dict[str, str] = {
@@ -464,3 +465,101 @@ def classify_qa_repair_action(
         return "reannotate_2d"
 
     return "rebuild_3d"
+
+
+_QA_TRANSIENT_TOKENS = ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")
+_QA_UNSCORED_STATUSES = frozenset({"", "未质检", "待复检", "已跳过", "质检失败"})
+
+
+def _has_3d_critical_issue(issues: Sequence[QAIssue]) -> bool:
+    """Return True if any critical issue concerns 3D geometry or non-pure-2D defects."""
+    for iss in issues:
+        if iss.severity != "critical":
+            continue
+        if iss.category == "geometry_3d":
+            return True
+        if iss.category not in ("drawing_2d", "title_block") and not _is_pure_2d_drawing_annotation_omission(iss):
+            return True
+    return False
+
+
+def _parse_qa_issues_json_safe(raw_json: str) -> List[QAIssue]:
+    """Best-effort parse of serialized TaskRecord.qa_issues_json into QAIssue items."""
+    text = (raw_json or "").strip()
+    if not text:
+        return []
+    try:
+        loaded = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+    parsed: List[QAIssue] = []
+    for item in loaded:
+        if not isinstance(item, dict):
+            continue
+        try:
+            parsed.append(QAIssue.model_validate(item))
+        except (ValueError, TypeError):
+            continue
+    return parsed
+
+
+def evaluate_qa_report_acceptance(
+    report: QAReport,
+    *,
+    mode: str = "3d_and_2d",
+    threshold: int = 85,
+) -> Tuple[bool, str]:
+    """Evaluate a QAReport under the selected acceptance mode ('3d_and_2d' or '3d_only')."""
+    if mode == "3d_only":
+        if report.geometry_3d_score is not None:
+            passed = (int(report.geometry_3d_score) >= int(threshold)) and (not _has_3d_critical_issue(report.issues))
+            return (
+                passed,
+                f"通过(3D:{report.geometry_3d_score})" if passed else f"未通过(3D:{report.geometry_3d_score})",
+            )
+        passed = bool(report.passed) and (int(report.score) >= int(threshold)) and (not _has_3d_critical_issue(report.issues))
+        return (passed, f"通过({report.score})" if passed else f"未通过({report.score})")
+    passed = bool(report.passed)
+    return (passed, f"通过({report.score})" if passed else f"未通过({report.score})")
+
+
+def evaluate_task_qa_acceptance(
+    task: TaskRecord,
+    *,
+    mode: str = "3d_and_2d",
+    threshold: int = 85,
+) -> Optional[Tuple[bool, str]]:
+    """Re-evaluate a TaskRecord's QA acceptance status without calling any AI model.
+
+    Returns None when the task should be left untouched (manual pass, transient,
+    unscored, skipped, or failed QA execution).
+    """
+    status = (task.qa_status or "").strip()
+    if status == "通过(人工)" or "[人工复核] 已手动标记通过。" in (task.qa_summary or ""):
+        return None
+    if status in _QA_UNSCORED_STATUSES or any(tok in status for tok in _QA_TRANSIENT_TOKENS):
+        return None
+    if task.qa_score is None and task.qa_3d_score is None:
+        return None
+
+    parsed_issues = _parse_qa_issues_json_safe(task.qa_issues_json)
+    if mode == "3d_only":
+        has_3d_crit = _has_3d_critical_issue(parsed_issues)
+        if task.qa_3d_score is not None:
+            passed = (int(task.qa_3d_score) >= int(threshold)) and (not has_3d_crit)
+            return (
+                passed,
+                f"通过(3D:{task.qa_3d_score})" if passed else f"未通过(3D:{task.qa_3d_score})",
+            )
+        if task.qa_score is None:
+            return None
+        passed = (int(task.qa_score) >= int(threshold)) and (not has_3d_crit)
+        return (passed, f"通过({task.qa_score})" if passed else f"未通过({task.qa_score})")
+
+    if task.qa_score is None:
+        return None
+    has_any_critical = any(iss.severity == "critical" for iss in parsed_issues)
+    passed = (int(task.qa_score) >= int(threshold)) and (not has_any_critical)
+    return (passed, f"通过({task.qa_score})" if passed else f"未通过({task.qa_score})")

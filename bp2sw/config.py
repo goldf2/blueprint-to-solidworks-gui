@@ -88,6 +88,11 @@ OUTPUT_LAYOUT_MODES: Dict[str, str] = {
     "sidecar": "原图同名子文件夹（原图旁自动建 <图名>/ 与 .bp2sw.json）",
 }
 
+QA_ACCEPTANCE_MODES: Dict[str, str] = {
+    "3d_and_2d": "3D + 2D 工程图全检（综合与工程图均须达标）",
+    "3d_only": "仅验收 3D 模型（3D 得分达标即通过，2D 仅作参考）",
+}
+
 AVAILABLE_GEMINI_MODELS: List[str] = [
     AUTO_MODEL_SENTINEL,
     "gemini-4-neon",
@@ -300,6 +305,7 @@ class AppConfig:
     auto_spec_self_check_retries: int = 1
     auto_qa_repair_rounds: int = 2
     qa_pass_score_threshold: int = 85
+    qa_acceptance_mode: str = "3d_and_2d"
 
     output_dir: str = str(
         Path.home() / "Documents" / "Blueprint2SolidWorks_Output"
@@ -430,6 +436,8 @@ class AppConfig:
         self.auto_spec_self_check_retries = _clamp_int(self.auto_spec_self_check_retries, 0, 2, 1)
         self.auto_qa_repair_rounds = _clamp_int(self.auto_qa_repair_rounds, 0, 3, 2)
         self.qa_pass_score_threshold = _clamp_int(self.qa_pass_score_threshold, 50, 100, 85)
+        if self.qa_acceptance_mode not in QA_ACCEPTANCE_MODES:
+            self.qa_acceptance_mode = "3d_and_2d"
 
         def _clamp_strict_int(val: object, lo: int, hi: int, default: int) -> int:
             if isinstance(val, (bool, float)):

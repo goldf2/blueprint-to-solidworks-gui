@@ -78,7 +78,14 @@ from ..antigravity_agent import (
     is_quota_exhausted_error,
 )
 from ..cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
-from ..config import AI_ENGINES, SW_LAUNCH_POLICIES, AppConfig, atomic_write_text, canonicalize_path
+from ..config import (
+    AI_ENGINES,
+    QA_ACCEPTANCE_MODES,
+    SW_LAUNCH_POLICIES,
+    AppConfig,
+    atomic_write_text,
+    canonicalize_path,
+)
 from ..dedup import (
     DUPLICATE_TAG,
     DiskModelDuplicateGroup,
@@ -111,6 +118,8 @@ from ..openai_agent import CodexCLIAgent
 from ..physics_validator import (
     ValidationResult,
     classify_qa_repair_action,
+    evaluate_qa_report_acceptance,
+    evaluate_task_qa_acceptance,
     needs_qa_repair,
     validate_blueprint_spec,
 )
@@ -1077,6 +1086,19 @@ class MainWindow(QMainWindow):
         m_qa.addAction("排除已通过质检（仅选未过/未检）", lambda: self._batch_check("qa_not_passed"))
         m_qa.addAction("质检已通过", lambda: self._batch_check("qa_passed"))
         m_qa.addAction("质检未通过 / 需返工", lambda: self._batch_check("qa_failed"))
+        m_qa.addSeparator()
+        m_qa.addAction("3D 得分 < 70（高优先重做 3D）", lambda: self._batch_check("qa_3d_severe"))
+        m_qa.addAction("3D 未达标（< 及格线，需修 3D）", lambda: self._batch_check("qa_3d_below_pass"))
+        m_qa.addAction("3D 已达标（>= 及格线）", lambda: self._batch_check("qa_3d_passed"))
+        m_qa.addSeparator()
+        if not hasattr(self, "act_sel_qa_3d_only_mode"):
+            self.act_sel_qa_3d_only_mode = QAction("验收口径：仅验 3D 模型（0 Token 立即重算）", self)
+            self.act_sel_qa_3d_only_mode.setCheckable(True)
+            self.act_sel_qa_3d_only_mode.setChecked(self.cfg.qa_acceptance_mode == "3d_only")
+            self.act_sel_qa_3d_only_mode.triggered.connect(
+                lambda checked=False: self._set_qa_acceptance_mode("3d_only" if checked else "3d_and_2d")
+            )
+        m_qa.addAction(self.act_sel_qa_3d_only_mode)
 
     def _build_menu_bar(self):
         mb = self.menuBar()
@@ -1207,6 +1229,14 @@ class MainWindow(QMainWindow):
         act_redraw_batch = QAction("仅重出工程图（复用3D·0 Token）", self)
         act_redraw_batch.triggered.connect(self._run_batch_redraw_only)
         m_task.addAction(act_redraw_batch)
+
+        self.act_qa_3d_only_mode = QAction("质检验收口径：仅验 3D 模型（忽略 2D 漏标）", self)
+        self.act_qa_3d_only_mode.setCheckable(True)
+        self.act_qa_3d_only_mode.setChecked(self.cfg.qa_acceptance_mode == "3d_only")
+        self.act_qa_3d_only_mode.triggered.connect(
+            lambda checked=False: self._set_qa_acceptance_mode("3d_only" if checked else "3d_and_2d")
+        )
+        m_task.addAction(self.act_qa_3d_only_mode)
 
         m_task.addSeparator()
 
@@ -6410,6 +6440,26 @@ class MainWindow(QMainWindow):
                     should_check = is_qa_passed(t.qa_status)
                 elif norm_mode == "qa_failed":
                     should_check = is_qa_failed(t.qa_status)
+                elif norm_mode == "qa_3d_severe":
+                    should_check = (
+                        t.qa_3d_score is not None
+                        and t.qa_3d_score < 70
+                        and (not is_task_non_part(t))
+                        and t.qa_status != "通过(人工)"
+                    )
+                elif norm_mode == "qa_3d_below_pass":
+                    should_check = (
+                        t.qa_3d_score is not None
+                        and t.qa_3d_score < self.cfg.qa_pass_score_threshold
+                        and (not is_task_non_part(t))
+                        and t.qa_status != "通过(人工)"
+                    )
+                elif norm_mode == "qa_3d_passed":
+                    should_check = (
+                        t.qa_3d_score is not None
+                        and t.qa_3d_score >= self.cfg.qa_pass_score_threshold
+                        and (not is_task_non_part(t))
+                    )
                 else:
                     continue
                 it.setCheckState(Qt.CheckState.Checked if should_check else Qt.CheckState.Unchecked)
@@ -9032,6 +9082,70 @@ class MainWindow(QMainWindow):
         self._drain_run_queue()
         self._refresh_stop_button_state()
 
+    def _sync_qa_acceptance_mode_actions(self) -> None:
+        is_3d_only = self.cfg.qa_acceptance_mode == "3d_only"
+        for attr in ("act_qa_3d_only_mode", "act_sel_qa_3d_only_mode"):
+            act = getattr(self, attr, None)
+            if act is not None:
+                act.blockSignals(True)
+                act.setChecked(is_3d_only)
+                act.blockSignals(False)
+
+    def _re_evaluate_qa_statuses_for_acceptance_mode(self) -> Tuple[int, int, int]:
+        changed = 0
+        q = self.ed_search.text().strip().lower()
+        selected_group = ""
+        if hasattr(self, "cb_group_filter") and self.cb_group_filter.count() > 0:
+            selected_group = str(self.cb_group_filter.currentData() or "")
+        prev_updates = self.tbl.updatesEnabled()
+        prev_block = self.tbl.blockSignals(True)
+        self.tbl.setUpdatesEnabled(False)
+        try:
+            for r, t in enumerate(self.tasks):
+                result = evaluate_task_qa_acceptance(
+                    t,
+                    mode=self.cfg.qa_acceptance_mode,
+                    threshold=self.cfg.qa_pass_score_threshold,
+                )
+                if result is None:
+                    continue
+                _passed, new_status = result
+                if t.qa_status != new_status:
+                    t.qa_status = new_status
+                    changed += 1
+                    if r < self.tbl.rowCount():
+                        self._populate_row(r, t, keep_checked=True)
+                        hide = self._should_hide_task_row(t, query=q, selected_group=selected_group)
+                        if hide != self.tbl.isRowHidden(r):
+                            self.tbl.setRowHidden(r, hide)
+        finally:
+            self.tbl.blockSignals(prev_block)
+            self.tbl.setUpdatesEnabled(prev_updates)
+        if self.current_task_id and self.current_task_id in self.task_map:
+            self._show_task_details(self.task_map[self.current_task_id])
+        self._update_stats()
+        self._refresh_selection_and_pipeline_counts()
+        self._refresh_project_panel(refresh_fs=False)
+        self._schedule_save_state()
+        total_passed = sum(1 for t in self.tasks if is_qa_passed(t.qa_status))
+        total_failed = sum(1 for t in self.tasks if is_qa_failed(t.qa_status))
+        return (changed, total_passed, total_failed)
+
+    def _set_qa_acceptance_mode(self, mode: str, *, save_cfg: bool = True) -> None:
+        norm_mode = mode if mode in QA_ACCEPTANCE_MODES else "3d_and_2d"
+        self.cfg.qa_acceptance_mode = norm_mode
+        self._sync_qa_acceptance_mode_actions()
+        if save_cfg:
+            if self.embedded_in_shell:
+                self.cfg.save_preserving_shell_session()
+            else:
+                self.cfg.save()
+        changed, total_passed, total_failed = self._re_evaluate_qa_statuses_for_acceptance_mode()
+        self.log(
+            f"[验收口径] 已切换为：{QA_ACCEPTANCE_MODES[norm_mode]}（及格线 {self.cfg.qa_pass_score_threshold}）| "
+            f"变更 {changed} 项，通过 {total_passed} / 未通过 {total_failed}（0 Token）"
+        )
+
     def _on_qa_finished(self, tid: str, report: QAReport):
         if self._closing or not shiboken6.isValid(self):
             return
@@ -9051,8 +9165,13 @@ class MainWindow(QMainWindow):
         prev_map = getattr(self, "_qa_prev_status", None)
         if isinstance(prev_map, dict):
             prev_map.pop(tid, None)
-        t.qa_status = f"通过({report.score})" if report.passed else f"未通过({report.score})"
-        if report.passed:
+        effective_passed, qa_status_text = evaluate_qa_report_acceptance(
+            report,
+            mode=self.cfg.qa_acceptance_mode,
+            threshold=self.cfg.qa_pass_score_threshold,
+        )
+        t.qa_status = qa_status_text
+        if effective_passed:
             t.qa_last_issues = ""
             t.rework_pending = False
         else:
@@ -9066,7 +9185,11 @@ class MainWindow(QMainWindow):
             g_cnt = str(report.gen_dim_count) if report.gen_dim_count is not None else "-"
             o_cnt = str(report.orig_dim_count) if report.orig_dim_count is not None else "-"
             header_parts.append(f"标注覆盖：{g_cnt}/{o_cnt}")
-        header_parts.append(f"结论：{'通过' if report.passed else '需修改'}")
+        if self.cfg.qa_acceptance_mode == "3d_only" and effective_passed and not report.passed:
+            conclusion_text = "通过(3D达标)"
+        else:
+            conclusion_text = "通过" if effective_passed else "需修改"
+        header_parts.append(f"结论：{conclusion_text}")
         lines = [" | ".join(header_parts), f"摘要：{report.summary}"]
         for iss in report.issues:
             lines.append(f"- [{iss.severity.upper()}] {iss.description}" + (f" -> 建议：{iss.suggested_fix}" if iss.suggested_fix else ""))
@@ -9076,8 +9199,10 @@ class MainWindow(QMainWindow):
         self._save_task_sidecar_if_enabled(t)
         self.log(f"[视觉质检] {t.drawing_number}: {t.qa_status} | {report.summary}")
 
+        is_3d_only_mode = self.cfg.qa_acceptance_mode == "3d_only"
         if (
-            self.cfg.auto_qa_repair_rounds > 0
+            not (is_3d_only_mode and effective_passed)
+            and self.cfg.auto_qa_repair_rounds > 0
             and self.cfg.auto_qa_after_sw
             and self.cfg.ai_engine in ("antigravity_cli", "gemini_api", "openai_api", "codex_cli")
             and not self._closing
@@ -9097,6 +9222,14 @@ class MainWindow(QMainWindow):
                 failed_cut_count=t.failed_cut_count,
                 unconsumed_sketch_count=t.unconsumed_sketch_count,
             )
+            if is_3d_only_mode and repair_action != "rebuild_3d":
+                if (
+                    report.geometry_3d_score is not None
+                    and int(report.geometry_3d_score) < int(self.cfg.qa_pass_score_threshold)
+                ):
+                    repair_action = "rebuild_3d"
+                else:
+                    repair_action = "none"
             if repair_action == "reannotate_2d":
                 s3_txt = str(report.geometry_3d_score) if report.geometry_3d_score is not None else "-"
                 if t.qa_reannotate_round >= 1:
@@ -9114,6 +9247,18 @@ class MainWindow(QMainWindow):
                 self._dispatch_sw([t], high_priority=True, repair_mode="reannotate_2d")
             elif repair_action == "rebuild_3d":
                 need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
+                if (
+                    is_3d_only_mode
+                    and not effective_passed
+                    and not need_repair
+                    and report.geometry_3d_score is not None
+                    and int(report.geometry_3d_score) < int(self.cfg.qa_pass_score_threshold)
+                ):
+                    need_repair = True
+                    feedback = (
+                        format_qa_rework_feedback(report)
+                        or f"3D 几何评分未达标（当前 3D:{report.geometry_3d_score}，及格线：{self.cfg.qa_pass_score_threshold}），请重新核对 3D 特征与关键尺寸。"
+                    )
                 if need_repair:
                     self._snapshot_task_if_recoverable(t)
                     t.qa_repair_round += 1
@@ -10086,14 +10231,23 @@ class MainWindow(QMainWindow):
                 prev_map[t.task_id] = cand
 
     def _restore_prior_qa_status(self, t: TaskRecord, prev_status: str = "") -> str:
+        if t.qa_status == "通过(人工)" or "[人工复核] 已手动标记通过。" in (t.qa_summary or ""):
+            return "通过(人工)"
         prev_map = getattr(self, "_qa_prev_status", None)
         saved = prev_map.pop(t.task_id, "") if isinstance(prev_map, dict) else ""
         for raw in (prev_status, saved):
             cand = (raw or "").strip()
             if cand and not any(k in cand for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
                 return cand
-        if "[人工复核] 已手动标记通过。" in (t.qa_summary or ""):
-            return "通过(人工)"
+        if t.qa_score is not None or t.qa_3d_score is not None:
+            probe = t.model_copy(update={"qa_status": "已评估"})
+            evaluated = evaluate_task_qa_acceptance(
+                probe,
+                mode=self.cfg.qa_acceptance_mode,
+                threshold=self.cfg.qa_pass_score_threshold,
+            )
+            if evaluated is not None:
+                return evaluated[1]
         if t.qa_score is not None:
             return f"通过({t.qa_score})" if t.qa_score >= self.cfg.qa_pass_score_threshold else f"未通过({t.qa_score})"
         return "未质检"
@@ -10420,6 +10574,8 @@ class MainWindow(QMainWindow):
         old_sw_policy = self.cfg.sw_launch_policy
         old_sw_parallel = self.cfg.sw_parallel_workers
         old_include_prerelease = self.cfg.include_prerelease_updates
+        old_qa_mode = self.cfg.qa_acceptance_mode
+        old_qa_threshold = self.cfg.qa_pass_score_threshold
         cfg_copy = dataclasses.replace(self.cfg)
         dlg = SettingsDialog(cfg_copy, self, palette=self._theme_palette)
         if 0 <= tab_index < dlg.tabs.count():
@@ -10497,6 +10653,16 @@ class MainWindow(QMainWindow):
                 self.btn_version.setProperty("hasUpdate", "false")
                 self.btn_version.style().unpolish(self.btn_version)
                 self.btn_version.style().polish(self.btn_version)
+            self._sync_qa_acceptance_mode_actions()
+            if (
+                self.cfg.qa_acceptance_mode != old_qa_mode
+                or self.cfg.qa_pass_score_threshold != old_qa_threshold
+            ):
+                changed, total_passed, total_failed = self._re_evaluate_qa_statuses_for_acceptance_mode()
+                self.log(
+                    f"[验收口径] 设置更新后已重算（{QA_ACCEPTANCE_MODES.get(self.cfg.qa_acceptance_mode, self.cfg.qa_acceptance_mode)}，"
+                    f"及格线 {self.cfg.qa_pass_score_threshold}）| 变更 {changed} 项，通过 {total_passed} / 未通过 {total_failed}（0 Token）"
+                )
             self.log("设置已保存生效。")
 
     def _check_for_updates(self, silent: bool = False):

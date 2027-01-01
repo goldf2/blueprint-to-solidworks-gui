@@ -45,6 +45,7 @@ from ..config import (
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
     OUTPUT_LAYOUT_MODES,
+    QA_ACCEPTANCE_MODES,
     SW_EXECUTION_MODES,
     SW_LAUNCH_POLICIES,
     AppConfig,
@@ -216,6 +217,22 @@ class SettingsDialog(QDialog):
         self.sp_qa_pass_threshold.setValue(cfg.qa_pass_score_threshold)
         self.sp_qa_pass_threshold.setToolTip("视觉质检得分低于该阈值（或未通过/存在严重缺陷）时触发自动返工修正")
         form_agy.addRow("视觉质检及格分数线:", self.sp_qa_pass_threshold)
+
+        self.cb_qa_acceptance_mode = QComboBox()
+        _configure_wide_combo(self.cb_qa_acceptance_mode)
+        self._qa_mode_keys = list(QA_ACCEPTANCE_MODES.keys())
+        for qm_key in self._qa_mode_keys:
+            self.cb_qa_acceptance_mode.addItem(QA_ACCEPTANCE_MODES[qm_key], qm_key)
+        qm_idx = (
+            self._qa_mode_keys.index(cfg.qa_acceptance_mode)
+            if cfg.qa_acceptance_mode in self._qa_mode_keys
+            else 0
+        )
+        self.cb_qa_acceptance_mode.setCurrentIndex(qm_idx)
+        self.cb_qa_acceptance_mode.setToolTip(
+            "切换验收口径后，会按已保存的 3D / 综合评分立即重新计算任务状态（0 Token、可无损切回）。"
+        )
+        form_agy.addRow("视觉质检验收口径:", self.cb_qa_acceptance_mode)
 
         self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
         self.chk_auto_upd.setChecked(cfg.auto_check_updates)
@@ -888,6 +905,7 @@ class SettingsDialog(QDialog):
         self.cfg.auto_spec_self_check_retries = self.sp_spec_self_check.value()
         self.cfg.auto_qa_repair_rounds = self.sp_qa_repair_rounds.value()
         self.cfg.qa_pass_score_threshold = self.sp_qa_pass_threshold.value()
+        self.cfg.qa_acceptance_mode = str(self.cb_qa_acceptance_mode.currentData() or "3d_and_2d")
         self.cfg.auto_check_updates = self.chk_auto_upd.isChecked()
         self.cfg.include_prerelease_updates = self.chk_include_prerelease.isChecked()
 
