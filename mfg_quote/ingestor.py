@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -2554,9 +2555,12 @@ def import_reviewed_workbook(
 # =============================================================================
 # Standalone .bp2sw.json Sidecar Directory Loader (Zero bp2sw Dependency)
 # =============================================================================
-_SIDECAR_SCHEMA_VERSION = "bp2sw.sidecar.v1"
+_logger = logging.getLogger(__name__)
+_SIDECAR_CANONICAL_SCHEMA_VERSION = 1
+_SIDECAR_LEGACY_SCHEMA_VERSION = "bp2sw.sidecar.v1"
 _SIDECAR_SUFFIX = ".bp2sw.json"
 _SIDECAR_IGNORED_DIRS = frozenset({".preview", ".bp2sw", ".git", "__pycache__", "_previews"})
+_PREVIEWABLE_SOURCE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".pdf"})
 
 
 def _sidecar_sha256(path: Path) -> str:
@@ -2570,6 +2574,45 @@ def _sidecar_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _is_safe_source_filename(raw_name: object) -> Optional[str]:
+    if not isinstance(raw_name, str):
+        return None
+    cleaned = raw_name.strip()
+    if not cleaned or _has_control_chars(cleaned):
+        return None
+    if "/" in cleaned or "\\" in cleaned:
+        return None
+    if cleaned in (".", ".."):
+        return None
+    if (
+        os.path.isabs(cleaned)
+        or PurePosixPath(cleaned).is_absolute()
+        or PureWindowsPath(cleaned).is_absolute()
+        or bool(PureWindowsPath(cleaned).drive)
+    ):
+        return None
+    return cleaned
+
+
+def _has_symlink_component(base_dir: Path, parts: List[str]) -> bool:
+    cur = base_dir
+    for part in parts:
+        if part == "..":
+            cur = cur.parent
+        else:
+            cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _resolve_sidecar_rel_safe(
     base_dir: Path,
     root_resolved: Path,
@@ -2579,7 +2622,7 @@ def _resolve_sidecar_rel_safe(
 ) -> Optional[Path]:
     """Resolve a sidecar relative path strictly within root_resolved (blocks traversal & symlink escapes)."""
     cleaned = str(raw_rel or "").strip()
-    if not cleaned or "\x00" in cleaned:
+    if not cleaned or _has_control_chars(cleaned):
         return None
     if (
         cleaned.startswith(("/", "\\"))
@@ -2597,6 +2640,8 @@ def _resolve_sidecar_rel_safe(
     else:
         if ".." in parts:
             return None
+    if _has_symlink_component(base_dir, parts):
+        return None
     try:
         candidate = (base_dir / PurePosixPath(*parts)).resolve()
     except OSError:
@@ -2606,12 +2651,377 @@ def _resolve_sidecar_rel_safe(
     return candidate
 
 
+def _resolve_contained_artifact(
+    sc_dir: Path,
+    raw_rel: object,
+) -> Tuple[Optional[Path], bool]:
+    """Resolve an artifact path strictly within sc_dir (returns (path, rejected_flag))."""
+    if raw_rel is None:
+        return None, False
+    if not isinstance(raw_rel, str):
+        return None, True
+    cleaned = raw_rel.strip()
+    if not cleaned:
+        return None, False
+    resolved = _resolve_sidecar_rel_safe(sc_dir, sc_dir, cleaned, allow_single_parent=False)
+    if resolved is None:
+        return None, True
+    return resolved, False
+
+
+def _clean_tags(raw_tags: object) -> List[str]:
+    if not isinstance(raw_tags, list):
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in raw_tags:
+        if isinstance(item, str):
+            val = item.strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
+
+
+def _sidecar_stem(sc_path: Path) -> str:
+    name = sc_path.name
+    if name.lower().endswith(_SIDECAR_SUFFIX):
+        return name[: -len(_SIDECAR_SUFFIX)]
+    return sc_path.stem
+
+
+def _parse_canonical_sidecar_v1(
+    sc_path: Path,
+    data: Dict[str, Any],
+    root_resolved: Path,
+) -> Optional[PartItem]:
+    if data.get("manual_non_part"):
+        return None
+
+    spec_dict = data.get("spec") if isinstance(data.get("spec"), dict) else {}
+    if spec_dict.get("is_non_part"):
+        return None
+    spec_cat_raw = str(spec_dict.get("category") or "").strip()
+    if spec_cat_raw.lower() == "non_part":
+        return None
+
+    sc_dir = sc_path.parent.resolve()
+    title_attrs = data.get("title_block_attrs") if isinstance(data.get("title_block_attrs"), dict) else {}
+    if not title_attrs and isinstance(spec_dict.get("title_block_attrs"), dict):
+        title_attrs = spec_dict["title_block_attrs"]
+
+    raw_src_name = data.get("source_filename")
+    safe_src_name = _is_safe_source_filename(raw_src_name)
+    src_fallback_stem = Path(safe_src_name).stem if safe_src_name else _sidecar_stem(sc_path)
+
+    raw_dno = _normalize_drawing_no(
+        data.get("drawing_number")
+        or spec_dict.get("drawing_number")
+        or title_attrs.get("图号")
+        or src_fallback_stem
+    )
+    if not raw_dno:
+        return None
+
+    part_name = _clean_str(data.get("part_name")) or _clean_str(spec_dict.get("part_name")) or raw_dno
+    material = _clean_str(data.get("material")) or _clean_str(spec_dict.get("material")) or "Q235-A"
+    bom_qty_parsed = _parse_int(data.get("bom_qty"))
+    qty = bom_qty_parsed if (bom_qty_parsed is not None and bom_qty_parsed >= 1) else 1
+    custom_group = data.get("custom_group")
+    module_group = custom_group.strip() if isinstance(custom_group, str) else ""
+    tags = _clean_tags(data.get("tags"))
+    raw_user_notes = data.get("notes")
+    reviewer_note = raw_user_notes.strip() if isinstance(raw_user_notes, str) else ""
+
+    part_type, dims, features, tols = _extract_bp2sw_spec(spec_dict)
+    raw_notes = spec_dict.get("technical_notes")
+    notes = (
+        [str(n).strip() for n in raw_notes if n is not None and not isinstance(n, (bool, dict, list)) and str(n).strip()]
+        if isinstance(raw_notes, list)
+        else []
+    )
+    ht_raw = str(spec_dict.get("heat_treatment") or "")
+    combined_text = " | ".join([ht_raw, *notes])
+    heat_treat = _extract_heat_treatment(combined_text, is_weldment=(part_type == "weldment"))
+    surface = _extract_surface_finish(
+        combined_text, is_weldment=(part_type == "weldment"), drawing_no=raw_dno
+    )
+    note_tols = _TOL_PATTERN.findall(combined_text)
+    merged_tols = list(dict.fromkeys([*tols, *note_tols]))
+
+    # Weight priority: calculated_mass_kg > bom_weight_kg > spec.blueprint_weight_kg > 0.0
+    calc_mass = _parse_float(data.get("calculated_mass_kg")) or 0.0
+    bom_weight = _parse_float(data.get("bom_weight_kg")) or 0.0
+    spec_weight = _parse_float(spec_dict.get("blueprint_weight_kg")) or 0.0
+    nominal_weight = 0.0
+    if bom_weight > 0.0:
+        nominal_weight = round(bom_weight, 4)
+    elif spec_weight > 0.0:
+        nominal_weight = round(spec_weight, 4)
+
+    verified_weight: Optional[float] = None
+    if calc_mass > 0.0:
+        verified_weight = round(calc_mass, 4)
+        weight_source = "SW 3D实测质量"
+    elif bom_weight > 0.0:
+        verified_weight = round(bom_weight, 4)
+        weight_source = "BOM清单单重"
+    elif spec_weight > 0.0:
+        verified_weight = round(spec_weight, 4)
+        weight_source = "图纸标题栏单重"
+    else:
+        weight_source = "未提供单重"
+
+    # Freshness check against <sc_path.parent.parent>/<source_filename>
+    verify_notes: List[str] = []
+    valid_src_path: Optional[Path] = None
+    expected_sha_raw = data.get("source_sha256")
+    expected_sha = expected_sha_raw.strip().lower() if isinstance(expected_sha_raw, str) else ""
+
+    if safe_src_name is None:
+        verify_notes.append("源图纸文件名无效或越界，已拒绝读取")
+    else:
+        cand_src = sc_path.parent.parent / safe_src_name
+        try:
+            src_is_symlink = cand_src.is_symlink() or sc_path.parent.parent.is_symlink()
+            src_resolved = cand_src.resolve()
+            src_in_bounds = src_resolved.is_relative_to(root_resolved)
+        except OSError:
+            src_is_symlink = True
+            src_resolved = cand_src
+            src_in_bounds = False
+
+        if src_is_symlink or not src_in_bounds:
+            verify_notes.append("源图纸为符号链接或超出根目录范围，已拒绝读取")
+        elif not src_resolved.is_file():
+            verify_notes.append(f"源图纸缺失: {safe_src_name}")
+        else:
+            valid_src_path = src_resolved
+            if not expected_sha:
+                verify_notes.append("缺少源图哈希")
+            else:
+                try:
+                    actual_sha = _sidecar_sha256(src_resolved).lower()
+                    if actual_sha != expected_sha:
+                        verify_notes.append("源图纸已变更，伴生数据可能过期")
+                except OSError:
+                    verify_notes.append(f"无法读取源图纸校验哈希: {safe_src_name}")
+
+    # Artifact resolution strictly inside sc_dir (rejecting symlinks & traversal)
+    artifacts = data.get("artifacts") if isinstance(data.get("artifacts"), dict) else {}
+    upright_path: Optional[str] = None
+    cand_upright, rejected_upright = _resolve_contained_artifact(sc_dir, artifacts.get("preview_upright"))
+    if rejected_upright:
+        verify_notes.append("预览图路径越界或为符号链接，已拦截")
+    elif cand_upright is not None and cand_upright.is_file():
+        upright_path = str(cand_upright)
+
+    has_3d = False
+    cand_sldprt, rejected_sldprt = _resolve_contained_artifact(sc_dir, artifacts.get("sldprt"))
+    if rejected_sldprt:
+        verify_notes.append("3D模型路径越界或为符号链接，已拦截")
+        has_3d = calc_mass > 0.0
+    elif cand_sldprt is not None and (cand_sldprt.is_file() or calc_mass > 0.0):
+        has_3d = True
+    elif calc_mass > 0.0:
+        has_3d = True
+
+    bp_path: Optional[str] = None
+    if valid_src_path is not None and valid_src_path.suffix.lower() in _PREVIEWABLE_SOURCE_EXTS:
+        bp_path = str(valid_src_path)
+    elif upright_path is not None:
+        bp_path = upright_path
+
+    part_subtype = _detect_part_subtype(part_type, part_name, dims)
+    roughness = _clean_str(spec_dict.get("default_roughness")) or "Ra12.5"
+    has_pw, pw_notes = _detect_post_weld_deferred(
+        spec_dict, {}, notes, str(spec_dict.get("blank_hint") or ""), part_type == "weldment"
+    )
+
+    return PartItem(
+        drawing_no=raw_dno,
+        safe_id=_safe_id(raw_dno),
+        name=part_name,
+        module=module_group or "通用模块",
+        category="焊接件" if part_type == "weldment" else "钢件",
+        material=material,
+        qty=qty,
+        is_weldment_parent=(part_type == "weldment"),
+        nominal_weight_kg=nominal_weight,
+        verified_weight_kg=verified_weight,
+        weight_source=weight_source,
+        blank_hint=str(spec_dict.get("blank_hint") or "").strip(),
+        features_summary="；".join(features),
+        tolerances="；".join(merged_tols[:6]),
+        roughness=roughness,
+        heat_treatment=heat_treat,
+        surface_finish=surface,
+        upright_image=upright_path,
+        blueprint_path=bp_path,
+        raw_spec_path=str(sc_path),
+        reviewer_note=reviewer_note,
+        part_type=part_type,
+        part_subtype=part_subtype,
+        geometry_dims=dims,
+        tech_notes=notes,
+        verification_notes="；".join(verify_notes),
+        has_json_spec=bool(spec_dict),
+        has_post_weld_deferred_features=has_pw,
+        post_weld_deferred_notes=pw_notes,
+        spec_category=spec_cat_raw,
+        module_group=module_group,
+        tags=tags,
+        has_3d_model=has_3d,
+    )
+
+
+def _parse_legacy_sidecar_v1(
+    sc_path: Path,
+    data: Dict[str, Any],
+    root_resolved: Path,
+) -> Optional[PartItem]:
+    source = data.get("source")
+    if not isinstance(source, dict):
+        return None
+    if source.get("is_non_part"):
+        return None
+
+    spec_dict = data.get("spec") if isinstance(data.get("spec"), dict) else {}
+    modeling = data.get("modeling") if isinstance(data.get("modeling"), dict) else {}
+    artifacts = modeling.get("artifacts") if isinstance(modeling.get("artifacts"), dict) else {}
+    output_layout = str(data.get("output_layout") or "per_file_folder")
+    sc_dir = sc_path.parent.resolve()
+
+    title_attrs = source.get("title_block_attrs") if isinstance(source.get("title_block_attrs"), dict) else {}
+    raw_dno = _normalize_drawing_no(
+        spec_dict.get("drawing_number")
+        or title_attrs.get("图号")
+        or Path(str(source.get("filename") or _sidecar_stem(sc_path))).stem
+    )
+    if not raw_dno:
+        return None
+    part_name = _clean_str(spec_dict.get("part_name")) or raw_dno
+    material = _clean_str(spec_dict.get("material")) or "Q235-A"
+
+    part_type, dims, features, tols = _extract_bp2sw_spec(spec_dict)
+    raw_notes = spec_dict.get("technical_notes")
+    notes = (
+        [str(n).strip() for n in raw_notes if n is not None and not isinstance(n, (bool, dict, list)) and str(n).strip()]
+        if isinstance(raw_notes, list)
+        else []
+    )
+    ht_raw = str(spec_dict.get("heat_treatment") or "")
+    combined_text = " | ".join([ht_raw, *notes])
+    heat_treat = _extract_heat_treatment(combined_text, is_weldment=(part_type == "weldment"))
+    surface = _extract_surface_finish(
+        combined_text, is_weldment=(part_type == "weldment"), drawing_no=raw_dno
+    )
+    note_tols = _TOL_PATTERN.findall(combined_text)
+    merged_tols = list(dict.fromkeys([*tols, *note_tols]))
+
+    calc_mass = _parse_float(modeling.get("calculated_mass_kg")) or 0.0
+    spec_weight = _parse_float(spec_dict.get("blueprint_weight_kg"))
+    verified_weight: Optional[float] = None
+    weight_source = "未提供单重"
+    if calc_mass > 0.0:
+        verified_weight = round(calc_mass, 4)
+        weight_source = "SW 3D实测质量"
+    elif spec_weight is not None and spec_weight > 0.0:
+        verified_weight = round(spec_weight, 4)
+        weight_source = "图纸标题栏单重"
+
+    verify_notes: List[str] = []
+    src_rel = str(source.get("rel_path_from_sidecar") or "")
+    expected_sha = str(source.get("sha256") or "").strip().lower()
+    resolved_src = _resolve_sidecar_rel_safe(
+        sc_dir,
+        root_resolved,
+        src_rel,
+        allow_single_parent=(output_layout == "per_file_folder"),
+    )
+    if resolved_src is None:
+        verify_notes.append("源图纸路径无效或越界，已拒绝读取")
+    elif not resolved_src.is_file():
+        verify_notes.append(f"源图纸缺失: {resolved_src.name}")
+    elif not expected_sha:
+        verify_notes.append("缺少源图哈希")
+    else:
+        try:
+            actual_sha = _sidecar_sha256(resolved_src).lower()
+            if actual_sha != expected_sha:
+                verify_notes.append("源图纸已变更，伴生数据可能过期")
+        except OSError:
+            verify_notes.append(f"无法读取源图纸校验哈希: {resolved_src.name}")
+
+    upright_path: Optional[str] = None
+    cand_img, rejected_img = _resolve_contained_artifact(sc_dir, artifacts.get("upright_image"))
+    if rejected_img:
+        verify_notes.append("预览图路径越界或为符号链接，已拦截")
+    elif cand_img is not None and cand_img.is_file():
+        upright_path = str(cand_img)
+
+    bp_path: Optional[str] = None
+    if resolved_src is not None and resolved_src.is_file():
+        bp_path = str(resolved_src)
+    elif upright_path is not None:
+        bp_path = upright_path
+
+    cand_part, rejected_part = _resolve_contained_artifact(sc_dir, artifacts.get("part"))
+    has_3d = False
+    if rejected_part:
+        verify_notes.append("3D模型路径越界或为符号链接，已拦截")
+        has_3d = calc_mass > 0.0
+    elif cand_part is not None and (cand_part.is_file() or calc_mass > 0.0):
+        has_3d = True
+    elif calc_mass > 0.0:
+        has_3d = True
+
+    part_subtype = _detect_part_subtype(part_type, part_name, dims)
+    roughness = _clean_str(spec_dict.get("default_roughness")) or "Ra12.5"
+    spec_cat = _clean_str(spec_dict.get("category"))
+    has_pw, pw_notes = _detect_post_weld_deferred(
+        spec_dict, {}, notes, str(spec_dict.get("blank_hint") or ""), part_type == "weldment"
+    )
+
+    return PartItem(
+        drawing_no=raw_dno,
+        safe_id=_safe_id(raw_dno),
+        name=part_name,
+        category="焊接件" if part_type == "weldment" else "钢件",
+        material=material,
+        qty=1,
+        is_weldment_parent=(part_type == "weldment"),
+        nominal_weight_kg=spec_weight if (spec_weight is not None and spec_weight > 0.0) else 0.0,
+        verified_weight_kg=verified_weight,
+        weight_source=weight_source,
+        blank_hint=str(spec_dict.get("blank_hint") or "").strip(),
+        features_summary="；".join(features),
+        tolerances="；".join(merged_tols[:6]),
+        roughness=roughness,
+        heat_treatment=heat_treat,
+        surface_finish=surface,
+        upright_image=upright_path,
+        blueprint_path=bp_path,
+        raw_spec_path=str(sc_path),
+        part_type=part_type,
+        part_subtype=part_subtype,
+        geometry_dims=dims,
+        tech_notes=notes,
+        verification_notes="；".join(verify_notes),
+        has_json_spec=bool(spec_dict),
+        has_post_weld_deferred_features=has_pw,
+        post_weld_deferred_notes=pw_notes,
+        spec_category=spec_cat,
+        has_3d_model=has_3d,
+    )
+
+
 def load_parts_from_sidecar_dir(
     root_dir: str | Path,
     *,
     recursive: bool = True,
 ) -> List[PartItem]:
-    """Load PartItem objects from *.bp2sw.json sidecars without importing bp2sw."""
+    """Load PartItem objects from *.bp2sw.json sidecars (schema_version 1 or legacy) without importing bp2sw."""
     root = Path(root_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"Sidecar 根目录不存在: {root}")
@@ -2624,8 +3034,12 @@ def load_parts_from_sidecar_dir(
         )
     else:
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in sorted(dirnames) if d.lower() not in _SIDECAR_IGNORED_DIRS]
             base = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d.lower() not in _SIDECAR_IGNORED_DIRS and not (base / d).is_symlink()
+            ]
             for fname in sorted(filenames):
                 if fname.lower().endswith(_SIDECAR_SUFFIX):
                     sidecar_files.append(base / fname)
@@ -2633,147 +3047,28 @@ def load_parts_from_sidecar_dir(
     parts: List[PartItem] = []
     for sc_path in sorted(sidecar_files, key=lambda p: str(p).lower()):
         if sc_path.is_symlink():
+            _logger.warning("Skipping symlinked sidecar file: %s", sc_path)
             continue
         try:
             if not sc_path.resolve().is_relative_to(root_resolved):
+                _logger.warning("Skipping out-of-root sidecar file: %s", sc_path)
                 continue
             data = json.loads(sc_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _logger.warning("Skipping corrupt or unreadable sidecar %s: %s", sc_path, exc)
             continue
-        if not isinstance(data, dict) or data.get("schema_version") != _SIDECAR_SCHEMA_VERSION:
-            continue
-
-        source = data.get("source")
-        if not isinstance(source, dict):
-            continue
-        if source.get("is_non_part"):
+        if not isinstance(data, dict):
+            _logger.warning("Skipping non-object sidecar JSON: %s", sc_path)
             continue
 
-        spec_dict = data.get("spec") if isinstance(data.get("spec"), dict) else {}
-        modeling = data.get("modeling") if isinstance(data.get("modeling"), dict) else {}
-        artifacts = modeling.get("artifacts") if isinstance(modeling.get("artifacts"), dict) else {}
-        output_layout = str(data.get("output_layout") or "per_file_folder")
-        sc_dir = sc_path.parent.resolve()
-
-        title_attrs = source.get("title_block_attrs") if isinstance(source.get("title_block_attrs"), dict) else {}
-        raw_dno = _normalize_drawing_no(
-            spec_dict.get("drawing_number")
-            or title_attrs.get("图号")
-            or Path(str(source.get("filename") or sc_path.stem)).stem
-        )
-        if not raw_dno:
+        ver = data.get("schema_version")
+        item: Optional[PartItem] = None
+        if not isinstance(ver, bool) and ver == _SIDECAR_CANONICAL_SCHEMA_VERSION:
+            item = _parse_canonical_sidecar_v1(sc_path, data, root_resolved)
+        elif ver == _SIDECAR_LEGACY_SCHEMA_VERSION:
+            item = _parse_legacy_sidecar_v1(sc_path, data, root_resolved)
+        else:
             continue
-        part_name = _clean_str(spec_dict.get("part_name")) or raw_dno
-        material = _clean_str(spec_dict.get("material")) or "Q235-A"
-
-        part_type, dims, features, tols = _extract_bp2sw_spec(spec_dict)
-        raw_notes = spec_dict.get("technical_notes")
-        notes = [str(n) for n in raw_notes] if isinstance(raw_notes, list) else []
-        ht_raw = str(spec_dict.get("heat_treatment") or "")
-        combined_text = " | ".join([ht_raw, *notes])
-        heat_treat = _extract_heat_treatment(combined_text, is_weldment=(part_type == "weldment"))
-        surface = _extract_surface_finish(
-            combined_text, is_weldment=(part_type == "weldment"), drawing_no=raw_dno
-        )
-        note_tols = _TOL_PATTERN.findall(combined_text)
-        merged_tols = list(dict.fromkeys([*tols, *note_tols]))
-
-        # Weight priority: SW 3D calculated_mass_kg > 0 beats spec.blueprint_weight_kg
-        calc_mass = _parse_float(modeling.get("calculated_mass_kg")) or 0.0
-        spec_weight = _parse_float(spec_dict.get("blueprint_weight_kg"))
-        verified_weight: Optional[float] = None
-        weight_source = ""
-        if calc_mass > 0.0:
-            verified_weight = round(calc_mass, 4)
-            weight_source = "SW 3D实测质量"
-        elif spec_weight is not None and spec_weight > 0.0:
-            verified_weight = round(spec_weight, 4)
-            weight_source = "图纸标题栏单重"
-
-        # Freshness check with strict containment guard
-        verify_notes: List[str] = []
-        src_rel = str(source.get("rel_path_from_sidecar") or "")
-        expected_sha = str(source.get("sha256") or "").strip().lower()
-        resolved_src = _resolve_sidecar_rel_safe(
-            sc_dir,
-            root_resolved,
-            src_rel,
-            allow_single_parent=(output_layout == "per_file_folder"),
-        )
-        if resolved_src is None:
-            verify_notes.append("源图纸路径无效或越界，已拒绝读取")
-        elif not resolved_src.is_file():
-            verify_notes.append(f"源图纸缺失: {resolved_src.name}")
-        elif expected_sha:
-            try:
-                actual_sha = _sidecar_sha256(resolved_src).lower()
-                if actual_sha != expected_sha:
-                    verify_notes.append("源图纸已被修改，sidecar 结果可能过期")
-            except OSError:
-                verify_notes.append(f"无法读取源图纸校验哈希: {resolved_src.name}")
-
-        # Safely resolve preview / blueprint image path
-        upright_path: Optional[str] = None
-        raw_upright = str(artifacts.get("upright_image") or "").strip()
-        if raw_upright:
-            cand_img = _resolve_sidecar_rel_safe(sc_dir, root_resolved, raw_upright, allow_single_parent=False)
-            if cand_img is None:
-                verify_notes.append("预览图路径越界，已拦截")
-            elif cand_img.is_file():
-                upright_path = str(cand_img)
-
-        bp_path: Optional[str] = None
-        if resolved_src is not None and resolved_src.is_file():
-            bp_path = str(resolved_src)
-        elif upright_path is not None:
-            bp_path = upright_path
-
-        part_rel = str(artifacts.get("part") or "").strip()
-        has_3d = False
-        if part_rel:
-            cand_part = _resolve_sidecar_rel_safe(sc_dir, root_resolved, part_rel, allow_single_parent=False)
-            has_3d = bool(cand_part is not None and (cand_part.is_file() or calc_mass > 0.0))
-        elif calc_mass > 0.0:
-            has_3d = True
-
-        part_subtype = _detect_part_subtype(part_type, part_name, dims)
-        roughness = _clean_str(spec_dict.get("default_roughness")) or "Ra12.5"
-        spec_cat = _clean_str(spec_dict.get("category"))
-        has_pw, pw_notes = _detect_post_weld_deferred(
-            spec_dict, {}, notes, str(spec_dict.get("blank_hint") or ""), part_type == "weldment"
-        )
-
-        parts.append(
-            PartItem(
-                drawing_no=raw_dno,
-                safe_id=_safe_id(raw_dno),
-                name=part_name,
-                category="焊接件" if part_type == "weldment" else "钢件",
-                material=material,
-                qty=1,
-                is_weldment_parent=(part_type == "weldment"),
-                nominal_weight_kg=spec_weight if (spec_weight is not None and spec_weight > 0.0) else 0.0,
-                verified_weight_kg=verified_weight,
-                weight_source=weight_source,
-                blank_hint=str(spec_dict.get("blank_hint") or "").strip(),
-                features_summary="；".join(features),
-                tolerances="；".join(merged_tols[:6]),
-                roughness=roughness,
-                heat_treatment=heat_treat,
-                surface_finish=surface,
-                upright_image=upright_path,
-                blueprint_path=bp_path,
-                raw_spec_path=str(sc_path),
-                part_type=part_type,
-                part_subtype=part_subtype,
-                geometry_dims=dims,
-                tech_notes=notes,
-                verification_notes="；".join(verify_notes),
-                has_json_spec=bool(spec_dict),
-                has_post_weld_deferred_features=has_pw,
-                post_weld_deferred_notes=pw_notes,
-                spec_category=spec_cat,
-                has_3d_model=has_3d,
-            )
-        )
+        if item is not None:
+            parts.append(item)
     return parts

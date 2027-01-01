@@ -5649,6 +5649,7 @@ class SolidWorksEngine:
                 log_cb(msg)
 
         use_sidecar = False
+        layout = None
         dn = sanitize_sw_note_text((spec.drawing_number or "").strip()).strip()
         pn = sanitize_sw_note_text((spec.part_name or "").strip()).strip()
         base_name = sanitize_filename("_".join(p for p in (dn, pn) if p) or "Part")
@@ -5881,7 +5882,11 @@ class SolidWorksEngine:
                         self._save_doc_silent(doc, step_path, logs)
                         emit(f"已导出 3D STEP: {Path(step_path).name}")
                     if self.cfg.export_stl_preview:
-                        cand_stl = str(prev_dir / f"{base_name}{prev_suffix}_preview.stl")
+                        cand_stl = (
+                            str(layout.preview_stl_path)
+                            if (use_sidecar and layout is not None)
+                            else str(prev_dir / f"{base_name}{prev_suffix}_preview.stl")
+                        )
                         try:
                             self._save_doc_silent(doc, cand_stl, logs)
                             if os.path.isfile(cand_stl) and os.path.getsize(cand_stl) > 0:

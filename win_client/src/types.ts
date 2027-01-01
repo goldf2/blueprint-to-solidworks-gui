@@ -1,4 +1,4 @@
-export type OutputLayout = "per_file_folder" | "flat_alongside";
+export type OutputLayout = "sidecar" | "centralized";
 export type SWExecutionMode = "local" | "remote";
 export type AIEngine = "antigravity_cli" | "codex_cli" | "gemini_api" | "openai_api";
 export type RepairMode = "rebuild_3d" | "reannotate_2d";
@@ -68,7 +68,7 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   sw_remote_url: "",
   sw_remote_token: "",
   sw_remote_timeout_sec: 600,
-  output_layout: "per_file_folder",
+  output_layout: "sidecar",
   export_sldprt: true,
   export_step: true,
   export_slddrw: true,

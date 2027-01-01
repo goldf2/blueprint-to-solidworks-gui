@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from typing import Collection, Dict, List, Optional, Tuple
 
 import shiboken6
@@ -92,6 +94,7 @@ from mfg_quote.ingestor import (
     default_z25_purchased_items,
     import_reviewed_workbook_with_catalog,
     load_part_reviews,
+    load_parts_from_sidecar_dir,
     load_purchased_bom,
     load_z25_bom_excel,
     merge_json_specs,
@@ -117,38 +120,32 @@ from mfg_quote.workspace_docs import (
     sync_companion_docs,
 )
 
-try:
-    from bp2sw.platform_utils import open_path_in_os
-except ImportError:
-    import subprocess as _subprocess
-    import sys as _sys
-
-    def open_path_in_os(path: Path | str) -> None:
-        """Fallback OS opener when mfg_quote runs standalone without bp2sw."""
-        if isinstance(path, str) and not path.strip():
-            raise ValueError("Path must not be empty or whitespace.")
-        raw = str(path)
-        if not raw or "\x00" in raw:
-            raise ValueError("Path must not be empty or contain NUL characters.")
-        target = Path(path)
-        if "\x00" in str(target):
-            raise ValueError("Path must not contain NUL characters.")
-        if _sys.platform == "win32":
-            os.startfile(str(target))
-        elif _sys.platform == "darwin":
-            _subprocess.Popen(
-                ["open", str(target)],
-                stdin=_subprocess.DEVNULL,
-                stdout=_subprocess.DEVNULL,
-                stderr=_subprocess.DEVNULL,
-            )
-        else:
-            _subprocess.Popen(
-                ["xdg-open", str(target)],
-                stdin=_subprocess.DEVNULL,
-                stdout=_subprocess.DEVNULL,
-                stderr=_subprocess.DEVNULL,
-            )
+def open_path_in_os(path: Path | str) -> None:
+    """Open a local file or directory using the platform's default application."""
+    if isinstance(path, str) and not path.strip():
+        raise ValueError("Path must not be empty or whitespace.")
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        raise ValueError("Path must not be empty or contain NUL characters.")
+    target = Path(path)
+    if "\x00" in str(target):
+        raise ValueError("Path must not contain NUL characters.")
+    if sys.platform == "win32":
+        os.startfile(str(target))
+    elif sys.platform == "darwin":
+        subprocess.Popen(
+            ["open", str(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.Popen(
+            ["xdg-open", str(target)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 _RATE_PROFILE_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -493,6 +490,9 @@ class MainWindow(QMainWindow):
         self.act_open_drawing_folder = QAction("打开图纸目录（含工艺文档）...", self)
         self.act_open_drawing_folder.triggered.connect(self._on_open_drawing_folder)
 
+        self.act_open_sidecar_folder = QAction("导入 SW 伴生图纸目录 (.bp2sw.json)...", self)
+        self.act_open_sidecar_folder.triggered.connect(self._on_open_sidecar_folder)
+
         self.act_select_specs = QAction("选择规格目录", self)
         self.act_select_specs.triggered.connect(self._on_select_specs_dir)
 
@@ -631,6 +631,7 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_load_z25)
         m_file.addAction(self.act_open_bom)
         m_file.addAction(self.act_open_drawing_folder)
+        m_file.addAction(self.act_open_sidecar_folder)
         m_file.addAction(self.act_select_specs)
         m_file.addAction(self.act_import_reviewed)
         m_file.addAction(self.act_batch_imp_details)
@@ -716,6 +717,8 @@ class MainWindow(QMainWindow):
         import_menu.addAction(self.act_load_z25)
         import_menu.addAction(self.act_open_bom)
         import_menu.addAction(self.act_open_drawing_folder)
+        if not self._embedded:
+            import_menu.addAction(self.act_open_sidecar_folder)
         import_menu.addAction(self.act_select_specs)
         import_menu.addSeparator()
         import_menu.addAction(self.act_import_reviewed)
@@ -4416,11 +4419,48 @@ class MainWindow(QMainWindow):
             if self._project_library_dialog is not None:
                 self._project_library_dialog.accept()
 
+    def open_sidecar_folder(self, folder_path: Path) -> int:
+        """Load parts from *.bp2sw.json sidecars (schema_version 1 or legacy) in folder_path."""
+        folder = Path(folder_path)
+        parts = load_parts_from_sidecar_dir(folder, recursive=True)
+        if not parts:
+            return 0
+        self.load_external_parts(
+            parts,
+            project_name=folder.name,
+            export_dir=folder,
+            source_label="SW 伴生图纸目录 (.bp2sw.json)",
+        )
+        self.append_log(f"已导入 SW 伴生图纸目录：{folder}（共 {len(parts)} 种零件）")
+        return len(parts)
+
+    def _on_open_sidecar_folder(self) -> None:
+        start_dir = str(self.drawing_root_dir or (self.bom_path.parent if self.bom_path else Path.home()))
+        dir_str = QFileDialog.getExistingDirectory(
+            self, "选择 SW 伴生图纸目录（含 .bp2sw.json）", start_dir
+        )
+        if not dir_str:
+            return
+        try:
+            count = self.open_sidecar_folder(Path(dir_str))
+            if count <= 0:
+                QMessageBox.warning(
+                    self,
+                    "未发现伴生数据",
+                    f"在所选目录中未发现可加载的 .bp2sw.json 伴生零件数据：\n{dir_str}",
+                )
+        except Exception as exc:
+            self.append_log(f"[导入伴生图纸目录失败] {exc}")
+            QMessageBox.critical(self, "导入伴生图纸目录失败", f"解析伴生图纸目录失败：\n{exc}")
+
     def open_drawing_folder(self, folder: Path) -> bool:
         """Discover and load a project (BOM + specs + blueprints + companion reviews) from a drawing folder."""
-        discovered = discover_project_in_folder(folder)
+        folder_p = Path(folder)
+        discovered = discover_project_in_folder(folder_p)
         if discovered is None:
-            return False
+            if not folder_p.is_dir():
+                return False
+            return self.open_sidecar_folder(folder_p) > 0
         bom_p, specs_p, bp_p = discovered
         self.load_project(bom_p, specs_p, bp_p)
         return True

@@ -274,10 +274,11 @@ class TestNoBareStartfileAndZeroEmoji(unittest.TestCase):
                         offenders.append(f"{py_file.relative_to(REPO_ROOT)}:{idx}")
         self.assertEqual(offenders, [], f"Found bare os.startfile calls: {offenders}")
 
-        # Ensure mfg_quote/gui/main_window.py only calls os.startfile inside its ImportError fallback.
+        # Ensure mfg_quote/gui/main_window.py only calls os.startfile inside its self-contained open_path_in_os helper (decoupled from bp2sw).
         mq_text = (REPO_ROOT / "mfg_quote" / "gui" / "main_window.py").read_text(encoding="utf-8")
         self.assertEqual(mq_text.count("os.startfile("), 1)
-        self.assertIn("from bp2sw.platform_utils import open_path_in_os", mq_text)
+        self.assertIn("def open_path_in_os(", mq_text)
+        self.assertNotIn("from bp2sw.", mq_text)
 
     def test_zero_emojis_in_phase_2c_files(self) -> None:
         hits = []

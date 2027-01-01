@@ -23,8 +23,11 @@ from bp2sw.sidecar_store import (
     load_sidecar_json,
     resolve_companion_layout,
     sanitize_companion_stem,
+    save_sidecar_dict_atomic,
     save_sidecar_json,
+    scan_blueprints_with_sidecars,
     sync_sidecars_for_tasks,
+    verify_sidecar_freshness,
 )
 from bp2sw.sw_engine import SolidWorksEngine
 from bp2sw.sw_remote import _resolve_output_subdirs
@@ -497,6 +500,176 @@ class TestSidecarStore(unittest.TestCase):
                 ok3, err3 = save_sidecar_json(task, layout=layout, force_rehash=True)
             self.assertTrue(ok3, err3)
             mock_force.assert_called_once()
+
+    def test_preview_dxf_symlink_guards_and_extra_fields_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "EXT-01.dwg"
+            src.write_bytes(b"dwg-v1")
+            layout = resolve_companion_layout(src)
+            self.assertEqual(layout.preview_dxf_path, layout.preview_dir / "EXT-01.dxf")
+
+            ok, err = save_sidecar_dict_atomic(
+                layout,
+                {
+                    "source_filename": src.name,
+                    "source_sha256": compute_file_sha256(src),
+                    "source_kind": "dwg",
+                    "vector_summary": "12 lines",
+                    "title_block_attrs": {"图号": "EXT-01"},
+                    "theoretical_mass_kg": 1.25,
+                    "failed_boss_count": 1,
+                    "failed_cut_count": 2,
+                    "failed_feature_details": ["Cut1 failed"],
+                    "unconsumed_sketch_count": 1,
+                    "drawing_only": True,
+                    "artifacts": {"dxf": f"{PREVIEW_DIR_NAME}/EXT-01.dxf"},
+                },
+            )
+            self.assertTrue(ok, err)
+            loaded = load_sidecar_json(src)
+            assert loaded is not None
+            self.assertEqual(loaded["schema_version"], SIDECAR_SCHEMA_VERSION)
+            self.assertEqual(verify_sidecar_freshness(src, loaded), "fresh")
+
+            # Re-saving via TaskRecord must preserve artifacts.dxf and extra metadata keys
+            task = TaskRecord(task_id="e1", image_path=str(src), source_path=str(src), drawing_number="EXT-01")
+            ok_t, err_t = save_sidecar_json(task, layout=layout)
+            self.assertTrue(ok_t, err_t)
+            reloaded = load_sidecar_json(src)
+            assert reloaded is not None
+            self.assertEqual(reloaded["artifacts"].get("dxf"), f"{PREVIEW_DIR_NAME}/EXT-01.dxf")
+            self.assertEqual(reloaded["source_kind"], "dwg")
+            self.assertEqual(reloaded["vector_summary"], "12 lines")
+            self.assertEqual(reloaded["title_block_attrs"], {"图号": "EXT-01"})
+            self.assertEqual(reloaded["theoretical_mass_kg"], 1.25)
+            self.assertEqual(reloaded["failed_boss_count"], 1)
+            self.assertEqual(reloaded["failed_cut_count"], 2)
+            self.assertEqual(reloaded["failed_feature_details"], ["Cut1 failed"])
+            self.assertEqual(reloaded["unconsumed_sketch_count"], 1)
+            self.assertTrue(reloaded["drawing_only"])
+
+            # Freshness states
+            self.assertEqual(verify_sidecar_freshness(src, None), "none")
+            self.assertEqual(verify_sidecar_freshness(src, {"source_sha256": ""}), "stale_source_modified")
+            src.write_bytes(b"dwg-v2")
+            self.assertEqual(verify_sidecar_freshness(src, reloaded), "stale_source_modified")
+            self.assertEqual(verify_sidecar_freshness(root / "missing.dwg", reloaded), "missing_source")
+
+            # Symlinked artifact inside companion_dir must be rejected by hydrate
+            outside_file = root / "outside.SLDPRT"
+            outside_file.write_bytes(b"secret")
+            sym_part = layout.companion_dir / "sym.SLDPRT"
+            sym_part.symlink_to(outside_file)
+            tampered = dict(reloaded)
+            tampered["artifacts"] = dict(reloaded["artifacts"], sldprt="sym.SLDPRT")
+            save_sidecar_dict_atomic(layout, tampered)
+            hyd = TaskRecord(task_id="h_sym", image_path=str(src), source_path=str(src))
+            self.assertTrue(hydrate_task_from_sidecar(hyd))
+            self.assertEqual(hyd.part_path, "")
+
+            # Symlinked meta_json_path must be rejected by load_sidecar_json
+            real_meta = root / "real_meta.json"
+            real_meta.write_text(layout.meta_json_path.read_text(encoding="utf-8"), encoding="utf-8")
+            layout.meta_json_path.unlink()
+            layout.meta_json_path.symlink_to(real_meta)
+            self.assertIsNone(load_sidecar_json(src))
+
+            # Symlinked companion_dir targeting a sibling dir INSIDE parent must also be rejected
+            sym_src = root / "SYMDIR-01.dwg"
+            sym_src.write_bytes(b"dwg-sym")
+            real_sibling = root / "real_sibling_dir"
+            real_sibling.mkdir()
+            (real_sibling / "SYMDIR-01.bp2sw.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": SIDECAR_SCHEMA_VERSION,
+                        "source_filename": sym_src.name,
+                        "source_sha256": compute_file_sha256(sym_src),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (root / "SYMDIR-01").symlink_to(real_sibling)
+            self.assertIsNone(load_sidecar_json(sym_src))
+
+    def test_scan_blueprints_with_sidecars_skips_outputs_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            outer = Path(td)
+            secret = outer / "secret.png"
+            secret.write_bytes(b"secret")
+            root = outer / "ws"
+            root.mkdir()
+            src = root / "SC-01.png"
+            src.write_bytes(b"img-1")
+            layout = resolve_companion_layout(src)
+            ensure_companion_dirs(layout)
+            layout.pdf_path.write_bytes(b"generated-pdf")
+            layout.dwg_path.write_bytes(b"generated-dwg")
+            save_sidecar_dict_atomic(
+                layout,
+                {
+                    "source_filename": src.name,
+                    "source_sha256": compute_file_sha256(src),
+                    "artifacts": {"pdf": "SC-01.pdf", "dwg": "SC-01.dwg"},
+                },
+            )
+            (root / "linked_secret.png").symlink_to(secret)
+            entries = scan_blueprints_with_sidecars(root, recursive=True)
+            self.assertEqual([e.source_path.name for e in entries], ["SC-01.png"])
+            self.assertEqual(entries[0].freshness, "fresh")
+            self.assertEqual(entries[0].sidecar_path, layout.meta_json_path)
+
+    def test_sw_engine_sidecar_stl_preview_path_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "STL-ALIGN.png"
+            src.write_bytes(b"img")
+            out_dir = root / "out"
+            out_dir.mkdir()
+            tpl = root / "gb_part.prtdot"
+            tpl.write_bytes(b"tpl")
+            cfg = AppConfig(
+                output_dir=str(out_dir),
+                output_layout_mode="sidecar",
+                export_sldprt=True,
+                export_slddrw=False,
+                export_pdf=False,
+                export_step=False,
+                export_stl_preview=True,
+                part_template=str(tpl),
+            )
+            engine = SolidWorksEngine(cfg)
+            fake_doc = MagicMock()
+            fake_doc.FirstFeature = None
+            engine.sw = SimpleNamespace(NewDocument=lambda *args: fake_doc)
+            engine.ensure_connected = lambda: None  # type: ignore[assignment]
+            engine._resolve_template = lambda *a, **kw: str(tpl)  # type: ignore[assignment]
+            engine._build_plate = lambda *a, **kw: None  # type: ignore[assignment]
+            engine._compute_mass_kg = lambda *a, **kw: 0.42  # type: ignore[assignment]
+            def _save_fake(doc, path, logs=None, **kw):
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_bytes(b"solid a\nendsolid a\n")
+            engine._save_doc_silent = _save_fake  # type: ignore[assignment]
+            engine._safe_close_doc = lambda *a, **kw: None  # type: ignore[assignment]
+            engine._export_3d_preview_png = lambda *a, **kw: ""  # type: ignore[assignment]
+            engine._apply_material = lambda *a, **kw: None  # type: ignore[assignment]
+            engine._set_part_custom_props = lambda *a, **kw: None  # type: ignore[assignment]
+            engine._count_unconsumed_sketches = lambda *a, **kw: 0  # type: ignore[assignment]
+            from contextlib import nullcontext
+            engine._headless_build_guard = lambda *a, **kw: nullcontext()  # type: ignore[assignment]
+            fake_pythoncom = SimpleNamespace(VT_BYREF=16384, VT_I4=3)
+            fake_win32com = SimpleNamespace(
+                client=SimpleNamespace(VARIANT=lambda vt, val: SimpleNamespace(value=val))
+            )
+            layout = resolve_companion_layout(src)
+            with patch("bp2sw.sw_engine.pythoncom", fake_pythoncom), patch(
+                "bp2sw.sw_engine.win32com", fake_win32com
+            ):
+                out = engine.build_part_and_drawing(_sample_spec("STL-ALIGN", "板"), source_path=str(src))
+            self.assertEqual(Path(out.stl_preview_path), layout.preview_stl_path)
+            self.assertEqual(layout.preview_stl_path.name, "STL-ALIGN.stl")
 
 
 if __name__ == "__main__":

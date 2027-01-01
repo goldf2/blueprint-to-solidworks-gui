@@ -32,21 +32,16 @@ from bp2sw.image_utils import save_oriented_copy
 from bp2sw.model_router import AUTO_MODEL_SENTINEL, normalize_model_setting
 from bp2sw.physics_validator import validate_blueprint_spec
 from bp2sw.schemas import BlueprintSpec, QAReport, is_non_part_spec
-from bp2sw.sidecar import (
-    OUTPUT_LAYOUTS,
+from bp2sw.sidecar_store import (
+    CompanionLayout,
     SIDECAR_SCHEMA_VERSION,
-    SidecarArtifacts,
-    SidecarDocument,
-    SidecarModelingInfo,
-    SidecarQAInfo,
-    SidecarSourceInfo,
     compute_file_sha256,
-    find_sidecar_for_source,
-    read_sidecar,
-    resolve_output_layout_paths,
+    ensure_companion_dirs,
+    load_sidecar_json,
+    resolve_companion_layout,
+    save_sidecar_dict_atomic,
     scan_blueprints_with_sidecars,
     verify_sidecar_freshness,
-    write_sidecar_atomic,
 )
 from bp2sw.sw_remote import (
     JOB_ID_RE,
@@ -98,6 +93,9 @@ VALID_AI_ENGINES: Tuple[str, ...] = (
     "openai_api",
 )
 VALID_REPAIR_MODES: Tuple[str, ...] = ("rebuild_3d", "reannotate_2d")
+OUTPUT_LAYOUTS: Tuple[str, ...] = ("sidecar", "centralized")
+_LEGACY_LAYOUT_ALIASES: Dict[str, str] = {"per_file_folder": "sidecar"}
+_DELIVERABLE_ART_KEYS = frozenset({"sldprt", "step", "slddrw", "pdf", "dwg"})
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _SECRET_CONFIG_FIELDS = frozenset({"sw_remote_token", "gemini_api_key", "openai_api_key"})
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -123,17 +121,17 @@ class _BridgeHttpError(Exception):
         self.message = str(message)
 
 
-_ARTIFACT_FIELDS: Tuple[str, ...] = (
-    "part",
+_SIDECAR_ARTIFACT_KEYS: Tuple[str, ...] = (
+    "sldprt",
     "step",
-    "drawing",
+    "slddrw",
     "pdf",
     "dwg",
-    "stl_preview",
     "preview_3d",
     "preview_3d_back",
     "preview_drw",
-    "upright_image",
+    "preview_stl",
+    "preview_upright",
     "dxf",
 )
 
@@ -199,7 +197,8 @@ def _safe_resolve_under(base_dir: Path, rel_path: str) -> str:
     if not raw or "\x00" in raw:
         return ""
     if (
-        PurePosixPath(raw).is_absolute()
+        raw.startswith(("/", "\\"))
+        or PurePosixPath(raw).is_absolute()
         or PureWindowsPath(raw).is_absolute()
         or bool(PureWindowsPath(raw).drive)
     ):
@@ -209,12 +208,131 @@ def _safe_resolve_under(base_dir: Path, rel_path: str) -> str:
         return ""
     try:
         base_resolved = base_dir.resolve()
-        cand = (base_resolved / PurePosixPath(*parts)).resolve()
+        cur = base_resolved
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return ""
+        cand = cur.resolve()
     except OSError:
         return ""
     if not cand.is_relative_to(base_resolved):
         return ""
     return str(cand) if cand.is_file() else ""
+
+
+def _stat_source_meta(src: Path) -> Tuple[int, int]:
+    try:
+        st = src.stat()
+        return int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        return 0, 0
+
+
+def _opt_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    return None
+
+
+def _opt_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    return None
+
+
+def _normalize_output_layout(raw: str, fallback: str = "sidecar") -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return fallback
+    val = _LEGACY_LAYOUT_ALIASES.get(val, val)
+    return val if val in OUTPUT_LAYOUTS else fallback
+
+
+def _default_centralized_output_dir() -> Path:
+    return Path(AppConfig().output_dir)
+
+
+def _new_sidecar_payload(src: Path) -> Dict[str, Any]:
+    file_size, mtime_ns = _stat_source_meta(src)
+    return {
+        "schema_version": SIDECAR_SCHEMA_VERSION,
+        "source_filename": src.name,
+        "source_sha256": compute_file_sha256(src),
+        "file_size": file_size,
+        "mtime_ns": mtime_ns,
+        "rotation_deg": 0,
+        "drawing_number": "",
+        "part_name": "",
+        "material": "",
+        "bom_qty": "",
+        "bom_weight_kg": None,
+        "analyze_status": "",
+        "sw_status": "",
+        "qa_status": "",
+        "spec": None,
+        "custom_script": "",
+        "calculated_mass_kg": None,
+        "theoretical_mass_kg": 0.0,
+        "mass_diff_pct": None,
+        "qa": {
+            "status": "",
+            "score": None,
+            "score_3d": None,
+            "score_2d": None,
+            "orig_dim_count": None,
+            "gen_dim_count": None,
+            "repair_round": 0,
+            "reannotate_round": 0,
+            "summary": "",
+            "issues": [],
+            "last_issues": "",
+        },
+        "artifacts": {k: "" for k in _SIDECAR_ARTIFACT_KEYS},
+        "notes": "",
+        "source_kind": _infer_source_kind(src),
+        "vector_summary": "",
+        "title_block_attrs": {},
+        "manual_non_part": False,
+        "failed_boss_count": 0,
+        "failed_cut_count": 0,
+        "failed_feature_details": [],
+        "unconsumed_sketch_count": 0,
+        "drawing_only": False,
+        "output_layout": "sidecar",
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _ensure_sidecar_saved(layout: CompanionLayout, payload: Dict[str, Any]) -> None:
+    ok, err = save_sidecar_dict_atomic(layout, payload)
+    if not ok:
+        raise RuntimeError(f"无法写入 sidecar 文件: {err}")
+
+
+def _resolve_deliverable_from_payload(
+    payload: Dict[str, Any],
+    layout: CompanionLayout,
+    art_key: str,
+) -> str:
+    artifacts = payload.get("artifacts")
+    if isinstance(artifacts, dict):
+        rel = artifacts.get(art_key)
+        if isinstance(rel, str) and rel.strip():
+            resolved = _safe_resolve_under(layout.companion_dir, rel)
+            if resolved:
+                return resolved
+    if art_key in _DELIVERABLE_ART_KEYS:
+        cent_artifacts = payload.get("centralized_artifacts")
+        if isinstance(cent_artifacts, dict):
+            cent_rel = cent_artifacts.get(art_key)
+            if isinstance(cent_rel, str) and cent_rel.strip():
+                return _safe_resolve_under(_default_centralized_output_dir(), cent_rel)
+    return ""
 
 
 def _move_file_atomic(src: Path, dst: Path, *, forbidden_target: Optional[Path] = None) -> Path:
@@ -329,7 +447,7 @@ class StudioConfig:
     sw_remote_url: str = ""
     sw_remote_token: str = ""
     sw_remote_timeout_sec: int = 600
-    output_layout: str = "per_file_folder"
+    output_layout: str = "sidecar"
     export_sldprt: bool = True
     export_step: bool = True
     export_slddrw: bool = True
@@ -376,6 +494,9 @@ class StudioConfig:
                 f"不支持的 sw_execution_mode: {data['sw_execution_mode']!r}（可选: {VALID_SW_EXECUTION_MODES}）"
             )
 
+        data["output_layout"] = _LEGACY_LAYOUT_ALIASES.get(
+            data["output_layout"], data["output_layout"]
+        )
         if data["output_layout"] not in OUTPUT_LAYOUTS:
             raise ValueError(
                 f"不支持的 output_layout: {data['output_layout']!r}（可选: {OUTPUT_LAYOUTS}）"
@@ -1256,8 +1377,8 @@ class StudioBridgeServer:
     def _build_task_dto(
         self,
         source_path: Path,
-        sidecar_path: Optional[Path] = None,
-        sidecar: Optional[SidecarDocument] = None,
+        layout: Optional[CompanionLayout] = None,
+        data: Optional[Dict[str, Any]] = None,
         freshness: str = "none",
         *,
         exclude_job_id: Optional[str] = None,
@@ -1267,34 +1388,40 @@ class StudioBridgeServer:
         active_kind = self._active_job_kind_for_source(
             str(src), exclude_job_id=exclude_job_id
         )
+        eff_layout = layout or resolve_companion_layout(src)
+        has_sidecar = isinstance(data, dict)
 
         spec_dict: Optional[Dict[str, Any]] = None
         spec_obj: Optional[BlueprintSpec] = None
-        if sidecar is not None and isinstance(sidecar.spec, dict):
-            spec_dict = sidecar.spec
+        if has_sidecar and isinstance(data.get("spec"), dict):
+            spec_dict = data["spec"]
             try:
                 spec_obj = BlueprintSpec.model_validate(spec_dict)
             except Exception:
                 spec_obj = None
 
-        sc_dir = sidecar_path.parent.resolve() if sidecar_path is not None else None
-        artifacts = sidecar.modeling.artifacts if sidecar is not None else SidecarArtifacts()
+        artifacts_raw = data.get("artifacts") if has_sidecar else None
+        artifacts = artifacts_raw if isinstance(artifacts_raw, dict) else {}
 
-        def _art(field_name: str) -> str:
-            if sc_dir is None:
+        def _art(art_key: str) -> str:
+            if not has_sidecar:
                 return ""
-            return _safe_resolve_under(sc_dir, getattr(artifacts, field_name, ""))
+            return _resolve_deliverable_from_payload(data, eff_layout, art_key)
 
-        preview_bp = _art("upright_image")
+        preview_bp = _art("preview_upright")
         if not preview_bp and src.suffix.lower() in RASTER_EXTS and src.is_file():
             preview_bp = str(src)
 
         is_non_part = bool(
-            (sidecar is not None and sidecar.source.is_non_part) or is_non_part_spec(spec_obj)
+            (has_sidecar and data.get("manual_non_part")) or is_non_part_spec(spec_obj)
         )
-        qa_status = _normalize_qa_status(sidecar.qa.status if sidecar is not None else "")
+        qa_obj_raw = data.get("qa") if has_sidecar else None
+        qa_obj = qa_obj_raw if isinstance(qa_obj_raw, dict) else {}
+        qa_status = _normalize_qa_status(
+            str(qa_obj.get("status") or (data.get("qa_status") if has_sidecar else "") or "")
+        )
         modeling_status = _normalize_modeling_status(
-            sidecar.modeling.status if sidecar is not None else ""
+            str((data.get("sw_status") if has_sidecar else "") or "")
         )
 
         if active_kind == "analyze":
@@ -1313,30 +1440,53 @@ class StudioBridgeServer:
             status = "待识图"
 
         warnings: List[str] = list(spec_obj.warnings) if spec_obj is not None else []
-        theoretical_mass = float(sidecar.modeling.theoretical_mass_kg) if sidecar else 0.0
-        calculated_mass = float(sidecar.modeling.calculated_mass_kg) if sidecar else 0.0
-        mass_diff_pct = sidecar.modeling.mass_diff_pct if sidecar else None
+        theoretical_mass = (_opt_float(data.get("theoretical_mass_kg")) or 0.0) if has_sidecar else 0.0
+        calculated_mass = (_opt_float(data.get("calculated_mass_kg")) or 0.0) if has_sidecar else 0.0
+        mass_diff_pct = _opt_float(data.get("mass_diff_pct")) if has_sidecar else None
 
-        output_layout = sidecar.output_layout if sidecar is not None else cfg.output_layout
-        output_dir = str(sc_dir) if sc_dir is not None else ""
-        sc_path_str = str(sidecar_path.resolve()) if sidecar_path is not None else ""
+        output_layout = _normalize_output_layout(
+            str((data.get("output_layout") if has_sidecar else "") or ""),
+            fallback=cfg.output_layout,
+        )
+        output_dir = str(eff_layout.companion_dir.resolve()) if has_sidecar else ""
+        if has_sidecar and output_layout == "centralized":
+            cent_dir = _default_centralized_output_dir()
+            if cent_dir.exists() or isinstance(data.get("centralized_artifacts"), dict):
+                output_dir = str(cent_dir.resolve())
+        sc_path_str = str(eff_layout.meta_json_path.resolve()) if has_sidecar else ""
         source_kind = (
-            sidecar.source.source_kind
-            if (sidecar is not None and sidecar.source.source_kind)
+            str(data.get("source_kind") or "")
+            if (has_sidecar and data.get("source_kind"))
             else _infer_source_kind(src)
         )
+        rot_raw = data.get("rotation_deg") if has_sidecar else 0
+        rotation_deg = int(rot_raw) % 360 if (isinstance(rot_raw, int) and not isinstance(rot_raw, bool)) else 0
+        qa_issues_raw = qa_obj.get("issues")
+        qa_issues = list(qa_issues_raw) if isinstance(qa_issues_raw, list) else []
 
         return {
             "id": _task_id_for_source(src),
             "source_path": str(src),
             "filename": src.name,
-            "drawing_number": (spec_obj.drawing_number if spec_obj else "") or str((spec_dict or {}).get("drawing_number") or ""),
-            "part_name": (spec_obj.part_name if spec_obj else "") or str((spec_dict or {}).get("part_name") or ""),
-            "material": (spec_obj.material if spec_obj else "") or str((spec_dict or {}).get("material") or ""),
+            "drawing_number": (
+                (spec_obj.drawing_number if spec_obj else "")
+                or str((spec_dict or {}).get("drawing_number") or "")
+                or (str(data.get("drawing_number") or "") if has_sidecar else "")
+            ),
+            "part_name": (
+                (spec_obj.part_name if spec_obj else "")
+                or str((spec_dict or {}).get("part_name") or "")
+                or (str(data.get("part_name") or "") if has_sidecar else "")
+            ),
+            "material": (
+                (spec_obj.material if spec_obj else "")
+                or str((spec_dict or {}).get("material") or "")
+                or (str(data.get("material") or "") if has_sidecar else "")
+            ),
             "source_kind": source_kind,
             "status": status,
             "freshness": freshness,
-            "rotation_deg": int(sidecar.source.rotation_deg) if sidecar is not None else 0,
+            "rotation_deg": rotation_deg,
             "is_non_part": is_non_part,
             "output_layout": output_layout,
             "output_dir": output_dir,
@@ -1345,26 +1495,26 @@ class StudioBridgeServer:
             "preview_3d_path": _art("preview_3d"),
             "preview_3d_back_path": _art("preview_3d_back"),
             "preview_drw_path": _art("preview_drw"),
-            "stl_preview_path": _art("stl_preview"),
+            "stl_preview_path": _art("preview_stl"),
             "pdf_path": _art("pdf"),
-            "part_path": _art("part"),
+            "part_path": _art("sldprt"),
             "step_path": _art("step"),
-            "drawing_path": _art("drawing"),
+            "drawing_path": _art("slddrw"),
             "dwg_path": _art("dwg"),
             "theoretical_mass_kg": theoretical_mass,
             "calculated_mass_kg": calculated_mass,
             "mass_diff_pct": mass_diff_pct,
             "warnings": warnings,
             "spec_json": json.dumps(spec_dict, ensure_ascii=False, indent=2) if spec_dict is not None else "",
-            "custom_script": sidecar.modeling.custom_script if sidecar is not None else "",
+            "custom_script": str(data.get("custom_script") or "") if has_sidecar else "",
             "qa_status": qa_status,
-            "qa_score": sidecar.qa.score if sidecar is not None else None,
-            "qa_3d_score": sidecar.qa.geometry_3d_score if sidecar is not None else None,
-            "qa_2d_score": sidecar.qa.drawing_2d_score if sidecar is not None else None,
-            "qa_summary": sidecar.qa.summary if sidecar is not None else "",
-            "qa_issues": list(sidecar.qa.issues) if sidecar is not None else [],
-            "notes": sidecar.notes if sidecar is not None else "",
-            "updated_at": sidecar.updated_at if sidecar is not None else "",
+            "qa_score": _opt_int(qa_obj.get("score")),
+            "qa_3d_score": _opt_int(qa_obj.get("score_3d")),
+            "qa_2d_score": _opt_int(qa_obj.get("score_2d")),
+            "qa_summary": str(qa_obj.get("summary") or ""),
+            "qa_issues": qa_issues,
+            "notes": str(data.get("notes") or "") if has_sidecar else "",
+            "updated_at": str(data.get("updated_at") or "") if has_sidecar else "",
         }
 
     def _load_or_init_sidecar(
@@ -1372,40 +1522,39 @@ class StudioBridgeServer:
         src: Path,
         *,
         preferred_layout: Optional[str] = None,
-    ) -> Tuple[Path, SidecarDocument, Any]:
-        """Return (sidecar_path, existing_or_new_doc, layout_target)."""
+    ) -> Tuple[CompanionLayout, Dict[str, Any]]:
+        """Return (companion_layout, existing_or_new_payload_dict)."""
         cfg = self._get_config()
-        existing_sc = find_sidecar_for_source(src)
-        if existing_sc is not None:
-            doc = read_sidecar(existing_sc)
-            target = resolve_output_layout_paths(src, doc.output_layout)
-            return existing_sc.resolve(), doc, target
+        layout = resolve_companion_layout(src)
+        existing = load_sidecar_json(src)
+        if existing is not None:
+            payload = dict(existing)
+            if not isinstance(payload.get("artifacts"), dict):
+                payload["artifacts"] = {k: "" for k in _SIDECAR_ARTIFACT_KEYS}
+            if not isinstance(payload.get("qa"), dict):
+                payload["qa"] = _new_sidecar_payload(src)["qa"]
+            return layout, payload
 
-        layout = preferred_layout or cfg.output_layout
-        target = resolve_output_layout_paths(src, layout)
-        rel_src = _to_posix_relpath(src, target.sidecar_path.parent)
-        doc = SidecarDocument(
-            schema_version=SIDECAR_SCHEMA_VERSION,
-            output_layout=layout,
-            updated_at=datetime.now(timezone.utc).isoformat(),
-            source=SidecarSourceInfo(
-                filename=src.name,
-                rel_path_from_sidecar=rel_src,
-                sha256=compute_file_sha256(src),
-                rotation_deg=0,
-                is_non_part=False,
-                source_kind=_infer_source_kind(src),
-            ),
+        payload = _new_sidecar_payload(src)
+        payload["output_layout"] = _normalize_output_layout(
+            preferred_layout or cfg.output_layout, fallback="sidecar"
         )
-        return target.sidecar_path.resolve(), doc, target
+        return layout, payload
 
     def _dto_for_source(self, src: Path) -> Dict[str, Any]:
-        sc_path = find_sidecar_for_source(src)
-        if sc_path is not None:
-            doc = read_sidecar(sc_path)
-            freshness = verify_sidecar_freshness(sc_path, doc)
-            return self._build_task_dto(src, sc_path, doc, freshness)
-        return self._build_task_dto(src, None, None, "none")
+        layout = resolve_companion_layout(src)
+        data = load_sidecar_json(src)
+        freshness = verify_sidecar_freshness(src, data)
+        return self._build_task_dto(src, layout, data, freshness)
+
+    def _register_centralized_root_if_needed(self, data: Optional[Dict[str, Any]]) -> None:
+        if (
+            data is not None
+            and _normalize_output_layout(str(data.get("output_layout") or "")) == "centralized"
+        ):
+            cent_dir = _default_centralized_output_dir()
+            if cent_dir.is_dir() and not cent_dir.is_symlink():
+                self._register_allowed_root(cent_dir)
 
     def scan_workspace(self, body: Dict[str, Any]) -> Dict[str, Any]:
         raw_paths = body.get("paths")
@@ -1437,20 +1586,12 @@ class StudioBridgeServer:
                         if (
                             entry.sidecar_path is not None
                             and not entry.sidecar_path.is_symlink()
+                            and not entry.layout.companion_dir.is_symlink()
                         ):
-                            sc_parent = entry.sidecar_path.parent.resolve()
-                            if sc_parent.is_relative_to(target_resolved):
-                                self._register_allowed_root(sc_parent)
-                            if entry.sidecar is not None:
-                                out_target = resolve_output_layout_paths(
-                                    src_resolved, entry.sidecar.output_layout
-                                )
-                                out_dir_resolved = out_target.out_dir.resolve()
-                                if (
-                                    not out_target.out_dir.is_symlink()
-                                    and out_dir_resolved.is_relative_to(target_resolved)
-                                ):
-                                    self._register_allowed_root(out_dir_resolved)
+                            comp_resolved = entry.layout.companion_dir.resolve()
+                            if comp_resolved.is_relative_to(target_resolved):
+                                self._register_allowed_root(comp_resolved)
+                        self._register_centralized_root_if_needed(entry.data)
                     key = os.path.normcase(str(src_resolved))
                     if key in seen:
                         continue
@@ -1458,20 +1599,22 @@ class StudioBridgeServer:
                     tasks.append(
                         self._build_task_dto(
                             src_resolved,
-                            entry.sidecar_path,
-                            entry.sidecar,
-                            entry.freshness or "none",
+                            entry.layout,
+                            entry.data,
+                            entry.freshness,
                         )
                     )
             elif target.is_file() and target.suffix.lower() in ALL_SUPPORTED_EXTS:
                 src_resolved = target.resolve()
                 if not target.is_symlink():
                     self._register_allowed_root(src_resolved.parent)
-                    sc_path = find_sidecar_for_source(src_resolved)
-                    if sc_path is not None and not sc_path.is_symlink():
-                        sc_parent = sc_path.parent.resolve()
-                        if sc_parent.is_relative_to(src_resolved.parent):
-                            self._register_allowed_root(sc_parent)
+                    layout = resolve_companion_layout(src_resolved)
+                    data = load_sidecar_json(src_resolved)
+                    if data is not None and not layout.companion_dir.is_symlink():
+                        comp_resolved = layout.companion_dir.resolve()
+                        if comp_resolved.is_relative_to(src_resolved.parent):
+                            self._register_allowed_root(comp_resolved)
+                    self._register_centralized_root_if_needed(data)
                 key = os.path.normcase(str(src_resolved))
                 if key in seen:
                     continue
@@ -1488,24 +1631,29 @@ class StudioBridgeServer:
         if delta_deg % 90 != 0:
             raise ValueError("delta_deg 必须是 90 的整数倍")
 
-        sc_path, doc, target = self._load_or_init_sidecar(src)
+        layout, payload = self._load_or_init_sidecar(src)
+        ok_dir, err_dir = ensure_companion_dirs(layout)
+        if not ok_dir:
+            raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
         self._register_allowed_root(src.parent)
-        self._register_allowed_root(sc_path.parent)
-        self._register_allowed_root(target.out_dir)
-        old_rot = int(doc.source.rotation_deg)
+        self._register_allowed_root(layout.companion_dir)
+        old_rot_raw = payload.get("rotation_deg", 0)
+        old_rot = int(old_rot_raw) if (isinstance(old_rot_raw, int) and not isinstance(old_rot_raw, bool)) else 0
         new_rot = (old_rot + delta_deg) % 360
 
-        target.preview_dir.mkdir(parents=True, exist_ok=True)
-        out_png = target.upright_image_path
+        out_png = layout.preview_upright_png
         tmp_png = (
             out_png.parent
             / f".{out_png.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
         )
+        artifacts = dict(payload.get("artifacts") or {})
         try:
             if src.suffix.lower() in RASTER_EXTS:
                 save_oriented_copy(str(src), str(tmp_png), rotation_cw_deg=new_rot)
             else:
-                existing_up = _safe_resolve_under(sc_path.parent, doc.modeling.artifacts.upright_image)
+                existing_up = _safe_resolve_under(
+                    layout.companion_dir, str(artifacts.get("preview_upright") or "")
+                )
                 if existing_up:
                     save_oriented_copy(existing_up, str(tmp_png), rotation_cw_deg=delta_deg % 360)
                 else:
@@ -1523,31 +1671,20 @@ class StudioBridgeServer:
                 pass
             raise
 
-        rel_upright = _to_posix_relpath(out_png, sc_path.parent)
-        updated_doc = doc.model_copy(
-            update={
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "source": doc.source.model_copy(
-                    update={
-                        "rotation_deg": new_rot,
-                        "sha256": compute_file_sha256(src),
-                        "rel_path_from_sidecar": _to_posix_relpath(src, sc_path.parent),
-                    }
-                ),
-                "modeling": doc.modeling.model_copy(
-                    update={
-                        "artifacts": doc.modeling.artifacts.model_copy(
-                            update={"upright_image": rel_upright}
-                        )
-                    }
-                ),
-            }
-        )
-        write_sidecar_atomic(sc_path, updated_doc)
-        freshness = verify_sidecar_freshness(sc_path, updated_doc)
+        file_size, mtime_ns = _stat_source_meta(src)
+        artifacts["preview_upright"] = _to_posix_relpath(out_png, layout.companion_dir)
+        payload["source_filename"] = src.name
+        payload["source_sha256"] = compute_file_sha256(src)
+        payload["file_size"] = file_size
+        payload["mtime_ns"] = mtime_ns
+        payload["rotation_deg"] = new_rot
+        payload["artifacts"] = artifacts
+        _ensure_sidecar_saved(layout, payload)
+        saved = load_sidecar_json(src) or payload
+        freshness = verify_sidecar_freshness(src, saved)
         return {
             "ok": True,
-            "task": self._build_task_dto(src, sc_path, updated_doc, freshness),
+            "task": self._build_task_dto(src, layout, saved, freshness),
         }
 
     def update_task_spec(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1572,57 +1709,56 @@ class StudioBridgeServer:
             except Exception as exc:
                 raise ValueError(f"spec_json 校验失败: {exc}") from exc
 
-        sc_path, doc, target = self._load_or_init_sidecar(src)
+        layout, payload = self._load_or_init_sidecar(src)
+        ok_dir, err_dir = ensure_companion_dirs(layout)
+        if not ok_dir:
+            raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
         self._register_allowed_root(src.parent)
-        self._register_allowed_root(sc_path.parent)
-        self._register_allowed_root(target.out_dir)
+        self._register_allowed_root(layout.companion_dir)
 
         eff_spec = parsed_spec
-        if eff_spec is None and isinstance(doc.spec, dict):
+        if eff_spec is None and isinstance(payload.get("spec"), dict):
             try:
-                eff_spec = BlueprintSpec.model_validate(doc.spec)
+                eff_spec = BlueprintSpec.model_validate(payload["spec"])
             except Exception:
                 eff_spec = None
 
-        theoretical_mass = float(doc.modeling.theoretical_mass_kg)
+        theoretical_mass = _opt_float(payload.get("theoretical_mass_kg")) or 0.0
         warnings: List[str] = []
         if eff_spec is not None:
             val_res = validate_blueprint_spec(eff_spec)
             theoretical_mass = float(val_res.estimated_mass_kg or 0.0)
             warnings = list(val_res.warnings or [])
 
-        mass_diff_pct = _compute_mass_diff_pct(doc.modeling.calculated_mass_kg, theoretical_mass)
-        new_spec_dict = parsed_spec.model_dump(mode="json") if parsed_spec is not None else doc.spec
-        new_is_non_part = is_non_part_spec(eff_spec) if eff_spec is not None else doc.source.is_non_part
-        new_custom_script = custom_script if custom_script is not None else doc.modeling.custom_script
-        new_notes = notes if notes is not None else doc.notes
+        calc_mass = _opt_float(payload.get("calculated_mass_kg")) or 0.0
+        mass_diff_pct = _compute_mass_diff_pct(calc_mass, theoretical_mass)
+        file_size, mtime_ns = _stat_source_meta(src)
 
-        updated_doc = doc.model_copy(
-            update={
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "source": doc.source.model_copy(
-                    update={
-                        "sha256": compute_file_sha256(src),
-                        "rel_path_from_sidecar": _to_posix_relpath(src, sc_path.parent),
-                        "is_non_part": new_is_non_part,
-                    }
-                ),
-                "spec": new_spec_dict,
-                "modeling": doc.modeling.model_copy(
-                    update={
-                        "theoretical_mass_kg": theoretical_mass,
-                        "mass_diff_pct": mass_diff_pct,
-                        "custom_script": new_custom_script,
-                    }
-                ),
-                "notes": new_notes,
-            }
-        )
-        write_sidecar_atomic(sc_path, updated_doc)
-        freshness = verify_sidecar_freshness(sc_path, updated_doc)
+        payload["source_filename"] = src.name
+        payload["source_sha256"] = compute_file_sha256(src)
+        payload["file_size"] = file_size
+        payload["mtime_ns"] = mtime_ns
+        if parsed_spec is not None:
+            payload["spec"] = parsed_spec.model_dump(mode="json")
+            payload["drawing_number"] = parsed_spec.drawing_number
+            payload["part_name"] = parsed_spec.part_name
+            payload["material"] = parsed_spec.material
+            payload["analyze_status"] = "已完成"
+        if eff_spec is not None:
+            payload["manual_non_part"] = is_non_part_spec(eff_spec)
+        payload["theoretical_mass_kg"] = theoretical_mass
+        payload["mass_diff_pct"] = mass_diff_pct
+        if custom_script is not None:
+            payload["custom_script"] = custom_script
+        if notes is not None:
+            payload["notes"] = notes
+
+        _ensure_sidecar_saved(layout, payload)
+        saved = load_sidecar_json(src) or payload
+        freshness = verify_sidecar_freshness(src, saved)
         return {
             "ok": True,
-            "task": self._build_task_dto(src, sc_path, updated_doc, freshness),
+            "task": self._build_task_dto(src, layout, saved, freshness),
             "theoretical_mass_kg": theoretical_mass,
             "warnings": warnings,
         }
@@ -1745,38 +1881,40 @@ class StudioBridgeServer:
     def _run_qa_internal(
         self,
         src: Path,
-        sc_path: Path,
-        doc: SidecarDocument,
-        target: Any,
+        layout: CompanionLayout,
+        payload: Dict[str, Any],
         cfg: StudioConfig,
         tmp_dir: Path,
         cancel_event: threading.Event,
         log_cb: Callable[[str], None],
-    ) -> SidecarDocument:
-        sc_dir = sc_path.parent
-        prev_drw = _safe_resolve_under(sc_dir, doc.modeling.artifacts.preview_drw)
-        prev_3d = _safe_resolve_under(sc_dir, doc.modeling.artifacts.preview_3d)
-        prev_3d_back = _safe_resolve_under(sc_dir, doc.modeling.artifacts.preview_3d_back)
+    ) -> Dict[str, Any]:
+        sc_dir = layout.companion_dir
+        artifacts = payload.get("artifacts") if isinstance(payload.get("artifacts"), dict) else {}
+        prev_drw = _safe_resolve_under(sc_dir, str(artifacts.get("preview_drw") or ""))
+        prev_3d = _safe_resolve_under(sc_dir, str(artifacts.get("preview_3d") or ""))
+        prev_3d_back = _safe_resolve_under(sc_dir, str(artifacts.get("preview_3d_back") or ""))
         if not prev_drw and not prev_3d:
             raise ValueError("缺少可对比的 2D/3D 预览图，请先完成建模")
 
-        orig_img = _safe_resolve_under(sc_dir, doc.modeling.artifacts.upright_image)
+        orig_img = _safe_resolve_under(sc_dir, str(artifacts.get("preview_upright") or ""))
         orig_rot = 0
+        rot_raw = payload.get("rotation_deg", 0)
+        stored_rot = int(rot_raw) if (isinstance(rot_raw, int) and not isinstance(rot_raw, bool)) else 0
         if not orig_img:
             if src.suffix.lower() in RASTER_EXTS:
                 orig_img = str(src)
-                orig_rot = int(doc.source.rotation_deg)
+                orig_rot = stored_rot
             else:
                 ing = ingest_source_file(str(src), str(tmp_dir))
                 orig_img = ing.render_png_path
-                orig_rot = int(doc.source.rotation_deg)
+                orig_rot = stored_rot
         if not orig_img or not os.path.isfile(orig_img):
             raise ValueError("无法获取原始蓝图预览图用于质检")
 
         spec_obj: Optional[BlueprintSpec] = None
-        if isinstance(doc.spec, dict):
+        if isinstance(payload.get("spec"), dict):
             try:
-                spec_obj = BlueprintSpec.model_validate(doc.spec)
+                spec_obj = BlueprintSpec.model_validate(payload["spec"])
             except Exception:
                 spec_obj = None
 
@@ -1799,25 +1937,26 @@ class StudioBridgeServer:
             if isinstance(report_raw, QAReport)
             else QAReport.model_validate(report_raw)
         )
-        qa_info = SidecarQAInfo(
-            status="passed" if report.passed else "failed",
-            score=report.score,
-            geometry_3d_score=report.geometry_3d_score,
-            drawing_2d_score=report.drawing_2d_score,
-            orig_dim_count=report.orig_dim_count,
-            gen_dim_count=report.gen_dim_count,
-            summary=report.summary,
-            issues=[issue.model_dump(mode="json") for issue in report.issues],
-        )
-        updated_doc = doc.model_copy(
-            update={
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "qa": qa_info,
-            }
-        )
-        write_sidecar_atomic(sc_path, updated_doc)
+        prev_qa = payload.get("qa") if isinstance(payload.get("qa"), dict) else {}
+        qa_status_zh = "质检通过" if report.passed else "质检未通过"
+        updated_payload = dict(payload)
+        updated_payload["qa_status"] = qa_status_zh
+        updated_payload["qa"] = {
+            "status": qa_status_zh,
+            "score": report.score,
+            "score_3d": report.geometry_3d_score,
+            "score_2d": report.drawing_2d_score,
+            "orig_dim_count": report.orig_dim_count,
+            "gen_dim_count": report.gen_dim_count,
+            "repair_round": int(prev_qa.get("repair_round") or 0),
+            "reannotate_round": int(prev_qa.get("reannotate_round") or 0),
+            "summary": report.summary,
+            "issues": [issue.model_dump(mode="json") for issue in report.issues],
+            "last_issues": str(prev_qa.get("last_issues") or ""),
+        }
+        _ensure_sidecar_saved(layout, updated_payload)
         log_cb(f"质检完成: {'通过' if report.passed else '未通过'} ({report.score}/100)")
-        return updated_doc
+        return load_sidecar_json(src) or updated_payload
 
     def submit_analyze_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
         src = _validate_existing_file(body.get("source_path"))
@@ -1828,9 +1967,11 @@ class StudioBridgeServer:
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
             cfg = self._get_config()
-            sc_path, doc, target = self._load_or_init_sidecar(src)
-            self._register_allowed_root(sc_path.parent)
-            self._register_allowed_root(target.out_dir)
+            layout, payload = self._load_or_init_sidecar(src)
+            ok_dir, err_dir = ensure_companion_dirs(layout)
+            if not ok_dir:
+                raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
+            self._register_allowed_root(layout.companion_dir)
             with tempfile.TemporaryDirectory(prefix="bp2sw_analyze_") as tmp_str:
                 tmp_dir = Path(tmp_str)
                 if job.cancel_event.is_set():
@@ -1845,9 +1986,9 @@ class StudioBridgeServer:
                     raise RuntimeError("任务已取消")
 
                 prev_spec: Optional[BlueprintSpec] = None
-                if isinstance(doc.spec, dict):
+                if isinstance(payload.get("spec"), dict):
                     try:
-                        prev_spec = BlueprintSpec.model_validate(doc.spec)
+                        prev_spec = BlueprintSpec.model_validate(payload["spec"])
                     except Exception:
                         prev_spec = None
 
@@ -1859,13 +2000,16 @@ class StudioBridgeServer:
                 if getattr(ing, "part_crop_png_path", ""):
                     bom_hint["part_crop_path"] = ing.part_crop_png_path
 
+                cur_rot_raw = payload.get("rotation_deg", 0)
+                cur_rot = int(cur_rot_raw) if (isinstance(cur_rot_raw, int) and not isinstance(cur_rot_raw, bool)) else 0
+
                 app_cfg = build_app_config(cfg, output_dir=tmp_dir)
                 agent = self._agent_factory(app_cfg)
                 log_cb(f"正在调用 {cfg.ai_engine} 识图...")
                 spec_raw, applied_rot = _call_accepting_kwargs(
                     agent.analyze_blueprint,
                     ing.render_png_path,
-                    current_rotation_deg=int(doc.source.rotation_deg),
+                    current_rotation_deg=cur_rot,
                     bom_hint=bom_hint or None,
                     progress_cb=log_cb,
                     cancel_event=job.cancel_event,
@@ -1882,13 +2026,15 @@ class StudioBridgeServer:
                 )
                 norm_rot = int(applied_rot) % 360
                 if norm_rot not in (0, 90, 180, 270):
-                    norm_rot = int(doc.source.rotation_deg)
+                    norm_rot = cur_rot
 
-                art_updates: Dict[str, str] = {}
+                artifacts = dict(payload.get("artifacts") or {})
+                for k in _SIDECAR_ARTIFACT_KEYS:
+                    artifacts.setdefault(k, "")
+
                 if norm_rot != 0 or src.suffix.lower() not in RASTER_EXTS:
-                    target.preview_dir.mkdir(parents=True, exist_ok=True)
                     tmp_up = (
-                        target.preview_dir
+                        layout.preview_dir
                         / f".upright_{os.getpid()}_{uuid.uuid4().hex[:6]}.png"
                     )
                     try:
@@ -1897,7 +2043,7 @@ class StudioBridgeServer:
                             str(tmp_up),
                             rotation_cw_deg=norm_rot,
                         )
-                        os.replace(str(tmp_up), str(target.upright_image_path))
+                        os.replace(str(tmp_up), str(layout.preview_upright_png))
                     except Exception:
                         if tmp_up.exists():
                             try:
@@ -1905,21 +2051,24 @@ class StudioBridgeServer:
                             except OSError:
                                 pass
                         raise
-                    art_updates["upright_image"] = _to_posix_relpath(
-                        target.upright_image_path, sc_path.parent
+                    artifacts["preview_upright"] = _to_posix_relpath(
+                        layout.preview_upright_png, layout.companion_dir
                     )
 
                 if ing.dxf_path and os.path.isfile(ing.dxf_path):
                     _move_file_atomic(
                         Path(ing.dxf_path),
-                        target.dxf_path,
+                        layout.preview_dxf_path,
                         forbidden_target=src,
                     )
-                    art_updates["dxf"] = _to_posix_relpath(target.dxf_path, sc_path.parent)
+                    artifacts["dxf"] = _to_posix_relpath(
+                        layout.preview_dxf_path, layout.companion_dir
+                    )
 
                 val_res = validate_blueprint_spec(spec)
                 theo_mass = float(val_res.estimated_mass_kg or 0.0)
-                mass_diff = _compute_mass_diff_pct(doc.modeling.calculated_mass_kg, theo_mass)
+                calc_mass = _opt_float(payload.get("calculated_mass_kg")) or 0.0
+                mass_diff = _compute_mass_diff_pct(calc_mass, theo_mass)
                 merged_warnings = list(spec.warnings)
                 for w in val_res.warnings:
                     if w not in merged_warnings:
@@ -1927,40 +2076,37 @@ class StudioBridgeServer:
                 if merged_warnings != list(spec.warnings):
                     spec = spec.model_copy(update={"warnings": merged_warnings})
 
-                updated_doc = doc.model_copy(
-                    update={
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                        "source": doc.source.model_copy(
-                            update={
-                                "filename": src.name,
-                                "rel_path_from_sidecar": _to_posix_relpath(src, sc_path.parent),
-                                "sha256": compute_file_sha256(src),
-                                "rotation_deg": norm_rot,
-                                "is_non_part": is_non_part_spec(spec),
-                                "source_kind": ing.source_kind or _infer_source_kind(src),
-                                "vector_summary": ing.vector_summary or doc.source.vector_summary,
-                                "title_block_attrs": dict(ing.title_block_attrs or doc.source.title_block_attrs),
-                            }
-                        ),
+                file_size, mtime_ns = _stat_source_meta(src)
+                updated_payload = dict(payload)
+                updated_payload.update(
+                    {
+                        "source_filename": src.name,
+                        "source_sha256": compute_file_sha256(src),
+                        "file_size": file_size,
+                        "mtime_ns": mtime_ns,
+                        "rotation_deg": norm_rot,
+                        "drawing_number": spec.drawing_number,
+                        "part_name": spec.part_name,
+                        "material": spec.material,
+                        "analyze_status": "已完成",
                         "spec": spec.model_dump(mode="json"),
-                        "modeling": doc.modeling.model_copy(
-                            update={
-                                "theoretical_mass_kg": theo_mass,
-                                "mass_diff_pct": mass_diff,
-                                "artifacts": (
-                                    doc.modeling.artifacts.model_copy(update=art_updates)
-                                    if art_updates
-                                    else doc.modeling.artifacts
-                                ),
-                            }
+                        "theoretical_mass_kg": theo_mass,
+                        "mass_diff_pct": mass_diff,
+                        "artifacts": artifacts,
+                        "source_kind": ing.source_kind or _infer_source_kind(src),
+                        "vector_summary": ing.vector_summary or str(payload.get("vector_summary") or ""),
+                        "title_block_attrs": dict(
+                            ing.title_block_attrs or payload.get("title_block_attrs") or {}
                         ),
+                        "manual_non_part": is_non_part_spec(spec),
                     }
                 )
-                write_sidecar_atomic(sc_path, updated_doc)
+                _ensure_sidecar_saved(layout, updated_payload)
                 log_cb(f"识图完成: {spec.drawing_number} {spec.part_name}".strip())
-                freshness = verify_sidecar_freshness(sc_path, updated_doc)
+                saved = load_sidecar_json(src) or updated_payload
+                freshness = verify_sidecar_freshness(src, saved)
                 return self._build_task_dto(
-                    src, sc_path, updated_doc, freshness, exclude_job_id=job.job_id
+                    src, layout, saved, freshness, exclude_job_id=job.job_id
                 )
 
         return self._register_and_start_job("analyze", src, _runner)
@@ -1974,13 +2120,13 @@ class StudioBridgeServer:
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
             cfg = self._get_config()
-            sc_path = find_sidecar_for_source(src)
-            if sc_path is None:
+            layout = resolve_companion_layout(src)
+            payload = load_sidecar_json(src)
+            if payload is None:
                 raise ValueError("尚未生成识图结果 (.bp2sw.json)，请先执行识图")
-            doc = read_sidecar(sc_path)
-            if not isinstance(doc.spec, dict):
+            if not isinstance(payload.get("spec"), dict):
                 raise ValueError("sidecar 缺少 BlueprintSpec，请先执行识图")
-            spec = BlueprintSpec.model_validate(doc.spec)
+            spec = BlueprintSpec.model_validate(payload["spec"])
             if is_non_part_spec(spec):
                 raise ValueError("非零件图无需执行 SolidWorks 建模")
             if cfg.sw_execution_mode == "local":
@@ -1992,16 +2138,32 @@ class StudioBridgeServer:
                 if not cfg.sw_remote_url:
                     raise ValueError("尚未配置远程 SolidWorks 建模机地址，请先配对或设置 sw_remote_url")
 
-            target = resolve_output_layout_paths(src, doc.output_layout)
-            sc_dir = sc_path.parent
-            self._register_allowed_root(sc_dir)
-            self._register_allowed_root(target.out_dir)
-            source_dxf_path = _safe_resolve_under(sc_dir, doc.modeling.artifacts.dxf)
+            ok_dir, err_dir = ensure_companion_dirs(layout)
+            if not ok_dir:
+                raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
+
+            eff_output_layout = _normalize_output_layout(
+                str(payload.get("output_layout") or ""), fallback=cfg.output_layout
+            )
+            use_centralized = eff_output_layout == "centralized"
+            central_root = _default_centralized_output_dir()
+            if use_centralized:
+                if central_root.is_symlink():
+                    raise RuntimeError("集中输出目录为符号链接，已拒绝写入")
+                central_root.mkdir(parents=True, exist_ok=True)
+                self._register_allowed_root(central_root)
+            self._register_allowed_root(layout.companion_dir)
+
+            artifacts_existing = payload.get("artifacts") if isinstance(payload.get("artifacts"), dict) else {}
+            source_dxf_path = _safe_resolve_under(
+                layout.companion_dir, str(artifacts_existing.get("dxf") or "")
+            )
             existing_part_path = (
-                _safe_resolve_under(sc_dir, doc.modeling.artifacts.part)
+                _resolve_deliverable_from_payload(payload, layout, "sldprt")
                 if repair_mode == "reannotate_2d"
                 else ""
             )
+            custom_script = str(payload.get("custom_script") or "")
 
             with tempfile.TemporaryDirectory(prefix="bp2sw_build_") as tmp_str:
                 staging_dir = Path(tmp_str)
@@ -2025,7 +2187,7 @@ class StudioBridgeServer:
                             drws_dir.mkdir(parents=True, exist_ok=True)
                             prev_dir.mkdir(parents=True, exist_ok=True)
                             base_name = (
-                                target.drawing_path.stem
+                                layout.slddrw_path.stem
                                 or Path(existing_part_path).stem
                                 or "drawing"
                             )
@@ -2065,10 +2227,12 @@ class StudioBridgeServer:
                                 log_cb,
                             )
                         log_cb(f"正在本机 SolidWorks 执行建模 ({repair_mode}): {src.name}")
-                        return engine.build_part_and_drawing(
+                        return _call_accepting_kwargs(
+                            engine.build_part_and_drawing,
                             spec,
-                            custom_script=doc.modeling.custom_script,
+                            custom_script=custom_script,
                             source_dxf_path=source_dxf_path,
+                            source_path=str(src),
                             log_cb=log_cb,
                         )
 
@@ -2076,11 +2240,13 @@ class StudioBridgeServer:
                 else:
                     client = self._sw_client_factory(app_cfg)
                     log_cb(f"正在派发远程 SW 建模 ({repair_mode}): {src.name}")
-                    out = client.build_part_and_drawing(
+                    out = _call_accepting_kwargs(
+                        client.build_part_and_drawing,
                         app_cfg,
                         spec,
-                        custom_script=doc.modeling.custom_script,
+                        custom_script=custom_script,
                         source_dxf_path=source_dxf_path,
+                        source_path=str(src),
                         log_cb=log_cb,
                         repair_mode=repair_mode,
                         existing_part_path=existing_part_path,
@@ -2089,66 +2255,104 @@ class StudioBridgeServer:
                 if job.cancel_event.is_set():
                     raise RuntimeError("任务已取消")
 
-                # Move deliverables from staging dir into collision-safe layout destinations.
-                art_updates: Dict[str, str] = {}
+                # Move deliverables into companion_dir (sidecar) or centralized_output_dir.
+                stem = layout.sldprt_path.stem
+                if use_centralized:
+                    parts_dest = central_root / "parts"
+                    drws_dest = central_root / "drawings"
+                    if parts_dest.is_symlink() or drws_dest.is_symlink():
+                        raise RuntimeError("集中输出子目录为符号链接，已拒绝写入")
+                    deliverable_targets: Dict[str, Path] = {
+                        "sldprt": parts_dest / f"{stem}.SLDPRT",
+                        "step": parts_dest / f"{stem}.STEP",
+                        "slddrw": drws_dest / f"{stem}.SLDDRW",
+                        "pdf": drws_dest / f"{stem}.pdf",
+                        "dwg": drws_dest / f"{stem}.dwg",
+                    }
+                else:
+                    deliverable_targets = {
+                        "sldprt": layout.sldprt_path,
+                        "step": layout.step_path,
+                        "slddrw": layout.slddrw_path,
+                        "pdf": layout.pdf_path,
+                        "dwg": layout.dwg_path,
+                    }
+
+                artifacts = dict(artifacts_existing)
+                for k in _SIDECAR_ARTIFACT_KEYS:
+                    artifacts.setdefault(k, "")
+                centralized_artifacts: Dict[str, str] = (
+                    dict(payload.get("centralized_artifacts") or {})
+                    if use_centralized and isinstance(payload.get("centralized_artifacts"), dict)
+                    else {}
+                )
+
                 role_targets: List[Tuple[str, str, Path, bool]] = [
-                    ("part", out.part_path, target.part_path, bool(cfg.export_sldprt)),
-                    ("step", out.step_path, target.step_path, bool(cfg.export_step)),
-                    ("drawing", out.drawing_path, target.drawing_path, bool(cfg.export_slddrw)),
-                    ("pdf", out.pdf_path, target.pdf_path, bool(cfg.export_pdf)),
-                    ("dwg", out.dwg_path, target.dwg_path, bool(cfg.export_dwg)),
-                    ("stl_preview", getattr(out, "stl_preview_path", ""), target.stl_preview_path, True),
-                    ("preview_3d", out.preview_3d_path, target.preview_3d_path, True),
-                    ("preview_3d_back", out.preview_3d_back_path, target.preview_3d_back_path, True),
-                    ("preview_drw", out.preview_drw_path, target.preview_drw_path, True),
+                    ("sldprt", out.part_path, deliverable_targets["sldprt"], bool(cfg.export_sldprt)),
+                    ("step", out.step_path, deliverable_targets["step"], bool(cfg.export_step)),
+                    ("slddrw", out.drawing_path, deliverable_targets["slddrw"], bool(cfg.export_slddrw)),
+                    ("pdf", out.pdf_path, deliverable_targets["pdf"], bool(cfg.export_pdf)),
+                    ("dwg", out.dwg_path, deliverable_targets["dwg"], bool(cfg.export_dwg)),
+                    ("preview_stl", getattr(out, "stl_preview_path", ""), layout.preview_stl_path, True),
+                    ("preview_3d", out.preview_3d_path, layout.preview_3d_png, True),
+                    ("preview_3d_back", out.preview_3d_back_path, layout.preview_3d_back_png, True),
+                    ("preview_drw", out.preview_drw_path, layout.preview_drw_png, True),
                 ]
-                for role, raw_src_p, dst_p, should_save in role_targets:
+                for art_key, raw_src_p, dst_p, should_save in role_targets:
                     if not should_save or not raw_src_p:
                         continue
                     cand_src = Path(raw_src_p)
                     if not cand_src.is_file():
                         continue
-                    # For reannotate_2d, existing_part_path may already reside at target.part_path.
+                    if dst_p.is_symlink() or dst_p.parent.is_symlink():
+                        raise RuntimeError(f"输出目标为符号链接，已拒绝写入: {dst_p.name}")
+                    # For reannotate_2d, existing_part_path may already reside at dst_p.
                     if os.path.normcase(str(cand_src.resolve())) != os.path.normcase(str(dst_p.resolve())):
                         _move_file_atomic(cand_src, dst_p, forbidden_target=src)
-                    art_updates[role] = _to_posix_relpath(dst_p, sc_dir)
+                    if use_centralized and art_key in _DELIVERABLE_ART_KEYS:
+                        centralized_artifacts[art_key] = _to_posix_relpath(dst_p, central_root)
+                        artifacts[art_key] = ""
+                    else:
+                        artifacts[art_key] = _to_posix_relpath(dst_p, layout.companion_dir)
 
                 val_res = validate_blueprint_spec(spec)
-                theo_mass = float(val_res.estimated_mass_kg or doc.modeling.theoretical_mass_kg or 0.0)
+                theo_mass = float(
+                    val_res.estimated_mass_kg or _opt_float(payload.get("theoretical_mass_kg")) or 0.0
+                )
                 calc_mass = float(out.calculated_mass_kg or 0.0)
                 mass_diff = _compute_mass_diff_pct(calc_mass, theo_mass)
 
-                updated_doc = doc.model_copy(
-                    update={
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                        "modeling": SidecarModelingInfo(
-                            status="completed",
-                            calculated_mass_kg=calc_mass,
-                            theoretical_mass_kg=theo_mass,
-                            mass_diff_pct=mass_diff,
-                            custom_script=doc.modeling.custom_script,
-                            features=list(out.features or []),
-                            failed_boss_count=int(getattr(out, "failed_boss_count", 0) or 0),
-                            failed_cut_count=int(out.failed_cut_count or 0),
-                            failed_feature_details=list(getattr(out, "failed_feature_details", None) or []),
-                            unconsumed_sketch_count=int(out.unconsumed_sketch_count or 0),
-                            drawing_only=bool(out.drawing_only),
-                            artifacts=doc.modeling.artifacts.model_copy(update=art_updates),
-                        ),
+                updated_payload = dict(payload)
+                updated_payload.update(
+                    {
+                        "sw_status": "已完成",
+                        "calculated_mass_kg": calc_mass,
+                        "theoretical_mass_kg": theo_mass,
+                        "mass_diff_pct": mass_diff,
+                        "custom_script": custom_script,
+                        "failed_boss_count": int(getattr(out, "failed_boss_count", 0) or 0),
+                        "failed_cut_count": int(out.failed_cut_count or 0),
+                        "failed_feature_details": list(getattr(out, "failed_feature_details", None) or []),
+                        "unconsumed_sketch_count": int(out.unconsumed_sketch_count or 0),
+                        "drawing_only": bool(out.drawing_only),
+                        "artifacts": artifacts,
+                        "output_layout": eff_output_layout,
                     }
                 )
-                write_sidecar_atomic(sc_path, updated_doc)
-                log_cb(f"建模完成，结果已写入: {target.out_dir}")
+                if use_centralized:
+                    updated_payload["centralized_artifacts"] = centralized_artifacts
+                _ensure_sidecar_saved(layout, updated_payload)
+                dest_label = central_root if use_centralized else layout.companion_dir
+                log_cb(f"建模完成，结果已写入: {dest_label}")
 
                 if cfg.auto_qa_after_sw and (
-                    art_updates.get("preview_drw") or art_updates.get("preview_3d")
+                    artifacts.get("preview_drw") or artifacts.get("preview_3d")
                 ):
                     try:
-                        updated_doc = self._run_qa_internal(
+                        updated_payload = self._run_qa_internal(
                             src,
-                            sc_path,
-                            updated_doc,
-                            target,
+                            layout,
+                            updated_payload,
                             cfg,
                             staging_dir,
                             job.cancel_event,
@@ -2157,9 +2361,10 @@ class StudioBridgeServer:
                     except Exception as exc:
                         log_cb(f"自动质检失败（建模产物已保留）: {exc}")
 
-                freshness = verify_sidecar_freshness(sc_path, updated_doc)
+                saved = load_sidecar_json(src) or updated_payload
+                freshness = verify_sidecar_freshness(src, saved)
                 return self._build_task_dto(
-                    src, sc_path, updated_doc, freshness, exclude_job_id=job.job_id
+                    src, layout, saved, freshness, exclude_job_id=job.job_id
                 )
 
         return self._register_and_start_job("build", src, _runner)
@@ -2170,27 +2375,25 @@ class StudioBridgeServer:
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
             cfg = self._get_config()
-            sc_path = find_sidecar_for_source(src)
-            if sc_path is None:
+            layout = resolve_companion_layout(src)
+            payload = load_sidecar_json(src)
+            if payload is None:
                 raise ValueError("尚未生成 sidecar 文件，请先完成识图与建模")
-            doc = read_sidecar(sc_path)
-            target = resolve_output_layout_paths(src, doc.output_layout)
-            self._register_allowed_root(sc_path.parent)
-            self._register_allowed_root(target.out_dir)
+            self._register_allowed_root(layout.companion_dir)
             with tempfile.TemporaryDirectory(prefix="bp2sw_qa_") as tmp_str:
-                updated_doc = self._run_qa_internal(
+                updated_payload = self._run_qa_internal(
                     src,
-                    sc_path,
-                    doc,
-                    target,
+                    layout,
+                    payload,
                     cfg,
                     Path(tmp_str),
                     job.cancel_event,
                     log_cb,
                 )
-                freshness = verify_sidecar_freshness(sc_path, updated_doc)
+                saved = load_sidecar_json(src) or updated_payload
+                freshness = verify_sidecar_freshness(src, saved)
                 return self._build_task_dto(
-                    src, sc_path, updated_doc, freshness, exclude_job_id=job.job_id
+                    src, layout, saved, freshness, exclude_job_id=job.job_id
                 )
 
         return self._register_and_start_job("qa", src, _runner)

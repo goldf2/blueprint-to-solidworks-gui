@@ -468,20 +468,19 @@ class TestRemoteAPIv11(unittest.TestCase):
             self.assertTrue(any("STL" in ln for ln in eng_out.log_lines))
 
 
-class TestSidecarAndIngestor(unittest.TestCase):
-    def test_per_file_folder_layout_and_collision_guards(self) -> None:
-        from bp2sw.sidecar import (
+class TestSidecarStoreAndIngestor(unittest.TestCase):
+    def test_sidecar_store_schema_v1_headless_roundtrip_and_freshness(self) -> None:
+        from bp2sw.sidecar_store import (
+            PREVIEW_DIR_NAME,
+            SIDECAR_SCHEMA_VERSION,
             SIDECAR_SUFFIX,
-            SidecarArtifacts,
-            SidecarDocument,
-            SidecarModelingInfo,
-            SidecarQAInfo,
-            SidecarSourceInfo,
             compute_file_sha256,
-            find_sidecar_for_source,
-            read_sidecar,
-            resolve_output_layout_paths,
-            write_sidecar_atomic,
+            ensure_companion_dirs,
+            load_sidecar_json,
+            resolve_companion_layout,
+            save_sidecar_dict_atomic,
+            scan_blueprints_with_sidecars,
+            verify_sidecar_freshness,
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -491,348 +490,64 @@ class TestSidecarAndIngestor(unittest.TestCase):
             dwg_src.write_bytes(b"DWG-1")
             pdf_src.write_bytes(b"PDF-1")
 
-            t_dwg = resolve_output_layout_paths(dwg_src, "per_file_folder")
-            self.assertEqual(t_dwg.out_dir, root / "P-001")
-            self.assertEqual(t_dwg.sidecar_path, root / "P-001" / f"P-001{SIDECAR_SUFFIX}")
-            self.assertEqual(t_dwg.preview_dir, root / "P-001" / ".preview")
+            layout_dwg = resolve_companion_layout(dwg_src)
+            self.assertEqual(layout_dwg.companion_dir, root / "P-001")
+            self.assertEqual(layout_dwg.meta_json_path, root / "P-001" / f"P-001{SIDECAR_SUFFIX}")
+            self.assertEqual(layout_dwg.preview_dir, root / "P-001" / PREVIEW_DIR_NAME)
+            self.assertEqual(layout_dwg.preview_stl_path, root / "P-001" / PREVIEW_DIR_NAME / "P-001.stl")
+            self.assertEqual(layout_dwg.preview_dxf_path, root / "P-001" / PREVIEW_DIR_NAME / "P-001.dxf")
 
-            doc_dwg = SidecarDocument(
-                output_layout="per_file_folder",
-                source=SidecarSourceInfo(
-                    filename="P-001.dwg",
-                    rel_path_from_sidecar="../P-001.dwg",
-                    sha256=compute_file_sha256(dwg_src),
-                ),
-                modeling=SidecarModelingInfo(
-                    status="completed",
-                    calculated_mass_kg=3.45,
-                    artifacts=SidecarArtifacts(part="P-001.SLDPRT", pdf="P-001.pdf"),
-                ),
-                qa=SidecarQAInfo(status="pass", score=92),
+            ok, err = save_sidecar_dict_atomic(
+                layout_dwg,
+                {
+                    "source_filename": "P-001.dwg",
+                    "source_sha256": compute_file_sha256(dwg_src),
+                    "sw_status": "已完成",
+                    "calculated_mass_kg": 3.45,
+                    "artifacts": {
+                        "sldprt": "P-001.SLDPRT",
+                        "pdf": "P-001.pdf",
+                        "preview_stl": f"{PREVIEW_DIR_NAME}/P-001.stl",
+                    },
+                },
             )
-            write_sidecar_atomic(t_dwg.sidecar_path, doc_dwg)
-            self.assertEqual(find_sidecar_for_source(dwg_src), t_dwg.sidecar_path)
-            loaded = read_sidecar(t_dwg.sidecar_path)
-            self.assertEqual(loaded.source.filename, "P-001.dwg")
-            self.assertEqual(loaded.modeling.calculated_mass_kg, 3.45)
+            self.assertTrue(ok, err)
+            loaded = load_sidecar_json(dwg_src)
+            assert loaded is not None
+            self.assertEqual(loaded["schema_version"], SIDECAR_SCHEMA_VERSION)
+            self.assertEqual(loaded["source_filename"], "P-001.dwg")
+            self.assertEqual(loaded["calculated_mass_kg"], 3.45)
+            self.assertEqual(verify_sidecar_freshness(dwg_src, loaded), "fresh")
 
-            # Same-stem PDF collides with existing P-001/ owned by P-001.dwg -> P-001_pdf/
-            t_pdf = resolve_output_layout_paths(pdf_src, "per_file_folder")
-            self.assertEqual(t_pdf.out_dir, root / "P-001_pdf")
+            # Same-stem PDF collides with P-001/ owned by P-001.dwg -> P-001_pdf/
+            layout_pdf = resolve_companion_layout(pdf_src)
+            self.assertEqual(layout_pdf.companion_dir, root / "P-001_pdf")
 
-            # Extensionless file -> never collides with itself
-            extless = root / "README"
-            extless.write_bytes(b"NOEXT")
-            t_extless = resolve_output_layout_paths(extless, "per_file_folder")
-            self.assertNotEqual(t_extless.out_dir, extless)
-            self.assertEqual(t_extless.out_dir, root / "README_file")
-
-            # Unrelated non-empty folder -> fallback
-            other_src = root / "A-100.dxf"
-            other_src.write_bytes(b"DXF")
-            unrelated_dir = root / "A-100"
-            unrelated_dir.mkdir()
-            (unrelated_dir / "keep.txt").write_text("unrelated", encoding="utf-8")
-            t_other = resolve_output_layout_paths(other_src, "per_file_folder")
-            self.assertEqual(t_other.out_dir, root / "A-100_dxf")
-
-    def test_flat_alongside_anti_overwrite_and_preview_collision_safety(self) -> None:
-        from bp2sw.sidecar import resolve_output_layout_paths
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pdf_src = root / "P-001.pdf"
-            dwg_src = root / "P-001.dwg"
-            pdf_src.write_bytes(b"ORIG-PDF")
-            dwg_src.write_bytes(b"ORIG-DWG")
-
-            t_pdf = resolve_output_layout_paths(pdf_src, "flat_alongside")
-            t_dwg = resolve_output_layout_paths(dwg_src, "flat_alongside")
-
-            self.assertEqual(t_pdf.out_dir, root)
-            self.assertEqual(t_pdf.pdf_path.name, "P-001_SW.pdf")
-            self.assertEqual(t_dwg.dwg_path.name, "P-001_SW.dwg")
-            self.assertNotEqual(t_pdf.stl_preview_path.name, t_dwg.stl_preview_path.name)
-            self.assertEqual(t_pdf.preview_dir, root / ".preview")
-            self.assertIn("P-001.pdf", t_pdf.preview_3d_path.name)
-            self.assertIn("P-001.dwg", t_dwg.preview_3d_path.name)
-
-    def test_verify_sidecar_freshness_and_traversal_guard(self) -> None:
-        from bp2sw.sidecar import (
-            SidecarArtifacts,
-            SidecarDocument,
-            SidecarModelingInfo,
-            SidecarQAInfo,
-            SidecarSourceInfo,
-            compute_file_sha256,
-            verify_sidecar_freshness,
-            write_sidecar_atomic,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "P-001.dxf"
-            src.write_bytes(b"V1")
-            sc_path = root / "P-001" / "P-001.bp2sw.json"
-            doc = SidecarDocument(
-                output_layout="per_file_folder",
-                source=SidecarSourceInfo(
-                    filename="P-001.dxf",
-                    rel_path_from_sidecar="../P-001.dxf",
-                    sha256=compute_file_sha256(src),
-                ),
-                modeling=SidecarModelingInfo(status="completed", artifacts=SidecarArtifacts()),
-                qa=SidecarQAInfo(),
-            )
-            write_sidecar_atomic(sc_path, doc)
-            self.assertEqual(verify_sidecar_freshness(sc_path), "fresh")
-
-            src.write_bytes(b"V2-MODIFIED")
-            self.assertEqual(verify_sidecar_freshness(sc_path), "stale_source_modified")
-
-            src.unlink()
-            self.assertEqual(verify_sidecar_freshness(sc_path), "missing_source")
-
-            # Traversal attack rejected
-            bad_doc = doc.model_copy(
-                update={
-                    "source": doc.source.model_copy(update={"rel_path_from_sidecar": "../../outside.dxf"})
-                }
-            )
-            write_sidecar_atomic(sc_path, bad_doc)
-            with self.assertRaises(ValueError):
-                verify_sidecar_freshness(sc_path)
-
-            # flat_alongside forbids even single parent hop
-            flat_doc = doc.model_copy(
-                update={
-                    "output_layout": "flat_alongside",
-                    "source": doc.source.model_copy(update={"rel_path_from_sidecar": "../P-001.dxf"}),
-                }
-            )
-            write_sidecar_atomic(sc_path, flat_doc)
-            with self.assertRaises(ValueError):
-                verify_sidecar_freshness(sc_path)
-
-    def test_scan_blueprints_skips_generated_deliverables(self) -> None:
-        from bp2sw.sidecar import (
-            SidecarArtifacts,
-            SidecarDocument,
-            SidecarModelingInfo,
-            SidecarQAInfo,
-            SidecarSourceInfo,
-            compute_file_sha256,
-            resolve_output_layout_paths,
-            scan_blueprints_with_sidecars,
-            write_sidecar_atomic,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "P-001.dxf"
-            src.write_bytes(b"SRC-DXF")
-            t = resolve_output_layout_paths(src, "per_file_folder")
-            t.out_dir.mkdir(parents=True)
-            t.preview_dir.mkdir(parents=True)
-            t.pdf_path.write_bytes(b"GEN-PDF")
-            t.dwg_path.write_bytes(b"GEN-DWG")
-            t.upright_image_path.write_bytes(b"PNG")
-            doc = SidecarDocument(
-                output_layout="per_file_folder",
-                source=SidecarSourceInfo(
-                    filename="P-001.dxf",
-                    rel_path_from_sidecar="../P-001.dxf",
-                    sha256=compute_file_sha256(src),
-                ),
-                modeling=SidecarModelingInfo(
-                    status="completed",
-                    artifacts=SidecarArtifacts(
-                        pdf="P-001.pdf",
-                        dwg="P-001.dwg",
-                        upright_image=".preview/P-001_upright.png",
-                    ),
-                ),
-                qa=SidecarQAInfo(),
-            )
-            write_sidecar_atomic(t.sidecar_path, doc)
-
-            # Also add a flat_alongside source with _SW.pdf anti-overwrite output
-            src2 = root / "P-002.pdf"
-            src2.write_bytes(b"ORIG-PDF")
-            t2 = resolve_output_layout_paths(src2, "flat_alongside")
-            t2.pdf_path.write_bytes(b"GEN-SW-PDF")
-
+            # Generated deliverables inside companion folder must NOT be re-scanned
+            ensure_companion_dirs(layout_dwg)
+            layout_dwg.pdf_path.write_bytes(b"GEN-PDF")
+            layout_dwg.dwg_path.write_bytes(b"GEN-DWG")
             entries = scan_blueprints_with_sidecars(root, recursive=True)
-            found_names = [e.source_path.name for e in entries]
-            self.assertEqual(found_names, ["P-001.dxf", "P-002.pdf"])
-            self.assertEqual(entries[0].freshness, "fresh")
-            self.assertEqual(entries[0].sidecar_path, t.sidecar_path)
+            self.assertEqual([e.source_path.name for e in entries], ["P-001.dwg", "P-001.pdf"])
+            by_name = {e.source_path.name: e for e in entries}
+            self.assertEqual(by_name["P-001.dwg"].freshness, "fresh")
+            self.assertEqual(by_name["P-001.pdf"].freshness, "none")
 
-    def test_mfg_quote_ingestor_loads_sidecars_decoupled(self) -> None:
-        code = (
-            "import sys; from mfg_quote import ingestor; "
-            "bad = [m for m in sys.modules if m.startswith('bp2sw')]; "
-            "assert not bad, f'mfg_quote imported bp2sw: {bad}'"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            # Modify source -> stale
+            dwg_src.write_bytes(b"DWG-2-MODIFIED")
+            self.assertEqual(verify_sidecar_freshness(dwg_src, loaded), "stale_source_modified")
 
-        from bp2sw.sidecar import (
-            SidecarArtifacts,
-            SidecarDocument,
-            SidecarModelingInfo,
-            SidecarQAInfo,
-            SidecarSourceInfo,
+            # Delete source -> missing_source
+            dwg_src.unlink()
+            self.assertEqual(verify_sidecar_freshness(dwg_src, loaded), "missing_source")
+
+    def test_scan_blueprints_blocks_symlinked_sidecar_and_file(self) -> None:
+        from bp2sw.sidecar_store import (
+            SIDECAR_SCHEMA_VERSION,
             compute_file_sha256,
-            write_sidecar_atomic,
-        )
-        from mfg_quote.ingestor import load_parts_from_sidecar_dir
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # 1. per_file_folder valid part with SW 3D mass > 0 overriding spec weight
-            src1 = root / "P-100.dxf"
-            src1.write_bytes(b"SRC1")
-            sc1_dir = root / "P-100"
-            (sc1_dir / ".preview").mkdir(parents=True)
-            img1 = sc1_dir / ".preview" / "P-100_upright.png"
-            img1.write_bytes(b"PNG1")
-            write_sidecar_atomic(
-                sc1_dir / "P-100.bp2sw.json",
-                SidecarDocument(
-                    output_layout="per_file_folder",
-                    source=SidecarSourceInfo(
-                        filename="P-100.dxf",
-                        rel_path_from_sidecar="../P-100.dxf",
-                        sha256=compute_file_sha256(src1),
-                    ),
-                    spec={
-                        "drawing_number": "P-100",
-                        "part_name": "安装板",
-                        "category": "plate_with_holes",
-                        "material": "Q235",
-                        "blueprint_weight_kg": 9.9,
-                        "plate": {"length_mm": 200, "width_mm": 100, "thickness_mm": 10, "holes": []},
-                    },
-                    modeling=SidecarModelingInfo(
-                        status="completed",
-                        calculated_mass_kg=1.57,
-                        artifacts=SidecarArtifacts(part="P-100.SLDPRT", upright_image=".preview/P-100_upright.png"),
-                    ),
-                    qa=SidecarQAInfo(status="pass", score=95),
-                ),
-            )
-
-            # 2. flat_alongside stale source + fallback to spec weight + traversal attempt in image
-            src2 = root / "P-200.png"
-            src2.write_bytes(b"ORIGINAL")
-            stale_hash = hashlib.sha256(b"OLD-BYTES").hexdigest()
-            write_sidecar_atomic(
-                root / "P-200.png.bp2sw.json",
-                SidecarDocument(
-                    output_layout="flat_alongside",
-                    source=SidecarSourceInfo(
-                        filename="P-200.png",
-                        rel_path_from_sidecar="P-200.png",
-                        sha256=stale_hash,
-                    ),
-                    spec={
-                        "drawing_number": "P-200",
-                        "part_name": "垫片",
-                        "category": "plate_with_holes",
-                        "material": "45#",
-                        "blueprint_weight_kg": 0.42,
-                        "plate": {"length_mm": 50, "width_mm": 50, "thickness_mm": 5, "holes": []},
-                    },
-                    modeling=SidecarModelingInfo(
-                        status="pending",
-                        calculated_mass_kg=0.0,
-                        artifacts=SidecarArtifacts(upright_image="../../etc/passwd"),
-                    ),
-                    qa=SidecarQAInfo(),
-                ),
-            )
-
-            # 3. non-part skipped
-            src3 = root / "BOM.pdf"
-            src3.write_bytes(b"BOM")
-            write_sidecar_atomic(
-                root / "BOM.pdf.bp2sw.json",
-                SidecarDocument(
-                    output_layout="flat_alongside",
-                    source=SidecarSourceInfo(
-                        filename="BOM.pdf",
-                        rel_path_from_sidecar="BOM.pdf",
-                        sha256=compute_file_sha256(src3),
-                        is_non_part=True,
-                    ),
-                    modeling=SidecarModelingInfo(artifacts=SidecarArtifacts()),
-                    qa=SidecarQAInfo(),
-                ),
-            )
-
-            # 4. traversal in both source and upright_image blocked completely
-            write_sidecar_atomic(
-                root / "P-300.png.bp2sw.json",
-                SidecarDocument(
-                    output_layout="flat_alongside",
-                    source=SidecarSourceInfo(
-                        filename="P-300.png",
-                        rel_path_from_sidecar="../../outside.png",
-                        sha256=stale_hash,
-                    ),
-                    spec={
-                        "drawing_number": "P-300",
-                        "part_name": "越界测试",
-                        "category": "plate_with_holes",
-                        "material": "Q235",
-                        "plate": {"length_mm": 10, "width_mm": 10, "thickness_mm": 2, "holes": []},
-                    },
-                    modeling=SidecarModelingInfo(
-                        artifacts=SidecarArtifacts(upright_image="../../etc/passwd"),
-                    ),
-                    qa=SidecarQAInfo(),
-                ),
-            )
-
-            parts = load_parts_from_sidecar_dir(root)
-            self.assertEqual([p.drawing_no for p in parts], ["P-100", "P-200", "P-300"])
-
-            p1 = parts[0]
-            self.assertEqual(p1.verified_weight_kg, 1.57)
-            self.assertEqual(p1.weight_source, "SW 3D实测质量")
-            self.assertEqual(p1.part_type, "plate")
-            self.assertTrue(p1.has_3d_model)
-            self.assertEqual(Path(p1.upright_image).resolve(), img1.resolve())
-
-            p2 = parts[1]
-            self.assertEqual(p2.verified_weight_kg, 0.42)
-            self.assertEqual(p2.weight_source, "图纸标题栏单重")
-            self.assertNotIn("etc/passwd", str(p2.upright_image or ""))
-            self.assertIn("越界", p2.verification_notes)
-            self.assertIn("修改", p2.verification_notes)
-
-            p3 = parts[2]
-            self.assertIsNone(p3.upright_image)
-            self.assertIsNone(p3.blueprint_path)
-            self.assertIn("越界", p3.verification_notes)
-
-    def test_scan_blueprints_blocks_top_level_escape_and_symlinked_sidecar(self) -> None:
-        from bp2sw.sidecar import (
-            SidecarArtifacts,
-            SidecarDocument,
-            SidecarModelingInfo,
-            SidecarQAInfo,
-            SidecarSourceInfo,
-            compute_file_sha256,
+            resolve_companion_layout,
+            save_sidecar_dict_atomic,
             scan_blueprints_with_sidecars,
-            write_sidecar_atomic,
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -844,153 +559,33 @@ class TestSidecarAndIngestor(unittest.TestCase):
             valid = root / "P-OK.dxf"
             valid.write_bytes(b"VALID")
 
-            # (a) Top-level sidecar attempting per_file_folder ../secret.dxf escape
-            evil_sc = root / "evil.bp2sw.json"
-            write_sidecar_atomic(
-                evil_sc,
-                SidecarDocument(
-                    output_layout="per_file_folder",
-                    source=SidecarSourceInfo(
-                        filename="secret.dxf",
-                        rel_path_from_sidecar="../secret.dxf",
-                        sha256=compute_file_sha256(secret),
-                    ),
-                    modeling=SidecarModelingInfo(
-                        artifacts=SidecarArtifacts(pdf="P-OK.dxf"),
-                    ),
-                    qa=SidecarQAInfo(),
-                ),
-            )
+            # Symlinked source file pointing outside root
+            (root / "linked_secret.dxf").symlink_to(secret)
 
-            # (b) Symlinked sidecar pointing outside root
+            # Symlinked sidecar inside companion dir
             outside_sc = outer / "outside.bp2sw.json"
-            write_sidecar_atomic(
-                outside_sc,
-                SidecarDocument(
-                    output_layout="flat_alongside",
-                    source=SidecarSourceInfo(
-                        filename="P-OK.dxf",
-                        rel_path_from_sidecar="P-OK.dxf",
-                        sha256=compute_file_sha256(valid),
-                    ),
-                    modeling=SidecarModelingInfo(
-                        artifacts=SidecarArtifacts(pdf="P-OK.dxf"),
-                    ),
-                    qa=SidecarQAInfo(),
+            outside_sc.write_text(
+                json.dumps(
+                    {
+                        "schema_version": SIDECAR_SCHEMA_VERSION,
+                        "source_filename": "P-OK.dxf",
+                        "source_sha256": compute_file_sha256(valid),
+                    }
                 ),
+                encoding="utf-8",
             )
-            sym_sc = root / "linked.bp2sw.json"
-            sym_sc.symlink_to(outside_sc)
+            layout_ok = resolve_companion_layout(valid)
+            layout_ok.companion_dir.mkdir(parents=True)
+            layout_ok.meta_json_path.symlink_to(outside_sc)
 
-            with patch("bp2sw.sidecar.compute_file_sha256", wraps=compute_file_sha256) as spy_hash:
+            with patch("bp2sw.sidecar_store.compute_file_sha256", wraps=compute_file_sha256) as spy_hash:
                 entries = scan_blueprints_with_sidecars(root, recursive=True)
 
             self.assertEqual([e.source_path.name for e in entries], ["P-OK.dxf"])
             self.assertIsNone(entries[0].sidecar_path)
+            self.assertEqual(entries[0].freshness, "none")
             hashed_paths = [Path(call.args[0]).resolve() for call in spy_hash.call_args_list]
             self.assertNotIn(secret.resolve(), hashed_paths)
-
-    def test_ingestor_blocks_symlinked_sidecar_and_handles_malformed_fields(self) -> None:
-        from bp2sw.sidecar import (
-            SidecarArtifacts,
-            SidecarDocument,
-            SidecarModelingInfo,
-            SidecarQAInfo,
-            SidecarSourceInfo,
-            compute_file_sha256,
-            write_sidecar_atomic,
-        )
-        from mfg_quote.ingestor import load_parts_from_sidecar_dir
-
-        with tempfile.TemporaryDirectory() as tmp:
-            outer = Path(tmp)
-            root = outer / "workspace"
-            root.mkdir()
-
-            # External sidecar symlinked into root
-            outside_sc = outer / "secret.bp2sw.json"
-            outside_sc.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "bp2sw.sidecar.v1",
-                        "output_layout": "flat_alongside",
-                        "source": {
-                            "filename": "SECRET.dxf",
-                            "rel_path_from_sidecar": "SECRET.dxf",
-                            "sha256": "0" * 64,
-                        },
-                        "spec": {
-                            "drawing_number": "SECRET-01",
-                            "part_name": "泄露件",
-                            "category": "plate_with_holes",
-                            "material": "Q235",
-                            "plate": {"length_mm": 10, "width_mm": 10, "thickness_mm": 2, "holes": []},
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (root / "secret.bp2sw.json").symlink_to(outside_sc)
-
-            # Malformed title_block_attrs ("oops") and technical_notes ("abc")
-            src_bad = root / "BAD-01.dxf"
-            src_bad.write_bytes(b"BAD")
-            (root / "bad.bp2sw.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": "bp2sw.sidecar.v1",
-                        "output_layout": "flat_alongside",
-                        "source": {
-                            "filename": "BAD-01.dxf",
-                            "rel_path_from_sidecar": "BAD-01.dxf",
-                            "sha256": compute_file_sha256(src_bad),
-                            "title_block_attrs": "oops",
-                        },
-                        "spec": {
-                            "part_name": "异常字段件",
-                            "category": "plate_with_holes",
-                            "material": "Q235",
-                            "technical_notes": "abc",
-                            "plate": {"length_mm": 20, "width_mm": 20, "thickness_mm": 3, "holes": []},
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            # Valid sibling
-            src_ok = root / "OK-01.dxf"
-            src_ok.write_bytes(b"OK")
-            write_sidecar_atomic(
-                root / "OK-01.bp2sw.json",
-                SidecarDocument(
-                    output_layout="flat_alongside",
-                    source=SidecarSourceInfo(
-                        filename="OK-01.dxf",
-                        rel_path_from_sidecar="OK-01.dxf",
-                        sha256=compute_file_sha256(src_ok),
-                    ),
-                    spec={
-                        "drawing_number": "OK-01",
-                        "part_name": "正常件",
-                        "category": "plate_with_holes",
-                        "material": "Q235",
-                        "technical_notes": ["去毛刺"],
-                        "plate": {"length_mm": 30, "width_mm": 20, "thickness_mm": 4, "holes": []},
-                    },
-                    modeling=SidecarModelingInfo(artifacts=SidecarArtifacts()),
-                    qa=SidecarQAInfo(),
-                ),
-            )
-
-            for rec in (False, True):
-                parts = load_parts_from_sidecar_dir(root, recursive=rec)
-                by_dno = {p.drawing_no: p for p in parts}
-                self.assertNotIn("SECRET-01", by_dno)
-                self.assertIn("OK-01", by_dno)
-                self.assertIn("BAD-01", by_dno)
-                self.assertEqual(by_dno["BAD-01"].tech_notes, [])
-                self.assertEqual(by_dno["OK-01"].tech_notes, ["去毛刺"])
 
     def test_ingest_dwg_rejects_bad_dxf_ext_symlink_target_and_oversized_before_read(self) -> None:
         from bp2sw.sw_remote import MAX_REQUEST_BYTES

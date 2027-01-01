@@ -71,13 +71,13 @@ export function SettingsModal({ open, config, onClose, onSaved }: SettingsModalP
                 <input
                   type="radio"
                   name="output_layout"
-                  checked={draft.output_layout === "per_file_folder"}
+                  checked={draft.output_layout === "sidecar"}
                   onChange={() =>
-                    setDraft((d) => ({ ...d, output_layout: "per_file_folder" as OutputLayout }))
+                    setDraft((d) => ({ ...d, output_layout: "sidecar" as OutputLayout }))
                   }
                 />
                 <div>
-                  <div className="radio-title">去后缀同名文件夹（默认）</div>
+                  <div className="radio-title">原图同名子文件夹 (sidecar)</div>
                   <div className="radio-sub">集中存放输出与预览文件</div>
                 </div>
               </label>
@@ -86,14 +86,14 @@ export function SettingsModal({ open, config, onClose, onSaved }: SettingsModalP
                 <input
                   type="radio"
                   name="output_layout"
-                  checked={draft.output_layout === "flat_alongside"}
+                  checked={draft.output_layout === "centralized"}
                   onChange={() =>
-                    setDraft((d) => ({ ...d, output_layout: "flat_alongside" as OutputLayout }))
+                    setDraft((d) => ({ ...d, output_layout: "centralized" as OutputLayout }))
                   }
                 />
                 <div>
-                  <div className="radio-title">同级平铺</div>
-                  <div className="radio-sub">与原蓝图并排存放</div>
+                  <div className="radio-title">集中输出目录</div>
+                  <div className="radio-sub">模型与工程图统一存放</div>
                 </div>
               </label>
             </div>

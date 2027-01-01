@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import atomic_write_text
@@ -48,6 +48,31 @@ class CompanionLayout:
     preview_drw_png: Path
     preview_stl_path: Path
     preview_upright_png: Path
+    preview_dxf_path: Path = Path()
+
+
+@dataclass(frozen=True)
+class ScannedSidecarEntry:
+    source_path: Path
+    layout: CompanionLayout
+    sidecar_path: Optional[Path]
+    data: Optional[Dict[str, Any]]
+    freshness: str  # "none" | "fresh" | "stale_source_modified" | "missing_source"
+
+
+_PRESERVED_EXTRA_KEYS: Tuple[str, ...] = (
+    "source_kind",
+    "vector_summary",
+    "title_block_attrs",
+    "theoretical_mass_kg",
+    "failed_boss_count",
+    "failed_cut_count",
+    "failed_feature_details",
+    "unconsumed_sketch_count",
+    "drawing_only",
+    "output_layout",
+    "centralized_artifacts",
+)
 
 
 def sanitize_companion_stem(stem: str) -> str:
@@ -132,6 +157,7 @@ def _build_layout(src: Path, companion_dir: Path, artifact_stem: str) -> Compani
         preview_drw_png=preview_dir / f"{artifact_stem}_drw.png",
         preview_stl_path=preview_dir / f"{artifact_stem}.stl",
         preview_upright_png=preview_dir / f"{artifact_stem}_upright.png",
+        preview_dxf_path=preview_dir / f"{artifact_stem}.dxf",
     )
 
 
@@ -266,9 +292,18 @@ def _resolve_safe_artifact_path(companion_dir: Path, rel_val: object) -> str:
         return ""
     if len(cleaned) >= 2 and cleaned[1] == ":":
         return ""
+    posix_cleaned = cleaned.replace("\\", "/")
+    parts = [p for p in PurePosixPath(posix_cleaned).parts if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return ""
     try:
         base_resolved = companion_dir.resolve()
-        cand_resolved = (base_resolved / cleaned).resolve()
+        cur = base_resolved
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return ""
+        cand_resolved = cur.resolve()
         if not cand_resolved.is_relative_to(base_resolved):
             return ""
         return str(cand_resolved)
@@ -320,6 +355,10 @@ def save_sidecar_json(
     if not ok:
         return False, err
 
+    existing: Optional[Dict[str, Any]] = None
+    if layout.meta_json_path.is_file() and not layout.meta_json_path.is_symlink():
+        existing = _read_json_dict(layout.meta_json_path)
+
     source_sha256 = ""
     src_path = Path(src_str)
     file_size = int(task.file_size or 0)
@@ -330,26 +369,24 @@ def save_sidecar_json(
             file_size = int(st.st_size)
             mtime_ns = int(st.st_mtime_ns)
             cached_sha = ""
-            if not force_rehash and layout.meta_json_path.is_file():
-                existing = _read_json_dict(layout.meta_json_path)
-                if existing is not None:
-                    ex_sha = str(existing.get("source_sha256") or "").strip()
-                    ex_size = existing.get("file_size")
-                    ex_mtime = existing.get("mtime_ns")
-                    if (
-                        ex_sha
-                        and isinstance(ex_size, int)
-                        and not isinstance(ex_size, bool)
-                        and isinstance(ex_mtime, int)
-                        and not isinstance(ex_mtime, bool)
-                        and ex_size == file_size
-                        and ex_mtime == mtime_ns
-                        and (
-                            task.file_size <= 0
-                            or (task.file_size == file_size and task.file_mtime_ns == mtime_ns)
-                        )
-                    ):
-                        cached_sha = ex_sha
+            if not force_rehash and existing is not None:
+                ex_sha = str(existing.get("source_sha256") or "").strip()
+                ex_size = existing.get("file_size")
+                ex_mtime = existing.get("mtime_ns")
+                if (
+                    ex_sha
+                    and isinstance(ex_size, int)
+                    and not isinstance(ex_size, bool)
+                    and isinstance(ex_mtime, int)
+                    and not isinstance(ex_mtime, bool)
+                    and ex_size == file_size
+                    and ex_mtime == mtime_ns
+                    and (
+                        task.file_size <= 0
+                        or (task.file_size == file_size and task.file_mtime_ns == mtime_ns)
+                    )
+                ):
+                    cached_sha = ex_sha
             source_sha256 = cached_sha if cached_sha else compute_file_sha256(src_path)
         except OSError:
             source_sha256 = ""
@@ -373,6 +410,14 @@ def save_sidecar_json(
         "preview_stl": _rel_artifact_path(layout.companion_dir, stl_src),
         "preview_upright": _rel_artifact_path(layout.companion_dir, upright_src),
     }
+    if existing is not None:
+        existing_artifacts = existing.get("artifacts")
+        if isinstance(existing_artifacts, dict):
+            existing_dxf = existing_artifacts.get("dxf")
+            if isinstance(existing_dxf, str) and existing_dxf.strip():
+                resolved_dxf = _resolve_safe_artifact_path(layout.companion_dir, existing_dxf)
+                if resolved_dxf:
+                    artifacts["dxf"] = _rel_artifact_path(layout.companion_dir, resolved_dxf)
 
     payload: Dict[str, Any] = {
         "schema_version": SIDECAR_SCHEMA_VERSION,
@@ -424,6 +469,11 @@ def save_sidecar_json(
         "manual_non_part": bool(task.manual_non_part),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     }
+    if existing is not None:
+        for extra_key in _PRESERVED_EXTRA_KEYS:
+            extra_val = existing.get(extra_key)
+            if extra_val:
+                payload[extra_key] = extra_val
 
     try:
         atomic_write_text(
@@ -436,20 +486,160 @@ def save_sidecar_json(
     return True, ""
 
 
+def save_sidecar_dict_atomic(layout: CompanionLayout, payload: Dict[str, Any]) -> Tuple[bool, str]:
+    """Atomically write an arbitrary schema_version=1 sidecar dict without TaskRecord/Qt."""
+    if not layout.source_path.parent.is_dir():
+        return False, f"源图纸目录不存在：{layout.source_path.parent}"
+    ok, err = ensure_companion_dirs(layout)
+    if not ok:
+        return False, err
+
+    out_payload: Dict[str, Any] = dict(payload)
+    out_payload["schema_version"] = SIDECAR_SCHEMA_VERSION
+    out_payload["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+    try:
+        atomic_write_text(
+            layout.meta_json_path,
+            json.dumps(out_payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except (PermissionError, OSError) as exc:
+        return False, str(exc)
+    return True, ""
+
+
 def load_sidecar_json(source_path: str | Path) -> Optional[Dict[str, Any]]:
     """Read and minimally validate <stem>.bp2sw.json next to source_path."""
     if not str(source_path or "").strip():
         return None
     layout = resolve_companion_layout(source_path)
-    if not layout.meta_json_path.is_file():
+    meta = layout.meta_json_path
+    try:
+        if meta.is_symlink() or layout.companion_dir.is_symlink():
+            return None
+        parent_resolved = layout.source_path.parent.resolve()
+        companion_resolved = layout.companion_dir.resolve()
+        if not companion_resolved.is_relative_to(parent_resolved):
+            return None
+        if not meta.is_file():
+            return None
+        meta_resolved = meta.resolve()
+        if not meta_resolved.is_relative_to(companion_resolved):
+            return None
+    except (OSError, ValueError):
         return None
-    data = _read_json_dict(layout.meta_json_path)
+    data = _read_json_dict(meta)
     if data is None:
         return None
     schema_ver = data.get("schema_version")
     if isinstance(schema_ver, bool) or schema_ver != SIDECAR_SCHEMA_VERSION:
         return None
     return data
+
+
+def verify_sidecar_freshness(
+    source_path: str | Path,
+    data: Optional[Dict[str, Any]],
+) -> str:
+    """Compare recorded source_sha256 in sidecar dict against current source file."""
+    if data is None:
+        return "none"
+    src = Path(source_path)
+    if not src.is_file():
+        return "missing_source"
+    recorded = str(data.get("source_sha256") or "").strip().lower()
+    if not recorded:
+        return "stale_source_modified"
+    try:
+        actual = compute_file_sha256(src).lower()
+    except OSError:
+        return "missing_source" if not src.exists() else "stale_source_modified"
+    return "fresh" if actual == recorded else "stale_source_modified"
+
+
+def scan_blueprints_with_sidecars(
+    root_dir: str | Path,
+    *,
+    recursive: bool = True,
+) -> List[ScannedSidecarEntry]:
+    """Scan blueprint files under root_dir, attaching validated sidecars and freshness state."""
+    from .cad_ingest import ALL_SUPPORTED_EXTS
+    from .folder_scanner import is_ignored_dir_name
+
+    root = Path(root_dir)
+    if not root.is_dir():
+        return []
+    try:
+        root_resolved = root.resolve()
+    except (OSError, ValueError):
+        return []
+
+    candidate_files: List[Path] = []
+    if not recursive:
+        try:
+            for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                if item.is_symlink() or not item.is_file():
+                    continue
+                if item.suffix.lower() in ALL_SUPPORTED_EXTS:
+                    candidate_files.append(item)
+        except OSError:
+            return []
+    else:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(dirpath)
+            kept_dirs: List[str] = []
+            for dname in sorted(dirnames):
+                if is_ignored_dir_name(dname):
+                    continue
+                cand_dir = base / dname
+                if cand_dir.is_symlink():
+                    continue
+                if is_companion_output_dir(cand_dir):
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                fpath = base / fname
+                if fpath.is_symlink():
+                    continue
+                if fpath.suffix.lower() in ALL_SUPPORTED_EXTS:
+                    candidate_files.append(fpath)
+
+    entries: List[ScannedSidecarEntry] = []
+    for src in sorted(candidate_files, key=lambda p: str(p).lower()):
+        try:
+            src_resolved = src.resolve()
+        except (OSError, ValueError):
+            continue
+        if not src_resolved.is_relative_to(root_resolved):
+            continue
+        layout = resolve_companion_layout(src)
+        data: Optional[Dict[str, Any]] = None
+        meta = layout.meta_json_path
+        try:
+            if not meta.is_symlink() and meta.is_file():
+                comp_resolved = layout.companion_dir.resolve()
+                meta_resolved = meta.resolve()
+                if (
+                    not layout.companion_dir.is_symlink()
+                    and comp_resolved.is_relative_to(root_resolved)
+                    and meta_resolved.is_relative_to(comp_resolved)
+                ):
+                    data = load_sidecar_json(src)
+        except (OSError, ValueError):
+            data = None
+        freshness = verify_sidecar_freshness(src, data)
+        entries.append(
+            ScannedSidecarEntry(
+                source_path=src,
+                layout=layout,
+                sidecar_path=meta if data is not None else None,
+                data=data,
+                freshness=freshness,
+            )
+        )
+    return entries
 
 
 def _opt_float(val: object) -> Optional[float]:

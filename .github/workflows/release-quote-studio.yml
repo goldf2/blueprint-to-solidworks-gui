@@ -1,0 +1,314 @@
+name: Build & Publish MfgQuote Studio Release
+
+on:
+  push:
+    tags:
+      - "quote-studio-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. quote-studio-v2.5.0)"
+        required: true
+        default: "quote-studio-v2.5.0"
+      publish_release:
+        description: "Upload built artifacts to GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test-quote-studio:
+    name: test-quote-studio (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile, smoke-check, and run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: python
+        run: |
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          def run(cmd):
+              print("Running:", " ".join(cmd), flush=True)
+              res = subprocess.run(cmd, check=False)
+              if res.returncode != 0:
+                  sys.exit(res.returncode)
+
+          run([sys.executable, "-m", "compileall", "-q", "mfg_quote", "tests/test_quote_studio.py"])
+          run([sys.executable, "-m", "mfg_quote", "--version"])
+          with tempfile.TemporaryDirectory() as tmpdir:
+              smoke_out = pathlib.Path(tmpdir) / "quote_smoke_check.txt"
+              run([sys.executable, "-m", "mfg_quote", "--smoke-check", str(smoke_out)])
+              text = smoke_out.read_text(encoding="utf-8").strip()
+              print("Smoke check output:", text)
+              if not text.startswith("QUOTE_SMOKE_OK"):
+                  sys.exit(1)
+          run([sys.executable, "-m", "unittest", "-v", "tests.test_quote_studio"])
+
+      - name: Check zero emojis and script line endings
+        shell: python
+        run: |
+          import pathlib
+          import re
+          import sys
+
+          emoji_re = re.compile(
+              "["
+              "\U0001F300-\U0001FAFF"
+              "\U00002600-\U000027BF"
+              "\U0001F1E6-\U0001F1FF"
+              "\U0000FE0F"
+              "]"
+          )
+          roots = [
+              pathlib.Path("quote_app"),
+              pathlib.Path("mfg_quote/__main__.py"),
+              pathlib.Path(".github/workflows/release-quote-studio.yml"),
+              pathlib.Path("tests/test_quote_studio.py"),
+          ]
+          errors = []
+          for root in roots:
+              files = [root] if root.is_file() else sorted(root.rglob("*"))
+              for p in files:
+                  if not p.is_file():
+                      continue
+                  data = p.read_bytes()
+                  text = data.decode("utf-8")
+                  if emoji_re.search(text):
+                      errors.append(f"Emoji detected in {p}")
+                  if p.suffix == ".ps1":
+                      if b"\n" in data.replace(b"\r\n", b""):
+                          errors.append(f"Bare LF detected in {p}")
+                  if p.suffix in {".sh", ".yml"}:
+                      if b"\r" in data:
+                          errors.append(f"CR detected in {p}")
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+          print("Zero-emoji and line-ending checks passed.")
+
+  build-quote-macos-arm64:
+    name: build-quote-macos-arm64
+    needs: test-quote-studio
+    runs-on: macos-14
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*|"")
+              echo "Invalid release tag characters." >&2
+              exit 1
+              ;;
+          esac
+          printf "tag=%s\n" "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build MfgQuoteStudio.app with PyInstaller
+        run: pyinstaller --clean --noconfirm quote_app/packaging/quote_studio_macos.spec
+
+      - name: Smoke-test MfgQuoteStudio.app
+        run: |
+          SMOKE_FILE="$(mktemp -t quote_smoke_mac.XXXXXX)"
+          trap 'rm -f "$SMOKE_FILE"' EXIT
+          "dist/MfgQuoteStudio.app/Contents/MacOS/MfgQuoteStudio" --smoke-check "$SMOKE_FILE"
+          grep -q "^QUOTE_SMOKE_OK" "$SMOKE_FILE"
+
+      - name: Package macOS ZIP and SHA-256
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p release_artifacts
+          ZIP_NAME="MfgQuoteStudio-${TAG}-macos-arm64.zip"
+          ditto -c -k --keepParent "dist/MfgQuoteStudio.app" "release_artifacts/${ZIP_NAME}"
+          (cd release_artifacts && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quote-studio-macos-arm64
+          path: release_artifacts/*
+          if-no-files-found: error
+
+  build-quote-win64:
+    name: build-quote-win64
+    needs: test-quote-studio
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          if (-not ($tag -match '^[A-Za-z0-9._-]+$')) {
+            throw "Invalid release tag characters."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build MfgQuoteStudio with PyInstaller
+        run: pyinstaller --clean --noconfirm quote_app/packaging/quote_studio_win.spec
+
+      - name: Smoke-test MfgQuoteStudio.exe
+        shell: pwsh
+        run: |
+          $exe = "dist\MfgQuoteStudio\MfgQuoteStudio.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
+          $smokeFile = Join-Path $env:RUNNER_TEMP "quote_smoke_win.txt"
+          if (Test-Path $smokeFile) { Remove-Item -Force $smokeFile }
+          $proc = Start-Process -FilePath $exe -ArgumentList @("--smoke-check", $smokeFile) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "MfgQuoteStudio --smoke-check failed with exit code $($proc.ExitCode)" }
+          if (-not (Test-Path $smokeFile)) { throw "Missing smoke check output file: $smokeFile" }
+          $content = Get-Content -Path $smokeFile -Raw
+          Write-Host $content
+          if (-not ($content -match '^QUOTE_SMOKE_OK')) { throw "Unexpected smoke check output: $content" }
+
+      - name: Package Windows ZIP and SHA-256
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "release_artifacts" | Out-Null
+          $zipName = "MfgQuoteStudio-$env:TAG-win64.zip"
+          $zipPath = Join-Path "release_artifacts" $zipName
+          Compress-Archive -Path "dist\MfgQuoteStudio" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quote-studio-win64
+          path: release_artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: publish-release
+    needs: [build-quote-macos-arm64, build-quote-win64]
+    if: github.event_name == 'push' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_artifacts
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*|"")
+              echo "Invalid release tag characters." >&2
+              exit 1
+              ;;
+          esac
+          printf "tag=%s\n" "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -la release_artifacts
+          IS_PRERELEASE="false"
+          VER="${TAG#quote-studio-}"
+          case "$VER" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_artifacts/* --clobber
+          else
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" release_artifacts/* --title "MfgQuote Studio $TAG" --generate-notes --prerelease
+            else
+              gh release create "$TAG" release_artifacts/* --title "MfgQuote Studio $TAG" --generate-notes
+            fi
+          fi

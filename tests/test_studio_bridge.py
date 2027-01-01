@@ -25,7 +25,7 @@ from PIL import Image
 
 from bp2sw.config import AppConfig
 from bp2sw.schemas import BlueprintSpec, HoleSpec, PlateSpec, QAIssue, QAReport
-from bp2sw.sidecar import read_sidecar
+from bp2sw.sidecar_store import SIDECAR_SCHEMA_VERSION, load_sidecar_json
 from bp2sw.studio_bridge import (
     MAX_MEDIA_FILE_BYTES,
     StudioBridgeServer,
@@ -374,7 +374,7 @@ class TestStudioBridge(unittest.TestCase):
         for method, path, payload in (
             ("GET", "/local/health", None),
             ("GET", "/local/config", None),
-            ("POST", "/local/config", {"output_layout": "per_file_folder"}),
+            ("POST", "/local/config", {"output_layout": "sidecar"}),
             ("POST", "/local/workspace/scan", {"paths": []}),
         ):
             code_missing, _ = _http_json(self.base_url, path, method=method, token=None, payload=payload)
@@ -392,7 +392,7 @@ class TestStudioBridge(unittest.TestCase):
 
         code, cfg = _http_json(self.base_url, "/local/config", token=self.token)
         self.assertEqual(code, 200)
-        self.assertEqual(cfg["output_layout"], "per_file_folder")
+        self.assertEqual(cfg["output_layout"], "sidecar")
 
         code, updated = _http_json(
             self.base_url,
@@ -400,7 +400,7 @@ class TestStudioBridge(unittest.TestCase):
             method="POST",
             token=self.token,
             payload={
-                "output_layout": "flat_alongside",
+                "output_layout": "centralized",
                 "sw_remote_timeout_sec": 99999,
                 "gemini_api_key": "gk-test-key",
                 "export_dwg": True,
@@ -408,11 +408,22 @@ class TestStudioBridge(unittest.TestCase):
             },
         )
         self.assertEqual(code, 200)
-        self.assertEqual(updated["output_layout"], "flat_alongside")
+        self.assertEqual(updated["output_layout"], "centralized")
         self.assertEqual(updated["sw_remote_timeout_sec"], 3600)
         self.assertEqual(updated["gemini_api_key"], "gk-test-key")
         self.assertTrue(updated["export_dwg"])
         self.assertTrue(updated["auto_qa_after_sw"])
+
+        # Legacy alias "per_file_folder" silently normalizes to "sidecar"
+        code, aliased = _http_json(
+            self.base_url,
+            "/local/config",
+            method="POST",
+            token=self.token,
+            payload={"output_layout": "per_file_folder"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(aliased["output_layout"], "sidecar")
 
         if os.name == "posix":
             mode = stat.S_IMODE(self.cfg_path.stat().st_mode)
@@ -609,8 +620,11 @@ class TestStudioBridge(unittest.TestCase):
         with Image.open(preview_path) as rotated_img:
             self.assertEqual(rotated_img.size, (80, 160))
 
-        sc = read_sidecar(Path(task["sidecar_path"]))
-        self.assertEqual(sc.source.rotation_deg, 90)
+        sc = load_sidecar_json(src)
+        assert sc is not None
+        self.assertEqual(sc["schema_version"], SIDECAR_SCHEMA_VERSION)
+        self.assertEqual(sc["rotation_deg"], 90)
+        self.assertTrue(sc["artifacts"]["preview_upright"].startswith(".preview/"))
 
         code_bad, _ = _http_json(
             self.base_url,
@@ -655,7 +669,7 @@ class TestStudioBridge(unittest.TestCase):
         self.assertEqual(code_bad, 400)
         self.assertIn("spec_json", err["error"])
 
-    def test_e2e_analyze_build_qa_per_file_folder(self) -> None:
+    def test_e2e_analyze_build_qa_sidecar(self) -> None:
         sw_url = self._start_sw_server(token="e2e-tok")
         _http_json(
             self.base_url,
@@ -665,7 +679,7 @@ class TestStudioBridge(unittest.TestCase):
             payload={
                 "sw_remote_url": sw_url,
                 "sw_remote_token": "e2e-tok",
-                "output_layout": "per_file_folder",
+                "output_layout": "sidecar",
                 "export_sldprt": True,
                 "export_step": True,
                 "export_slddrw": True,
@@ -703,7 +717,7 @@ class TestStudioBridge(unittest.TestCase):
         self.assertEqual(b_res["status"], "completed", msg=b_res)
         btask = b_res["task"]
         self.assertEqual(btask["status"], "已完成")
-        self.assertEqual(btask["output_layout"], "per_file_folder")
+        self.assertEqual(btask["output_layout"], "sidecar")
         for key in (
             "part_path",
             "step_path",
@@ -716,9 +730,12 @@ class TestStudioBridge(unittest.TestCase):
             self.assertTrue(Path(btask[key]).is_file(), msg=f"Missing {key}: {btask[key]}")
         self.assertIn(".preview", Path(btask["stl_preview_path"]).parts)
 
-        sc = read_sidecar(Path(btask["sidecar_path"]))
-        self.assertEqual(sc.modeling.calculated_mass_kg, 0.39)
-        self.assertTrue(sc.modeling.artifacts.stl_preview.startswith(".preview/"))
+        sc = load_sidecar_json(src)
+        assert sc is not None
+        self.assertEqual(sc["schema_version"], SIDECAR_SCHEMA_VERSION)
+        self.assertEqual(sc["calculated_mass_kg"], 0.39)
+        self.assertEqual(sc["artifacts"]["sldprt"], "plate1.SLDPRT")
+        self.assertTrue(sc["artifacts"]["preview_stl"].startswith(".preview/"))
 
         # 3. QA
         code, qsub = _http_json(
@@ -738,8 +755,9 @@ class TestStudioBridge(unittest.TestCase):
         self.assertEqual(qtask["qa_2d_score"], 89)
         self.assertEqual(len(qtask["qa_issues"]), 1)
 
-    def test_flat_alongside_pdf_anti_overwrite_sw_guard(self) -> None:
-        sw_url = self._start_sw_server(token="flat-tok")
+    def test_centralized_layout_and_pdf_source_preserved(self) -> None:
+        sw_url = self._start_sw_server(token="cent-tok")
+        central_dir = self.root / "central_out"
         _http_json(
             self.base_url,
             "/local/config",
@@ -747,8 +765,8 @@ class TestStudioBridge(unittest.TestCase):
             token=self.token,
             payload={
                 "sw_remote_url": sw_url,
-                "sw_remote_token": "flat-tok",
-                "output_layout": "flat_alongside",
+                "sw_remote_token": "cent-tok",
+                "output_layout": "centralized",
                 "export_sldprt": True,
                 "export_step": True,
                 "export_slddrw": True,
@@ -756,41 +774,142 @@ class TestStudioBridge(unittest.TestCase):
                 "auto_qa_after_sw": True,
             },
         )
-        src_pdf = _make_minimal_pdf(self.root / "flat_ws" / "drawing1.pdf", marker=b"ORIG-SOURCE-BYTES")
+        src_pdf = _make_minimal_pdf(self.root / "cent_ws" / "drawing1.pdf", marker=b"ORIG-SOURCE-BYTES")
         orig_bytes = src_pdf.read_bytes()
 
-        # Pre-seed spec directly (skips PDF rasterizer dependency for analyze).
+        with mock.patch("bp2sw.studio_bridge._default_centralized_output_dir", return_value=central_dir):
+            _http_json(
+                self.base_url,
+                "/local/tasks/spec",
+                method="POST",
+                token=self.token,
+                payload={
+                    "source_path": str(src_pdf),
+                    "spec_json": _make_plate_spec("FL-01", "平板").model_dump_json(),
+                },
+            )
+
+            code, bsub = _http_json(
+                self.base_url,
+                "/local/tasks/build",
+                method="POST",
+                token=self.token,
+                payload={"source_path": str(src_pdf)},
+            )
+            self.assertEqual(code, 202, msg=bsub)
+            b_res = self._wait_job(bsub["job_id"])
+            self.assertEqual(b_res["status"], "completed", msg=b_res)
+            btask = b_res["task"]
+
+            # Original PDF source MUST be untouched; generated PDF lands in centralized dir.
+            self.assertEqual(src_pdf.read_bytes(), orig_bytes)
+            gen_pdf = Path(btask["pdf_path"])
+            self.assertTrue(gen_pdf.resolve().is_relative_to(central_dir.resolve()))
+            self.assertIn(b"GENERATED-SW-PDF", gen_pdf.read_bytes())
+            self.assertIn(".preview", Path(btask["stl_preview_path"]).parts)
+            sc = load_sidecar_json(src_pdf)
+            assert sc is not None
+            self.assertEqual(sc["schema_version"], SIDECAR_SCHEMA_VERSION)
+            self.assertEqual(sc["artifacts"]["sldprt"], "")
+            self.assertTrue(sc["centralized_artifacts"]["pdf"].endswith("drawing1.pdf"))
+
+            # Regression test (#1): fresh bridge doing single-file scan MUST whitelist centralized root for /local/file
+            fresh_bridge = StudioBridgeServer(
+                host="127.0.0.1",
+                port=0,
+                config_path=self.root / "fresh_cent_cfg.json",
+                agent_factory=lambda _cfg: self.fake_agent,
+            )
+            fhost, fport, ftok = fresh_bridge.start_in_background()
+            fbase = f"http://{fhost}:{fport}"
+            try:
+                scode, sresp = _http_json(
+                    fbase,
+                    "/local/workspace/scan",
+                    method="POST",
+                    token=ftok,
+                    payload={"paths": [str(src_pdf)], "recursive": False},
+                )
+                self.assertEqual(scode, 200, msg=sresp)
+                self.assertEqual(len(sresp["tasks"]), 1)
+                scanned_pdf = sresp["tasks"][0]["pdf_path"]
+                self.assertEqual(Path(scanned_pdf).resolve(), gen_pdf.resolve())
+
+                media_req = urllib.request.Request(
+                    f"{fbase}/local/file?" + urllib.parse.urlencode({"path": scanned_pdf}),
+                    headers={"Authorization": f"Bearer {ftok}"},
+                )
+                with urllib.request.urlopen(media_req, timeout=10.0) as media_resp:
+                    self.assertEqual(int(media_resp.status), 200)
+                    self.assertIn(b"GENERATED-SW-PDF", media_resp.read())
+            finally:
+                fresh_bridge.stop()
+
+    def test_centralized_build_rejects_symlinked_output_root_and_subdir(self) -> None:
+        sw_url = self._start_sw_server(token="cent-sym-tok")
+        real_target = self.root / "symlink_target"
+        real_target.mkdir()
+        sym_central = self.root / "sym_central_out"
+        sym_central.symlink_to(real_target)
+
         _http_json(
             self.base_url,
-            "/local/tasks/spec",
+            "/local/config",
             method="POST",
             token=self.token,
             payload={
-                "source_path": str(src_pdf),
-                "spec_json": _make_plate_spec("FL-01", "平板").model_dump_json(),
+                "sw_remote_url": sw_url,
+                "sw_remote_token": "cent-sym-tok",
+                "output_layout": "centralized",
+                "export_sldprt": True,
+                "export_pdf": True,
+                "auto_qa_after_sw": False,
             },
         )
+        src_pdf = _make_minimal_pdf(self.root / "cent_sym_ws" / "part_sym.pdf")
 
-        # Build
-        code, bsub = _http_json(
-            self.base_url,
-            "/local/tasks/build",
-            method="POST",
-            token=self.token,
-            payload={"source_path": str(src_pdf)},
-        )
-        self.assertEqual(code, 202, msg=bsub)
-        b_res = self._wait_job(bsub["job_id"])
-        self.assertEqual(b_res["status"], "completed", msg=b_res)
-        btask = b_res["task"]
+        # Case 1: central_root itself is a symlink -> must fail closed without writing to real_target
+        with mock.patch("bp2sw.studio_bridge._default_centralized_output_dir", return_value=sym_central):
+            _http_json(
+                self.base_url,
+                "/local/tasks/spec",
+                method="POST",
+                token=self.token,
+                payload={
+                    "source_path": str(src_pdf),
+                    "spec_json": _make_plate_spec("SYM-01", "板").model_dump_json(),
+                },
+            )
+            code, bsub = _http_json(
+                self.base_url,
+                "/local/tasks/build",
+                method="POST",
+                token=self.token,
+                payload={"source_path": str(src_pdf)},
+            )
+            self.assertEqual(code, 202, msg=bsub)
+            b_res = self._wait_job(bsub["job_id"])
+            self.assertEqual(b_res["status"], "failed", msg=b_res)
+            self.assertIn("符号链接", b_res["error"])
+            self.assertEqual(list(real_target.rglob("*")), [])
 
-        # Original PDF source MUST be untouched; generated PDF uses _SW suffix.
-        self.assertEqual(src_pdf.read_bytes(), orig_bytes)
-        gen_pdf = Path(btask["pdf_path"])
-        self.assertEqual(gen_pdf.name, "drawing1_SW.pdf")
-        self.assertIn(b"GENERATED-SW-PDF", gen_pdf.read_bytes())
-        self.assertIn(".preview", Path(btask["stl_preview_path"]).parts)
-        self.assertTrue(Path(btask["sidecar_path"]).name.endswith(".bp2sw.json"))
+        # Case 2: parts subdir inside central_root is a symlink -> must fail closed without writing to target
+        real_cent = self.root / "real_central_out"
+        real_cent.mkdir()
+        (real_cent / "parts").symlink_to(real_target)
+        with mock.patch("bp2sw.studio_bridge._default_centralized_output_dir", return_value=real_cent):
+            code2, bsub2 = _http_json(
+                self.base_url,
+                "/local/tasks/build",
+                method="POST",
+                token=self.token,
+                payload={"source_path": str(src_pdf)},
+            )
+            self.assertEqual(code2, 202, msg=bsub2)
+            b_res2 = self._wait_job(bsub2["job_id"])
+            self.assertEqual(b_res2["status"], "failed", msg=b_res2)
+            self.assertIn("符号链接", b_res2["error"])
+            self.assertEqual(list(real_target.rglob("*")), [])
 
     def test_job_polling_log_offset_and_cancel(self) -> None:
         self.fake_agent = _FakeAgent(delay_sec=0.3, log_steps=("a", "b", "c", "d", "e"))
@@ -1216,7 +1335,7 @@ class TestStudioBridge(unittest.TestCase):
                 token=tok,
                 payload={
                     "sw_execution_mode": "local",
-                    "output_layout": "per_file_folder",
+                    "output_layout": "sidecar",
                     "export_sldprt": True,
                     "export_step": True,
                     "export_slddrw": True,
@@ -1271,9 +1390,12 @@ class TestStudioBridge(unittest.TestCase):
             t1 = r1["task"]
             for key in ("part_path", "step_path", "drawing_path", "pdf_path", "stl_preview_path"):
                 self.assertTrue(Path(t1[key]).is_file(), msg=f"Missing {key}: {t1[key]}")
-            sc1 = read_sidecar(Path(t1["sidecar_path"]))
-            self.assertEqual(sc1.modeling.status, "completed")
-            self.assertTrue(sc1.modeling.artifacts.stl_preview.startswith(".preview/"))
+            sc1 = load_sidecar_json(src1)
+            assert sc1 is not None
+            self.assertEqual(sc1["schema_version"], SIDECAR_SCHEMA_VERSION)
+            self.assertEqual(sc1["sw_status"], "已完成")
+            self.assertEqual(sc1["artifacts"]["sldprt"], "part1.SLDPRT")
+            self.assertTrue(sc1["artifacts"]["preview_stl"].startswith(".preview/"))
 
             # Reannotate 2D uses existing part and respects export flags (export_dwg=False).
             _, rsub = _http_json(
@@ -1298,7 +1420,7 @@ class TestStudioBridge(unittest.TestCase):
             self.assertTrue(reannotate_args[0]["out_pdf"].endswith(".pdf"))
             self.assertIn(b"REANNOTATED-PDF", Path(re_res["task"]["pdf_path"]).read_bytes())
             self.assertEqual(Path(re_res["task"]["part_path"]).read_bytes(), b"SLDPRT-FAKE")
-            self.assertTrue(read_sidecar(Path(re_res["task"]["sidecar_path"])).modeling.drawing_only)
+            self.assertTrue((load_sidecar_json(src1) or {}).get("drawing_only"))
         finally:
             local_bridge.stop()
 

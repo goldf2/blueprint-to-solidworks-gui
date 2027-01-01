@@ -46,7 +46,7 @@ final class ModelsAndBridgeTests: XCTestCase {
           "freshness": "fresh",
           "rotation_deg": 90,
           "is_non_part": false,
-          "output_layout": "per_file_folder",
+          "output_layout": "sidecar",
           "output_dir": "/tmp/part",
           "sidecar_path": "/tmp/part/part.bp2sw.json",
           "preview_blueprint_path": "/tmp/part/.preview/bp.png",
@@ -93,7 +93,7 @@ final class ModelsAndBridgeTests: XCTestCase {
         XCTAssertEqual(minTask.id, "/tmp/min.png")
         XCTAssertEqual(minTask.filename, "min.png")
         XCTAssertEqual(minTask.status, "pending")
-        XCTAssertEqual(minTask.outputLayout, "per_file_folder")
+        XCTAssertEqual(minTask.outputLayout, "sidecar")
     }
 
     func testRemoteHealthTolerantDecoding() throws {
@@ -127,7 +127,7 @@ final class ModelsAndBridgeTests: XCTestCase {
         let cfg = BridgeConfigDTO(
             swRemoteUrl: "http://10.0.0.2:8765",
             swRemoteToken: "tok",
-            outputLayout: OutputLayout.flatAlongside.rawValue,
+            outputLayout: OutputLayout.centralized.rawValue,
             exportDwg: true,
             aiEngine: "codex_cli",
             model: "auto",
@@ -136,7 +136,7 @@ final class ModelsAndBridgeTests: XCTestCase {
         let data = try JSONEncoder().encode(cfg)
         let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(dict["sw_remote_url"] as? String, "http://10.0.0.2:8765")
-        XCTAssertEqual(dict["output_layout"] as? String, "flat_alongside")
+        XCTAssertEqual(dict["output_layout"] as? String, "centralized")
         XCTAssertEqual(dict["export_dwg"] as? Bool, true)
         XCTAssertEqual(dict["ai_engine"] as? String, "codex_cli")
         XCTAssertEqual(dict["auto_qa_after_sw"] as? Bool, false)

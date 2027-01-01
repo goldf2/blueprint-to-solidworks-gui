@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { inferMimeFromPath, parseBridgeError, parseFramedBinary } from "../api";
-import { AI_ENGINE_OPTIONS, isTerminalJobStatus, resolveTaskStatusMeta, TASK_ITEM_KEYS } from "../types";
+import {
+  AI_ENGINE_OPTIONS,
+  DEFAULT_BRIDGE_CONFIG,
+  isTerminalJobStatus,
+  resolveTaskStatusMeta,
+  TASK_ITEM_KEYS,
+} from "../types";
 
 describe("studio bridge contract", () => {
   it("keeps exact 38-key TaskItem contract aligned with mac_client", () => {
@@ -11,6 +17,10 @@ describe("studio bridge contract", () => {
     expect(TASK_ITEM_KEYS).toContain("qa_3d_score");
     expect(TASK_ITEM_KEYS).toContain("qa_2d_score");
     expect(TASK_ITEM_KEYS).toContain("updated_at");
+  });
+
+  it("defaults output_layout to sidecar", () => {
+    expect(DEFAULT_BRIDGE_CONFIG.output_layout).toBe("sidecar");
   });
 
   it("supports the 4 canonical AI engines", () => {

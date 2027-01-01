@@ -3,22 +3,22 @@ import Foundation
 // MARK: - Enums
 
 public enum OutputLayout: String, Codable, CaseIterable, Identifiable, Sendable {
-    case perFileFolder = "per_file_folder"
-    case flatAlongside = "flat_alongside"
+    case sidecar = "sidecar"
+    case centralized = "centralized"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .perFileFolder: return "去后缀同名文件夹"
-        case .flatAlongside: return "同级平铺"
+        case .sidecar: return "原图同名子文件夹 (sidecar)"
+        case .centralized: return "集中输出目录"
         }
     }
 
     public var detail: String {
         switch self {
-        case .perFileFolder: return "在图纸同级创建去后缀同名目录，集中存放输出与预览文件"
-        case .flatAlongside: return "与原蓝图文件并排输出到同一目录，适合单层目录管理"
+        case .sidecar: return "在原图同级创建同名伴生子文件夹，集中存放模型、图纸与预览缓存"
+        case .centralized: return "模型与工程图集中输出到统一输出目录，预览与元信息随原图保留"
         }
     }
 }
@@ -150,7 +150,7 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         swRemoteUrl: String = "",
         swRemoteToken: String = "",
         swRemoteTimeoutSec: Int = 600,
-        outputLayout: String = OutputLayout.perFileFolder.rawValue,
+        outputLayout: String = OutputLayout.sidecar.rawValue,
         exportSldprt: Bool = true,
         exportStep: Bool = true,
         exportSlddrw: Bool = true,
@@ -189,7 +189,7 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         swRemoteUrl = try c.decodeIfPresent(String.self, forKey: .swRemoteUrl) ?? ""
         swRemoteToken = try c.decodeIfPresent(String.self, forKey: .swRemoteToken) ?? ""
         swRemoteTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .swRemoteTimeoutSec) ?? 600
-        outputLayout = try c.decodeIfPresent(String.self, forKey: .outputLayout) ?? OutputLayout.perFileFolder.rawValue
+        outputLayout = try c.decodeIfPresent(String.self, forKey: .outputLayout) ?? OutputLayout.sidecar.rawValue
         exportSldprt = try c.decodeIfPresent(Bool.self, forKey: .exportSldprt) ?? true
         exportStep = try c.decodeIfPresent(Bool.self, forKey: .exportStep) ?? true
         exportSlddrw = try c.decodeIfPresent(Bool.self, forKey: .exportSlddrw) ?? true
@@ -472,7 +472,7 @@ public struct TaskItem: Codable, Equatable, Identifiable, Sendable {
         freshness = try c.decodeIfPresent(String.self, forKey: .freshness) ?? ""
         rotationDeg = try c.decodeIfPresent(Int.self, forKey: .rotationDeg) ?? 0
         isNonPart = try c.decodeIfPresent(Bool.self, forKey: .isNonPart) ?? false
-        outputLayout = try c.decodeIfPresent(String.self, forKey: .outputLayout) ?? OutputLayout.perFileFolder.rawValue
+        outputLayout = try c.decodeIfPresent(String.self, forKey: .outputLayout) ?? OutputLayout.sidecar.rawValue
         outputDir = try c.decodeIfPresent(String.self, forKey: .outputDir) ?? ""
         sidecarPath = try c.decodeIfPresent(String.self, forKey: .sidecarPath) ?? ""
         previewBlueprintPath = try c.decodeIfPresent(String.self, forKey: .previewBlueprintPath) ?? ""

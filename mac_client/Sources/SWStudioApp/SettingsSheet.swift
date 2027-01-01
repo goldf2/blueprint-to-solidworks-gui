@@ -24,7 +24,7 @@ struct SettingsSheet: View {
             Divider()
 
             Form {
-                Section("输出目录布局（就地输出）") {
+                Section("输出目录布局") {
                     Picker("布局模式", selection: $draft.outputLayout) {
                         ForEach(OutputLayout.allCases) { layout in
                             Text(layout.displayName).tag(layout.rawValue)
