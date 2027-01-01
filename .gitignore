@@ -40,6 +40,7 @@ Thumbs.db
 .idea/
 
 # Studio client build artifacts
+release_artifacts/
 mac_client/.build/
 mac_client/.swiftpm/
 win_client/node_modules/

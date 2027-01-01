@@ -70,7 +70,7 @@ jobs:
               pathlib.Path("mac_client"),
               pathlib.Path(".github/workflows/release-sw-studio.yml"),
           ]
-          exts = {".rs", ".ts", ".tsx", ".css", ".html", ".json", ".yml", ".ps1", ".md", ".swift"}
+          exts = {".rs", ".ts", ".tsx", ".css", ".html", ".json", ".yml", ".ps1", ".sh", ".md", ".swift"}
           skip_dirs = {"node_modules", "dist", "target", ".build", ".git", "icons"}
           errors = []
           for root in roots:
@@ -90,7 +90,7 @@ jobs:
                       stripped = data.replace(b"\r\n", b"")
                       if b"\n" in stripped:
                           errors.append(f"Bare LF detected in {p}")
-                  if p.name == "release-sw-studio.yml":
+                  if p.suffix == ".sh" or p.name == "release-sw-studio.yml":
                       if b"\r" in data:
                           errors.append(f"CR detected in {p}")
           if errors:
@@ -224,6 +224,11 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           APP_VER: ${{ steps.meta.outputs.ver }}
         run: |
+          ICON_ICNS="mac_client/Resources/AppIcon.icns"
+          if [ ! -f "$ICON_ICNS" ]; then
+            echo "Missing app icon: $ICON_ICNS" >&2
+            exit 1
+          fi
           APP_DIR="dist/SWStudio.app"
           rm -rf "$APP_DIR"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/studio_bridge"
@@ -231,6 +236,7 @@ jobs:
           chmod +x "$APP_DIR/Contents/MacOS/SWStudioApp"
           cp -R "dist/bp2sw-studio-bridge/." "$APP_DIR/Contents/Resources/studio_bridge/"
           chmod +x "$APP_DIR/Contents/Resources/studio_bridge/bp2sw-studio-bridge"
+          cp "$ICON_ICNS" "$APP_DIR/Contents/Resources/AppIcon.icns"
           "$APP_DIR/Contents/Resources/studio_bridge/bp2sw-studio-bridge" --help
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -246,6 +252,8 @@ jobs:
             <string>com.bp2sw.studio</string>
             <key>CFBundleExecutable</key>
             <string>SWStudioApp</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
@@ -259,6 +267,7 @@ jobs:
           </dict>
           </plist>
           EOF
+          plutil -lint "$APP_DIR/Contents/Info.plist"
 
           mkdir -p release_artifacts
           ZIP_NAME="SWStudio-${TAG}-macos-arm64.zip"

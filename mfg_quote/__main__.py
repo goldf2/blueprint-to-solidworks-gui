@@ -105,6 +105,22 @@ def _run_smoke_check(out_file: str) -> int:
         return 1
 
 
+def _resolve_app_icon_path() -> Optional[Path]:
+    """Return the first existing MfgQuote Studio icon candidate, or None."""
+    for rel_path in (
+        "assets/icons/quote_studio/quote_studio.png",
+        "assets/icons/quote_studio/quote_studio.ico",
+        "assets/app_icon.ico",
+    ):
+        try:
+            candidate = mfg_quote.resource_path(rel_path)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mfg_quote",
@@ -161,12 +177,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     try:
-        try:
-            ico = mfg_quote.resource_path("assets/app_icon.ico")
-            if ico.is_file():
-                app.setWindowIcon(QIcon(str(ico)))
-        except ValueError:
-            pass
+        icon_path = _resolve_app_icon_path()
+        if icon_path is not None:
+            app.setWindowIcon(QIcon(str(icon_path)))
 
         sidecar_dir = Path(args.open_sidecar_dir) if args.open_sidecar_dir else None
         win = MainWindow(embedded=False, auto_load_default=(sidecar_dir is None))

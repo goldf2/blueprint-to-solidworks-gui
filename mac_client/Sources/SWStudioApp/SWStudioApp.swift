@@ -6,7 +6,34 @@ final class SWStudioAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        configureApplicationIcon()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func configureApplicationIcon() {
+        var candidates: [URL] = []
+        if let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+            candidates.append(icnsURL)
+        }
+        if let pngURL = Bundle.main.url(forResource: "AppIcon", withExtension: "png") {
+            candidates.append(pngURL)
+        }
+        if let repoRoot = ProcessInfo.processInfo.environment["BP2SW_REPO_ROOT"], !repoRoot.isEmpty {
+            let rootURL = URL(fileURLWithPath: repoRoot, isDirectory: true)
+            candidates.append(rootURL.appendingPathComponent("mac_client/Resources/AppIcon.png"))
+            candidates.append(rootURL.appendingPathComponent("mac_client/Resources/AppIcon.icns"))
+        }
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        candidates.append(cwdURL.appendingPathComponent("mac_client/Resources/AppIcon.png"))
+        candidates.append(cwdURL.appendingPathComponent("mac_client/Resources/AppIcon.icns"))
+
+        let fm = FileManager.default
+        for url in candidates where fm.fileExists(atPath: url.path) {
+            if let image = NSImage(contentsOf: url), image.isValid {
+                NSApp.applicationIconImage = image
+                return
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

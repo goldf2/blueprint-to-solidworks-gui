@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller build spec for standalone zero-Qt SWModelingServer.exe (Windows x64)."""
 
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
@@ -64,18 +65,20 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="SWModelingServer",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    console=True,
-)
+exe_kwargs = {
+    "exclude_binaries": True,
+    "debug": False,
+    "bootloader_ignore_signals": False,
+    "strip": False,
+    "upx": False,
+    "console": True,
+}
+if sys.platform == "win32":
+    ICON_ICO = ROOT / "assets" / "icons" / "sw_studio" / "sw_studio.ico"
+    if ICON_ICO.is_file():
+        exe_kwargs["icon"] = str(ICON_ICO)
+
+exe = EXE(pyz, a.scripts, [], name="SWModelingServer", **exe_kwargs)
 
 coll = COLLECT(
     exe,

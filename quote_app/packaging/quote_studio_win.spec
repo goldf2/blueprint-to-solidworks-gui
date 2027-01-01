@@ -13,6 +13,8 @@ for src_rel, dst_rel in [
     ("config/operation_presets.json", "config"),
     ("config/shop_rates.json", "config"),
     ("config/treatment_catalog.json", "config"),
+    ("assets/icons/quote_studio/quote_studio.ico", "assets/icons/quote_studio"),
+    ("assets/icons/quote_studio/quote_studio.png", "assets/icons/quote_studio"),
     ("assets/app_icon.ico", "assets"),
     ("assets/equipment", "assets/equipment"),
 ]:
@@ -64,7 +66,9 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-icon_path = ROOT / "assets" / "app_icon.ico"
+_dedicated_icon = ROOT / "assets" / "icons" / "quote_studio" / "quote_studio.ico"
+_fallback_icon = ROOT / "assets" / "app_icon.ico"
+icon_path = _dedicated_icon if _dedicated_icon.is_file() else _fallback_icon
 exe_kwargs = {
     "exclude_binaries": True,
     "name": "MfgQuoteStudio",

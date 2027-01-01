@@ -88,6 +88,7 @@ jobs:
               "\U0000FE0F"
               "]"
           )
+          exts = {".py", ".spec", ".sh", ".ps1", ".yml", ".yaml", ".md", ".json", ".txt"}
           roots = [
               pathlib.Path("quote_app"),
               pathlib.Path("mfg_quote/__main__.py"),
@@ -100,6 +101,8 @@ jobs:
               for p in files:
                   if not p.is_file():
                       continue
+                  if p.suffix.lower() not in exts:
+                      continue
                   data = p.read_bytes()
                   text = data.decode("utf-8")
                   if emoji_re.search(text):
@@ -110,6 +113,12 @@ jobs:
                   if p.suffix in {".sh", ".yml"}:
                       if b"\r" in data:
                           errors.append(f"CR detected in {p}")
+          for icon_rel in (
+              "assets/icons/quote_studio/quote_studio.icns",
+              "assets/icons/quote_studio/quote_studio.ico",
+          ):
+              if not pathlib.Path(icon_rel).is_file():
+                  errors.append(f"Missing icon asset: {icon_rel}")
           if errors:
               for err in errors:
                   print(err, file=sys.stderr)

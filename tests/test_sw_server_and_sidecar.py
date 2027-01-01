@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -212,6 +213,76 @@ class TestStandaloneSWServer(unittest.TestCase):
 
         readme_text = readme_path.read_text(encoding="utf-8")
         self.assertIsNone(EMOJI_RE.search(readme_text))
+
+    def test_sw_studio_icon_assets_and_packaging_wiring(self) -> None:
+        png_magic = b"\x89PNG\r\n\x1a\n"
+        asset_checks = [
+            ("assets/icons/sw_studio/sw_studio.png", png_magic, (1024, 1024)),
+            ("assets/icons/sw_studio/sw_studio.icns", b"icns", None),
+            ("assets/icons/sw_studio/sw_studio.ico", b"\x00\x00\x01\x00", None),
+            ("mac_client/Resources/AppIcon.icns", b"icns", None),
+            ("mac_client/Resources/AppIcon.png", png_magic, (1024, 1024)),
+            ("win_client/src-tauri/icons/32x32.png", png_magic, (32, 32)),
+            ("win_client/src-tauri/icons/128x128.png", png_magic, (128, 128)),
+            ("win_client/src-tauri/icons/128x128@2x.png", png_magic, (256, 256)),
+            ("win_client/src-tauri/icons/icon.ico", b"\x00\x00\x01\x00", None),
+            ("win_client/src-tauri/icons/icon.icns", b"icns", None),
+        ]
+        for rel_path, magic, expected_size in asset_checks:
+            p = REPO_ROOT / rel_path
+            self.assertTrue(p.is_file(), msg=f"Missing icon asset: {p}")
+            data = p.read_bytes()
+            self.assertGreater(len(data), len(magic), msg=f"Empty icon asset: {p}")
+            self.assertTrue(data.startswith(magic), msg=f"Invalid header in {p}")
+            if expected_size is not None:
+                self.assertEqual(data[12:16], b"IHDR", msg=f"Missing PNG IHDR chunk in {p}")
+                dims = struct.unpack(">II", data[16:24])
+                self.assertEqual(dims, expected_size, msg=f"Unexpected PNG dimensions in {p}: {dims}")
+
+        build_script = REPO_ROOT / "mac_client" / "scripts" / "build_mac_client.sh"
+        self.assertTrue(build_script.is_file(), msg=f"Missing {build_script}")
+        if sys.platform != "win32":
+            self.assertTrue(os.access(build_script, os.X_OK), msg=f"{build_script} is not executable")
+        raw_script = build_script.read_bytes()
+        self.assertNotIn(b"\r", raw_script, msg="build_mac_client.sh must be pure LF")
+        script_text = raw_script.decode("utf-8")
+        self.assertIsNone(EMOJI_RE.search(script_text), msg="Emoji detected in build_mac_client.sh")
+
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "release-sw-studio.yml").read_text(encoding="utf-8")
+        self.assertIn("AppIcon.icns", wf_text)
+        self.assertIn("<key>CFBundleIconFile</key>", wf_text)
+        self.assertIn("<string>AppIcon</string>", wf_text)
+
+        for spec_rel in ("sw_server/packaging/sw_server.spec", "packaging/studio_bridge.spec"):
+            spec_text = (REPO_ROOT / spec_rel).read_text(encoding="utf-8")
+            self.assertIn("sw_studio.ico", spec_text, msg=f"{spec_rel} missing sw_studio.ico")
+            self.assertIn('if sys.platform == "win32":', spec_text, msg=f"{spec_rel} missing win32 guard")
+            self.assertIn('exe_kwargs["icon"]', spec_text, msg=f"{spec_rel} missing exe_kwargs icon assignment")
+
+    def test_build_mac_client_rejects_invalid_release_tags(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX bash script test")
+        build_script = REPO_ROOT / "mac_client" / "scripts" / "build_mac_client.sh"
+        invalid_tags = (
+            "sw-studio-v",
+            "v",
+            "sw-studio-v..",
+            "sw-studio-v\u00e9",
+        )
+        for bad_tag in invalid_tags:
+            env = dict(os.environ)
+            env["LC_ALL"] = "en_US.UTF-8"
+            env["SW_STUDIO_RELEASE_TAG"] = bad_tag
+            res = subprocess.run(
+                ["bash", str(build_script)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0, msg=f"Expected failure for tag {bad_tag!r}")
+            self.assertIn("Error: invalid", res.stderr, msg=f"Unexpected stderr for tag {bad_tag!r}: {res.stderr}")
 
 
 class TestRemoteAPIv11(unittest.TestCase):

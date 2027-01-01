@@ -29,7 +29,9 @@ if TARGET_ARCH not in {"arm64", "x86_64"}:
         f"Unsupported MFG_QUOTE_MAC_ARCH={TARGET_ARCH!r}; expected 'arm64' or 'x86_64'."
     )
 
-ICON_ICNS = ROOT / "assets" / "app_icon.icns"
+_DEDICATED_ICON_ICNS = ROOT / "assets" / "icons" / "quote_studio" / "quote_studio.icns"
+_FALLBACK_ICON_ICNS = ROOT / "assets" / "app_icon.icns"
+ICON_ICNS = _DEDICATED_ICON_ICNS if _DEDICATED_ICON_ICNS.is_file() else _FALLBACK_ICON_ICNS
 ICON_PATH = str(ICON_ICNS) if ICON_ICNS.is_file() else None
 
 datas = []
@@ -39,6 +41,9 @@ for src_rel, dst_rel in [
     ("config/operation_presets.json", "config"),
     ("config/shop_rates.json", "config"),
     ("config/treatment_catalog.json", "config"),
+    ("assets/icons/quote_studio/quote_studio.png", "assets/icons/quote_studio"),
+    ("assets/icons/quote_studio/quote_studio.ico", "assets/icons/quote_studio"),
+    ("assets/icons/quote_studio/quote_studio.icns", "assets/icons/quote_studio"),
     ("assets/app_icon.ico", "assets"),
     ("assets/app_icon.icns", "assets"),
     ("assets/equipment", "assets/equipment"),

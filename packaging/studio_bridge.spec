@@ -79,6 +79,12 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+exe_kwargs = {}
+if sys.platform == "win32":
+    ICON_ICO = ROOT / "assets" / "icons" / "sw_studio" / "sw_studio.ico"
+    if ICON_ICO.is_file():
+        exe_kwargs["icon"] = str(ICON_ICO)
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -90,6 +96,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=True,
+    **exe_kwargs,
 )
 
 coll = COLLECT(

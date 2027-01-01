@@ -462,6 +462,7 @@ class TestPackagingAndHygiene(unittest.TestCase):
             )
 
     def test_zero_emojis_and_line_endings(self) -> None:
+        text_exts = {".py", ".spec", ".sh", ".ps1", ".yml", ".yaml", ".md", ".json", ".txt"}
         targets = [
             REPO_ROOT / "quote_app",
             REPO_ROOT / "mfg_quote" / "__main__.py",
@@ -473,6 +474,8 @@ class TestPackagingAndHygiene(unittest.TestCase):
             for p in files:
                 if not p.is_file():
                     continue
+                if p.suffix.lower() not in text_exts:
+                    continue
                 data = p.read_bytes()
                 text = data.decode("utf-8")
                 self.assertIsNone(_EMOJI_RE.search(text), msg=f"Emoji detected in {p}")
@@ -480,6 +483,45 @@ class TestPackagingAndHygiene(unittest.TestCase):
                     self.assertNotIn(b"\n", data.replace(b"\r\n", b""), msg=f"Bare LF in {p}")
                 if p.suffix in {".sh", ".yml"}:
                     self.assertNotIn(b"\r", data, msg=f"CR detected in {p}")
+
+    def test_quote_studio_icons_and_spec_wiring(self) -> None:
+        icon_specs = [
+            ("assets/icons/quote_studio/quote_studio.png", b"\x89PNG\r\n\x1a\n"),
+            ("assets/icons/quote_studio/quote_studio.icns", b"icns"),
+            ("assets/icons/quote_studio/quote_studio.ico", b"\x00\x00\x01\x00"),
+        ]
+        for rel_path, magic in icon_specs:
+            p = REPO_ROOT / rel_path
+            self.assertTrue(p.is_file(), msg=f"Missing icon: {p}")
+            data = p.read_bytes()
+            self.assertGreater(len(data), len(magic), msg=f"Empty icon: {p}")
+            self.assertTrue(data.startswith(magic), msg=f"Bad magic header in {p}")
+
+        mac_spec = (REPO_ROOT / "quote_app/packaging/quote_studio_macos.spec").read_text(encoding="utf-8")
+        win_spec = (REPO_ROOT / "quote_app/packaging/quote_studio_win.spec").read_text(encoding="utf-8")
+        self.assertIn("quote_studio.icns", mac_spec)
+        self.assertIn("quote_studio.ico", win_spec)
+
+    def test_resolve_app_icon_path_standalone(self) -> None:
+        code = (
+            "import sys; "
+            "from mfg_quote.__main__ import _resolve_app_icon_path; "
+            "p = _resolve_app_icon_path(); "
+            "assert p is not None and p.is_file(), f'Bad icon path: {p}'; "
+            "assert p.name == 'quote_studio.png', f'Unexpected icon: {p}'; "
+            "assert 'bp2sw' not in sys.modules, 'bp2sw loaded'; "
+            "assert 'sw_server' not in sys.modules, 'sw_server loaded'; "
+            "print(p.name)"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr + "\n" + res.stdout)
+        self.assertEqual(res.stdout.strip(), "quote_studio.png")
 
     def test_workflow_yaml_valid(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "release-quote-studio.yml"
