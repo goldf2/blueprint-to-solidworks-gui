@@ -21038,7 +21038,7 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
             parse_version,
         )
 
-        self.assertEqual(APP_VERSION, "1.3.2-rc.7")
+        self.assertEqual(APP_VERSION, "1.3.3-rc.1")
         self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
 
         # Backward-compatible parse_version ignoring +build and -prerelease
@@ -23600,10 +23600,11 @@ class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
                 AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
                 win = mw_mod.MainWindow()
                 try:
-                    # Verify Tools menu contains quarantine action next to dedup action
+                    # Verify Tools menu contains file manager & Trash actions next to dedup action
                     tools_act = next(a for a in win.menuBar().actions() if a.text() == "工具(&L)")
                     tools_texts = [a.text() for a in tools_act.menu().actions()]
-                    self.assertIn("打开 / 还原重复文件隔离区...", tools_texts)
+                    self.assertIn("项目文件与目录管理...", tools_texts)
+                    self.assertIn("打开 / 管理回收站 (99_回收站_Trash)...", tools_texts)
 
                     pkg = win.create_project_package(pkg_dir, project_name="E2EQuarantine")
                     m_src = pkg.sources_dir / "master" / "P-100.png"
@@ -23672,14 +23673,18 @@ class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
                     self.assertNotIn("td", win.task_map)
                     self.assertEqual(len(pkg.load_tasks(reingest_missing_previews=False)), 1)
 
-                    batches = list_quarantine_batches(pkg.quarantine_dir)
+                    from bp2sw.dedup import list_trash_batches
+                    from bp2sw.project_store import TRASH_DIR_NAME
+
+                    batches = list_trash_batches(pkg.trash_dir, legacy_quarantine_root=pkg.quarantine_dir)
                     self.assertEqual(len(batches), 1)
                     self.assertEqual(batches[0]["restorable_count"], 2)
+                    self.assertEqual(batches[0]["source_root_kind"], "trash")
 
-                    # Left ProjectExplorerPanel shows 99_重复隔离区_Quarantine with live count
+                    # Left ProjectExplorerPanel shows 99_回收站_Trash with live count
                     sec_dirs = win.project_panel.tree.topLevelItem(2)
                     dir_labels = [sec_dirs.child(i).text(0) for i in range(sec_dirs.childCount())]
-                    self.assertTrue(any(QUARANTINE_DIR_NAME in lbl for lbl in dir_labels), dir_labels)
+                    self.assertTrue(any(TRASH_DIR_NAME in lbl for lbl in dir_labels), dir_labels)
 
                     # Restore batch brings files right back to exact original paths
                     res = restore_quarantine_batch(batches[0]["batch_dir"])
@@ -23687,7 +23692,7 @@ class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
                     self.assertEqual(res.restored_count, 2)
                     self.assertTrue(d_src.is_file())
                     self.assertTrue(d_prt.is_file())
-                    self.assertEqual(list_quarantine_batches(pkg.quarantine_dir), [])
+                    self.assertEqual(list_trash_batches(pkg.trash_dir, legacy_quarantine_root=pkg.quarantine_dir), [])
                 finally:
                     win.bridge_timer.stop()
                     win.activity_timer.stop()
@@ -23984,7 +23989,9 @@ class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
                     self.assertTrue(ext_d.is_file())
                     self.assertIn("td", win.task_map)
 
-                    # 2) Confirming moves duplicate external source into output_dir/_重复隔离区_Quarantine
+                    # 2) Confirming moves duplicate external source into output_dir/_回收站_Trash
+                    from bp2sw.dedup import FOLDER_TRASH_DIR_NAME, list_trash_batches
+
                     with patch.object(mw_mod, "DuplicateCheckDialog", _StubQDlg), \
                          patch.object(
                              QMessageBox,
@@ -23995,8 +24002,10 @@ class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
                     self.assertTrue(ext_m.is_file())
                     self.assertFalse(ext_d.exists())
                     self.assertNotIn("td", win.task_map)
-                    q_root = out_dir / FOLDER_QUARANTINE_DIR_NAME
-                    self.assertEqual(len(list_quarantine_batches(q_root)), 1)
+                    t_root = out_dir / FOLDER_TRASH_DIR_NAME
+                    self.assertEqual(len(list_trash_batches(t_root)), 1)
+                    # External directory outside output_dir must NOT be deleted when empty
+                    self.assertTrue(ext_d.parent.is_dir())
 
                     # 3) Tab 2 disk-model quarantine guards active task's model and clears stale path on idle task
                     t_idle_ref = TaskRecord(

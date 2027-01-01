@@ -1030,5 +1030,428 @@ class TestRound4ServerAndSettingsPolish(unittest.TestCase):
         self.assertIn("_RETIRED_PROBE_THREADS.discard(_t)", src)
 
 
+class TestPhase3PairingTelemetryAndParallelPool(unittest.TestCase):
+    def setUp(self):
+        self.app = _get_qapp()
+
+    def test_encode_and_parse_pairing_payload(self):
+        from bp2sw.sw_remote import encode_pairing_payload, parse_pairing_payload
+
+        encoded = encode_pairing_payload("http://192.168.1.50:8765/", "tok_abc-123")
+        data = json.loads(encoded)
+        self.assertEqual(data, {"url": "http://192.168.1.50:8765", "token": "tok_abc-123"})
+
+        # Round-trip JSON (compact and pretty-printed)
+        self.assertEqual(parse_pairing_payload(encoded), ("http://192.168.1.50:8765", "tok_abc-123"))
+        pretty = json.dumps({"url": "https://sw.tail.ts.net:8765/", "token": "xyz"}, indent=2)
+        self.assertEqual(parse_pairing_payload(pretty), ("https://sw.tail.ts.net:8765", "xyz"))
+
+        # URI format
+        uri = "bp2sw://remote?url=http%3A%2F%2F192.168.2.10%3A8765%2F&token=my_tok_99"
+        self.assertEqual(parse_pairing_payload(uri), ("http://192.168.2.10:8765", "my_tok_99"))
+        uri_no_tok = "bp2sw://remote?url=http%3A%2F%2F127.0.0.1%3A8765"
+        self.assertEqual(parse_pairing_payload(uri_no_tok), ("http://127.0.0.1:8765", ""))
+
+        # Control/newline injection rejected in encode
+        for bad_tok in ("tok\nline2", "tok\rline2", "tok\x00nul", "tok\x1fctl", "tok\x7fdel"):
+            with self.assertRaises(ValueError, msg=repr(bad_tok)):
+                encode_pairing_payload("http://192.168.1.50:8765", bad_tok)
+        for bad_url in ("file:///etc/passwd", "http://127.0.0.1:8765\n", "http://127.0.0.1:8765\x7f"):
+            with self.assertRaises(ValueError, msg=repr(bad_url)):
+                encode_pairing_payload(bad_url, "ok")
+
+        # Malformed / wrong type / injected payloads rejected in parse
+        for bad_raw in (
+            "",
+            "   ",
+            "[]",
+            '"just a string"',
+            '{"token": "no_url"}',
+            '{"url": 123, "token": "abc"}',
+            '{"url": "http://127.0.0.1:8765", "token": 123}',
+            '{"url": "http://127.0.0.1:8765", "token": null}',
+            '{"url": "http://127.0.0.1:8765", "token": "a\\nb"}',
+            '{"url": "http://127.0.0.1:8765\\r", "token": "ok"}',
+            "bp2sw://other?url=http://127.0.0.1:8765",
+            "bp2sw://remote/extra?url=http://127.0.0.1:8765",
+            "bp2sw://remote?token=only",
+            "bp2sw://remote?url=http://127.0.0.1:8765&url=http://evil.com:8765",
+            "bp2sw://remote?url=http://127.0.0.1:8765&token=a&token=b",
+            "bp2sw://remote?url=http://127.0.0.1:8765&token=a%0Ab",
+            "bp2sw://remote?url=http://127.0.0.1:8765\ntoken=x",
+            "http://127.0.0.1:8765",
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad_raw)):
+                parse_pairing_payload(bad_raw)
+
+    def test_check_health_detailed_returns_telemetry_and_latency(self):
+        srv = RemoteSWModelingServer(
+            host="127.0.0.1",
+            port=0,
+            token="tel_tok",
+            parallel=2,
+            engine_factory=lambda cfg: _FakeRemoteEngine(cfg),
+        )
+        host, port, _ = srv.start_in_background()
+        base_url = f"http://{host}:{port}"
+        try:
+            cfg = AppConfig(sw_execution_mode="remote", sw_remote_url=base_url, sw_remote_token="tel_tok")
+            client = RemoteSWClient(cfg)
+            ok, msg, tel = client.check_health_detailed(timeout=5.0)
+            self.assertTrue(ok, msg)
+            self.assertIn("远程 SW 建模机:", msg)
+            for key in (
+                "hostname",
+                "app_version",
+                "sw_connected",
+                "sw_message",
+                "queued_count",
+                "running_count",
+                "parallel",
+                "completed_count",
+                "failed_count",
+                "latency_ms",
+            ):
+                self.assertIn(key, tel)
+            self.assertEqual(tel["parallel"], 2)
+            self.assertEqual(tel["running_count"], 0)
+            self.assertGreaterEqual(tel["latency_ms"], 0.0)
+
+            ok2, msg2 = client.check_health(timeout=5.0)
+            self.assertEqual(ok2, ok)
+            self.assertEqual(msg2, msg)
+        finally:
+            srv.stop()
+
+    def test_parallel_sta_worker_pool_runs_two_jobs_concurrently(self):
+        barrier = threading.Barrier(2, timeout=4.0)
+        in_flight_lock = threading.Lock()
+        in_flight = {"cur": 0, "max": 0}
+        created_cfgs = []
+
+        class _ParallelFakeEngine(_FakeRemoteEngine):
+            def build_part_and_drawing(self, spec, **kwargs):
+                with in_flight_lock:
+                    in_flight["cur"] += 1
+                    in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+                try:
+                    barrier.wait()
+                    return super().build_part_and_drawing(spec, **kwargs)
+                finally:
+                    with in_flight_lock:
+                        in_flight["cur"] -= 1
+
+        def _factory(cfg: AppConfig):
+            created_cfgs.append(cfg)
+            return _ParallelFakeEngine(cfg)
+
+        srv = RemoteSWModelingServer(
+            host="127.0.0.1",
+            port=0,
+            token="par_tok",
+            parallel=2,
+            engine_factory=_factory,
+        )
+        host, port, _ = srv.start_in_background()
+        base_url = f"http://{host}:{port}"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = AppConfig(
+                    sw_execution_mode="remote",
+                    sw_remote_url=base_url,
+                    sw_remote_token="par_tok",
+                    output_dir=td,
+                )
+                errors: list[Exception] = []
+                results: list[BuildOutput] = []
+
+                def _run_job(idx: int) -> None:
+                    try:
+                        c = RemoteSWClient(cfg, poll_interval=0.03)
+                        out = c.build_part_and_drawing(cfg, _make_plate_spec(f"PAR-{idx}"))
+                        results.append(out)
+                    except Exception as exc:
+                        errors.append(exc)
+
+                t1 = threading.Thread(target=_run_job, args=(1,))
+                t2 = threading.Thread(target=_run_job, args=(2,))
+                t1.start()
+                t2.start()
+
+                # Poll snapshot briefly to observe parallel=2 metadata
+                snap = srv.status_snapshot()
+                self.assertEqual(snap["parallel"], 2)
+                self.assertIn("running_count", snap)
+                self.assertIn("running_job_id", snap)
+
+                t1.join(timeout=6.0)
+                t2.join(timeout=6.0)
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 2)
+                self.assertEqual(in_flight["max"], 2)
+                self.assertEqual(len(created_cfgs), 2)
+                health = srv.health_payload()
+                self.assertEqual(health["parallel"], 2)
+                self.assertEqual(health["running_count"], 0)
+                self.assertEqual(health["completed_count"], 2)
+        finally:
+            srv.stop()
+
+    def test_sw_remote_dialog_dual_tab_pairing_and_non_windows_guards(self):
+        from PySide6.QtGui import QStandardItemModel
+
+        from bp2sw.sw_remote import encode_pairing_payload
+
+        holder: dict = {"srv": None}
+        applied: list[dict] = []
+        base_cfg = AppConfig(
+            sw_execution_mode="disabled",
+            sw_remote_url="",
+            sw_remote_token="",
+            sw_remote_timeout_sec=600,
+        )
+
+        # Non-Windows: default Tab 0, 'local' disabled, server start button disabled
+        dlg_mac = SWRemoteServerDialog(
+            server_getter=lambda: holder["srv"],
+            server_setter=lambda s: holder.__setitem__("srv", s),
+            config_getter=lambda: base_cfg,
+            config_applier=lambda upd: applied.append(upd),
+            platform="darwin",
+        )
+        try:
+            self.assertEqual(dlg_mac.windowTitle(), "远程 SolidWorks 建模中心")
+            self.assertEqual(dlg_mac.mode_tabs.currentIndex(), 0)
+            model = dlg_mac.cb_client_mode.model()
+            assert isinstance(model, QStandardItemModel)
+            local_idx = dlg_mac.cb_client_mode.findData("local")
+            self.assertGreaterEqual(local_idx, 0)
+            local_item = model.item(local_idx)
+            self.assertIsNotNone(local_item)
+            assert local_item is not None
+            self.assertFalse(local_item.isEnabled())
+            self.assertFalse(dlg_mac.btn_toggle_server.isEnabled())
+
+            # Paste pairing payload from clipboard
+            pairing_json = encode_pairing_payload("http://192.168.8.88:8765", "mac_pair_tok")
+            cb = QApplication.clipboard()
+            assert cb is not None
+            cb.setText(pairing_json)
+            dlg_mac._paste_pairing_config()
+            self.assertEqual(dlg_mac.ed_client_url.text(), "http://192.168.8.88:8765")
+            self.assertEqual(dlg_mac.ed_client_token.text(), "mac_pair_tok")
+            self.assertEqual(dlg_mac.cb_client_mode.currentData(), "remote")
+
+            # Apply client config invokes config_applier
+            dlg_mac.sp_client_timeout.setValue(420)
+            dlg_mac._apply_client_config()
+            self.assertEqual(len(applied), 1)
+            self.assertEqual(
+                applied[0],
+                {
+                    "sw_execution_mode": "remote",
+                    "sw_remote_url": "http://192.168.8.88:8765",
+                    "sw_remote_token": "mac_pair_tok",
+                    "sw_remote_timeout_sec": 420,
+                },
+            )
+        finally:
+            dlg_mac.close()
+            dlg_mac.deleteLater()
+
+        # Windows with local mode: default Tab 1, btn_copy_pairing copies valid JSON payload
+        win_cfg = AppConfig(sw_execution_mode="local")
+        dlg_win = SWRemoteServerDialog(
+            server_getter=lambda: holder["srv"],
+            server_setter=lambda s: holder.__setitem__("srv", s),
+            config_getter=lambda: win_cfg,
+            config_applier=lambda upd: applied.append(upd),
+            platform="win32",
+        )
+        try:
+            self.assertEqual(dlg_win.mode_tabs.currentIndex(), 1)
+            self.assertTrue(dlg_win.btn_toggle_server.isEnabled())
+            dlg_win.cb_host.setCurrentIndex(dlg_win.cb_host.findData("127.0.0.1"))
+            dlg_win.sp_port.setValue(8765)
+            dlg_win.ed_token.setText("win_pair_tok")
+            copied: list[tuple[str, str]] = []
+            with patch.object(dlg_win, "_copy_text", side_effect=lambda t, l: copied.append((t, l))):
+                dlg_win._copy_pairing_config()
+            self.assertEqual(len(copied), 1)
+            parsed = json.loads(copied[0][0])
+            self.assertEqual(parsed, {"url": "http://127.0.0.1:8765", "token": "win_pair_tok"})
+        finally:
+            dlg_win.close()
+            dlg_win.deleteLater()
+
+    def test_closing_dialog_during_active_probe_detaches_and_retires_qthread(self):
+        import bp2sw.gui.sw_server_dialog as ssd_mod
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_health(self, timeout=8.0):
+            entered.set()
+            release.wait(timeout=4.0)
+            return False, "timeout", {"latency_ms": 50.0}
+
+        holder: dict = {"srv": None}
+        cfg = AppConfig(sw_execution_mode="remote", sw_remote_url="http://127.0.0.1:8765")
+        dlg = SWRemoteServerDialog(
+            server_getter=lambda: holder["srv"],
+            server_setter=lambda s: holder.__setitem__("srv", s),
+            config_getter=lambda: cfg,
+            platform="darwin",
+        )
+        with patch.object(RemoteSWClient, "check_health_detailed", _slow_health):
+            dlg._test_client_connection()
+            self.assertTrue(entered.wait(timeout=2.0))
+            probe_th = dlg._probe_thread
+            self.assertIsNotNone(probe_th)
+            assert probe_th is not None
+            self.assertIs(probe_th.parent(), dlg)
+
+            # Close and schedule destruction while probe thread is still blocked
+            dlg.reject()
+            dlg.deleteLater()
+            self.app.processEvents()
+
+            self.assertIsNone(probe_th.parent())
+            self.assertIn(probe_th, ssd_mod._RETIRED_CLIENT_PROBE_THREADS)
+
+            release.set()
+            deadline = time.monotonic() + 3.0
+            while probe_th in ssd_mod._RETIRED_CLIENT_PROBE_THREADS and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertNotIn(probe_th, ssd_mod._RETIRED_CLIENT_PROBE_THREADS)
+
+    def test_parallel_real_engine_clamps_when_not_headless_and_sets_spawn_dedicated(self):
+        with self.assertLogs("bp2sw.sw_remote", level="WARNING") as cm:
+            srv_interactive = RemoteSWModelingServer(
+                host="127.0.0.1",
+                port=0,
+                headless=False,
+                parallel=3,
+            )
+        self.assertEqual(srv_interactive.parallel, 1)
+        self.assertTrue(any("clamping parallel to 1" in line for line in cm.output))
+
+        # Headless parallel=2 must pass sw_launch_policy='spawn_dedicated' into SolidWorksEngine
+        seen_cfgs: list[AppConfig] = []
+
+        class _MockRealEngine:
+            def __init__(self, cfg: AppConfig, manage_com: bool = True) -> None:
+                seen_cfgs.append(dataclasses.replace(cfg))
+                self.cfg = cfg
+                self.connected_pid = 1000 + len(seen_cfgs)
+
+            def connect(self, avoid_pids=None):
+                return True, "ok"
+
+            def shutdown(self, close_owned_sw=None):
+                pass
+
+        import dataclasses
+        import bp2sw.sw_engine as sw_eng_mod
+
+        with patch.object(sw_eng_mod, "SolidWorksEngine", _MockRealEngine):
+            srv_hl = RemoteSWModelingServer(
+                host="127.0.0.1",
+                port=0,
+                headless=True,
+                parallel=2,
+            )
+            self.assertEqual(srv_hl.parallel, 2)
+            srv_hl.start_in_background()
+            try:
+                deadline = time.monotonic() + 3.0
+                while len(seen_cfgs) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            finally:
+                srv_hl.stop()
+
+        self.assertEqual(len(seen_cfgs), 2)
+        for cfg in seen_cfgs:
+            self.assertEqual(cfg.sw_launch_policy, "spawn_dedicated")
+            self.assertTrue(cfg.sw_headless_mode)
+
+    def test_parallel_pool_passes_avoid_pids_and_rejects_pid_collision(self):
+        barrier = threading.Barrier(2, timeout=4.0)
+        seen_avoid: list[set[int]] = []
+        shutdown_calls: list[object] = []
+        lock = threading.Lock()
+
+        class _CollidingEngine(_FakeRemoteEngine):
+            def __init__(self, cfg: AppConfig) -> None:
+                super().__init__(cfg)
+                self.connected_pid: int = 4242
+
+            def connect(self, avoid_pids=None):
+                with lock:
+                    seen_avoid.append(set(avoid_pids) if avoid_pids is not None else set())
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                return True, "attached to 4242"
+
+            def shutdown(self, close_owned_sw=None):
+                with lock:
+                    shutdown_calls.append(close_owned_sw)
+                super().shutdown()
+
+        srv = RemoteSWModelingServer(
+            host="127.0.0.1",
+            port=0,
+            token="pid_tok",
+            headless=True,
+            parallel=2,
+            engine_factory=lambda cfg: _CollidingEngine(cfg),
+        )
+        host, port, _ = srv.start_in_background()
+        base_url = f"http://{host}:{port}"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = AppConfig(
+                    sw_execution_mode="remote",
+                    sw_remote_url=base_url,
+                    sw_remote_token="pid_tok",
+                    output_dir=td,
+                )
+                outcomes: list[tuple[bool, str]] = []
+                out_lock = threading.Lock()
+
+                def _run(idx: int) -> None:
+                    try:
+                        c = RemoteSWClient(cfg, poll_interval=0.03)
+                        c.build_part_and_drawing(cfg, _make_plate_spec(f"COLL-{idx}"))
+                        with out_lock:
+                            outcomes.append((True, "ok"))
+                    except Exception as exc:
+                        with out_lock:
+                            outcomes.append((False, str(exc)))
+
+                t1 = threading.Thread(target=_run, args=(1,))
+                t2 = threading.Thread(target=_run, args=(2,))
+                t1.start()
+                t2.start()
+                t1.join(timeout=6.0)
+                t2.join(timeout=6.0)
+
+                self.assertEqual(len(seen_avoid), 2)
+                ok_cnt = sum(1 for ok, _ in outcomes if ok)
+                fail_msgs = [msg for ok, msg in outcomes if not ok]
+                self.assertEqual(ok_cnt, 1, f"Expected exactly 1 success, got {outcomes}")
+                self.assertEqual(len(fail_msgs), 1)
+                self.assertIn("PID=4242", fail_msgs[0])
+                # Collision shutdown must release COM without killing the sibling SW process.
+                self.assertIn(False, shutdown_calls)
+        finally:
+            srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

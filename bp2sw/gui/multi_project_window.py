@@ -581,7 +581,10 @@ class MultiProjectShellWindow(QMainWindow):
         rail_vbox.addStretch(1)
         rail_vbox.addWidget(_make_rail_divider())
 
-        self.btn_rail_remote_sw = _make_rail_btn("远程SW", "打开远程 SolidWorks 建模服务设置")
+        self.btn_rail_remote_sw = _make_rail_btn(
+            "远程SW",
+            "打开远程 SolidWorks 建模中心（连接远程建模机 / 启动本机服务）",
+        )
         self.btn_rail_remote_sw.clicked.connect(self._open_active_remote_sw_dialog)
         rail_vbox.addWidget(self.btn_rail_remote_sw)
 
@@ -773,6 +776,7 @@ class MultiProjectShellWindow(QMainWindow):
     ) -> None:
         """Keep shared SW pool/execution-mode fields synchronized across all live tabs."""
         shared_updates = {key: getattr(source_cfg, key) for key in _SHARED_POOL_CFG_KEYS}
+        self.cfg = dataclasses.replace(self.cfg, **shared_updates)
         for win in self._tabs:
             if not shiboken6.isValid(win):
                 continue

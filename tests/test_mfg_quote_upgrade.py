@@ -2330,12 +2330,17 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertTrue(panel.action_bar.isHidden())
                 self.assertEqual(panel.bom_bundle_table.columnCount(), 8)
                 self.assertEqual(panel.bom_parts_table.columnCount(), 8)
+                self.assertEqual(panel.detail_tabs.count(), 2)
+                self.assertTrue(panel.detail_tabs.tabText(0).startswith("组件零件 · "))
+                self.assertEqual(panel.detail_tabs.tabText(1), "成本图表与校验")
+                self.assertTrue(panel.aux_panel.isAncestorOf(panel.waterfall_table))
                 self.assertEqual(panel.waterfall_table.rowCount(), 10)
+                self.assertEqual(panel.waterfall_table.columnCount(), 3)
+                self.assertIn("说明：", panel.waterfall_table.item(0, 0).toolTip())
                 self.assertFalse(panel.bom_bundle_table.showGrid())
                 self.assertEqual(panel.bom_bundle_table.rowCount(), 3)  # 传动, 机座, 模架
-                self.assertTrue(panel.detail_tabs.tabText(0).startswith("组件零件 · "))
-                self.assertEqual(panel.detail_tabs.tabText(1), "商务报价汇总")
-                self.assertEqual(panel.detail_tabs.tabText(2), "成本图表与校验")
+                self.assertTrue(wb._act_btn_toggle_quote_aux.isVisible())
+                self.assertTrue(panel.is_aux_panel_visible())
 
                 # Tab 5 anti-rainbow buttons & hairline grid
                 self.assertEqual(wb.btn_add_purchased.objectName(), "")
@@ -2441,11 +2446,17 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertTrue(wb._act_cb_rate_profile.isVisible())
                 self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
                 self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+                self.assertFalse(wb._act_btn_toggle_quote_aux.isVisible())
                 self.assertFalse(wb._act_btn_save_quote.isVisible())
                 self.assertFalse(wb._act_btn_quote_export.isVisible())
                 self.assertFalse(panel.action_bar.isHidden())
                 wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("master")
+                self.assertFalse(wb._act_btn_toggle_quote_aux.isVisible())
+                wb.set_shell_section("process")
+                self.assertFalse(wb._act_btn_toggle_quote_aux.isVisible())
                 wb.set_shell_section("cost")
+                self.assertTrue(wb._act_btn_toggle_quote_aux.isVisible())
                 self.assertEqual(wb.tabs.tabText(3), "1. BOM 组件打包报价")
                 self.assertEqual(wb.tabs.tabText(5), "2. 外购件与标准件")
                 self.assertFalse(wb.tabs.isTabVisible(4))
@@ -2639,6 +2650,197 @@ class TestV132Rc7LazyStartupAndCache(unittest.TestCase):
                 wb.tabs.setCurrentIndex(1)
                 self.assertFalse(wb._all_steps_dirty)
                 self.assertGreater(wb.all_steps_widget.table.rowCount(), 0)
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
+
+class TestV133Rc1QuoteAuxPanel(unittest.TestCase):
+    """v1.3.3-rc.1 Phase 1: Quote page right-side auxiliary panel, quick rates, preview, and toolbar toggle."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import os
+        from PySide6.QtWidgets import QApplication
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_quote_aux_panel_quick_rates_preview_and_toolbar_layout(self) -> None:
+        from unittest.mock import patch
+        from PIL import Image
+        from mfg_quote.gui.bom_quote_panel import BomComponentQuotePanel
+        from mfg_quote.gui.main_window import MainWindow
+        from mfg_quote.gui.styles import get_theme_qss
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bp_img = root / "aux_part_a.png"
+            Image.new("RGB", (120, 80), (40, 120, 200)).save(bp_img)
+            bad_txt = root / "notes.txt"
+            bad_txt.write_text("not an image", encoding="utf-8")
+
+            parts = [
+                PartItem(
+                    safe_id="AUX-A",
+                    drawing_no="AUX-A",
+                    name="主支架板",
+                    module="机架组件",
+                    category="钢件",
+                    material="Q235-A",
+                    qty=1,
+                    nominal_weight_kg=5.0,
+                    part_type="plate",
+                    geometry_dims={"length": 200.0, "width": 120.0, "thickness": 12.0},
+                    upright_image=str(bp_img),
+                ),
+                PartItem(
+                    safe_id="AUX-B",
+                    drawing_no="AUX-B",
+                    name="UNC测试件",
+                    module="机架组件",
+                    category="钢件",
+                    material="45",
+                    qty=2,
+                    nominal_weight_kg=1.5,
+                    part_type="shaft",
+                    geometry_dims={"diameter": 30.0, "length": 150.0},
+                    upright_image=r"\\server\share\blocked.png",
+                ),
+            ]
+
+            # Standalone BomComponentQuotePanel fallback path guard (blocks non-image ext & symlink-to-UNC)
+            standalone_panel = BomComponentQuotePanel()
+            try:
+                txt_part = parts[0].model_copy(
+                    update={"upright_image": str(bad_txt), "blueprint_path": str(bad_txt)}
+                )
+                self.assertIsNone(standalone_panel._resolve_blueprint_for_part(txt_part))
+                with patch.object(Path, "resolve", return_value=Path(r"\\evil\share\leak.png")):
+                    self.assertIsNone(standalone_panel._resolve_blueprint_for_part(parts[0]))
+            finally:
+                standalone_panel.deleteLater()
+
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                wb.setStyleSheet(get_theme_qss("dark_cad"))
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("cost")
+                wb.resize(1280, 760)
+                wb.show()
+                wb.load_external_parts(parts, project_name="AuxTest", export_dir=root / "exp")
+                self.app.processEvents()
+
+                panel = wb.bom_quote_panel
+                self.assertEqual(panel.detail_tabs.count(), 2)
+                self.assertEqual(panel.waterfall_table.rowCount(), 10)
+                self.assertEqual(panel.waterfall_table.columnCount(), 3)
+                self.assertTrue(panel.aux_panel.isAncestorOf(panel.waterfall_table))
+
+                # Lazy blueprint decode: on Tab 0 after load, image is deferred
+                self.assertEqual(panel.aux_tabs.currentIndex(), 0)
+                self.assertIn("AUX-A", panel.lbl_aux_part_title.text())
+                self.assertTrue(panel._aux_preview_image_dirty)
+                self.assertFalse(panel.aux_blueprint_viewer.has_image())
+
+                # Toolbar button visibility and non-overlap check at 1280x760
+                self.assertTrue(wb._act_btn_toggle_quote_aux.isVisible())
+                self.assertTrue(wb._act_btn_save_quote.isVisible())
+                self.assertTrue(wb._act_btn_quote_export.isVisible())
+                r_aux = wb.btn_toggle_quote_aux.geometry()
+                r_save = wb.btn_save_quote.geometry()
+                r_exp = wb.btn_quote_export.geometry()
+                self.assertFalse(r_aux.intersects(r_save), f"aux {r_aux} overlaps save {r_save}")
+                self.assertFalse(r_save.intersects(r_exp), f"save {r_save} overlaps export {r_exp}")
+                self.assertLessEqual(r_exp.right(), wb.main_toolbar.width())
+
+                # Toggle aux panel via toolbar button and programmatic API
+                emitted_vis = []
+                panel.aux_visibility_changed.connect(emitted_vis.append)
+                wb.btn_toggle_quote_aux.click()
+                self.app.processEvents()
+                self.assertFalse(panel.is_aux_panel_visible())
+                self.assertFalse(wb.btn_toggle_quote_aux.isChecked())
+                self.assertEqual(emitted_vis[-1], False)
+
+                panel.set_aux_panel_visible(True)
+                self.app.processEvents()
+                self.assertTrue(panel.is_aux_panel_visible())
+                self.assertTrue(wb.btn_toggle_quote_aux.isChecked())
+                self.assertEqual(emitted_vis[-1], True)
+                # Still on Tab 0 -> image decode must remain deferred
+                self.assertTrue(panel._aux_preview_image_dirty)
+                self.assertFalse(panel.aux_blueprint_viewer.has_image())
+
+                # Switch to Tab 1 -> flushes deferred decode and checks compact toolbar fit under dark_cad QSS
+                panel.aux_tabs.setCurrentIndex(1)
+                self.app.processEvents()
+                self.assertFalse(panel._aux_preview_image_dirty)
+                self.assertIn("AUX-A", panel.lbl_aux_part_title.text())
+                self.assertIn("主支架板", panel.lbl_aux_part_title.text())
+                self.assertTrue(panel.aux_blueprint_viewer.has_image())
+                self.assertTrue(panel.btn_aux_edit_process.isEnabled())
+
+                viewer = panel.aux_blueprint_viewer
+                self.assertLessEqual(viewer.minimumSizeHint().width(), panel.aux_panel.width())
+                self.assertLessEqual(viewer.minimumSizeHint().width(), 300)
+                for btn in (
+                    viewer.btn_ccw,
+                    viewer.btn_cw,
+                    viewer.btn_180,
+                    viewer.btn_fit,
+                    viewer.btn_popout,
+                ):
+                    self.assertIsNotNone(btn)
+                    self.assertGreaterEqual(btn.width(), btn.minimumSizeHint().width())
+
+                panel.bom_parts_table.selectRow(1)
+                self.app.processEvents()
+                self.assertIn("AUX-B", panel.lbl_aux_part_title.text())
+                self.assertFalse(panel.aux_blueprint_viewer.has_image())
+                self.assertIsNone(wb._resolve_part_blueprint_path(parts[1]))
+
+                # Hidden aux panel also defers decode when selection changes back to AUX-A
+                panel.set_aux_panel_visible(False)
+                panel.bom_parts_table.selectRow(0)
+                self.app.processEvents()
+                self.assertTrue(panel._aux_preview_image_dirty)
+                self.assertFalse(panel.aux_blueprint_viewer.has_image())
+                panel.set_aux_panel_visible(True)
+                self.app.processEvents()
+                self.assertFalse(panel._aux_preview_image_dirty)
+                self.assertTrue(panel.aux_blueprint_viewer.has_image())
+
+                # Quick quote rates trigger live recalculation & single host emission (no double-recalc)
+                base_quote = wb.result.grand_total_quote
+                emitted_rates = []
+                wb.rate_settings.rates_changed.connect(emitted_rates.append)
+
+                orig_recalc = wb.recalculate
+                recalc_count = 0
+
+                def _counting_recalc() -> None:
+                    nonlocal recalc_count
+                    recalc_count += 1
+                    orig_recalc()
+
+                wb.recalculate = _counting_recalc
+                panel.sp_quick_profit.setValue(wb._rates.profit_pct + 10.0)
+                self.app.processEvents()
+                self.assertEqual(recalc_count, 1)
+                self.assertEqual(len(emitted_rates), 1)
+                self.assertGreater(wb.result.grand_total_quote, base_quote)
+                after_profit_quote = wb.result.grand_total_quote
+
+                panel.sp_quick_batch.setValue(3)
+                self.app.processEvents()
+                self.assertEqual(recalc_count, 2)
+                self.assertEqual(len(emitted_rates), 2)
+                self.assertEqual(wb._rates.batch_sets, 3)
+                self.assertEqual(wb.rate_settings.collect_rates().batch_sets, 3)
+                self.assertGreater(wb.result.grand_total_quote, after_profit_quote)
             finally:
                 wb.shutdown_workers()
                 wb.close()

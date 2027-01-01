@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -71,6 +72,10 @@ from mfg_quote.gui.bom_quote_panel import BomComponentQuotePanel
 from mfg_quote.gui.charts import CostAnalysisChartsWidget, ScheduleChartsWidget
 from mfg_quote.gui.costing_scheme_dialog import CostingSchemeCompareDialog, make_scheme_id
 from mfg_quote.gui.icons import make_icon
+from mfg_quote.gui.image_viewer import (
+    SAFE_BLUEPRINT_EXTS as _SAFE_BLUEPRINT_EXTS,
+    is_safe_blueprint_file as _is_safe_blueprint_file,
+)
 from mfg_quote.gui.part_review_panel import PartReviewPanel
 from mfg_quote.gui.project_library_dialog import ProjectLibraryDialog
 from mfg_quote.gui.rate_settings import RateSettingsWidget
@@ -166,46 +171,6 @@ _EMBEDDED_THEME_MAP: Dict[str, str] = {
 logger = logging.getLogger(__name__)
 
 _REVIEWED_WORKBOOK_SHEETS = frozenset({"逐件工艺与成本明细", "全工序明细表"})
-
-_SAFE_BLUEPRINT_EXTS = frozenset({
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".bmp",
-    ".webp",
-    ".tif",
-    ".tiff",
-    ".gif",
-    ".pdf",
-})
-
-
-def _is_safe_blueprint_file(path_str: str) -> bool:
-    """Validate that a blueprint path (and resolved symlink target) is a local regular image/PDF file."""
-    raw = str(path_str or "").strip()
-    if not raw or "\x00" in raw:
-        return False
-    if raw.startswith(("\\\\", "//", "\\/", "/\\")):
-        return False
-    p = Path(raw)
-    if p.drive.startswith(("\\\\", "//")):
-        return False
-    if p.suffix.lower() not in _SAFE_BLUEPRINT_EXTS:
-        return False
-    try:
-        if not p.is_file():
-            return False
-        resolved = p.resolve()
-        resolved_str = str(resolved)
-        if not resolved_str or resolved_str.startswith(("\\\\", "//", "\\/", "/\\")):
-            return False
-        if resolved.drive.startswith(("\\\\", "//")):
-            return False
-        if resolved.suffix.lower() not in _SAFE_BLUEPRINT_EXTS:
-            return False
-        return resolved.is_file()
-    except OSError:
-        return False
 
 
 def _companion_manifest_matches_bom(
@@ -442,6 +407,7 @@ class MainWindow(QMainWindow):
         self._updating_parts_table = False
         self._updating_purchased_table = False
         self._syncing_rate_profile = False
+        self._syncing_quick_rates = False
         self._cost_chart_dirty = False
         self._schedule_chart_dirty = False
         self._all_steps_dirty = False
@@ -875,6 +841,18 @@ class MainWindow(QMainWindow):
         self._act_spacer_cost = tb.addWidget(spacer_cost)
         self._act_spacer_cost.setVisible(False)
 
+        self.btn_toggle_quote_aux = QPushButton("辅助栏", tb)
+        self.btn_toggle_quote_aux.setCheckable(True)
+        self.btn_toggle_quote_aux.setChecked(True)
+        self.btn_toggle_quote_aux.setIconSize(QSize(15, 15))
+        self.btn_toggle_quote_aux.setFixedHeight(32)
+        self.btn_toggle_quote_aux.setToolTip(
+            "展开或收起报价页右侧辅助窗口（商务汇总、快捷调参与蓝图快览）"
+        )
+        self.btn_toggle_quote_aux.toggled.connect(self._on_toggle_quote_aux)
+        self._act_btn_toggle_quote_aux = tb.addWidget(self.btn_toggle_quote_aux)
+        self._act_btn_toggle_quote_aux.setVisible(False)
+
         self.btn_save_quote = QPushButton("保存方案", tb)
         self.btn_save_quote.setIconSize(QSize(15, 15))
         self.btn_save_quote.setFixedHeight(32)
@@ -1285,9 +1263,19 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.tab1_splitter, 1)
         return tab
 
+    def _resolve_part_blueprint_path(self, part: PartItem) -> Optional[Path]:
+        """Safely resolve a part's local blueprint file path, blocking UNC/non-local targets."""
+        raw = str(part.upright_image or part.blueprint_path or "").strip()
+        if not _is_safe_blueprint_file(raw):
+            return None
+        try:
+            return Path(raw).resolve()
+        except OSError:
+            return None
+
     def _build_tab_cost_validation(self) -> QWidget:
         self.cost_charts = CostAnalysisChartsWidget(palette=self._theme_palette)
-        self.cost_charts.setMinimumHeight(110)
+        self.cost_charts.setMinimumHeight(180)
 
         self.audit_summary_lbl = QLabel("原表错漏校验清单")
         self.audit_summary_lbl.setObjectName("warnLabel")
@@ -1313,6 +1301,7 @@ class MainWindow(QMainWindow):
             cost_charts=self.cost_charts,
             audit_summary_lbl=self.audit_summary_lbl,
             audit_table=self.audit_table,
+            blueprint_resolver=self._resolve_part_blueprint_path,
             palette=self._theme_palette,
         )
         self.bom_quote_panel.component_inclusion_toggled.connect(
@@ -1335,6 +1324,12 @@ class MainWindow(QMainWindow):
         )
         self.bom_quote_panel.export_customer_quote_requested.connect(
             self.act_exp_quote.trigger
+        )
+        self.bom_quote_panel.quick_quote_rates_changed.connect(
+            self._on_quick_quote_rates_changed
+        )
+        self.bom_quote_panel.aux_visibility_changed.connect(
+            self._on_quote_aux_visibility_changed
         )
         self.bom_quote_panel.detail_tabs.currentChanged.connect(
             self._on_bom_detail_tab_changed
@@ -1626,6 +1621,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(True)
             self._act_btn_include_all_quote.setVisible(False)
             self._act_spacer_cost.setVisible(False)
+            self._act_btn_toggle_quote_aux.setVisible(False)
             self._act_btn_save_quote.setVisible(False)
             self._act_btn_quote_export.setVisible(False)
             self._act_cb_rate_profile.setVisible(True)
@@ -1664,6 +1660,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(show_standalone)
             self._act_btn_include_all_quote.setVisible(False)
             self._act_spacer_cost.setVisible(False)
+            self._act_btn_toggle_quote_aux.setVisible(False)
             self._act_btn_save_quote.setVisible(False)
             self._act_btn_quote_export.setVisible(False)
             self.bom_quote_panel.set_compact_header_mode(False)
@@ -1699,6 +1696,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(True)
             self._act_btn_include_all_quote.setVisible(self._shell_chrome_compact)
             self._act_spacer_cost.setVisible(self._shell_chrome_compact)
+            self._act_btn_toggle_quote_aux.setVisible(self._shell_chrome_compact)
             self._act_btn_save_quote.setVisible(self._shell_chrome_compact)
             self._act_btn_quote_export.setVisible(self._shell_chrome_compact)
             self.bom_quote_panel.set_compact_header_mode(self._shell_chrome_compact)
@@ -1722,6 +1720,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(False)
             self._act_btn_include_all_quote.setVisible(False)
             self._act_spacer_cost.setVisible(False)
+            self._act_btn_toggle_quote_aux.setVisible(False)
             self._act_btn_save_quote.setVisible(False)
             self._act_btn_quote_export.setVisible(False)
             self.kpi_strip.setVisible(False)
@@ -1786,6 +1785,7 @@ class MainWindow(QMainWindow):
         export_icon_fg = fg if self._shell_chrome_compact else white
         self.btn_export_menu.setIcon(make_icon("export", export_icon_fg, disabled_color=dis, size=15))
         self.btn_cost_schemes.setIcon(make_icon("layers", fg, disabled_color=dis, size=15))
+        self.btn_toggle_quote_aux.setIcon(make_icon("sliders", fg, disabled_color=dis, size=15))
         self.btn_save_quote.setIcon(make_icon("save", fg, disabled_color=dis, size=15))
         self.btn_quote_export.setIcon(make_icon("export", white, disabled_color=dis, size=15))
         self.btn_presets.setIcon(make_icon("sliders", fg, disabled_color=dis, size=15))
@@ -3527,15 +3527,73 @@ class MainWindow(QMainWindow):
                 target_part=part,
             )
 
+    def _on_toggle_quote_aux(self, checked: bool) -> None:
+        self.bom_quote_panel.set_aux_panel_visible(bool(checked))
+
+    def _on_quote_aux_visibility_changed(self, visible: bool) -> None:
+        self.btn_toggle_quote_aux.blockSignals(True)
+        try:
+            self.btn_toggle_quote_aux.setChecked(bool(visible))
+        finally:
+            self.btn_toggle_quote_aux.blockSignals(False)
+
+    def _on_quick_quote_rates_changed(self, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            return
+        updated = self._rates.model_copy(deep=True)
+        try:
+            if "batch_sets" in payload:
+                val = int(payload["batch_sets"])
+                updated.batch_sets = max(1, min(9999, val))
+            if "final_assembly_hours_per_set" in payload:
+                val_f = float(payload["final_assembly_hours_per_set"])
+                if not math.isfinite(val_f):
+                    return
+                updated.final_assembly_hours_per_set = max(0.0, min(5000.0, val_f))
+            if "overhead_pct" in payload:
+                val_f = float(payload["overhead_pct"])
+                if not math.isfinite(val_f):
+                    return
+                updated.overhead_pct = max(0.0, min(100.0, val_f))
+            if "profit_pct" in payload:
+                val_f = float(payload["profit_pct"])
+                if not math.isfinite(val_f):
+                    return
+                updated.profit_pct = max(0.0, min(100.0, val_f))
+            if "vat_pct" in payload:
+                val_f = float(payload["vat_pct"])
+                if not math.isfinite(val_f):
+                    return
+                updated.vat_pct = max(0.0, min(50.0, val_f))
+            if "include_vat" in payload:
+                updated.include_vat = bool(payload["include_vat"])
+        except (TypeError, ValueError) as exc:
+            logger.warning("Ignoring invalid quick quote rate payload %r: %s", payload, exc)
+            return
+
+        self._rates = updated
+        self._syncing_quick_rates = True
+        try:
+            self.rate_settings.load_rates(
+                self._rates,
+                defer_tables=(self._embedded and self._shell_section != "master"),
+            )
+            self.review_panel.set_rates(self._rates)
+            self.recalculate()
+            if self._embedded:
+                self.rate_settings.rates_changed.emit(self._rates.model_copy(deep=True))
+        finally:
+            self._syncing_quick_rates = False
+
     def _is_cost_chart_visible(self) -> bool:
         return (
             self.tabs.currentIndex() == 3
             and hasattr(self, "bom_quote_panel")
-            and self.bom_quote_panel.detail_tabs.currentIndex() == 2
+            and self.bom_quote_panel.detail_tabs.currentIndex() == 1
         )
 
     def _on_bom_detail_tab_changed(self, idx: int) -> None:
-        if idx == 2 and self._is_cost_chart_visible() and self._cost_chart_dirty and self.result is not None:
+        if idx == 1 and self._is_cost_chart_visible() and self._cost_chart_dirty and self.result is not None:
             self.cost_charts.update_chart(self.result)
             self._cost_chart_dirty = False
 
@@ -3767,6 +3825,8 @@ class MainWindow(QMainWindow):
         self.recalculate()
 
     def _on_rates_changed(self, cfg: ShopRatesConfig) -> None:
+        if self._syncing_quick_rates:
+            return
         prev_name = self._rates.preset_name
         self._rates = cfg
         self.review_panel.set_rates(cfg)

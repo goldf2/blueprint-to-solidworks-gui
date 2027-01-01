@@ -407,5 +407,75 @@ class TestMacOSPackagingArtifacts(unittest.TestCase):
             self.assertIn(token, text)
 
 
+class TestPhase3MacMigrationArtifacts(unittest.TestCase):
+    def test_setup_macos_dev_sh_lf_zero_emoji_and_syntax(self) -> None:
+        import shutil
+
+        sh_path = REPO_ROOT / "scripts" / "setup_macos_dev.sh"
+        self.assertTrue(sh_path.is_file(), "Missing scripts/setup_macos_dev.sh")
+        raw = sh_path.read_bytes()
+        self.assertNotIn(b"\r", raw, "scripts/setup_macos_dev.sh must use LF only (zero CR bytes)")
+        text = raw.decode("utf-8")
+        self.assertIsNone(_EMOJI_RE.search(text), "scripts/setup_macos_dev.sh must contain zero emojis")
+        for token in (
+            "set -euo pipefail",
+            "Darwin",
+            "arm64",
+            "requirements.txt",
+            "pyinstaller",
+            "compileall",
+            "tests.test_macos_compat",
+            "tests.test_sw_remote",
+            "build_macos.sh",
+        ):
+            self.assertIn(token, text)
+        bash_bin = shutil.which("bash")
+        if bash_bin:
+            proc = subprocess.run(
+                [bash_bin, "-n", str(sh_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_start_sw_server_ps1_crlf_zero_emoji(self) -> None:
+        ps1_path = REPO_ROOT / "scripts" / "start_sw_server.ps1"
+        self.assertTrue(ps1_path.is_file(), "Missing scripts/start_sw_server.ps1")
+        raw = ps1_path.read_bytes()
+        self.assertIn(b"\r\n", raw, "scripts/start_sw_server.ps1 must use CRLF line endings")
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "scripts/start_sw_server.ps1 must not have bare LF")
+        text = raw.decode("utf-8")
+        self.assertIsNone(_EMOJI_RE.search(text), "scripts/start_sw_server.ps1 must contain zero emojis")
+        for token in (
+            "$BindHost",
+            "$Port",
+            "$Token",
+            "$Parallel",
+            "$NoHeadless",
+            "$ExePath",
+            "--sw-server",
+            "New-NetFirewallRule",
+            "BP2SW Remote SW Server",
+        ):
+            self.assertIn(token, text)
+
+    def test_mac_migration_doc_exists_zero_emoji(self) -> None:
+        doc_path = REPO_ROOT / "docs" / "MAC_MIGRATION_AND_REMOTE_SW.md"
+        self.assertTrue(doc_path.is_file(), "Missing docs/MAC_MIGRATION_AND_REMOTE_SW.md")
+        text = doc_path.read_text(encoding="utf-8")
+        self.assertIsNone(_EMOJI_RE.search(text), "docs/MAC_MIGRATION_AND_REMOTE_SW.md must contain zero emojis")
+        for token in (
+            "setup_macos_dev.sh",
+            "start_sw_server.ps1",
+            "build_macos.sh",
+            "Tailscale",
+            "ZeroTier",
+            "sw_engine.py",
+            "WAL",
+        ):
+            self.assertIn(token, text)
+
+
 if __name__ == "__main__":
     unittest.main()

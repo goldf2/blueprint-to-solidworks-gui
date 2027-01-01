@@ -99,7 +99,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped_to_rc7(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.2-rc.7")
+        self.assertEqual(APP_VERSION, "1.3.3-rc.1")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -866,6 +866,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertFalse(wb._act_btn_cost_schemes.isVisible())
                 self.assertFalse(wb._act_btn_include_all_quote.isVisible())
                 self.assertFalse(wb._act_spacer_cost.isVisible())
+                self.assertFalse(wb._act_btn_toggle_quote_aux.isVisible())
                 self.assertFalse(wb._act_btn_save_quote.isVisible())
                 self.assertFalse(wb._act_btn_quote_export.isVisible())
                 self.assertTrue(wb._act_btn_import_menu.isVisible())
@@ -1153,8 +1154,9 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertIsNone(wb.schedule_charts._canvas)
                 self.assertTrue(wb._cost_chart_dirty)
 
-                # Switching to sub-tab 2 lazily creates cost_charts canvas and draws cleanly
-                wb.bom_quote_panel.detail_tabs.setCurrentIndex(2)
+                # Switching to sub-tab 1 lazily creates cost_charts canvas and draws cleanly
+                self.assertEqual(wb.bom_quote_panel.detail_tabs.count(), 2)
+                wb.bom_quote_panel.detail_tabs.setCurrentIndex(1)
                 self.assertIsNotNone(wb.cost_charts._canvas)
                 self.assertFalse(wb._cost_chart_dirty)
                 self.assertIsNone(wb.schedule_charts._canvas)

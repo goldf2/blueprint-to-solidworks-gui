@@ -30,7 +30,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from .config import AppConfig
 from .schemas import BlueprintSpec
@@ -113,6 +113,72 @@ def validate_remote_url(raw_url: str, *, require_non_empty: bool = True) -> str:
     # Trigger ValueError on malformed/out-of-range ports.
     _ = parsed.port
     return cleaned
+
+
+def _validate_no_control_chars(value: str, field_name: str) -> str:
+    """Reject ASCII control characters (0x00-0x1F, 0x7F) including CR/LF/NUL."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field_name} 包含非法控制字符或换行符")
+    return value
+
+
+def encode_pairing_payload(url: str, token: str) -> str:
+    """Encode a validated remote SW server URL and Bearer token as compact JSON."""
+    if not isinstance(url, str):
+        raise ValueError("远程 SW 建模机地址必须是字符串")
+    if not isinstance(token, str):
+        raise ValueError("访问密钥 (Token) 必须是字符串")
+    _validate_no_control_chars(url, "远程 SW 建模机地址")
+    _validate_no_control_chars(token, "访问密钥 (Token)")
+    clean_url = validate_remote_url(url, require_non_empty=True)
+    clean_token = token.strip()
+    return json.dumps({"url": clean_url, "token": clean_token}, ensure_ascii=False)
+
+
+def parse_pairing_payload(raw_text: str) -> Tuple[str, str]:
+    """Parse a JSON object or bp2sw://remote?url=...&token=... pairing payload."""
+    if not isinstance(raw_text, str):
+        raise ValueError("配对配置必须是字符串")
+    stripped = raw_text.strip()
+    if not stripped:
+        raise ValueError("配对配置不能为空")
+
+    raw_url: str
+    raw_token: str
+    if stripped.lower().startswith("bp2sw://"):
+        _validate_no_control_chars(stripped, "配对链接")
+        parsed = urllib.parse.urlparse(stripped)
+        if parsed.scheme.lower() != "bp2sw" or parsed.netloc.lower() != "remote" or parsed.path not in ("", "/"):
+            raise ValueError("无效的配对链接协议，期望 bp2sw://remote?url=...&token=...")
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        url_vals = qs.get("url")
+        if not url_vals or len(url_vals) != 1:
+            raise ValueError("配对链接必须包含且仅包含一个 url 参数")
+        tok_vals = qs.get("token")
+        if tok_vals is not None and len(tok_vals) != 1:
+            raise ValueError("配对链接包含重复的 token 参数")
+        raw_url = url_vals[0]
+        raw_token = tok_vals[0] if tok_vals is not None else ""
+    elif stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except ValueError as exc:
+            raise ValueError("配对配置不是有效的 JSON 对象") from exc
+        if not isinstance(data, dict):
+            raise ValueError("配对配置必须是 JSON 对象")
+        if "url" not in data or not isinstance(data["url"], str):
+            raise ValueError("配对配置缺少有效的字符串字段 url")
+        if "token" in data and not isinstance(data["token"], str):
+            raise ValueError("配对配置字段 token 必须是字符串")
+        raw_url = data["url"]
+        raw_token = data.get("token", "")
+    else:
+        raise ValueError("无法识别的配对配置格式，请提供 JSON 对象或 bp2sw://remote?... 链接")
+
+    _validate_no_control_chars(raw_url, "远程 SW 建模机地址")
+    _validate_no_control_chars(raw_token, "访问密钥 (Token)")
+    clean_url = validate_remote_url(raw_url, require_non_empty=True)
+    return clean_url, raw_token.strip()
 
 
 def validate_safe_basename(name: str) -> str:
@@ -254,12 +320,36 @@ def _call_engine_reannotate(
     return engine.rebuild_drawing_only(part_path, spec, out_drw, out_pdf, out_dwg, prev_drw)
 
 
-def _safe_shutdown_engine(engine: Any) -> None:
+def _valid_pid(val: object) -> Optional[int]:
+    return val if (isinstance(val, int) and not isinstance(val, bool) and val > 0) else None
+
+
+def _call_engine_connect(
+    engine: Any,
+    *,
+    avoid_pids: Optional[Set[int]] = None,
+) -> Tuple[bool, str]:
+    """Call engine.connect passing avoid_pids only when accepted by signature."""
+    params = inspect.signature(engine.connect).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: Dict[str, Any] = {}
+    if (has_var_kw or "avoid_pids" in params) and avoid_pids is not None:
+        kwargs["avoid_pids"] = avoid_pids
+    return engine.connect(**kwargs)
+
+
+def _safe_shutdown_engine(engine: Any, *, close_owned_sw: Optional[bool] = None) -> None:
     if engine is None:
         return
     fn = getattr(engine, "shutdown", None)
     if callable(fn):
         try:
+            if close_owned_sw is not None:
+                params = inspect.signature(fn).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or "close_owned_sw" in params:
+                    fn(close_owned_sw=close_owned_sw)
+                    return
             fn()
         except Exception as exc:
             logger.debug("Remote SW engine shutdown error: %s", exc)
@@ -497,7 +587,7 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
 
 
 class RemoteSWModelingServer:
-    """In-process LAN HTTP server dispatching jobs onto a single STA SolidWorks worker thread."""
+    """In-process LAN HTTP server dispatching jobs onto a pool of STA SolidWorks worker threads."""
 
     def __init__(
         self,
@@ -515,10 +605,19 @@ class RemoteSWModelingServer:
         self.requested_port = int(port)
         self.bound_port: int = 0
         self.headless = bool(headless)
-        self.parallel = max(1, min(4, int(parallel)))
+        requested_parallel = max(1, min(4, int(parallel)))
+        self._engine_factory = engine_factory
+        if requested_parallel > 1 and not self.headless and engine_factory is None:
+            logger.warning(
+                "RemoteSWModelingServer: parallel=%d requires headless=True for isolated real "
+                "SolidWorks instances; clamping parallel to 1.",
+                requested_parallel,
+            )
+            self.parallel = 1
+        else:
+            self.parallel = requested_parallel
         self.allow_unauthenticated = bool(allow_unauthenticated)
         self.job_ttl_sec = max(1.0, float(job_ttl_sec))
-        self._engine_factory = engine_factory
 
         cleaned_token = str(token or "").strip()
         if not cleaned_token and not is_loopback_host(self.host) and not self.allow_unauthenticated:
@@ -529,16 +628,19 @@ class RemoteSWModelingServer:
         self._cond = threading.Condition(self._lock)
         self._jobs: Dict[str, _RemoteJob] = {}
         self._queue: Deque[str] = deque()
-        self._running_job_id: Optional[str] = None
+        self._running_job_ids: Set[str] = set()
         self._stop_flag: bool = False
         self._running: bool = False
+        self._worker_sw_connected: Dict[int, bool] = {}
+        self._worker_sw_messages: Dict[int, str] = {}
+        self._worker_sw_pids: Dict[int, int] = {}
         self._sw_connected: bool = False
         self._sw_message: str = "远程建模机已就绪（按需连接 SolidWorks）"
         self._completed_count: int = 0
         self._failed_count: int = 0
         self._httpd: Optional[_RemoteHTTPServer] = None
         self._http_thread: Optional[threading.Thread] = None
-        self._worker_thread: Optional[threading.Thread] = None
+        self._worker_threads: List[threading.Thread] = []
         self._hostname: str = socket.gethostname()
 
     @property
@@ -568,24 +670,29 @@ class RemoteSWModelingServer:
             name="RemoteSW-HTTP",
             daemon=True,
         )
-        worker_th = threading.Thread(
-            target=self._run_sta_worker,
-            name="RemoteSW-STA",
-            daemon=True,
-        )
+        worker_threads = [
+            threading.Thread(
+                target=self._run_sta_worker,
+                args=(idx,),
+                name=f"RemoteSW-STA-{idx}",
+                daemon=True,
+            )
+            for idx in range(1, self.parallel + 1)
+        ]
         with self._lock:
             self._httpd = httpd
             self.bound_port = bound_port
             self._http_thread = http_th
-            self._worker_thread = worker_th
+            self._worker_threads = list(worker_threads)
             self._running = True
 
-        worker_th.start()
+        for worker_th in worker_threads:
+            worker_th.start()
         http_th.start()
         return self.host, self.bound_port, self._token
 
     def stop(self, timeout: float = 5.0) -> None:
-        """Gracefully stop HTTP serving, cancel active jobs, shut down SW engine, and remove temp dirs."""
+        """Gracefully stop HTTP serving, cancel active jobs, shut down SW engines, and remove temp dirs."""
         with self._cond:
             self._stop_flag = True
             self._running = False
@@ -597,10 +704,10 @@ class RemoteSWModelingServer:
             self._queue.clear()
             httpd = self._httpd
             http_th = self._http_thread
-            worker_th = self._worker_thread
+            worker_threads = list(self._worker_threads)
             self._httpd = None
             self._http_thread = None
-            self._worker_thread = None
+            self._worker_threads.clear()
             self._cond.notify_all()
 
         if httpd is not None:
@@ -616,27 +723,41 @@ class RemoteSWModelingServer:
         deadline = time.monotonic() + max(0.5, float(timeout))
         if http_th is not None and http_th.is_alive():
             http_th.join(timeout=max(0.1, deadline - time.monotonic()))
-        if worker_th is not None and worker_th.is_alive():
-            worker_th.join(timeout=max(0.1, deadline - time.monotonic()))
+        for worker_th in worker_threads:
+            if worker_th.is_alive():
+                worker_th.join(timeout=max(0.1, deadline - time.monotonic()))
 
         with self._lock:
             temp_dirs = [job.temp_dir for job in self._jobs.values()]
             self._jobs.clear()
-            self._running_job_id = None
+            self._running_job_ids.clear()
+            self._worker_sw_connected.clear()
+            self._worker_sw_messages.clear()
+            self._worker_sw_pids.clear()
+            self._sw_connected = False
         for tdir in temp_dirs:
             shutil.rmtree(tdir, ignore_errors=True)
 
     def health_payload(self) -> Dict[str, Any]:
         with self._lock:
             queued = sum(1 for j in self._jobs.values() if j.status == "queued")
+            running_cnt = len(self._running_job_ids)
             return {
                 "ok": True,
                 "app_version": APP_VERSION,
                 "sw_connected": self._sw_connected,
                 "sw_message": self._sw_message,
-                "busy": self._running_job_id is not None,
+                "busy": running_cnt > 0,
+                "parallel": self.parallel,
+                "running_job_id": next(iter(self._running_job_ids), None),
                 "queued_jobs": queued,
+                "queued_count": queued,
+                "running_jobs": running_cnt,
+                "running_count": running_cnt,
                 "completed_jobs": self._completed_count,
+                "completed_count": self._completed_count,
+                "failed_jobs": self._failed_count,
+                "failed_count": self._failed_count,
                 "hostname": self._hostname,
             }
 
@@ -644,7 +765,7 @@ class RemoteSWModelingServer:
         """Return safe UI/monitoring snapshot WITHOUT exposing any raw token value."""
         with self._lock:
             queued = sum(1 for j in self._jobs.values() if j.status == "queued")
-            running_cnt = 1 if self._running_job_id is not None else 0
+            running_cnt = len(self._running_job_ids)
             return {
                 "running": self._running,
                 "host": self.host,
@@ -652,11 +773,17 @@ class RemoteSWModelingServer:
                 "token_required": bool(self._token),
                 "sw_connected": self._sw_connected,
                 "sw_message": self._sw_message,
-                "busy": self._running_job_id is not None,
+                "busy": running_cnt > 0,
+                "parallel": self.parallel,
+                "running_job_id": next(iter(self._running_job_ids), None),
                 "queued_jobs": queued,
+                "queued_count": queued,
                 "running_jobs": running_cnt,
+                "running_count": running_cnt,
                 "completed_jobs": self._completed_count,
+                "completed_count": self._completed_count,
                 "failed_jobs": self._failed_count,
+                "failed_count": self._failed_count,
                 "hostname": self._hostname,
             }
 
@@ -858,7 +985,7 @@ class RemoteSWModelingServer:
 
         return SolidWorksEngine(base_cfg, manage_com=False)
 
-    def _run_sta_worker(self) -> None:
+    def _run_sta_worker(self, worker_id: int = 1) -> None:
         try:
             import pythoncom as _pythoncom
         except ImportError:
@@ -874,6 +1001,8 @@ class RemoteSWModelingServer:
             base_cfg = AppConfig.load()
             base_cfg.sw_headless_mode = self.headless
             base_cfg.sw_parallel_workers = self.parallel
+            if self.parallel > 1 and self._engine_factory is None:
+                base_cfg.sw_launch_policy = "spawn_dedicated"
             engine = self._create_engine(base_cfg)
 
             while True:
@@ -894,27 +1023,36 @@ class RemoteSWModelingServer:
                             cand.finished_at = time.monotonic()
                             continue
                         cand.status = "running"
-                        self._running_job_id = cand_id
+                        self._running_job_ids.add(cand_id)
                         job = cand
                         break
                 if job is None:
                     continue
 
-                self._execute_single_job(engine, base_cfg, job)
+                self._execute_single_job(engine, base_cfg, job, worker_id=worker_id)
         finally:
             try:
                 _safe_shutdown_engine(engine)
             finally:
                 with self._lock:
-                    self._sw_connected = False
-                    self._running_job_id = None
+                    self._worker_sw_connected.pop(worker_id, None)
+                    self._worker_sw_messages.pop(worker_id, None)
+                    self._worker_sw_pids.pop(worker_id, None)
+                    self._sw_connected = any(self._worker_sw_connected.values())
                 if com_initialized and _pythoncom is not None:
                     try:
                         _pythoncom.CoUninitialize()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("RemoteSW STA-%d CoUninitialize error: %s", worker_id, exc)
 
-    def _execute_single_job(self, engine: Any, base_cfg: AppConfig, job: _RemoteJob) -> None:
+    def _execute_single_job(
+        self,
+        engine: Any,
+        base_cfg: AppConfig,
+        job: _RemoteJob,
+        *,
+        worker_id: int = 1,
+    ) -> None:
         def _append_log(msg: str) -> None:
             text = str(msg)
             with self._lock:
@@ -935,14 +1073,46 @@ class RemoteSWModelingServer:
             job_cfg = dataclasses.replace(base_cfg, **cfg_overrides)
             engine.cfg = job_cfg
 
-            # Lazy-connect the SW engine if it exposes connect() and is not connected yet.
+            # Lazy-connect this worker's SW engine if it exposes connect() and is not connected yet.
             with self._lock:
-                need_connect = not self._sw_connected
+                need_connect = not self._worker_sw_connected.get(worker_id, False)
+                avoid_pids: Optional[Set[int]] = (
+                    {pid for wid, pid in self._worker_sw_pids.items() if wid != worker_id}
+                    if self.parallel > 1
+                    else None
+                )
             if need_connect and callable(getattr(engine, "connect", None)):
-                ok, conn_msg = engine.connect()
+                ok, conn_msg = _call_engine_connect(engine, avoid_pids=avoid_pids)
+                cand_pid = _valid_pid(getattr(engine, "connected_pid", None))
+                pid_collision = False
                 with self._lock:
-                    self._sw_connected = bool(ok)
-                    self._sw_message = str(conn_msg)
+                    other_pids = {
+                        pid for wid, pid in self._worker_sw_pids.items() if wid != worker_id
+                    }
+                    if ok and cand_pid is not None and cand_pid in other_pids:
+                        pid_collision = True
+                        self._worker_sw_connected[worker_id] = False
+                        self._worker_sw_pids.pop(worker_id, None)
+                        msg_coll = (
+                            f"SolidWorks 实例 PID={cand_pid} 已被其他并发槽占用，拒绝共享实例"
+                        )
+                        self._worker_sw_messages[worker_id] = msg_coll
+                        self._sw_connected = any(self._worker_sw_connected.values())
+                        self._sw_message = msg_coll
+                    else:
+                        self._worker_sw_connected[worker_id] = bool(ok)
+                        if ok and cand_pid is not None:
+                            self._worker_sw_pids[worker_id] = cand_pid
+                        else:
+                            self._worker_sw_pids.pop(worker_id, None)
+                        self._worker_sw_messages[worker_id] = str(conn_msg)
+                        self._sw_connected = any(self._worker_sw_connected.values())
+                        self._sw_message = str(conn_msg)
+                if pid_collision:
+                    _safe_shutdown_engine(engine, close_owned_sw=False)
+                    raise RuntimeError(
+                        f"远程 SolidWorks 并发隔离失败：实例 PID={cand_pid} 已被其他工作线程占用"
+                    )
                 if not ok:
                     raise RuntimeError(f"远程 SolidWorks 连接失败: {conn_msg}")
 
@@ -1051,8 +1221,7 @@ class RemoteSWModelingServer:
                     delete_dir_after = True
         finally:
             with self._cond:
-                if self._running_job_id == job.job_id:
-                    self._running_job_id = None
+                self._running_job_ids.discard(job.job_id)
                 self._cond.notify_all()
             if delete_dir_after:
                 shutil.rmtree(job.temp_dir, ignore_errors=True)
@@ -1150,20 +1319,52 @@ class RemoteSWClient:
             raise RuntimeError("远程 SW 建模机返回了非对象 JSON 响应")
         return status, data
 
-    def check_health(self, timeout: float = 8.0) -> Tuple[bool, str]:
+    def check_health_detailed(self, timeout: float = 8.0) -> Tuple[bool, str, Dict[str, Any]]:
+        t0 = time.perf_counter()
         try:
             _status, data = self._request_json("GET", "/api/v1/health", timeout=timeout)
         except ValueError as exc:
-            return False, str(exc)
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return False, str(exc), {"latency_ms": latency_ms}
         except Exception as exc:
-            return False, f"远程 SW 建模机不可达: {exc}"
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return False, f"远程 SW 建模机不可达: {exc}", {"latency_ms": latency_ms}
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if not data.get("ok"):
-            return False, f"远程 SW 建模机状态异常: {data.get('sw_message', 'unknown')}"
-        host = str(data.get("hostname") or self.base_url)
-        ver = str(data.get("app_version") or "")
-        sw_state = "SW已连接" if data.get("sw_connected") else "SW待按需连接"
-        busy = "忙碌" if data.get("busy") else "空闲"
-        return True, f"远程 SW 建模机: {host} (v{ver}, {sw_state}, {busy})"
+            sw_msg = str(data.get("sw_message", "unknown"))
+            return (
+                False,
+                f"远程 SW 建模机状态异常: {sw_msg}",
+                {"latency_ms": latency_ms, "sw_message": sw_msg},
+            )
+        queued = int(data.get("queued_count", data.get("queued_jobs", 0)) or 0)
+        running = int(
+            data.get("running_count", data.get("running_jobs", 1 if data.get("busy") else 0)) or 0
+        )
+        parallel = int(data.get("parallel", 1) or 1)
+        completed = int(data.get("completed_count", data.get("completed_jobs", 0)) or 0)
+        failed = int(data.get("failed_count", data.get("failed_jobs", 0)) or 0)
+        telemetry: Dict[str, Any] = {
+            "hostname": str(data.get("hostname") or self.base_url),
+            "app_version": str(data.get("app_version") or ""),
+            "sw_connected": bool(data.get("sw_connected", False)),
+            "sw_message": str(data.get("sw_message") or ""),
+            "queued_count": queued,
+            "running_count": running,
+            "parallel": parallel,
+            "completed_count": completed,
+            "failed_count": failed,
+            "latency_ms": latency_ms,
+        }
+        host = telemetry["hostname"]
+        ver = telemetry["app_version"]
+        sw_state = "SW已连接" if telemetry["sw_connected"] else "SW待按需连接"
+        busy = "忙碌" if (data.get("busy") or running > 0) else "空闲"
+        return True, f"远程 SW 建模机: {host} (v{ver}, {sw_state}, {busy})", telemetry
+
+    def check_health(self, timeout: float = 8.0) -> Tuple[bool, str]:
+        ok, msg, _telemetry = self.check_health_detailed(timeout=timeout)
+        return ok, msg
 
     def _extract_artifacts_zip(
         self,
@@ -1424,6 +1625,11 @@ def run_sw_server_cli(argv: List[str]) -> int:
         allow_unauthenticated=bool(args.allow_unauthenticated),
     )
     bound_host, bound_port, eff_token = server.start_in_background()
+    if int(args.parallel) > 1 and not bool(args.headless):
+        sys.stdout.write(
+            f"WARNING: --parallel {int(args.parallel)} requires --headless for isolated SolidWorks "
+            f"instances; running with parallel={server.parallel}.\n"
+        )
     display_host = get_local_lan_ip() if bound_host in ("0.0.0.0", "::") else bound_host
     sys.stdout.write(
         f"Remote SW Modeling Server listening on http://{display_host}:{bound_port} (bind={bound_host}:{bound_port})\n"

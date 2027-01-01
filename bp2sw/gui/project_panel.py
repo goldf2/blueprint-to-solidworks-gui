@@ -242,6 +242,17 @@ def _compute_fs_snapshot(
                     ex_children.append((str(child_path), child_label, child_ico, c_str))
             if ex_children:
                 nested_subdirs[ex_path_str] = ex_children
+        if active_package.trash_dir.is_dir():
+            t_cnt, t_truncated = _count_non_hidden_files(active_package.trash_dir)
+            t_cnt_str = f"{t_cnt}+" if t_truncated else str(t_cnt)
+            cached_subdirs.append(
+                (
+                    str(active_package.trash_dir),
+                    active_package.trash_dir.name,
+                    "trash",
+                    t_cnt_str,
+                )
+            )
         if active_package.quarantine_dir.is_dir():
             q_cnt, q_truncated = _count_non_hidden_files(active_package.quarantine_dir)
             q_cnt_str = f"{q_cnt}+" if q_truncated else str(q_cnt)
@@ -294,6 +305,11 @@ class ProjectExplorerPanel(QWidget):
     pack_to_package_requested = Signal()
     backup_now_requested = Signal()
     switch_to_folder_mode_requested = Signal()
+    open_file_manager_requested = Signal(int)
+    create_folder_requested = Signal(str)
+    rename_folder_requested = Signal(str)
+    move_folder_requested = Signal(str)
+    trash_folder_requested = Signal(str)
     _fs_scan_finished = Signal(int, object, object, object, int, object)
 
     def __init__(
@@ -1077,9 +1093,77 @@ class ProjectExplorerPanel(QWidget):
         menu = QMenu(self)
         if node_kind == "dir" and isinstance(payload, tuple) and len(payload) == 2:
             path_str, label = str(payload[0]), str(payload[1])
+            low_lbl = label.lower()
+            if "99_回收站_trash" in low_lbl or "99_重复隔离区_quarantine" in low_lbl:
+                menu.addAction(
+                    "管理回收站 (99_回收站_Trash)...",
+                    lambda _c=False: self.open_file_manager_requested.emit(1),
+                )
+            elif self._is_package_mode and self._active_pkg_root:
+                sources_root = Path(self._active_pkg_root).resolve() / "00_原始图纸_Sources"
+                try:
+                    p_res = Path(path_str).resolve()
+                    is_sources_root = p_res == sources_root
+                    is_under_sources = p_res.is_relative_to(sources_root) and not is_sources_root
+                except (OSError, ValueError):
+                    is_sources_root = False
+                    is_under_sources = False
+                if is_sources_root or is_under_sources:
+                    rel = "" if is_sources_root else p_res.relative_to(sources_root).as_posix()
+                    menu.addAction(
+                        "打开项目文件与目录管理...",
+                        lambda _c=False: self.open_file_manager_requested.emit(0),
+                    )
+                    menu.addAction(
+                        "新建子文件夹...",
+                        lambda _c=False, r=rel: self.create_folder_requested.emit(r),
+                    )
+                    if rel:
+                        menu.addAction(
+                            "重命名文件夹...",
+                            lambda _c=False, r=rel: self.rename_folder_requested.emit(r),
+                        )
+                        menu.addAction(
+                            "移动文件夹...",
+                            lambda _c=False, r=rel: self.move_folder_requested.emit(r),
+                        )
+                        menu.addAction(
+                            "移入回收站...",
+                            lambda _c=False, r=rel: self.trash_folder_requested.emit(r),
+                        )
+                    menu.addSeparator()
             menu.addAction(
                 "在资源管理器中打开",
                 lambda _c=False, p=path_str, lbl=label: self.open_path_requested.emit(p, lbl),
+            )
+        elif (
+            node_kind == "filter"
+            and self._is_package_mode
+            and isinstance(payload, tuple)
+            and len(payload) == 2
+            and str(payload[0]) == "group"
+            and str(payload[1]) not in ("", _UNGROUPED_KEY)
+        ):
+            grp_rel = str(payload[1]).replace("\\", "/").strip("/")
+            menu.addAction(
+                "打开项目文件与目录管理...",
+                lambda _c=False: self.open_file_manager_requested.emit(0),
+            )
+            menu.addAction(
+                "新建子文件夹...",
+                lambda _c=False, r=grp_rel: self.create_folder_requested.emit(r),
+            )
+            menu.addAction(
+                "重命名文件夹...",
+                lambda _c=False, r=grp_rel: self.rename_folder_requested.emit(r),
+            )
+            menu.addAction(
+                "移动文件夹...",
+                lambda _c=False, r=grp_rel: self.move_folder_requested.emit(r),
+            )
+            menu.addAction(
+                "移入回收站...",
+                lambda _c=False, r=grp_rel: self.trash_folder_requested.emit(r),
             )
         elif node_kind == "recent" and isinstance(payload, str) and payload:
             pkg_path = payload

@@ -38,7 +38,30 @@ PACKAGE_QUARANTINE_DIR_NAME: str = "99_重复隔离区_Quarantine"
 FOLDER_QUARANTINE_DIR_NAME: str = "_重复隔离区_Quarantine"
 QUARANTINE_MANIFEST_NAME: str = "quarantine_manifest.json"
 QUARANTINE_MANIFEST_SCHEMA_VERSION: str = "1.0"
+
+PACKAGE_TRASH_DIR_NAME: str = "99_回收站_Trash"
+FOLDER_TRASH_DIR_NAME: str = "_回收站_Trash"
+TRASH_MANIFEST_NAME: str = "trash_manifest.json"
 DISK_MODEL_EXTENSIONS: Tuple[str, ...] = (".sldprt", ".step", ".stp", ".slddrw", ".pdf", ".dwg")
+
+_PACKAGE_PRUNE_BOUNDARY_SUBDIRS: Tuple[str, ...] = (
+    "00_原始图纸_Sources",
+    "01_零件_Parts",
+    "03_工程图_Drawings",
+)
+_PACKAGE_PROTECTED_TOP_SUBDIRS: FrozenSet[str] = frozenset(
+    {
+        "00_原始图纸_sources",
+        "00_图纸解析规格_specs",
+        "00_bom",
+        "01_零件_parts",
+        "03_工程图_drawings",
+        "04_工艺与报价_cost",
+        EXCLUDED_DIR_NAME.lower(),
+        PACKAGE_QUARANTINE_DIR_NAME.lower(),
+        PACKAGE_TRASH_DIR_NAME.lower(),
+    }
+)
 
 _DISK_MODEL_EXT_SET: FrozenSet[str] = frozenset(DISK_MODEL_EXTENSIONS)
 _QUARANTINE_SOURCES_SUBDIR: str = "00_原始图纸_Sources"
@@ -88,6 +111,8 @@ _DISK_SCAN_SKIP_DIRS: FrozenSet[str] = frozenset(
     {
         PACKAGE_QUARANTINE_DIR_NAME.lower(),
         FOLDER_QUARANTINE_DIR_NAME.lower(),
+        PACKAGE_TRASH_DIR_NAME.lower(),
+        FOLDER_TRASH_DIR_NAME.lower(),
         EXCLUDED_DIR_NAME.lower(),
         "00_原始图纸_sources",
         "00_图纸解析规格_specs",
@@ -515,8 +540,11 @@ class QuarantineReport:
     skipped_locked: List[Tuple[str, str]] = field(default_factory=list)
     skipped_missing: List[str] = field(default_factory=list)
     removed_task_ids: List[str] = field(default_factory=list)
+    removed_empty_dirs: List[str] = field(default_factory=list)
 
     def summary_line(self) -> str:
+        is_trash = (not self.manifest_path) or (Path(self.manifest_path).name == TRASH_MANIFEST_NAME)
+        target_lbl = "回收站" if is_trash else "隔离区"
         src_cnt = sum(1 for e in self.moved_entries if e.category == "source_drawing")
         mdl_cnt = sum(1 for e in self.moved_entries if e.category == "model_3d_or_drawing")
         parts: List[str] = []
@@ -527,9 +555,11 @@ class QuarantineReport:
             if mdl_cnt:
                 detail_bits.append(f"3D/工程图 {mdl_cnt} 个")
             detail = f"（{'，'.join(detail_bits)}）" if detail_bits else ""
-            parts.append(f"已移入隔离区 {len(self.moved_entries)} 个文件{detail}")
+            parts.append(f"已移入{target_lbl} {len(self.moved_entries)} 个文件{detail}")
         else:
-            parts.append("未移动任何文件到隔离区")
+            parts.append(f"未移动任何文件到{target_lbl}")
+        if self.removed_empty_dirs:
+            parts.append(f"清理空目录 {len(self.removed_empty_dirs)} 个")
         if self.skipped_shared:
             parts.append(f"保护主本/共享文件 {len(self.skipped_shared)} 个")
         if self.skipped_locked:
@@ -840,6 +870,143 @@ def _prune_empty_dirs(root_dir: Path, *, remove_root_if_empty: bool = False) -> 
             continue
 
 
+def _is_trash_root_path(path: Path) -> bool:
+    return path.name.lower() in (PACKAGE_TRASH_DIR_NAME.lower(), FOLDER_TRASH_DIR_NAME.lower())
+
+
+def _is_legacy_quarantine_root_path(path: Path) -> bool:
+    return path.name.lower() in (PACKAGE_QUARANTINE_DIR_NAME.lower(), FOLDER_QUARANTINE_DIR_NAME.lower())
+
+
+def _manifest_name_for_root(q_root: Path) -> str:
+    return TRASH_MANIFEST_NAME if _is_trash_root_path(q_root) else QUARANTINE_MANIFEST_NAME
+
+
+def _find_batch_manifest(batch_dir: Path) -> Optional[Path]:
+    for name in (TRASH_MANIFEST_NAME, QUARANTINE_MANIFEST_NAME):
+        cand = batch_dir / name
+        if _is_link_or_reparse_point(cand):
+            return None
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _is_filesystem_root(path: Path) -> bool:
+    return path == path.parent
+
+
+def _prune_moved_file_parents(
+    moved_orig_paths: Sequence[str],
+    *,
+    quarantine_root: Path,
+    active_package_root: Optional[Path | str] = None,
+    stop_roots: Sequence[Path | str] = (),
+) -> List[str]:
+    """Walk upward from each moved file's parent and remove emptied subdirectories safely."""
+    removed: List[str] = []
+    removed_norms: Set[str] = set()
+    q_norm = _norm_path_key(quarantine_root)
+
+    pkg_root: Optional[Path] = None
+    pkg_boundaries: List[Path] = []
+    protected_norms: Set[str] = set()
+    if active_package_root is not None and str(active_package_root).strip():
+        pkg_root = Path(str(active_package_root).strip()).resolve()
+        protected_norms.add(_norm_path_key(pkg_root))
+        for sub_name in _PACKAGE_PRUNE_BOUNDARY_SUBDIRS:
+            sub_p = (pkg_root / sub_name).resolve()
+            pkg_boundaries.append(sub_p)
+            protected_norms.add(_norm_path_key(sub_p))
+        for top_low in _PACKAGE_PROTECTED_TOP_SUBDIRS:
+            protected_norms.add(_norm_path_key(pkg_root / top_low))
+
+    extra_stop_norms: Set[str] = set()
+    if q_norm:
+        extra_stop_norms.add(q_norm)
+    q_parent = quarantine_root.parent
+    if q_parent != quarantine_root and not _is_filesystem_root(q_parent):
+        extra_stop_norms.add(_norm_path_key(q_parent))
+    for sr in stop_roots:
+        if sr and str(sr).strip():
+            sr_p = Path(str(sr).strip()).resolve()
+            extra_stop_norms.add(_norm_path_key(sr_p))
+
+    def _allowed_to_prune(cur: Path) -> bool:
+        if _is_filesystem_root(cur):
+            return False
+        cur_norm = _norm_path_key(cur)
+        if not cur_norm or cur_norm in protected_norms or cur_norm in extra_stop_norms:
+            return False
+        if q_norm and _is_path_inside(cur, quarantine_root):
+            return False
+        if pkg_root is not None:
+            in_boundary = False
+            for b in pkg_boundaries:
+                if _is_path_inside(cur, b) and cur_norm != _norm_path_key(b):
+                    in_boundary = True
+                    break
+            if not in_boundary:
+                return False
+            if cur.name.lower() in _PACKAGE_PROTECTED_TOP_SUBDIRS:
+                return False
+            return True
+        # Standalone folder mode: strictly bound inside explicit stop_roots (or q_root.parent if omitted).
+        allowed_bases: List[Path] = []
+        if stop_roots:
+            for sr in stop_roots:
+                if sr and str(sr).strip():
+                    try:
+                        allowed_bases.append(Path(str(sr).strip()).resolve())
+                    except (OSError, ValueError):
+                        continue
+        elif q_parent != quarantine_root and not _is_filesystem_root(q_parent):
+            allowed_bases.append(q_parent)
+        for ab in allowed_bases:
+            ab_norm = _norm_path_key(ab)
+            if ab_norm and _is_path_inside(cur, ab) and cur_norm != ab_norm:
+                return True
+        return False
+
+    unique_parents: List[Path] = []
+    seen_parents: Set[str] = set()
+    for raw in moved_orig_paths:
+        if not raw:
+            continue
+        try:
+            p = Path(raw).resolve().parent
+        except (OSError, ValueError):
+            continue
+        pk = _norm_path_key(p)
+        if pk and pk not in seen_parents:
+            seen_parents.add(pk)
+            unique_parents.append(p)
+    unique_parents.sort(key=lambda p: len(p.parts), reverse=True)
+
+    for start_dir in unique_parents:
+        cur = start_dir
+        while _allowed_to_prune(cur):
+            cur_norm = _norm_path_key(cur)
+            if cur_norm in removed_norms:
+                cur = cur.parent
+                continue
+            if _is_link_or_reparse_point(cur) or _has_reparse_ancestor(cur):
+                break
+            if not cur.is_dir():
+                cur = cur.parent
+                continue
+            try:
+                if any(cur.iterdir()):
+                    break
+                cur.rmdir()
+                removed.append(str(cur))
+                removed_norms.add(cur_norm)
+            except OSError:
+                break
+            cur = cur.parent
+    return removed
+
+
 def _new_batch_dir_path(quarantine_root: Path) -> Path:
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     return quarantine_root / f"batch_{stamp}_{uuid.uuid4().hex[:6]}"
@@ -851,18 +1018,27 @@ def _write_quarantine_manifest(
     entries: Sequence[QuarantineFileEntry],
     *,
     active_package_root: Optional[Path | str] = None,
+    reason: str = "dedup",
+    removed_empty_dirs: Optional[Sequence[str]] = None,
+    task_snapshots: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Path:
-    manifest_path = batch_dir / QUARANTINE_MANIFEST_NAME
+    q_resolved = quarantine_root.resolve()
+    manifest_name = _manifest_name_for_root(q_resolved)
+    manifest_path = batch_dir / manifest_name
     payload: Dict[str, Any] = {
         "schema_version": QUARANTINE_MANIFEST_SCHEMA_VERSION,
         "created_at": _now_iso(),
-        "quarantine_root": str(quarantine_root.resolve()),
+        "quarantine_root": str(q_resolved),
         "batch_name": batch_dir.name,
+        "reason": str(reason or "dedup"),
         "active_package_root": str(Path(active_package_root).resolve())
         if active_package_root and str(active_package_root).strip()
         else "",
+        "removed_empty_dirs": [str(p) for p in (removed_empty_dirs or ()) if str(p).strip()],
         "entries": [asdict(e) for e in entries],
     }
+    if task_snapshots is not None:
+        payload["task_snapshots"] = list(task_snapshots)
     atomic_write_text(
         manifest_path,
         json.dumps(payload, indent=2, ensure_ascii=False),
@@ -876,12 +1052,25 @@ def resolve_quarantine_root(
     active_package_root: Optional[Path | str] = None,
     output_dir: Path | str = "",
 ) -> Path:
-    """Resolve the quarantine root folder for either package mode or standalone folder mode."""
+    """Resolve the legacy quarantine root folder for either package mode or standalone folder mode."""
     if active_package_root is not None and str(active_package_root).strip():
         return Path(str(active_package_root).strip()).resolve() / PACKAGE_QUARANTINE_DIR_NAME
     if output_dir is not None and str(output_dir).strip():
         return Path(str(output_dir).strip()).resolve() / FOLDER_QUARANTINE_DIR_NAME
     return (Path.cwd() / FOLDER_QUARANTINE_DIR_NAME).resolve()
+
+
+def resolve_trash_root(
+    *,
+    active_package_root: Optional[Path | str] = None,
+    output_dir: Path | str = "",
+) -> Path:
+    """Resolve the dedicated Trash root folder for either package mode or standalone folder mode."""
+    if active_package_root is not None and str(active_package_root).strip():
+        return Path(str(active_package_root).strip()).resolve() / PACKAGE_TRASH_DIR_NAME
+    if output_dir is not None and str(output_dir).strip():
+        return Path(str(output_dir).strip()).resolve() / FOLDER_TRASH_DIR_NAME
+    return (Path.cwd() / FOLDER_TRASH_DIR_NAME).resolve()
 
 
 def quarantine_duplicate_tasks(
@@ -892,6 +1081,8 @@ def quarantine_duplicate_tasks(
     isolate_sources: bool = True,
     isolate_models: bool = True,
     active_package_root: Optional[Path | str] = None,
+    prune_empty_source_dirs: bool = True,
+    stop_roots: Sequence[Path | str] = (),
 ) -> QuarantineReport:
     """Safely isolate duplicate task source drawings and/or 3D/drawing outputs into a reversible batch."""
     report = QuarantineReport()
@@ -1103,11 +1294,20 @@ def quarantine_duplicate_tasks(
             report.removed_task_ids.append(did)
 
     if report.moved_entries:
+        if prune_empty_source_dirs and not _is_legacy_quarantine_root_path(q_root):
+            report.removed_empty_dirs = _prune_moved_file_parents(
+                [e.original_path for e in report.moved_entries],
+                quarantine_root=q_root,
+                active_package_root=active_package_root,
+                stop_roots=stop_roots,
+            )
         manifest_path = _write_quarantine_manifest(
             batch_dir,
             q_root,
             report.moved_entries,
             active_package_root=active_package_root,
+            reason="dedup_duplicate_tasks",
+            removed_empty_dirs=report.removed_empty_dirs,
         )
         report.batch_dir = str(batch_dir.resolve())
         report.manifest_path = str(manifest_path.resolve())
@@ -1392,6 +1592,8 @@ def quarantine_disk_model_duplicates(
     *,
     all_tasks: Sequence[TaskRecord] = (),
     active_package_root: Optional[Path | str] = None,
+    prune_empty_source_dirs: bool = True,
+    stop_roots: Sequence[Path | str] = (),
 ) -> QuarantineReport:
     """Safely move duplicate on-disk 3D models & engineering drawings into a reversible quarantine batch."""
     report = QuarantineReport()
@@ -1505,11 +1707,23 @@ def quarantine_disk_model_duplicates(
                 seen_moved_norms.add(ak)
 
     if report.moved_entries:
+        if prune_empty_source_dirs and not _is_legacy_quarantine_root_path(q_root):
+            eff_stop_roots: List[Path | str] = list(stop_roots)
+            if not eff_stop_roots and active_package_root is None:
+                eff_stop_roots.append(q_root.parent)
+            report.removed_empty_dirs = _prune_moved_file_parents(
+                [e.original_path for e in report.moved_entries],
+                quarantine_root=q_root,
+                active_package_root=active_package_root,
+                stop_roots=eff_stop_roots,
+            )
         manifest_path = _write_quarantine_manifest(
             batch_dir,
             q_root,
             report.moved_entries,
             active_package_root=active_package_root,
+            reason="dedup_disk_models",
+            removed_empty_dirs=report.removed_empty_dirs,
         )
         report.batch_dir = str(batch_dir.resolve())
         report.manifest_path = str(manifest_path.resolve())
@@ -1521,11 +1735,14 @@ def quarantine_disk_model_duplicates(
     return report
 
 
-def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]:
-    """List quarantine batches under `quarantine_root`, newest-first, skipping corrupt/linked dirs."""
-    if not quarantine_root or not str(quarantine_root).strip():
+def _scan_batches_in_root(
+    root_path: Path | str,
+    *,
+    source_root_kind: str,
+) -> List[Dict[str, Any]]:
+    if not root_path or not str(root_path).strip():
         return []
-    q_root = Path(str(quarantine_root).strip())
+    q_root = Path(str(root_path).strip())
     if not q_root.is_dir() or _is_link_or_reparse_point(q_root):
         return []
 
@@ -1546,14 +1763,14 @@ def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]
         except OSError:
             continue
 
-        manifest_path = b_path / QUARANTINE_MANIFEST_NAME
-        if _is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
+        manifest_path = _find_batch_manifest(b_path)
+        if manifest_path is None:
             continue
 
         try:
             raw_data = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError) as exc:
-            logger.debug("跳过损坏的隔离清单 %s: %s", manifest_path, exc)
+            logger.debug("跳过损坏的回收站/隔离清单 %s: %s", manifest_path, exc)
             continue
 
         if not isinstance(raw_data, dict):
@@ -1568,16 +1785,23 @@ def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]
         restorable_count = 0
         source_count = 0
         model_count = 0
+        total_bytes = 0
+        valid_entries: List[Dict[str, Any]] = []
 
         for item in raw_entries:
             if not isinstance(item, dict):
                 continue
             total_count += 1
+            valid_entries.append(item)
             cat = str(item.get("category") or "")
             if cat == "source_drawing":
                 source_count += 1
             elif cat == "model_3d_or_drawing":
                 model_count += 1
+            try:
+                total_bytes += max(0, int(item.get("file_size") or 0))
+            except (TypeError, ValueError):
+                pass
 
             q_raw = str(item.get("quarantined_path") or "").strip()
             if not q_raw or "\x00" in q_raw or ".." in Path(q_raw).parts:
@@ -1600,15 +1824,32 @@ def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]
             ):
                 restorable_count += 1
 
+        raw_removed_dirs = raw_data.get("removed_empty_dirs")
+        removed_dirs = (
+            [str(d) for d in raw_removed_dirs if isinstance(d, str) and d.strip()]
+            if isinstance(raw_removed_dirs, list)
+            else []
+        )
+        raw_snaps = raw_data.get("task_snapshots")
+        has_snaps = isinstance(raw_snaps, list) and len(raw_snaps) > 0
+
         batches.append(
             {
                 "batch_dir": str(b_resolved),
                 "batch_name": str(raw_data.get("batch_name") or b_resolved.name),
                 "created_at": str(raw_data.get("created_at") or ""),
                 "total_count": total_count,
+                "entry_count": total_count,
                 "restorable_count": restorable_count,
                 "source_count": source_count,
                 "model_count": model_count,
+                "total_bytes": total_bytes,
+                "source_root_kind": source_root_kind,
+                "manifest_name": manifest_path.name,
+                "reason": str(raw_data.get("reason") or "dedup"),
+                "removed_empty_dirs": removed_dirs,
+                "entries": valid_entries,
+                "has_task_snapshots": has_snaps,
             }
         )
 
@@ -1616,38 +1857,139 @@ def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]
     return batches
 
 
-def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
-    """Safely restore quarantined files back to their original paths with traversal & conflict guards."""
+def list_quarantine_batches(quarantine_root: Path | str) -> List[Dict[str, Any]]:
+    """List quarantine or trash batches under `quarantine_root`, newest-first, skipping corrupt/linked dirs."""
+    if not quarantine_root or not str(quarantine_root).strip():
+        return []
+    q_root = Path(str(quarantine_root).strip())
+    kind = "trash" if _is_trash_root_path(q_root) else "legacy_quarantine"
+    return _scan_batches_in_root(q_root, source_root_kind=kind)
+
+
+def list_trash_batches(
+    trash_root: Path | str,
+    *,
+    legacy_quarantine_root: Optional[Path | str] = None,
+) -> List[Dict[str, Any]]:
+    """Return unified Trash + optional legacy Quarantine batch listing, newest-first."""
+    combined: List[Dict[str, Any]] = []
+    seen_dirs: Set[str] = set()
+    for item in _scan_batches_in_root(trash_root, source_root_kind="trash"):
+        key = _norm_path_key(item["batch_dir"])
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            combined.append(item)
+    if legacy_quarantine_root is not None and str(legacy_quarantine_root).strip():
+        for item in _scan_batches_in_root(legacy_quarantine_root, source_root_kind="legacy_quarantine"):
+            key = _norm_path_key(item["batch_dir"])
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                combined.append(item)
+    combined.sort(key=lambda item: (item["created_at"], item["batch_name"]), reverse=True)
+    return combined
+
+
+def _recreate_removed_empty_dirs(
+    raw_dirs: Any,
+    *,
+    allowed_root: Optional[Path | str] = None,
+) -> List[str]:
+    """Safely recreate recorded emptied directories strictly inside `allowed_root`."""
+    if not isinstance(raw_dirs, list) or not raw_dirs:
+        return []
+    if allowed_root is None or not str(allowed_root).strip():
+        return []
+    try:
+        root_cand = Path(str(allowed_root).strip())
+        if not root_cand.is_absolute() or _is_link_or_reparse_point(root_cand) or _has_reparse_ancestor(root_cand):
+            return []
+        root_resolved = root_cand.resolve()
+        if _is_filesystem_root(root_resolved):
+            return []
+    except (OSError, ValueError):
+        return []
+
+    recreated: List[str] = []
+    for raw_dir in raw_dirs:
+        if not isinstance(raw_dir, str):
+            continue
+        cleaned = raw_dir.strip()
+        if not cleaned or "\x00" in cleaned:
+            continue
+        p = Path(cleaned)
+        if not p.is_absolute() or ".." in p.parts or _is_filesystem_root(p):
+            continue
+        if _is_link_or_reparse_point(p) or _has_reparse_ancestor(p):
+            continue
+        try:
+            resolved = p.resolve()
+        except (OSError, ValueError):
+            continue
+        if _is_filesystem_root(resolved):
+            continue
+        if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+            continue
+        try:
+            if not resolved.exists():
+                resolved.mkdir(parents=True, exist_ok=True)
+                recreated.append(str(resolved))
+        except OSError:
+            continue
+    return recreated
+
+
+def restore_quarantine_batch(
+    batch_dir: Path | str,
+    *,
+    allowed_root: Optional[Path | str] = None,
+) -> RestoreQuarantineReport:
+    """Safely restore trashed/quarantined files back to original paths with traversal & conflict guards."""
     b_path = Path(str(batch_dir or "").strip())
     report = RestoreQuarantineReport(batch_dir=str(b_path))
 
     if not str(b_path) or _is_link_or_reparse_point(b_path) or not b_path.is_dir():
-        report.failed.append((str(b_path), "隔离批次目录不存在或为非法符号链接/联接点"))
+        report.failed.append((str(b_path), "批次目录不存在或为非法符号链接/联接点"))
         return report
 
     b_root = b_path.resolve()
     report.batch_dir = str(b_root)
-    manifest_path = b_root / QUARANTINE_MANIFEST_NAME
-    if _is_link_or_reparse_point(manifest_path) or not manifest_path.is_file():
-        report.failed.append((str(manifest_path), f"缺少有效的隔离清单 {QUARANTINE_MANIFEST_NAME}"))
+    manifest_path = _find_batch_manifest(b_root)
+    if manifest_path is None:
+        report.failed.append(
+            (str(b_root), f"缺少有效的清单文件 ({TRASH_MANIFEST_NAME} / {QUARANTINE_MANIFEST_NAME})")
+        )
         return report
 
     manifest_resolved = manifest_path.resolve()
     try:
         raw_data = json.loads(manifest_resolved.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError) as exc:
-        report.failed.append((str(manifest_resolved), f"无法解析隔离清单：{exc}"))
+        report.failed.append((str(manifest_resolved), f"无法解析清单：{exc}"))
         return report
 
     if not isinstance(raw_data, dict) or not isinstance(raw_data.get("entries"), list):
-        report.failed.append((str(manifest_resolved), "隔离清单格式无效（缺少 entries 列表）"))
+        report.failed.append((str(manifest_resolved), "清单格式无效（缺少 entries 列表）"))
         return report
+
+    # Never trust `active_package_root` from inside the manifest; derive from batch location if not supplied.
+    eff_allowed_root: Optional[Path] = None
+    if allowed_root is not None and str(allowed_root).strip():
+        eff_allowed_root = Path(str(allowed_root).strip())
+    elif b_root.parent != b_root and b_root.parent.parent != b_root.parent:
+        cand_root = b_root.parent.parent
+        if not _is_filesystem_root(cand_root) and not _is_link_or_reparse_point(cand_root):
+            eff_allowed_root = cand_root
+
+    _recreate_removed_empty_dirs(
+        raw_data.get("removed_empty_dirs"),
+        allowed_root=eff_allowed_root,
+    )
 
     remaining_entries: List[Any] = []
 
     for item in raw_data["entries"]:
         if not isinstance(item, dict):
-            report.failed.append(("", "隔离清单包含非对象条目"))
+            report.failed.append(("", "清单包含非对象条目"))
             remaining_entries.append(item)
             continue
 
@@ -1656,7 +1998,7 @@ def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
 
         # 1. Strict quarantined_path containment & symlink validation
         if not q_raw or "\x00" in q_raw or ".." in Path(q_raw).parts:
-            report.failed.append((q_raw or "<empty>", "隔离文件路径无效或包含目录穿越段"))
+            report.failed.append((q_raw or "<empty>", "回收站/隔离文件路径无效或包含目录穿越段"))
             remaining_entries.append(item)
             continue
 
@@ -1665,14 +2007,14 @@ def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
             q_cand = b_root / q_cand
 
         if _is_link_or_reparse_point(q_cand) or _has_symlink_component_under(b_root, q_cand):
-            report.failed.append((q_raw, "隔离路径为符号链接/联接点或越出批次目录，拒绝还原"))
+            report.failed.append((q_raw, "路径为符号链接/联接点或越出批次目录，拒绝还原"))
             remaining_entries.append(item)
             continue
 
         try:
             q_resolved = q_cand.resolve()
         except (OSError, ValueError) as exc:
-            report.failed.append((q_raw, f"隔离路径解析失败：{exc}"))
+            report.failed.append((q_raw, f"路径解析失败：{exc}"))
             remaining_entries.append(item)
             continue
 
@@ -1682,7 +2024,7 @@ def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
             or q_resolved == manifest_resolved
             or _has_symlink_component_under(b_root, q_resolved)
         ):
-            report.failed.append((q_raw, "路径越界：拒绝还原隔离批次目录之外的文件"))
+            report.failed.append((q_raw, "路径越界：拒绝还原批次目录之外的文件"))
             remaining_entries.append(item)
             continue
 
@@ -1708,7 +2050,7 @@ def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
             remaining_entries.append(item)
             continue
         if not q_resolved.is_file():
-            report.failed.append((q_raw, "隔离路径不是常规文件"))
+            report.failed.append((q_raw, "路径不是常规文件"))
             remaining_entries.append(item)
             continue
 
@@ -1739,7 +2081,7 @@ def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
             if manifest_resolved.exists():
                 manifest_resolved.unlink()
         except OSError as exc:
-            report.failed.append((str(manifest_resolved), f"清理隔离清单失败：{exc}"))
+            report.failed.append((str(manifest_resolved), f"清理清单失败：{exc}"))
         _prune_empty_dirs(b_root, remove_root_if_empty=True)
     else:
         raw_data["entries"] = remaining_entries
@@ -1751,6 +2093,150 @@ def restore_quarantine_batch(batch_dir: Path | str) -> RestoreQuarantineReport:
                 encoding="utf-8",
             )
         except OSError as exc:
-            report.failed.append((str(manifest_resolved), f"更新隔离清单失败：{exc}"))
+            report.failed.append((str(manifest_resolved), f"更新清单失败：{exc}"))
 
     return report
+
+
+def _safe_rmtree_verified(target_dir: Path) -> Tuple[int, int, List[str]]:
+    """Remove `target_dir` bottom-up without following symlinks/junctions; return (files_del, bytes_del, errors)."""
+    files_del = 0
+    bytes_del = 0
+    errors: List[str] = []
+    if _is_link_or_reparse_point(target_dir):
+        return 0, 0, [f"拒绝删除符号链接或联接点：{target_dir}"]
+    for cur_dir, dirnames, filenames in os.walk(target_dir, topdown=False, followlinks=False):
+        cur_p = Path(cur_dir)
+        if _is_link_or_reparse_point(cur_p):
+            errors.append(f"跳过符号链接/联接点目录：{cur_p}")
+            continue
+        for fn in filenames:
+            fp = cur_p / fn
+            if _is_link_or_reparse_point(fp):
+                errors.append(f"跳过符号链接/联接点文件：{fp}")
+                continue
+            try:
+                sz = int(fp.lstat().st_size)
+                fp.unlink()
+                files_del += 1
+                bytes_del += sz
+            except OSError as exc:
+                errors.append(f"{fp}: {exc}")
+        for dn in dirnames:
+            dp = cur_p / dn
+            if _is_link_or_reparse_point(dp):
+                continue
+            try:
+                dp.rmdir()
+            except OSError as exc:
+                errors.append(f"{dp}: {exc}")
+    try:
+        target_dir.rmdir()
+    except OSError as exc:
+        errors.append(f"{target_dir}: {exc}")
+    return files_del, bytes_del, errors
+
+
+def empty_trash_batch(
+    batch_dir: Path | str,
+    allowed_roots: Sequence[Path | str],
+) -> Dict[str, Any]:
+    """Permanently delete a single Trash/Quarantine batch strictly contained inside `allowed_roots`."""
+    raw_batch = str(batch_dir or "").strip()
+    result: Dict[str, Any] = {
+        "status": "error",
+        "batch_dir": raw_batch,
+        "deleted_files": 0,
+        "deleted_bytes": 0,
+        "errors": [],
+    }
+    if not raw_batch or "\x00" in raw_batch:
+        result["errors"].append("批次路径为空或包含非法字符")
+        return result
+
+    b_cand = Path(raw_batch)
+    if not b_cand.is_absolute() or ".." in b_cand.parts:
+        result["errors"].append("批次路径必须是无穿越段的绝对路径")
+        return result
+    if _is_link_or_reparse_point(b_cand) or _has_reparse_ancestor(b_cand):
+        result["errors"].append("拒绝删除符号链接、联接点或其子路径")
+        return result
+    if not b_cand.is_dir():
+        result["errors"].append(f"批次目录不存在：{raw_batch}")
+        return result
+
+    try:
+        b_res = b_cand.resolve()
+    except (OSError, ValueError) as exc:
+        result["errors"].append(f"批次路径解析失败：{exc}")
+        return result
+
+    matched_root: Optional[Path] = None
+    for raw_root in allowed_roots:
+        if not raw_root or not str(raw_root).strip():
+            continue
+        r_cand = Path(str(raw_root).strip())
+        if _is_link_or_reparse_point(r_cand):
+            continue
+        try:
+            r_res = r_cand.resolve()
+        except (OSError, ValueError):
+            continue
+        if _is_filesystem_root(r_res):
+            continue
+        if b_res != r_res and b_res.is_relative_to(r_res) and not _has_symlink_component_under(r_res, b_res):
+            matched_root = r_res
+            break
+
+    if matched_root is None:
+        result["errors"].append(f"安全拒绝：路径不在允许的回收站/隔离区目录内：{b_res}")
+        return result
+
+    if b_res.parent != matched_root:
+        result["errors"].append(f"安全拒绝：只能清空回收站/隔离区的一级批次目录：{b_res}")
+        return result
+
+    files_del, bytes_del, errs = _safe_rmtree_verified(b_res)
+    result["batch_dir"] = str(b_res)
+    result["deleted_files"] = files_del
+    result["deleted_bytes"] = bytes_del
+    result["errors"] = errs
+    result["status"] = "ok" if not errs else ("partial" if files_del > 0 else "error")
+    return result
+
+
+def empty_all_trash(
+    trash_root: Path | str,
+    *,
+    legacy_quarantine_root: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Permanently delete all verified Trash (and optional legacy Quarantine) batches."""
+    allowed_roots: List[Path] = []
+    for cand in (trash_root, legacy_quarantine_root):
+        if cand is not None and str(cand).strip():
+            p = Path(str(cand).strip())
+            if not _is_link_or_reparse_point(p):
+                allowed_roots.append(p.resolve())
+
+    batches = list_trash_batches(trash_root, legacy_quarantine_root=legacy_quarantine_root)
+    deleted_batches = 0
+    deleted_files = 0
+    deleted_bytes = 0
+    errors: List[str] = []
+
+    for info in batches:
+        b_dir = str(info.get("batch_dir") or "")
+        res = empty_trash_batch(b_dir, allowed_roots)
+        deleted_files += int(res.get("deleted_files") or 0)
+        deleted_bytes += int(res.get("deleted_bytes") or 0)
+        if res.get("status") == "ok":
+            deleted_batches += 1
+        errors.extend(str(e) for e in (res.get("errors") or ()))
+
+    return {
+        "status": "ok" if not errors else ("partial" if deleted_batches > 0 or deleted_files > 0 else "error"),
+        "deleted_batches": deleted_batches,
+        "deleted_files": deleted_files,
+        "deleted_bytes": deleted_bytes,
+        "errors": errors,
+    }

@@ -16,12 +16,53 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from mfg_quote.gui.icons import make_icon
 from mfg_quote.gui.styles import ThemePalette, get_theme_palette
+
+SAFE_BLUEPRINT_EXTS = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".bmp",
+    ".webp",
+    ".tif",
+    ".tiff",
+    ".gif",
+    ".pdf",
+})
+
+
+def is_safe_blueprint_file(path_str: str) -> bool:
+    """Validate that a blueprint path (and resolved symlink target) is a local regular image/PDF file."""
+    raw = str(path_str or "").strip()
+    if not raw or "\x00" in raw:
+        return False
+    if raw.startswith(("\\\\", "//", "\\/", "/\\")):
+        return False
+    p = Path(raw)
+    if p.drive.startswith(("\\\\", "//")):
+        return False
+    if p.suffix.lower() not in SAFE_BLUEPRINT_EXTS:
+        return False
+    try:
+        if not p.is_file():
+            return False
+        resolved = p.resolve()
+        resolved_str = str(resolved)
+        if not resolved_str or resolved_str.startswith(("\\\\", "//", "\\/", "/\\")):
+            return False
+        if resolved.drive.startswith(("\\\\", "//")):
+            return False
+        if resolved.suffix.lower() not in SAFE_BLUEPRINT_EXTS:
+            return False
+        return resolved.is_file()
+    except OSError:
+        return False
 
 
 def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
@@ -112,6 +153,7 @@ class BlueprintViewerWidget(QWidget):
         *,
         allow_popout: bool = True,
         show_zoom_buttons: bool = False,
+        compact_toolbar: bool = False,
         empty_hint: str = "暂无蓝图预览",
         palette: Optional[ThemePalette] = None,
         parent: Optional[QWidget] = None,
@@ -119,6 +161,7 @@ class BlueprintViewerWidget(QWidget):
         super().__init__(parent)
         self._allow_popout = allow_popout
         self._show_zoom_buttons = show_zoom_buttons
+        self._compact_toolbar = bool(compact_toolbar)
         self._empty_hint = empty_hint
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self._image_path: str = ""
@@ -130,28 +173,42 @@ class BlueprintViewerWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
 
+        self.lbl_info = QLabel(empty_hint)
+        self.lbl_info.setObjectName("mutedLabel")
+
         bar = QHBoxLayout()
         bar.setContentsMargins(2, 0, 2, 0)
         bar.setSpacing(4)
 
-        self.lbl_info = QLabel(empty_hint)
-        self.lbl_info.setObjectName("mutedLabel")
-        bar.addWidget(self.lbl_info, 1)
+        if self._compact_toolbar:
+            self.lbl_info.setMinimumWidth(0)
+            self.lbl_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            layout.addWidget(self.lbl_info)
+        else:
+            bar.addWidget(self.lbl_info, 1)
+
+        def _configure_btn(btn: QPushButton, tooltip: str) -> None:
+            btn.setProperty("compact", "true")
+            btn.setToolTip(tooltip)
+            if self._compact_toolbar:
+                btn.setText("")
+                btn.setFixedSize(28, 26)
+                btn.setIconSize(QSize(14, 14))
+                btn.setStyleSheet("QPushButton { padding: 0px; }")
+            else:
+                btn.setFixedHeight(26)
+                btn.setIconSize(QSize(13, 13))
 
         self.btn_zoom_in: Optional[QPushButton] = None
         self.btn_zoom_out: Optional[QPushButton] = None
         if show_zoom_buttons:
             self.btn_zoom_in = QPushButton("放大")
-            self.btn_zoom_in.setProperty("compact", "true")
-            self.btn_zoom_in.setFixedHeight(26)
-            self.btn_zoom_in.setIconSize(QSize(13, 13))
+            _configure_btn(self.btn_zoom_in, "放大蓝图")
             self.btn_zoom_in.clicked.connect(self.zoom_in)
             bar.addWidget(self.btn_zoom_in)
 
             self.btn_zoom_out = QPushButton("缩小")
-            self.btn_zoom_out.setProperty("compact", "true")
-            self.btn_zoom_out.setFixedHeight(26)
-            self.btn_zoom_out.setIconSize(QSize(13, 13))
+            _configure_btn(self.btn_zoom_out, "缩小蓝图")
             self.btn_zoom_out.clicked.connect(self.zoom_out)
             bar.addWidget(self.btn_zoom_out)
 
@@ -165,20 +222,24 @@ class BlueprintViewerWidget(QWidget):
         self.btn_180.clicked.connect(lambda: self.rotate_by(180))
         self.btn_fit.clicked.connect(self.fit_to_view)
 
-        for btn in (self.btn_ccw, self.btn_cw, self.btn_180, self.btn_fit):
-            btn.setProperty("compact", "true")
-            btn.setFixedHeight(26)
-            btn.setIconSize(QSize(13, 13))
+        for btn, tip in (
+            (self.btn_ccw, "向左旋转 90°"),
+            (self.btn_cw, "向右旋转 90°"),
+            (self.btn_180, "旋转 180°"),
+            (self.btn_fit, "适应窗口大小"),
+        ):
+            _configure_btn(btn, tip)
             bar.addWidget(btn)
 
         self.btn_popout: Optional[QPushButton] = None
         if allow_popout:
             self.btn_popout = QPushButton("弹窗大图")
-            self.btn_popout.setProperty("compact", "true")
-            self.btn_popout.setFixedHeight(26)
-            self.btn_popout.setIconSize(QSize(13, 13))
+            _configure_btn(self.btn_popout, "在弹窗中查看大图")
             self.btn_popout.clicked.connect(self.open_zoom_dialog)
             bar.addWidget(self.btn_popout)
+
+        if self._compact_toolbar:
+            bar.addStretch(1)
 
         layout.addLayout(bar)
 

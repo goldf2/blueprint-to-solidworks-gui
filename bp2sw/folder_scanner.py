@@ -28,6 +28,8 @@ IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
         EXCLUDED_DIR_NAME.lower(),
         "99_重复隔离区_quarantine",
         "_重复隔离区_quarantine",
+        "99_回收站_trash",
+        "_回收站_trash",
     }
 )
 

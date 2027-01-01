@@ -381,6 +381,8 @@ _QUARANTINE_DIR_NAMES_LOWER = frozenset(
     {
         "99_重复隔离区_quarantine",
         "_重复隔离区_quarantine",
+        "99_回收站_trash",
+        "_回收站_trash",
     }
 )
 

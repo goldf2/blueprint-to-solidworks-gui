@@ -86,10 +86,12 @@ from ..dedup import (
     find_duplicate_disk_models,
     find_duplicate_tasks,
     list_quarantine_batches,
+    list_trash_batches,
     order_groups_for_propagation,
     quarantine_disk_model_duplicates,
     quarantine_duplicate_tasks,
     resolve_quarantine_root,
+    resolve_trash_root,
     reuse_canonical_spec_on_duplicate,
 )
 from ..excel_tracker import (
@@ -161,6 +163,11 @@ from ..workers import (
     SolidWorksQueueWorker,
 )
 from .duplicate_dialog import DuplicateCheckDialog, prompt_and_restore_quarantine_batch
+from .file_manager_dialog import (
+    ProjectFileManagerDialog,
+    _prompt_rename_source_file,
+    _prompt_target_folder,
+)
 from .folder_import_dialog import MultiFolderImportDialog
 from .icons import make_icon
 from .image_viewer import ImageViewerWidget
@@ -1166,7 +1173,7 @@ class MainWindow(QMainWindow):
         act_reconnect.triggered.connect(self._on_sw_status_clicked)
         m_tools.addAction(act_reconnect)
 
-        act_sw_server = QAction("本机 SW 建模机服务 (局域网派发)...", self)
+        act_sw_server = QAction("远程 SolidWorks 建模中心...", self)
         act_sw_server.triggered.connect(self._open_sw_remote_server_dialog)
         m_tools.addAction(act_sw_server)
 
@@ -1178,9 +1185,13 @@ class MainWindow(QMainWindow):
         act_dedup.triggered.connect(self._open_duplicate_check_dialog)
         m_tools.addAction(act_dedup)
 
-        act_quarantine = QAction("打开 / 还原重复文件隔离区...", self)
-        act_quarantine.triggered.connect(self._open_or_restore_quarantine)
-        m_tools.addAction(act_quarantine)
+        act_file_mgr = QAction("项目文件与目录管理...", self)
+        act_file_mgr.triggered.connect(lambda: self._open_file_manager_dialog(initial_tab=0))
+        m_tools.addAction(act_file_mgr)
+
+        act_trash = QAction("打开 / 管理回收站 (99_回收站_Trash)...", self)
+        act_trash.triggered.connect(lambda: self._open_file_manager_dialog(initial_tab=1))
+        m_tools.addAction(act_trash)
 
         self.act_sync_excluded = QAction("整理同步屏蔽与非零件目录", self)
         self.act_sync_excluded.triggered.connect(self._sync_excluded_package_dir)
@@ -1300,6 +1311,13 @@ class MainWindow(QMainWindow):
         self.btn_project_menu.setToolTip("管理设备项目包 (.bp2sw) 或文件夹目录清单 (.bp2sw_folder.json)")
         self.btn_project_menu.setFixedHeight(32)
         tb.addWidget(self.btn_project_menu)
+
+        self.btn_file_manager = QPushButton("文件/回收站", tb)
+        self.btn_file_manager.setIconSize(QSize(15, 15))
+        self.btn_file_manager.setFixedHeight(32)
+        self.btn_file_manager.setToolTip("打开项目文件/目录同步管理与回收站 (99_回收站_Trash)")
+        self.btn_file_manager.clicked.connect(lambda: self._open_file_manager_dialog(initial_tab=0))
+        tb.addWidget(self.btn_file_manager)
 
         tb.addSeparator()
 
@@ -1440,6 +1458,11 @@ class MainWindow(QMainWindow):
         self.project_panel.pack_to_package_requested.connect(self._ui_pack_current_to_package)
         self.project_panel.backup_now_requested.connect(self._ui_backup_package_now)
         self.project_panel.switch_to_folder_mode_requested.connect(self._ui_switch_to_folder_mode)
+        self.project_panel.open_file_manager_requested.connect(self._open_file_manager_dialog)
+        self.project_panel.create_folder_requested.connect(self._ui_create_source_folder)
+        self.project_panel.rename_folder_requested.connect(self._ui_rename_source_folder)
+        self.project_panel.move_folder_requested.connect(self._ui_move_source_folder)
+        self.project_panel.trash_folder_requested.connect(self._ui_trash_source_folder)
         self.project_panel.setMinimumWidth(200)
         self.project_panel.set_mode_pill_visible(False)
         h_split.addWidget(self.project_panel)
@@ -1993,6 +2016,8 @@ class MainWindow(QMainWindow):
         self.btn_workspace_wizard.setIcon(make_icon("compass", fg, disabled_color=dis, size=15))
         self.btn_import_menu.setIcon(make_icon("import", fg, disabled_color=dis, size=15))
         self.btn_project_menu.setIcon(make_icon("database", fg, disabled_color=dis, size=15))
+        if hasattr(self, "btn_file_manager"):
+            self.btn_file_manager.setIcon(make_icon("folder-open", fg, disabled_color=dis, size=15))
         self.btn_analyze_batch.setIcon(make_icon("scan", white, disabled_color=dis, size=15))
         self.btn_sw_batch.setIcon(make_icon("cube", white, disabled_color=dis, size=15))
         self.btn_qa_batch.setIcon(make_icon("shield-check", fg, disabled_color=dis, size=15))
@@ -5839,6 +5864,216 @@ class MainWindow(QMainWindow):
             output_dir=self.cfg.output_dir,
         )
 
+    def _resolve_trash_root(self) -> Path:
+        return resolve_trash_root(
+            active_package_root=self._active_package.root if self._active_package is not None else None,
+            output_dir=self.cfg.output_dir,
+        )
+
+    def _sync_after_file_manager_mutation(self) -> None:
+        self.task_map = {t.task_id: t for t in self.tasks}
+        self._spec_valid_cache.clear()
+        if self.current_task_id and self.current_task_id not in self.task_map:
+            self.current_task_id = self.tasks[0].task_id if self.tasks else None
+        self._rebuild_table(refresh_fs=True)
+        self._refresh_quote_sync_bar()
+        self._save_state()
+
+    def _locate_task_by_id(self, task_id: str) -> None:
+        if not task_id or task_id not in self.task_map:
+            return
+        self.current_task_id = task_id
+        for row_idx, t in enumerate(self.tasks):
+            if t.task_id == task_id:
+                if self.tbl.isRowHidden(row_idx):
+                    self._on_project_panel_filter_changed("all", "")
+                self.tbl.selectRow(row_idx)
+                it = self.tbl.item(row_idx, 0)
+                if it is not None:
+                    self.tbl.scrollToItem(it)
+                self._show_task_details(t)
+                break
+
+    def _open_file_manager_dialog(self, initial_tab: int = 0) -> None:
+        dlg = ProjectFileManagerDialog(
+            active_package=self._active_package,
+            tasks=self.tasks,
+            trash_root=self._resolve_trash_root(),
+            legacy_quarantine_root=self._resolve_quarantine_root(),
+            initial_tab=initial_tab,
+            palette=self._theme_palette,
+            open_folder_cb=lambda p: self._open_path_external(p, Path(p).name),
+            parent=self,
+        )
+        dlg.project_mutated.connect(self._sync_after_file_manager_mutation)
+        dlg.locate_task_requested.connect(self._locate_task_by_id)
+        dlg.exec()
+
+    def _ui_create_source_folder(self, parent_rel: str = "") -> None:
+        if self._active_package is None:
+            return
+        default_text = f"{parent_rel}/" if parent_rel else ""
+        raw, ok = QInputDialog.getText(
+            self,
+            "新建文件夹",
+            "输入相对于 00_原始图纸_Sources 的文件夹名称（支持多级路径）：",
+            text=default_text,
+        )
+        if not ok or not raw.strip():
+            return
+        try:
+            created = self._active_package.create_source_folder(raw.strip())
+        except ProjectStoreError as exc:
+            QMessageBox.warning(self, "新建文件夹失败", str(exc))
+            return
+        self.log(f"[目录管理] 已创建文件夹：{created}")
+        self._refresh_project_panel(apply_if_changed=False, refresh_fs=True)
+
+    def _ui_rename_source_folder(self, old_rel: str) -> None:
+        if self._active_package is None or not old_rel:
+            return
+        parts = old_rel.split("/")
+        new_leaf, ok = QInputDialog.getText(
+            self,
+            "重命名文件夹",
+            f"将「{old_rel}」重命名为（同步 Sources + Parts + Drawings + DB）：",
+            text=parts[-1],
+        )
+        if not ok or not new_leaf.strip():
+            return
+        leaf_clean = new_leaf.strip()
+        if "/" in leaf_clean or "\\" in leaf_clean:
+            QMessageBox.warning(self, "重命名失败", "名称不能包含路径分隔符；如需移动请使用「移动文件夹」。")
+            return
+        new_rel = "/".join([*parts[:-1], leaf_clean])
+        res = self._active_package.rename_or_move_folder(old_rel, new_rel, self.tasks)
+        if res.get("status") != "ok":
+            errs = "\n".join(str(e.get("error") or e) for e in (res.get("errors") or ()))
+            QMessageBox.warning(self, "重命名文件夹失败", errs or "操作未能完成。")
+            return
+        self.log(
+            f"[目录管理] 已重命名 {old_rel} -> {new_rel}（移动文件 {res.get('moved_files', 0)}，更新任务 {res.get('updated_tasks', 0)}）"
+        )
+        self._sync_after_file_manager_mutation()
+
+    def _ui_move_source_folder(self, old_rel: str) -> None:
+        if self._active_package is None or not old_rel:
+            return
+        folders = self._active_package.list_source_folders(self.tasks)
+        dest_parent = _prompt_target_folder(
+            self,
+            "移动文件夹",
+            f"选择或输入「{old_rel}」的新目标父目录（同步 Sources + Parts + Drawings + DB）：",
+            folders,
+            allow_root=True,
+        )
+        if dest_parent is None:
+            return
+        leaf = old_rel.split("/")[-1]
+        new_rel = f"{dest_parent}/{leaf}" if dest_parent else leaf
+        res = self._active_package.rename_or_move_folder(old_rel, new_rel, self.tasks)
+        if res.get("status") != "ok":
+            errs = "\n".join(str(e.get("error") or e) for e in (res.get("errors") or ()))
+            QMessageBox.warning(self, "移动文件夹失败", errs or "操作未能完成。")
+            return
+        self.log(
+            f"[目录管理] 已移动 {old_rel} -> {new_rel}（移动文件 {res.get('moved_files', 0)}，更新任务 {res.get('updated_tasks', 0)}）"
+        )
+        self._sync_after_file_manager_mutation()
+
+    def _ui_trash_source_folder(self, rel_folder: str) -> None:
+        if self._active_package is None or not rel_folder:
+            return
+        ans = QMessageBox.question(
+            self,
+            "移入回收站",
+            f"确认将文件夹「{rel_folder}」及其关联 3D/工程图移入回收站（99_回收站_Trash）吗？\n\n随时可还原。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        res = self._active_package.move_folder_to_trash(rel_folder, self.tasks)
+        if res.get("status") == "error":
+            errs = "\n".join(str(e.get("error") or e) for e in (res.get("errors") or ()))
+            QMessageBox.warning(self, "移入回收站失败", errs or "操作未能完成。")
+            return
+        if res.get("remaining_tasks") is not None:
+            self.tasks = list(res["remaining_tasks"])
+        self.log(
+            f"[回收站] 已将文件夹「{rel_folder}」移入回收站（文件 {res.get('moved_count', 0)}，移除任务 {len(res.get('removed_task_ids') or ())}）"
+        )
+        self._sync_after_file_manager_mutation()
+
+    def _ui_rename_task_source_file(self, task: TaskRecord) -> None:
+        if self._active_package is None:
+            return
+        src = (task.source_path or task.image_path or "").strip()
+        cur_name = Path(src).name if src else ""
+        prompted = _prompt_rename_source_file(self, cur_name)
+        if prompted is None:
+            return
+        new_name, sync_dno = prompted
+        res = self._active_package.rename_task_source_file(
+            task,
+            new_name,
+            self.tasks,
+            update_drawing_number=sync_dno,
+        )
+        if res.get("status") != "ok":
+            errs = "\n".join(str(e.get("error") or e) for e in (res.get("errors") or ()))
+            QMessageBox.warning(self, "重命名原图失败", errs or "操作未能完成。")
+            return
+        self.log(f"[文件管理] 已重命名原图：{cur_name} -> {res.get('new_filename')}")
+        self._sync_after_file_manager_mutation()
+
+    def _ui_move_tasks_to_folder(self, target_tasks: Sequence[TaskRecord]) -> None:
+        if self._active_package is None or not target_tasks:
+            return
+        folders = self._active_package.list_source_folders(self.tasks)
+        target = _prompt_target_folder(
+            self,
+            "移动到文件夹",
+            f"将选中的 {len(target_tasks)} 个图纸及其 3D/工程图同步移动到目标目录：",
+            folders,
+            allow_root=True,
+        )
+        if target is None:
+            return
+        res = self._active_package.move_tasks_to_folder(target_tasks, target, self.tasks)
+        if res.get("status") != "ok":
+            errs = "\n".join(str(e.get("error") or e) for e in (res.get("errors") or ()))
+            QMessageBox.warning(self, "移动失败", errs or "操作未能完成。")
+            return
+        self.log(
+            f"[文件管理] 已移动 {len(target_tasks)} 项至「{target or '根目录 Sources'}」（同步文件 {res.get('moved_files', 0)}）"
+        )
+        self._sync_after_file_manager_mutation()
+
+    def _ui_trash_tasks(self, target_tasks: Sequence[TaskRecord]) -> None:
+        if self._active_package is None or not target_tasks:
+            return
+        ans = QMessageBox.question(
+            self,
+            "移入回收站",
+            f"确认将选中的 {len(target_tasks)} 项原图及其关联 3D/工程图移入回收站（99_回收站_Trash，可还原）吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        res = self._active_package.move_tasks_to_trash(target_tasks, self.tasks, reason="manual_delete")
+        if res.get("status") == "error":
+            errs = "\n".join(str(e.get("error") or e) for e in (res.get("errors") or ()))
+            QMessageBox.warning(self, "移入回收站失败", errs or "操作未能完成。")
+            return
+        if res.get("remaining_tasks") is not None:
+            self.tasks = list(res["remaining_tasks"])
+        self.log(
+            f"[回收站] 已移入 {res.get('moved_count', 0)} 个文件，移除任务 {len(res.get('removed_task_ids') or ())} 项。"
+        )
+        self._sync_after_file_manager_mutation()
+
     def _disk_model_search_dirs(self) -> List[Path]:
         raw_dirs: List[Path] = []
         if self._active_package is not None:
@@ -5865,31 +6100,11 @@ class MainWindow(QMainWindow):
         return out
 
     def _on_quarantine_restored(self, res: RestoreQuarantineReport) -> None:
-        self.log(f"[隔离还原] {res.summary_line()} ({res.batch_dir})")
+        self.log(f"[回收站还原] {res.summary_line()} ({res.batch_dir})")
         self._refresh_project_panel(apply_if_changed=False, refresh_fs=True)
 
     def _open_or_restore_quarantine(self) -> None:
-        q_root = self._resolve_quarantine_root()
-        batches = list_quarantine_batches(q_root)
-        if batches:
-            res = prompt_and_restore_quarantine_batch(
-                self,
-                q_root,
-                palette=self._theme_palette,
-                open_folder_cb=lambda p: self._open_path_external(p, "重复文件隔离区"),
-            )
-            if res is not None:
-                self._on_quarantine_restored(res)
-            return
-        if q_root.is_dir():
-            self.log(f"[重复文件隔离区] 当前暂无待还原批次，正在打开目录：{q_root}")
-            self._open_path_external(str(q_root), "重复文件隔离区")
-            return
-        QMessageBox.information(
-            self,
-            "重复文件隔离区",
-            f"当前尚无隔离批次，隔离区目录将在首次隔离重复文件后自动创建：\n{q_root}",
-        )
+        self._open_file_manager_dialog(initial_tab=1)
 
     @staticmethod
     def _is_path_under_dir(path_str: str, ancestor_str: str) -> bool:
@@ -5904,18 +6119,19 @@ class MainWindow(QMainWindow):
 
     def _open_duplicate_check_dialog(self) -> None:
         report = self._refresh_duplicate_report()
-        q_root = self._resolve_quarantine_root()
+        q_root = self._resolve_trash_root()
+        legacy_q_root = self._resolve_quarantine_root()
         disk_report = find_duplicate_disk_models(
             self._disk_model_search_dirs(),
             all_tasks=self.tasks,
             quarantine_root=q_root,
         )
-        batches = list_quarantine_batches(q_root)
+        batches = list_trash_batches(q_root, legacy_quarantine_root=legacy_q_root)
         if not report.groups and not disk_report.groups and not batches:
             QMessageBox.information(
                 self,
                 "图纸查重与去重",
-                "当前未发现疑似重复图纸或重复 3D 模型/工程图，隔离区暂无批次。",
+                "当前未发现疑似重复图纸或重复 3D 模型/工程图，回收站暂无批次。",
             )
             return
 
@@ -5926,7 +6142,8 @@ class MainWindow(QMainWindow):
         opt_dlg_kwargs: Dict[str, object] = {
             "disk_model_report": disk_report,
             "quarantine_root": q_root,
-            "open_folder_cb": lambda p: self._open_path_external(p, "重复文件隔离区"),
+            "legacy_quarantine_root": legacy_q_root,
+            "open_folder_cb": lambda p: self._open_path_external(p, "回收站"),
         }
         try:
             dlg_params = inspect.signature(DuplicateCheckDialog.__init__).parameters
@@ -6013,11 +6230,13 @@ class MainWindow(QMainWindow):
                     f"[重复模型隔离] 跳过 {len(skipped_active_paths)} 个正被执行中任务使用的模型/工程图文件。"
                 )
 
+            disk_search_dirs = self._disk_model_search_dirs()
             q_rep = quarantine_disk_model_duplicates(
                 filtered_disk_groups,
                 q_root,
                 all_tasks=self.tasks,
                 active_package_root=self._active_package.root if self._active_package is not None else None,
+                stop_roots=disk_search_dirs,
             )
 
             moved_orig_norms: Set[str] = set()
@@ -6053,16 +6272,16 @@ class MainWindow(QMainWindow):
             if q_rep.moved_entries and q_rep.batch_dir:
                 ans = QMessageBox.question(
                     self,
-                    "重复 3D 模型与工程图已移入隔离区",
+                    "重复 3D 模型与工程图已移入回收站",
                     f"{q_rep.summary_line()}\n\n"
-                    f"隔离批次目录：{q_rep.batch_dir}\n"
-                    "随时可在「工具 -> 打开 / 还原重复文件隔离区...」中一键还原。\n\n"
-                    "是否立即打开隔离区目录查看？",
+                    f"回收站批次目录：{q_rep.batch_dir}\n"
+                    "随时可在「工具 -> 打开 / 管理回收站 (99_回收站_Trash)...」中一键还原。\n\n"
+                    "是否立即打开回收站目录查看？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
                 if ans == QMessageBox.StandardButton.Yes:
-                    self._open_path_external(str(q_root), "重复文件隔离区")
+                    self._open_path_external(str(q_root), "回收站")
             elif q_rep.skipped_locked:
                 QMessageBox.warning(self, "重复模型隔离", q_rep.summary_line())
             else:
@@ -6142,11 +6361,11 @@ class MainWindow(QMainWindow):
                 if external_sources:
                     confirm = QMessageBox.question(
                         self,
-                        "确认隔离原目录中的重复图纸",
-                        f"当前处于临时/目录模式，将把 {len(external_sources)} 份位于输出目录之外的重复原始图纸移入隔离区：\n"
+                        "确认移入回收站",
+                        f"当前处于临时/目录模式，将把 {len(external_sources)} 份位于输出目录之外的重复原始图纸移入回收站：\n"
                         f"{q_root}\n\n"
-                        "各组主本与共享文件受严格保护不会被移动，且随时可在「工具 -> 打开 / 还原重复文件隔离区...」中一键还原回原位置。\n\n"
-                        "是否继续执行隔离？",
+                        "各组主本与共享文件受严格保护不会被移动，且随时可在「工具 -> 打开 / 管理回收站 (99_回收站_Trash)...」中一键还原回原位置。\n\n"
+                        "是否继续移入回收站？",
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.Yes,
                     )
@@ -6190,16 +6409,16 @@ class MainWindow(QMainWindow):
             if q_rep.moved_entries and q_rep.batch_dir:
                 ans = QMessageBox.question(
                     self,
-                    "重复文件已移入隔离区",
+                    "重复文件已移入回收站",
                     f"{q_rep.summary_line()}{rem_note}\n\n"
-                    f"隔离批次目录：{q_rep.batch_dir}\n"
-                    "随时可在「工具 -> 打开 / 还原重复文件隔离区...」中一键还原。\n\n"
-                    "是否立即打开隔离区目录查看？",
+                    f"回收站批次目录：{q_rep.batch_dir}\n"
+                    "随时可在「工具 -> 打开 / 管理回收站 (99_回收站_Trash)...」中一键还原。\n\n"
+                    "是否立即打开回收站目录查看？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
                 if ans == QMessageBox.StandardButton.Yes:
-                    self._open_path_external(str(q_root), "重复文件隔离区")
+                    self._open_path_external(str(q_root), "回收站")
             elif q_rep.skipped_locked:
                 QMessageBox.warning(self, "重复文件隔离", f"{q_rep.summary_line()}{rem_note}")
             else:
@@ -6733,6 +6952,25 @@ class MainWindow(QMainWindow):
         src_path = t.source_path or t.image_path
         act_src = menu.addAction("打开源文件位置", lambda: self._open_source_location(t))
         act_src.setEnabled(bool(src_path) and os.path.exists(src_path))
+
+        if self._active_package is not None:
+            menu.addSeparator()
+            if n_sel == 1:
+                act_ren = menu.addAction(
+                    "重命名原图...",
+                    lambda _c=False, task=t: self._ui_rename_task_source_file(task),
+                )
+                act_ren.setEnabled(bool(src_path) and os.path.exists(src_path))
+            mv_lbl = f"移动到文件夹 ({n_sel})..." if n_sel > 1 else "移动到文件夹..."
+            menu.addAction(
+                mv_lbl,
+                lambda _c=False, ts=list(sel_tasks): self._ui_move_tasks_to_folder(ts),
+            )
+            tr_lbl = f"移入回收站 (可还原) ({n_sel})" if n_sel > 1 else "移入回收站 (可还原)"
+            menu.addAction(
+                tr_lbl,
+                lambda _c=False, ts=list(sel_tasks): self._ui_trash_tasks(ts),
+            )
 
         menu.addSeparator()
         rem_lbl = f"从列表移除 ({n_sel})" if n_sel > 1 else "从列表移除"
@@ -8010,6 +8248,44 @@ class MainWindow(QMainWindow):
                 return
             parent_obj = parent_obj.parent()
 
+    def _apply_remote_sw_client_config(self, updates: Dict[str, Any]) -> None:
+        old_mode = self.cfg.sw_execution_mode
+        old_url = self.cfg.sw_remote_url
+        old_token = self.cfg.sw_remote_token
+        allowed: Dict[str, Any] = {}
+        for key in (
+            "sw_execution_mode",
+            "sw_remote_url",
+            "sw_remote_token",
+            "sw_remote_timeout_sec",
+        ):
+            if key in updates:
+                allowed[key] = updates[key]
+        if not allowed:
+            return
+        cfg_copy = dataclasses.replace(self.cfg, **allowed)
+        if self.embedded_in_shell:
+            cfg_copy.save_preserving_shell_session()
+        else:
+            cfg_copy.save()
+        self.cfg = cfg_copy
+        self.sw_worker.update_config(dataclasses.replace(self.cfg))
+        self._refresh_sw_status_display()
+        self._sync_shared_sw_config_to_shell()
+        changed = (
+            self.cfg.sw_execution_mode != old_mode
+            or self.cfg.sw_remote_url != old_url
+            or self.cfg.sw_remote_token != old_token
+        )
+        if changed:
+            if self.cfg.sw_execution_mode == "remote":
+                self.sw_worker.enqueue_check_connection()
+                self.log(f"已切换为远程 SW 建模机模式（{self.cfg.sw_remote_url}），正在检测连通性...")
+            elif self.cfg.sw_execution_mode == "disabled":
+                self.log("已切换为仅识图与工艺模式（免 SW / 不连接）。")
+            else:
+                self.log("已切换为本机 SolidWorks（按需连接）模式。")
+
     def _open_sw_remote_server_dialog(self) -> None:
         getter, setter = self._get_sw_remote_server_holder()
         dlg = SWRemoteServerDialog(
@@ -8020,6 +8296,8 @@ class MainWindow(QMainWindow):
             theme=self.cfg.theme,
             parent=self,
             palette=self._theme_palette,
+            config_getter=lambda: self.cfg,
+            config_applier=self._apply_remote_sw_client_config,
         )
         try:
             dlg.exec()

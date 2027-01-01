@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
 
 import shiboken6
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
+    QDoubleSpinBox,
     QFrame,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -23,6 +29,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from mfg_quote.gui.image_viewer import BlueprintViewerWidget, is_safe_blueprint_file
 
 from mfg_quote.gui.styles import (
     ThemePalette,
@@ -81,6 +89,8 @@ class BomComponentQuotePanel(QWidget):
     new_scheme_from_components_requested = Signal(list)  # (included_module_names)
     open_scheme_compare_requested = Signal()
     export_customer_quote_requested = Signal()
+    quick_quote_rates_changed = Signal(dict)
+    aux_visibility_changed = Signal(bool)
 
     def __init__(
         self,
@@ -88,6 +98,7 @@ class BomComponentQuotePanel(QWidget):
         cost_charts: Optional[QWidget] = None,
         audit_summary_lbl: Optional[QLabel] = None,
         audit_table: Optional[QTableWidget] = None,
+        blueprint_resolver: Optional[Callable[[PartItem], Optional[Path]]] = None,
         palette: Optional[ThemePalette] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -97,11 +108,16 @@ class BomComponentQuotePanel(QWidget):
         self._grouped_parts: "OrderedDict[str, List[PartItem]]" = OrderedDict()
         self._module_check_states: Dict[str, Qt.CheckState] = {}
         self._selected_module: Optional[str] = None
+        self._selected_part_dno: Optional[str] = None
+        self._preview_part_dno: Optional[str] = None
+        self._aux_preview_image_dirty: bool = False
         self._updating_tables: bool = False
+        self._syncing_quick_rates: bool = False
 
         self._cost_charts = cost_charts
         self._audit_summary_lbl = audit_summary_lbl
         self._audit_table = audit_table
+        self._blueprint_resolver = blueprint_resolver
 
         self._build_ui()
         self.apply_theme(self._palette)
@@ -210,7 +226,11 @@ class BomComponentQuotePanel(QWidget):
 
         root.addWidget(action_bar)
 
-        # 3. Main Vertical Splitter
+        # 3. Main Horizontal Split: Left Quote Workspace + Right Auxiliary Panel
+        self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.h_splitter.setChildrenCollapsible(True)
+
+        # Left Pane: Vertical Splitter (BOM Bundles + Detail Tabs)
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
 
         # Top: BOM Component Bundle Table (8 columns, hairline)
@@ -253,7 +273,7 @@ class BomComponentQuotePanel(QWidget):
             b_hdr.resizeSection(col, width)
         self.main_splitter.addWidget(self.bom_bundle_table)
 
-        # Bottom: Detail Sub-Tabs
+        # Bottom: Detail Sub-Tabs (2 clean tabs: parts breakdown + cost charts & audit)
         self.detail_tabs = QTabWidget()
         self.detail_tabs.tabBar().setUsesScrollButtons(False)
         self.detail_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
@@ -279,6 +299,7 @@ class BomComponentQuotePanel(QWidget):
         self.bom_parts_table.verticalHeader().setVisible(False)
         self.bom_parts_table.verticalHeader().setDefaultSectionSize(28)
         self.bom_parts_table.itemChanged.connect(self._on_part_item_changed)
+        self.bom_parts_table.itemSelectionChanged.connect(self._on_part_selection_changed)
         self.bom_parts_table.cellDoubleClicked.connect(self._on_part_double_clicked)
 
         p_hdr = self.bom_parts_table.horizontalHeader()
@@ -298,34 +319,7 @@ class BomComponentQuotePanel(QWidget):
             p_hdr.resizeSection(col, width)
         self.detail_tabs.addTab(self.bom_parts_table, "组件内零件明细")
 
-        # Sub-tab 1: Commercial Quote Waterfall
-        self.waterfall_table = QTableWidget(0, 4)
-        self.waterfall_table.setHorizontalHeaderLabels([
-            "报价项目",
-            "金额 (RMB)",
-            "占比(占直接成本)",
-            "说明",
-        ])
-        self.waterfall_table.setShowGrid(False)
-        self.waterfall_table.setAlternatingRowColors(True)
-        self.waterfall_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.waterfall_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.waterfall_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.waterfall_table.verticalHeader().setVisible(False)
-        self.waterfall_table.verticalHeader().setDefaultSectionSize(28)
-
-        w_hdr = self.waterfall_table.horizontalHeader()
-        w_hdr.setStretchLastSection(False)
-        w_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        w_hdr.resizeSection(0, 260)
-        w_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        w_hdr.resizeSection(1, 136)
-        w_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        w_hdr.resizeSection(2, 118)
-        w_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.detail_tabs.addTab(self.waterfall_table, "商务报价汇总")
-
-        # Sub-tab 2: Cost Structure & Original Audit
+        # Sub-tab 1: Cost Structure & Original Audit
         audit_tab = QWidget()
         audit_lay = QVBoxLayout(audit_tab)
         audit_lay.setContentsMargins(6, 6, 6, 6)
@@ -333,7 +327,7 @@ class BomComponentQuotePanel(QWidget):
         audit_split = QSplitter(Qt.Orientation.Vertical)
         audit_split.setChildrenCollapsible(True)
         if self._cost_charts is not None:
-            self._cost_charts.setMinimumHeight(110)
+            self._cost_charts.setMinimumHeight(180)
             audit_split.addWidget(self._cost_charts)
         audit_bottom = QWidget()
         ab_lay = QVBoxLayout(audit_bottom)
@@ -347,9 +341,9 @@ class BomComponentQuotePanel(QWidget):
         if self._audit_summary_lbl is not None or self._audit_table is not None:
             audit_split.addWidget(audit_bottom)
         if audit_split.count() >= 2:
-            audit_split.setStretchFactor(0, 5)
-            audit_split.setStretchFactor(1, 4)
-            audit_split.setSizes([260, 200])
+            audit_split.setStretchFactor(0, 7)
+            audit_split.setStretchFactor(1, 3)
+            audit_split.setSizes([280, 120])
         audit_lay.addWidget(audit_split, 1)
         self.detail_tabs.addTab(audit_tab, "成本图表与校验")
 
@@ -358,13 +352,198 @@ class BomComponentQuotePanel(QWidget):
         self.main_splitter.setStretchFactor(0, 6)
         self.main_splitter.setStretchFactor(1, 4)
         self.main_splitter.setSizes([380, 220])
-        root.addWidget(self.main_splitter, 1)
+        self.h_splitter.addWidget(self.main_splitter)
+
+        # Right Pane: Auxiliary Panel (Commercial Waterfall + Quick Rates + Part Blueprint Preview)
+        self.aux_panel = QFrame()
+        self.aux_panel.setObjectName("quoteAuxPanel")
+        self.aux_panel.setMinimumWidth(300)
+        aux_lay = QVBoxLayout(self.aux_panel)
+        aux_lay.setContentsMargins(4, 4, 4, 4)
+        aux_lay.setSpacing(4)
+
+        self.aux_tabs = QTabWidget()
+        self.aux_tabs.tabBar().setUsesScrollButtons(False)
+        self.aux_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
+        self.aux_tabs.tabBar().setExpanding(False)
+
+        # Aux Tab 0: Commercial Waterfall + Quick Rate Controls
+        aux_summary_tab = QWidget()
+        as_lay = QVBoxLayout(aux_summary_tab)
+        as_lay.setContentsMargins(4, 4, 4, 4)
+        as_lay.setSpacing(6)
+
+        self.waterfall_table = QTableWidget(0, 3)
+        self.waterfall_table.setHorizontalHeaderLabels([
+            "报价项目",
+            "金额 (RMB)",
+            "占比",
+        ])
+        self.waterfall_table.setShowGrid(False)
+        self.waterfall_table.setAlternatingRowColors(True)
+        self.waterfall_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.waterfall_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.waterfall_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.waterfall_table.verticalHeader().setVisible(False)
+        self.waterfall_table.verticalHeader().setDefaultSectionSize(26)
+
+        w_hdr = self.waterfall_table.horizontalHeader()
+        w_hdr.setStretchLastSection(False)
+        w_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        w_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        w_hdr.resizeSection(1, 104)
+        w_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        w_hdr.resizeSection(2, 62)
+        as_lay.addWidget(self.waterfall_table, 1)
+
+        self.quick_rates_box = QGroupBox("快捷报价调参")
+        qr_grid = QGridLayout(self.quick_rates_box)
+        qr_grid.setContentsMargins(8, 6, 8, 6)
+        qr_grid.setHorizontalSpacing(8)
+        qr_grid.setVerticalSpacing(5)
+
+        self.sp_quick_batch = QSpinBox()
+        self.sp_quick_batch.setRange(1, 9999)
+        self.sp_quick_batch.setSuffix(" 台/套")
+        self.sp_quick_batch.setKeyboardTracking(False)
+
+        self.sp_quick_assembly_h = QDoubleSpinBox()
+        self.sp_quick_assembly_h.setRange(0.0, 5000.0)
+        self.sp_quick_assembly_h.setDecimals(1)
+        self.sp_quick_assembly_h.setSingleStep(1.0)
+        self.sp_quick_assembly_h.setSuffix(" h")
+        self.sp_quick_assembly_h.setKeyboardTracking(False)
+
+        self.sp_quick_overhead = QDoubleSpinBox()
+        self.sp_quick_overhead.setRange(0.0, 100.0)
+        self.sp_quick_overhead.setDecimals(1)
+        self.sp_quick_overhead.setSingleStep(0.5)
+        self.sp_quick_overhead.setSuffix("%")
+        self.sp_quick_overhead.setKeyboardTracking(False)
+
+        self.sp_quick_profit = QDoubleSpinBox()
+        self.sp_quick_profit.setRange(0.0, 100.0)
+        self.sp_quick_profit.setDecimals(1)
+        self.sp_quick_profit.setSingleStep(0.5)
+        self.sp_quick_profit.setSuffix("%")
+        self.sp_quick_profit.setKeyboardTracking(False)
+
+        self.sp_quick_vat = QDoubleSpinBox()
+        self.sp_quick_vat.setRange(0.0, 50.0)
+        self.sp_quick_vat.setDecimals(1)
+        self.sp_quick_vat.setSingleStep(1.0)
+        self.sp_quick_vat.setSuffix("%")
+        self.sp_quick_vat.setKeyboardTracking(False)
+
+        self.chk_quick_include_vat = QCheckBox("含税报价")
+        self.chk_quick_include_vat.setChecked(True)
+
+        qr_grid.addWidget(QLabel("生产批量"), 0, 0)
+        qr_grid.addWidget(self.sp_quick_batch, 0, 1)
+        qr_grid.addWidget(QLabel("整机装配"), 1, 0)
+        qr_grid.addWidget(self.sp_quick_assembly_h, 1, 1)
+        qr_grid.addWidget(QLabel("管理费率"), 2, 0)
+        qr_grid.addWidget(self.sp_quick_overhead, 2, 1)
+        qr_grid.addWidget(QLabel("利润率"), 3, 0)
+        qr_grid.addWidget(self.sp_quick_profit, 3, 1)
+        qr_grid.addWidget(QLabel("增值税率"), 4, 0)
+        qr_grid.addWidget(self.sp_quick_vat, 4, 1)
+        qr_grid.addWidget(self.chk_quick_include_vat, 5, 0, 1, 2)
+        qr_grid.setColumnStretch(1, 1)
+
+        for sp in (
+            self.sp_quick_batch,
+            self.sp_quick_assembly_h,
+            self.sp_quick_overhead,
+            self.sp_quick_profit,
+            self.sp_quick_vat,
+        ):
+            sp.valueChanged.connect(self._on_quick_rate_edited)
+        self.chk_quick_include_vat.toggled.connect(self._on_quick_rate_edited)
+
+        as_lay.addWidget(self.quick_rates_box, 0)
+        self.aux_tabs.addTab(aux_summary_tab, "商务汇总与调参")
+
+        # Aux Tab 1: Part Quick Preview & Blueprint Viewer
+        aux_preview_tab = QWidget()
+        ap_lay = QVBoxLayout(aux_preview_tab)
+        ap_lay.setContentsMargins(6, 6, 6, 6)
+        ap_lay.setSpacing(6)
+
+        self.lbl_aux_part_title = QLabel("请选择左侧零件")
+        title_font = QFont(self.lbl_aux_part_title.font())
+        title_font.setBold(True)
+        self.lbl_aux_part_title.setFont(title_font)
+        self.lbl_aux_part_title.setWordWrap(True)
+        ap_lay.addWidget(self.lbl_aux_part_title)
+
+        self.lbl_aux_part_meta = QLabel("点击左侧组件内零件即可查看材料、重量、蓝图与成本构成。")
+        self.lbl_aux_part_meta.setObjectName("mutedLabel")
+        self.lbl_aux_part_meta.setWordWrap(True)
+        ap_lay.addWidget(self.lbl_aux_part_meta)
+
+        self.aux_blueprint_viewer = BlueprintViewerWidget(
+            compact_toolbar=True,
+            empty_hint="暂无蓝图预览",
+            palette=self._palette,
+        )
+        self.aux_blueprint_viewer.setMinimumHeight(180)
+        ap_lay.addWidget(self.aux_blueprint_viewer, 1)
+
+        self.lbl_aux_part_cost = QLabel("")
+        self.lbl_aux_part_cost.setWordWrap(True)
+        ap_lay.addWidget(self.lbl_aux_part_cost)
+
+        self.btn_aux_edit_process = QPushButton("在工艺页编辑此零件")
+        self.btn_aux_edit_process.setProperty("compact", "true")
+        self.btn_aux_edit_process.setFixedHeight(28)
+        self.btn_aux_edit_process.setEnabled(False)
+        self.btn_aux_edit_process.clicked.connect(self._on_aux_edit_process_clicked)
+        ap_lay.addWidget(self.btn_aux_edit_process)
+
+        self.aux_tabs.addTab(aux_preview_tab, "零件快览与蓝图")
+        self.aux_tabs.currentChanged.connect(self._on_aux_tab_changed)
+
+        aux_lay.addWidget(self.aux_tabs, 1)
+        self.h_splitter.addWidget(self.aux_panel)
+
+        self.h_splitter.setStretchFactor(0, 7)
+        self.h_splitter.setStretchFactor(1, 3)
+        self.h_splitter.setSizes([860, 420])
+        root.addWidget(self.h_splitter, 1)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
     def set_compact_header_mode(self, compact: bool) -> None:
         self.action_bar.setVisible(not bool(compact))
+
+    def set_aux_panel_visible(self, visible: bool) -> None:
+        """Show or hide the right-side auxiliary panel and rebalance horizontal splitter sizes."""
+        flag = bool(visible)
+        changed = (not self.aux_panel.isHidden()) != flag
+        self.aux_panel.setVisible(flag)
+        if flag:
+            total_w = self.h_splitter.width()
+            if total_w <= 0:
+                total_w = sum(self.h_splitter.sizes())
+            if total_w >= 1100:
+                aux_w = 420
+                self.h_splitter.setSizes([max(500, total_w - aux_w), aux_w])
+            elif total_w >= 620:
+                aux_w = max(300, min(420, int(round(total_w * 0.33))))
+                self.h_splitter.setSizes([max(280, total_w - aux_w), aux_w])
+            else:
+                self.h_splitter.setSizes([860, 420])
+        if changed:
+            self.aux_visibility_changed.emit(flag)
+        if flag and self._aux_preview_image_dirty and self.aux_tabs.currentIndex() == 1:
+            self._update_aux_part_preview()
+
+    def is_aux_panel_visible(self) -> bool:
+        """Return True when the right-side auxiliary panel is not hidden."""
+        return not self.aux_panel.isHidden()
+
     def included_module_names(self) -> List[str]:
         """Return sorted module names that currently have at least one included part."""
         names: List[str] = []
@@ -423,6 +602,14 @@ class BomComponentQuotePanel(QWidget):
         self.bom_bundle_table.setStyleSheet(bundle_qss)
         self.bom_parts_table.setStyleSheet(table_qss)
         self.waterfall_table.setStyleSheet(table_qss)
+        self.aux_panel.setStyleSheet(
+            f"QFrame#quoteAuxPanel {{"
+            f"  background-color: {palette.surface_bg};"
+            f"  border: 1px solid {palette.border};"
+            f"  border-radius: 6px;"
+            f"}}"
+        )
+        self.aux_blueprint_viewer.apply_theme(palette)
         if self._audit_table is not None:
             self._audit_table.setStyleSheet(table_qss)
         if self._result is not None:
@@ -443,6 +630,22 @@ class BomComponentQuotePanel(QWidget):
         self._render_bundle_table(res)
         self._render_selected_module_parts(res)
         self._render_waterfall_table(res)
+        self._sync_quick_rates_from_result(res)
+
+    def _sync_quick_rates_from_result(self, res: ProjectAnalysisResult) -> None:
+        rates = res.rates
+        self._syncing_quick_rates = True
+        try:
+            self.sp_quick_batch.setValue(max(1, min(9999, int(rates.batch_sets))))
+            self.sp_quick_assembly_h.setValue(
+                max(0.0, min(5000.0, float(rates.final_assembly_hours_per_set)))
+            )
+            self.sp_quick_overhead.setValue(max(0.0, min(100.0, float(rates.overhead_pct))))
+            self.sp_quick_profit.setValue(max(0.0, min(100.0, float(rates.profit_pct))))
+            self.sp_quick_vat.setValue(max(0.0, min(50.0, float(rates.vat_pct))))
+            self.chk_quick_include_vat.setChecked(bool(rates.include_vat))
+        finally:
+            self._syncing_quick_rates = False
 
     def _render_kpis(self, res: ProjectAnalysisResult) -> None:
         vat_tag = "含税" if res.rates.include_vat else "未税"
@@ -620,6 +823,7 @@ class BomComponentQuotePanel(QWidget):
                 self.detail_tabs.setTabText(0, "组件内零件明细")
 
             self.bom_parts_table.setRowCount(len(parts))
+            select_part_row = -1
             for r, p in enumerate(parts):
                 chk_item = QTableWidgetItem()
                 chk_item.setFlags(
@@ -660,8 +864,23 @@ class BomComponentQuotePanel(QWidget):
                         cell.setFont(font)
                         cell.setForeground(QColor(pal.text_disabled))
                         cell.setToolTip("当前方案不计入总成本（双击可跳转至工艺明细）")
+
+                if p.drawing_no == self._selected_part_dno:
+                    select_part_row = r
+
+            if select_part_row < 0 and parts:
+                select_part_row = 0
+                self._selected_part_dno = parts[0].drawing_no
+            elif not parts:
+                self._selected_part_dno = None
+
+            if select_part_row >= 0:
+                self.bom_parts_table.selectRow(select_part_row)
+            else:
+                self.bom_parts_table.clearSelection()
         finally:
             self._updating_tables = False
+        self._update_aux_part_preview()
 
     def _render_waterfall_table(self, res: ProjectAnalysisResult) -> None:
         pal = self._palette
@@ -755,9 +974,10 @@ class BomComponentQuotePanel(QWidget):
                 it_amt = _NumericItem(f"¥{amount:,.2f}", amount)
                 it_pct = QTableWidgetItem(pct_txt)
                 it_pct.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                it_note = QTableWidgetItem(note)
+                tip = f"{label}: ¥{amount:,.2f}\n说明：{note}"
 
-                for col_i, item in enumerate((it_lbl, it_amt, it_pct, it_note)):
+                for col_i, item in enumerate((it_lbl, it_amt, it_pct)):
+                    item.setToolTip(tip)
                     if kind == "grand":
                         f = QFont(item.font())
                         f.setBold(True)
@@ -834,6 +1054,119 @@ class BomComponentQuotePanel(QWidget):
                 else None
             ),
         )
+
+    def _on_part_selection_changed(self) -> None:
+        if self._updating_tables or self._result is None:
+            return
+        row = self.bom_parts_table.currentRow()
+        if row < 0:
+            self._selected_part_dno = None
+            self._update_aux_part_preview()
+            return
+        it = self.bom_parts_table.item(row, 1)
+        if it is None:
+            return
+        dno = str(it.data(Qt.ItemDataRole.UserRole) or it.text()).strip()
+        if dno == self._selected_part_dno:
+            return
+        self._selected_part_dno = dno or None
+        self._update_aux_part_preview()
+
+    def _find_selected_part(self) -> Optional[PartItem]:
+        if self._result is None or not self._selected_part_dno:
+            return None
+        for p in self._grouped_parts.get(self._selected_module or "", []):
+            if p.drawing_no == self._selected_part_dno:
+                return p
+        for p in self._result.parts:
+            if p.drawing_no == self._selected_part_dno:
+                return p
+        return None
+
+    def _is_aux_preview_image_visible(self) -> bool:
+        return self.is_aux_panel_visible() and self.aux_tabs.currentIndex() == 1
+
+    def _on_aux_tab_changed(self, idx: int) -> None:
+        if idx == 1 and self._aux_preview_image_dirty and self.is_aux_panel_visible():
+            self._update_aux_part_preview()
+
+    def _resolve_blueprint_for_part(self, part: PartItem) -> Optional[Path]:
+        if self._blueprint_resolver is not None:
+            return self._blueprint_resolver(part)
+        raw = str(part.upright_image or part.blueprint_path or "").strip()
+        if not is_safe_blueprint_file(raw):
+            return None
+        try:
+            return Path(raw).resolve()
+        except OSError:
+            return None
+
+    def _update_aux_part_preview(self) -> None:
+        part = self._find_selected_part()
+        if part is None or self._result is None:
+            self._preview_part_dno = None
+            self._aux_preview_image_dirty = False
+            self.lbl_aux_part_title.setText("请选择左侧零件")
+            self.lbl_aux_part_meta.setText("点击左侧组件内零件即可查看材料、重量、蓝图与成本构成。")
+            self.lbl_aux_part_cost.setText("")
+            self.btn_aux_edit_process.setEnabled(False)
+            if self.aux_blueprint_viewer.current_image_path() or self.aux_blueprint_viewer.has_image():
+                self.aux_blueprint_viewer.set_image(None, title="", rotation_deg=0)
+            return
+
+        batch_sets = max(1, self._result.rates.batch_sets)
+        tot_qty = part.qty * batch_sets
+        inc_txt = "计入报价" if part.included_in_cost else "已移出报价"
+        self.lbl_aux_part_title.setText(f"{part.drawing_no} — {part.name}")
+        self.lbl_aux_part_meta.setText(
+            f"材料: {part.material or '-'}  |  数量: {tot_qty} 件 ({part.qty}件/套)  |  "
+            f"单重: {part.effective_weight_kg:.2f} kg  |  状态: {inc_txt}"
+        )
+
+        mach_weld = part.machining_cost + part.welding_cost
+        ht_sf = part.heat_treat_cost + part.surface_treat_cost
+        route_txt = part.route_summary or "待配置工序"
+        self.lbl_aux_part_cost.setText(
+            f"材料 ¥{part.material_cost:,.2f}  |  加工/铆焊 ¥{mach_weld:,.2f}  |  "
+            f"热/表 ¥{ht_sf:,.2f}  |  小计 ¥{part.batch_cost:,.2f}\n"
+            f"路线: {route_txt}"
+        )
+        self.btn_aux_edit_process.setEnabled(True)
+
+        if not self._is_aux_preview_image_visible():
+            self._aux_preview_image_dirty = True
+            return
+
+        bp_path = self._resolve_blueprint_for_part(part)
+        new_img_str = str(bp_path) if bp_path is not None else ""
+        same_part_same_img = (
+            self._preview_part_dno == part.drawing_no
+            and new_img_str == self.aux_blueprint_viewer.current_image_path()
+        )
+        self._preview_part_dno = part.drawing_no
+        self._aux_preview_image_dirty = False
+        if not same_part_same_img:
+            self.aux_blueprint_viewer.set_image(
+                new_img_str or None,
+                title=f"{part.drawing_no} {part.name}",
+                rotation_deg=0,
+            )
+
+    def _on_aux_edit_process_clicked(self) -> None:
+        if self._selected_part_dno:
+            self.jump_to_part_requested.emit(self._selected_part_dno)
+
+    def _on_quick_rate_edited(self) -> None:
+        if self._syncing_quick_rates:
+            return
+        self.quick_quote_rates_changed.emit({
+            "batch_sets": int(self.sp_quick_batch.value()),
+            "overhead_pct": float(self.sp_quick_overhead.value()),
+            "profit_pct": float(self.sp_quick_profit.value()),
+            "vat_pct": float(self.sp_quick_vat.value()),
+            "include_vat": bool(self.chk_quick_include_vat.isChecked()),
+            "final_assembly_hours_per_set": float(self.sp_quick_assembly_h.value()),
+        })
 
     def _on_part_double_clicked(self, row: int, _col: int) -> None:
         it = self.bom_parts_table.item(row, 1)

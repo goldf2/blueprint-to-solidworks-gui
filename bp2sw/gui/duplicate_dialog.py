@@ -44,6 +44,7 @@ from ..dedup import (
     DuplicateReport,
     RestoreQuarantineReport,
     list_quarantine_batches,
+    list_trash_batches,
     restore_quarantine_batch,
 )
 from ..platform_utils import open_path_in_os
@@ -618,6 +619,7 @@ class QuarantineRestoreDialog(QDialog):
         batches: Sequence[Dict[str, Any]],
         *,
         quarantine_root: Optional[Path | str] = None,
+        legacy_quarantine_root: Optional[Path | str] = None,
         open_folder_cb: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
         palette: Optional[ThemePalette] = None,
@@ -629,10 +631,15 @@ class QuarantineRestoreDialog(QDialog):
             if quarantine_root is not None and str(quarantine_root).strip()
             else None
         )
+        self._legacy_quarantine_root: Optional[Path] = (
+            Path(str(legacy_quarantine_root).strip())
+            if legacy_quarantine_root is not None and str(legacy_quarantine_root).strip()
+            else None
+        )
         self._open_folder_cb = open_folder_cb
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
 
-        self.setWindowTitle("还原重复文件隔离批次")
+        self.setWindowTitle("还原回收站 / 历史隔离批次")
         self.resize(740, 400)
         self._build_ui()
 
@@ -642,7 +649,7 @@ class QuarantineRestoreDialog(QDialog):
         root.setSpacing(10)
 
         banner = QLabel(
-            "请选择要还原的隔离批次。还原时将把文件移回原始路径；"
+            "请选择要还原的回收站或历史隔离批次。还原时将把文件移回原始路径并重建已清理的空目录；"
             "若原始位置已存在同名文件，将自动跳过绝不覆盖。"
         )
         banner.setObjectName("infoBanner")
@@ -683,7 +690,7 @@ class QuarantineRestoreDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self.btn_open_dir = QPushButton("打开隔离区目录")
+        self.btn_open_dir = QPushButton("打开回收站目录")
         self.btn_open_dir.setIconSize(QSize(14, 14))
         self.btn_open_dir.setIcon(
             make_icon("folder-open", pal.text_secondary, disabled_color=pal.text_disabled, size=14)
@@ -719,8 +726,8 @@ class QuarantineRestoreDialog(QDialog):
         if not self._quarantine_root.exists():
             QMessageBox.information(
                 self,
-                "重复文件隔离区",
-                f"隔离区目录尚未创建：\n{self._quarantine_root}",
+                "回收站",
+                f"回收站目录尚未创建：\n{self._quarantine_root}",
             )
             return
         if callable(self._open_folder_cb):
@@ -729,7 +736,7 @@ class QuarantineRestoreDialog(QDialog):
             try:
                 open_path_in_os(self._quarantine_root)
             except OSError as exc:
-                QMessageBox.warning(self, "无法打开目录", f"无法打开隔离区目录：\n{self._quarantine_root}\n\n{exc}")
+                QMessageBox.warning(self, "无法打开目录", f"无法打开回收站目录：\n{self._quarantine_root}\n\n{exc}")
 
     def _sync_btn(self) -> None:
         self.btn_restore.setEnabled(self.selected_batch() is not None)
@@ -748,16 +755,20 @@ def prompt_and_restore_quarantine_batch(
     parent: Optional[QWidget],
     quarantine_root: Path | str,
     *,
+    legacy_quarantine_root: Optional[Path | str] = None,
     palette: Optional[ThemePalette] = None,
     open_folder_cb: Optional[Callable[[str], None]] = None,
 ) -> Optional[RestoreQuarantineReport]:
-    """Prompt the user to pick a quarantine batch and restore its files safely."""
-    batches = list_quarantine_batches(quarantine_root)
+    """Prompt the user to pick a trash/quarantine batch and restore its files safely."""
+    batches = list_trash_batches(
+        quarantine_root,
+        legacy_quarantine_root=legacy_quarantine_root,
+    )
     if not batches:
         QMessageBox.information(
             parent,
-            "还原隔离批次",
-            f"隔离区当前暂无可还原的隔离批次。\n\n隔离区路径：{quarantine_root}",
+            "还原回收站批次",
+            f"回收站当前暂无可还原的批次。\n\n回收站路径：{quarantine_root}",
         )
         return None
 
@@ -806,6 +817,7 @@ class DuplicateCheckDialog(QDialog):
         *,
         disk_model_report: Optional[DiskModelDuplicateReport] = None,
         quarantine_root: Optional[Path | str] = None,
+        legacy_quarantine_root: Optional[Path | str] = None,
         open_folder_cb: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(parent)
@@ -854,6 +866,11 @@ class DuplicateCheckDialog(QDialog):
         self._quarantine_root: Optional[Path] = (
             Path(str(quarantine_root).strip())
             if quarantine_root is not None and str(quarantine_root).strip()
+            else None
+        )
+        self._legacy_quarantine_root: Optional[Path] = (
+            Path(str(legacy_quarantine_root).strip())
+            if legacy_quarantine_root is not None and str(legacy_quarantine_root).strip()
             else None
         )
         self._workspace_dir: Optional[Path] = (
@@ -994,17 +1011,17 @@ class DuplicateCheckDialog(QDialog):
         t1_lay.addLayout(act_row_1)
 
         # Reversible quarantine group box
-        self.grp_quarantine = QGroupBox("隔离重复文件（移入隔离区·可一键还原）")
+        self.grp_quarantine = QGroupBox("移入回收站（可还原）")
         q_lay = QVBoxLayout(self.grp_quarantine)
         q_lay.setSpacing(6)
 
         q_row_1 = QHBoxLayout()
         q_row_1.setSpacing(16)
-        self.chk_iso_sources = QCheckBox("隔离重复的原始图纸文件")
+        self.chk_iso_sources = QCheckBox("移除重复的原始图纸文件")
         self.chk_iso_sources.setChecked(True)
         self.chk_iso_sources.toggled.connect(self._sync_action_states)
 
-        self.chk_iso_remove_tasks = QCheckBox("隔离后同时从任务列表移除重复副本")
+        self.chk_iso_remove_tasks = QCheckBox("移入回收站后同时从任务列表移除重复副本")
         self.chk_iso_remove_tasks.setChecked(True)
 
         q_row_1.addWidget(self.chk_iso_sources)
@@ -1015,19 +1032,19 @@ class DuplicateCheckDialog(QDialog):
         q_row_2 = QHBoxLayout()
         q_row_2.setSpacing(12)
         self.chk_iso_models = QCheckBox(
-            "隔离已重复创建的 3D 模型与工程图 (.SLDPRT/.STEP/.SLDDRW/.pdf/.dwg)"
+            "移除已重复创建的 3D 模型与工程图 (.SLDPRT/.STEP/.SLDDRW/.pdf/.dwg)"
         )
         self.chk_iso_models.setChecked(True)
         self.chk_iso_models.toggled.connect(self._sync_action_states)
 
-        self.btn_quarantine_duplicates = QPushButton("移入隔离区 (可还原)")
+        self.btn_quarantine_duplicates = QPushButton("移入回收站 (可还原)")
         self.btn_quarantine_duplicates.setObjectName("primaryBtn")
         self.btn_quarantine_duplicates.setIconSize(QSize(14, 14))
         self.btn_quarantine_duplicates.setIcon(
-            make_icon("package", "#ffffff", disabled_color=pal.text_disabled, size=14)
+            make_icon("trash", "#ffffff", disabled_color=pal.text_disabled, size=14)
         )
         self.btn_quarantine_duplicates.setToolTip(
-            "将重复副本对应的原始图纸和/或已生成的 3D 模型与工程图安全移入隔离区（严格保护主本及共享文件，支持一键还原）"
+            "将重复副本对应的原始图纸和/或已生成的 3D 模型与工程图安全移入回收站（严格保护主本及共享文件，自动清理空目录，支持一键还原）"
         )
         self.btn_quarantine_duplicates.clicked.connect(
             lambda: self._choose_action("quarantine_duplicates")
@@ -1106,22 +1123,22 @@ class DuplicateCheckDialog(QDialog):
         disk_act_row = QHBoxLayout()
         disk_act_row.setSpacing(8)
         q_hint_text = (
-            f"隔离区目录：{self._quarantine_root}"
+            f"回收站目录：{self._quarantine_root}"
             if self._quarantine_root is not None
-            else "隔离区目录将在执行隔离时自动创建"
+            else "回收站目录将在首次移入时自动创建"
         )
         self.lbl_disk_quarantine_hint = QLabel(q_hint_text)
         self.lbl_disk_quarantine_hint.setObjectName("mutedLabel")
         self.lbl_disk_quarantine_hint.setWordWrap(True)
 
-        self.btn_quarantine_disk_models = QPushButton("隔离重复 3D 模型与工程图 (移入隔离区)")
+        self.btn_quarantine_disk_models = QPushButton("移入回收站 (可还原)")
         self.btn_quarantine_disk_models.setObjectName("primaryBtn")
         self.btn_quarantine_disk_models.setIconSize(QSize(14, 14))
         self.btn_quarantine_disk_models.setIcon(
-            make_icon("package", "#ffffff", disabled_color=pal.text_disabled, size=14)
+            make_icon("trash", "#ffffff", disabled_color=pal.text_disabled, size=14)
         )
         self.btn_quarantine_disk_models.setToolTip(
-            "将各组除保留模型以外的重复 3D 模型与工程图文件移入隔离区，随时可一键还原"
+            "将各组除保留模型以外的重复 3D 模型与工程图文件移入回收站，自动清理空目录，随时可一键还原"
         )
         self.btn_quarantine_disk_models.clicked.connect(
             lambda: self._choose_action("quarantine_disk_models")
@@ -1152,20 +1169,20 @@ class DuplicateCheckDialog(QDialog):
         self.btn_filter_in_main.setToolTip("关闭对话框并在主任务列表中切换到「疑似重复图纸」视图")
         self.btn_filter_in_main.clicked.connect(lambda: self._choose_action("filter_in_main"))
 
-        self.btn_open_quarantine = QPushButton("打开隔离区目录")
+        self.btn_open_quarantine = QPushButton("打开回收站目录")
         self.btn_open_quarantine.setIconSize(QSize(14, 14))
         self.btn_open_quarantine.setIcon(
             make_icon("folder-open", pal.text_secondary, disabled_color=pal.text_disabled, size=14)
         )
-        self.btn_open_quarantine.setToolTip("在系统文件资源管理器中打开重复文件隔离区目录")
+        self.btn_open_quarantine.setToolTip("在系统文件资源管理器中打开回收站目录")
         self.btn_open_quarantine.clicked.connect(self._on_open_quarantine_clicked)
 
-        self.btn_restore_quarantine = QPushButton("还原隔离批次...")
+        self.btn_restore_quarantine = QPushButton("还原回收站批次...")
         self.btn_restore_quarantine.setIconSize(QSize(14, 14))
         self.btn_restore_quarantine.setIcon(
             make_icon("rotate-ccw", pal.text_secondary, disabled_color=pal.text_disabled, size=14)
         )
-        self.btn_restore_quarantine.setToolTip("选择历史隔离批次并将已隔离的文件还原回原始路径")
+        self.btn_restore_quarantine.setToolTip("选择回收站或历史隔离批次并将文件还原回原始路径")
         self.btn_restore_quarantine.clicked.connect(self._on_restore_quarantine_clicked)
 
         self.btn_close = QPushButton("关闭")
@@ -1290,13 +1307,16 @@ class DuplicateCheckDialog(QDialog):
         self.btn_restore_quarantine.setEnabled(has_q_root)
 
         if has_q_root and self._quarantine_root is not None:
-            batches = list_quarantine_batches(self._quarantine_root)
+            batches = list_trash_batches(
+                self._quarantine_root,
+                legacy_quarantine_root=self._legacy_quarantine_root,
+            )
             if batches:
                 self.btn_restore_quarantine.setToolTip(
-                    f"当前隔离区共有 {len(batches)} 个历史批次可查看或还原"
+                    f"当前回收站/历史隔离区共有 {len(batches)} 个批次可查看或还原"
                 )
             else:
-                self.btn_restore_quarantine.setToolTip("当前隔离区暂无历史批次")
+                self.btn_restore_quarantine.setToolTip("当前回收站暂无历史批次")
 
     # ------------------------------------------------------------------
     # Tab 1 Tree Rendering & Interaction
@@ -1792,8 +1812,8 @@ class DuplicateCheckDialog(QDialog):
         if not self._quarantine_root.exists():
             QMessageBox.information(
                 self,
-                "重复文件隔离区",
-                f"当前尚未产生隔离文件，隔离区目录将在首次隔离后自动创建：\n{self._quarantine_root}",
+                "回收站",
+                f"当前尚未产生回收站文件，回收站目录将在首次移入后自动创建：\n{self._quarantine_root}",
             )
             return
         if callable(self._open_folder_cb):
@@ -1805,7 +1825,7 @@ class DuplicateCheckDialog(QDialog):
                 QMessageBox.warning(
                     self,
                     "无法打开目录",
-                    f"无法打开隔离区目录：\n{self._quarantine_root}\n\n{exc}",
+                    f"无法打开回收站目录：\n{self._quarantine_root}\n\n{exc}",
                 )
 
     def _on_restore_quarantine_clicked(self) -> None:
@@ -1814,6 +1834,7 @@ class DuplicateCheckDialog(QDialog):
         res = prompt_and_restore_quarantine_batch(
             self,
             self._quarantine_root,
+            legacy_quarantine_root=self._legacy_quarantine_root,
             palette=self._palette,
             open_folder_cb=self._open_folder_cb,
         )

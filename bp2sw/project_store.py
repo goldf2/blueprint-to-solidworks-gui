@@ -52,6 +52,7 @@ EXCLUDED_SOURCES_SUBDIR: str = "00_原始图纸_Sources"
 EXCLUDED_ARTIFACTS_SUBDIR: str = "01_已停用模型与工程图_Artifacts"
 EXCLUDED_MANIFEST_NAME: str = "excluded_manifest.json"
 QUARANTINE_DIR_NAME: str = "99_重复隔离区_Quarantine"
+TRASH_DIR_NAME: str = "99_回收站_Trash"
 
 STANDARD_PACKAGE_SUBDIRS: Tuple[str, ...] = (
     SOURCES_DIR_NAME,
@@ -191,6 +192,8 @@ INTERNAL_CACHE_DIR_NAMES: FrozenSet[str] = frozenset(
         EXCLUDED_DIR_NAME.lower(),
         QUARANTINE_DIR_NAME.lower(),
         "_重复隔离区_quarantine",
+        TRASH_DIR_NAME.lower(),
+        "_回收站_trash",
     }
 )
 
@@ -826,6 +829,10 @@ class EquipmentProjectPackage:
     @property
     def quarantine_dir(self) -> Path:
         return self.root / QUARANTINE_DIR_NAME
+
+    @property
+    def trash_dir(self) -> Path:
+        return self.root / TRASH_DIR_NAME
 
     def is_package_mode(self) -> bool:
         """Return True when this store points to an open, valid `.bp2sw` package directory."""
@@ -2269,7 +2276,8 @@ class EquipmentProjectPackage:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if self._has_link_component_in_pkg(dst.parent):
             raise ProjectStoreError(f"目标目录含符号链接或联接点，拒绝写入：{dst.parent}")
-        dst_res = dst.resolve()
+        dst_parent_res = dst.parent.resolve()
+        dst_res = dst_parent_res / dst.name
         if not dst_res.is_relative_to(base_res) or dst_res == base_res:
             raise ProjectStoreError(f"拒绝移动到项目包之外：{dst}")
         try:
@@ -2859,6 +2867,1168 @@ class EquipmentProjectPackage:
         if summary["error_count"] or summary["collision_count"]:
             summary["status"] = "partial" if (summary["moved_count"] or summary["restored_count"]) else "error"
         return summary
+
+    # ------------------------------------------------------------------
+    # Synced In-App File & Folder Management (Sources + Parts + Drawings + DB)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_rel_folder(raw_folder: str, *, allow_root: bool = False) -> str:
+        """Validate a POSIX relative folder path inside Sources/Parts/Drawings without traversal or reserved names."""
+        raw = str(raw_folder or "")
+        if "\x00" in raw:
+            raise ProjectStoreError("文件夹名称包含非法空字节。")
+        normalized = raw.replace("\\", "/").strip()
+        if not normalized or normalized == "/":
+            if allow_root:
+                return ""
+            raise ProjectStoreError("文件夹名称不能为空。")
+        if _DRIVE_PREFIX_RE.match(normalized) or normalized.startswith("/"):
+            raise ProjectStoreError(f"拒绝使用绝对路径或盘符：{raw_folder}")
+        if ":" in normalized:
+            raise ProjectStoreError(f"文件夹路径不能包含 ':'：{raw_folder}")
+        parts: List[str] = []
+        for seg in normalized.split("/"):
+            if seg == "":
+                continue
+            if seg in (".", ".."):
+                raise ProjectStoreError(f"文件夹路径不能包含 '.' 或 '..'：{raw_folder}")
+            if _UNSAFE_FILENAME_RE.search(seg):
+                raise ProjectStoreError(f"文件夹名称包含非法字符：{seg}")
+            if seg.endswith(".") or seg.endswith(" "):
+                raise ProjectStoreError(f"文件夹名称不能以点或空格结尾：{seg}")
+            stem = seg.split(".", 1)[0].strip().upper()
+            if seg.upper() in _WINDOWS_RESERVED_NAMES or stem in _WINDOWS_RESERVED_NAMES:
+                raise ProjectStoreError(f"文件夹名称不能使用系统保留名：{seg}")
+            parts.append(seg)
+        if not parts:
+            if allow_root:
+                return ""
+            raise ProjectStoreError("文件夹名称不能为空。")
+        return "/".join(parts)
+
+    @staticmethod
+    def _validate_new_source_filename(raw_name: str, orig_suffix: str) -> str:
+        """Validate a renamed source filename (no path separators, reserved names, or bad chars)."""
+        raw = str(raw_name or "")
+        if "\x00" in raw:
+            raise ProjectStoreError("文件名包含非法空字节。")
+        cleaned = raw.strip()
+        if not cleaned or cleaned in (".", ".."):
+            raise ProjectStoreError("新文件名不能为空。")
+        if "/" in cleaned or "\\" in cleaned or ":" in cleaned:
+            raise ProjectStoreError("新文件名不能包含路径分隔符或 ':'。")
+        if _UNSAFE_FILENAME_RE.search(cleaned):
+            raise ProjectStoreError("新文件名包含非法字符。")
+        if cleaned.endswith(".") or cleaned.endswith(" "):
+            raise ProjectStoreError("新文件名不能以点或空格结尾。")
+        if orig_suffix and not Path(cleaned).suffix:
+            cleaned = f"{cleaned}{orig_suffix}"
+        stem, _ext = os.path.splitext(cleaned)
+        if not stem or stem in (".", "..") or stem.endswith(".") or stem.endswith(" "):
+            raise ProjectStoreError(f"新文件名无效：{raw_name}")
+        if stem.upper() in _WINDOWS_RESERVED_NAMES or cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+            raise ProjectStoreError(f"文件名不能使用系统保留名：{raw_name}")
+        return cleaned
+
+    @staticmethod
+    def _matches_folder_prefix(value: str, folder_rel: str) -> bool:
+        val = str(value or "").replace("\\", "/").strip("/")
+        target = str(folder_rel or "").replace("\\", "/").strip("/")
+        if not val or not target:
+            return False
+        vl = val.lower()
+        tl = target.lower()
+        return vl == tl or vl.startswith(tl + "/")
+
+    @staticmethod
+    def _replace_folder_prefix(value: str, old_rel: str, new_rel: str) -> str:
+        val = str(value or "").replace("\\", "/").strip("/")
+        old_clean = str(old_rel or "").replace("\\", "/").strip("/")
+        new_clean = str(new_rel or "").replace("\\", "/").strip("/")
+        if not val or not old_clean:
+            return val
+        vl = val.lower()
+        ol = old_clean.lower()
+        if vl == ol:
+            return new_clean
+        if vl.startswith(ol + "/"):
+            tail = val[len(old_clean) + 1 :]
+            return f"{new_clean}/{tail}" if new_clean else tail
+        return val
+
+    def _collect_protected_norms_excluding(
+        self,
+        excluded_task_ids: Set[str],
+        all_tasks: Sequence[TaskRecord],
+    ) -> Set[str]:
+        protected: Set[str] = set()
+        for other in all_tasks:
+            if other.task_id in excluded_task_ids:
+                continue
+            for attr in _ALL_TASK_PATH_ATTRS:
+                raw = (getattr(other, attr, "") or "").strip()
+                if not raw:
+                    continue
+                protected.add(_norm_path_key(raw))
+                try:
+                    protected.add(os.path.normcase(str(Path(raw).resolve())))
+                except (OSError, ValueError):
+                    continue
+        return protected
+
+    def _prune_empty_subdirs_under(self, base_dir: Path, start_dirs: Sequence[Path]) -> List[str]:
+        """Remove empty subdirectories strictly below `base_dir` without following symlinks."""
+        removed: List[str] = []
+        removed_keys: Set[str] = set()
+        if not base_dir.is_dir() or self._has_link_component_in_pkg(base_dir):
+            return removed
+        base_res = base_dir.resolve()
+        base_key = os.path.normcase(str(base_res))
+        unique_starts: List[Path] = []
+        seen_starts: Set[str] = set()
+        for d in start_dirs:
+            try:
+                d_res = d.resolve()
+            except (OSError, ValueError):
+                continue
+            dk = os.path.normcase(str(d_res))
+            if dk not in seen_starts:
+                seen_starts.add(dk)
+                unique_starts.append(d_res)
+        unique_starts.sort(key=lambda p: len(p.parts), reverse=True)
+        for start in unique_starts:
+            cur = start
+            while True:
+                if cur == cur.parent:
+                    break
+                cur_key = os.path.normcase(str(cur))
+                if cur_key == base_key or not cur.is_relative_to(base_res):
+                    break
+                if cur_key in removed_keys:
+                    cur = cur.parent
+                    continue
+                if self._has_link_component_in_pkg(cur):
+                    break
+                if not cur.is_dir():
+                    cur = cur.parent
+                    continue
+                try:
+                    if any(cur.iterdir()):
+                        break
+                    cur.rmdir()
+                    removed.append(str(cur))
+                    removed_keys.add(cur_key)
+                except OSError:
+                    break
+                cur = cur.parent
+        return removed
+
+    def _rel_under_dir(self, path_str: str, base_dir: Path) -> Optional[Path]:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if self._has_link_component_in_pkg(p):
+            return None
+        try:
+            p_res = p.resolve()
+            b_res = base_dir.resolve()
+            if p_res.is_relative_to(b_res) and p_res != b_res:
+                return p_res.relative_to(b_res)
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def list_source_folders(self, tasks: Sequence[TaskRecord] = ()) -> List[str]:
+        """List relative POSIX folders under `00_原始图纸_Sources/` (plus referenced group folders)."""
+        found: Dict[str, str] = {}
+        if self.sources_dir.is_dir() and not self._has_link_component_in_pkg(self.sources_dir):
+            base_res = self.sources_dir.resolve()
+            for cur_dir, dirnames, _filenames in os.walk(base_res, followlinks=False):
+                cur_p = Path(cur_dir)
+                kept: List[str] = []
+                for dn in sorted(dirnames):
+                    if not dn or dn.startswith("."):
+                        continue
+                    sub_p = cur_p / dn
+                    if _is_link_or_reparse_point(sub_p):
+                        continue
+                    kept.append(dn)
+                    rel = sub_p.relative_to(base_res).as_posix()
+                    found.setdefault(rel.lower(), rel)
+                dirnames[:] = kept
+        for t in tasks:
+            src_rel = self._rel_under_dir(t.source_path or t.image_path, self.sources_dir)
+            if src_rel is not None and len(src_rel.parts) > 1:
+                parent_rel = src_rel.parent.as_posix()
+                parts = parent_rel.split("/")
+                for idx in range(1, len(parts) + 1):
+                    prefix = "/".join(parts[:idx])
+                    found.setdefault(prefix.lower(), prefix)
+        return sorted(found.values(), key=lambda s: s.lower())
+
+    def create_source_folder(self, rel_folder: str) -> str:
+        """Create a validated relative folder inside `00_原始图纸_Sources/` and return its POSIX path."""
+        clean = self._validate_rel_folder(rel_folder, allow_root=False)
+        with self._file_io_lock:
+            target = _safe_target_in_dir(self.sources_dir, clean)
+            if self._has_link_component_in_pkg(target.parent) or _is_link_or_reparse_point(target):
+                raise ProjectStoreError(f"目标路径包含符号链接或联接点：{clean}")
+            if target.exists() and not target.is_dir():
+                raise ProjectStoreError(f"同名文件已存在，无法创建文件夹：{clean}")
+            target.mkdir(parents=True, exist_ok=True)
+            return clean
+
+    def _plan_dir_tree_moves(
+        self,
+        base_dir: Path,
+        old_rel: str,
+        new_rel: str,
+        protected_norms: Set[str],
+        moved_src_keys: Set[str],
+        plan: List[Tuple[Path, Path]],
+        skipped_shared: List[str],
+    ) -> Tuple[List[Path], Optional[str]]:
+        """Collect non-shared file moves from `base_dir/old_rel` -> `base_dir/new_rel`."""
+        src_dir = _safe_target_in_dir(base_dir, old_rel)
+        dst_dir = _safe_target_in_dir(base_dir, new_rel)
+        prune_candidates: List[Path] = []
+        if not src_dir.exists():
+            return prune_candidates, None
+        if not src_dir.is_dir():
+            return prune_candidates, f"源路径不是文件夹：{src_dir}"
+        if self._has_link_component_in_pkg(src_dir):
+            return prune_candidates, f"源文件夹含符号链接或联接点：{src_dir}"
+        if dst_dir.exists() and not dst_dir.is_dir():
+            return prune_candidates, f"目标位置已存在同名文件：{dst_dir}"
+        if dst_dir.exists() and self._has_link_component_in_pkg(dst_dir):
+            return prune_candidates, f"目标文件夹含符号链接或联接点：{dst_dir}"
+
+        for cur_dir, dirnames, filenames in os.walk(src_dir, followlinks=False):
+            cur_p = Path(cur_dir)
+            if self._has_link_component_in_pkg(cur_p):
+                return prune_candidates, f"源文件夹包含符号链接或联接点：{cur_p}"
+            kept_dirs: List[str] = []
+            for dn in sorted(dirnames):
+                child = cur_p / dn
+                if _is_link_or_reparse_point(child):
+                    return prune_candidates, f"源文件夹包含符号链接或联接点：{child}"
+                kept_dirs.append(dn)
+            dirnames[:] = kept_dirs
+            prune_candidates.append(cur_p)
+            for fn in sorted(filenames):
+                fp = cur_p / fn
+                if _is_link_or_reparse_point(fp):
+                    return prune_candidates, f"拒绝移动符号链接或联接点文件：{fp}"
+                fp_res = fp.resolve()
+                fk = os.path.normcase(str(fp_res))
+                if fk in moved_src_keys:
+                    continue
+                if fk in protected_norms or _norm_path_key(str(fp)) in protected_norms:
+                    skipped_shared.append(str(fp_res))
+                    continue
+                rel_inside = fp_res.relative_to(src_dir.resolve())
+                dst_fp = dst_dir / rel_inside
+                if dst_fp.exists() or _is_link_or_reparse_point(dst_fp):
+                    return prune_candidates, f"目标文件已存在，无法覆盖：{dst_fp}"
+                plan.append((fp_res, dst_fp))
+                moved_src_keys.add(fk)
+        return prune_candidates, None
+
+    def _execute_move_plan_with_rollback(
+        self,
+        plan: Sequence[Tuple[Path, Path]],
+    ) -> Tuple[List[Tuple[Path, Path]], List[Dict[str, str]]]:
+        """Move `(src, dst)` pairs atomically; roll back already-moved pairs on first OS error."""
+        completed: List[Tuple[Path, Path]] = []
+        errors: List[Dict[str, str]] = []
+        for src, dst in plan:
+            try:
+                self._safe_move_within_package(src, dst)
+                completed.append((src, dst))
+            except (ProjectStoreError, OSError) as exc:
+                errors.append({"path": str(src), "error": str(exc)})
+                # Roll back completed moves in reverse order
+                for r_src, r_dst in reversed(completed):
+                    try:
+                        if r_dst.exists() and not r_src.exists():
+                            self._safe_move_within_package(r_dst, r_src)
+                    except (ProjectStoreError, OSError) as rb_exc:
+                        errors.append({"path": str(r_dst), "error": f"回滚失败：{rb_exc}"})
+                return [], errors
+        return completed, errors
+
+    def rename_or_move_folder(
+        self,
+        old_rel_folder: str,
+        new_rel_folder: str,
+        tasks: Sequence[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Synchronously rename/move a folder across Sources + Parts + Drawings + SQLite DB."""
+        old_clean = self._validate_rel_folder(old_rel_folder, allow_root=False)
+        new_clean = self._validate_rel_folder(new_rel_folder, allow_root=False)
+        old_low = old_clean.lower()
+        new_low = new_clean.lower()
+        if new_low == old_low or new_low.startswith(old_low + "/"):
+            return {
+                "status": "error",
+                "old_folder": old_clean,
+                "new_folder": new_clean,
+                "moved_files": 0,
+                "updated_tasks": 0,
+                "removed_empty_dirs": [],
+                "skipped_shared": [],
+                "errors": [{"path": new_clean, "error": "不能将文件夹移动到自身或其子目录中"}],
+            }
+
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "old_folder": old_clean,
+            "new_folder": new_clean,
+            "moved_files": 0,
+            "updated_tasks": 0,
+            "removed_empty_dirs": [],
+            "skipped_shared": [],
+            "errors": [],
+        }
+
+        with self._file_io_lock:
+            # Reject colliding with an existing non-empty folder in Sources
+            dst_src_dir = _safe_target_in_dir(self.sources_dir, new_clean)
+            if dst_src_dir.exists():
+                if not dst_src_dir.is_dir():
+                    result["status"] = "error"
+                    result["errors"].append({"path": str(dst_src_dir), "error": "目标位置已存在同名文件"})
+                    return result
+                try:
+                    if any(dst_src_dir.iterdir()):
+                        result["status"] = "error"
+                        result["errors"].append(
+                            {"path": new_clean, "error": f"目标文件夹已存在且非空：{new_clean}"}
+                        )
+                        return result
+                except OSError as exc:
+                    result["status"] = "error"
+                    result["errors"].append({"path": str(dst_src_dir), "error": str(exc)})
+                    return result
+
+            affected_tasks: List[TaskRecord] = []
+            affected_ids: Set[str] = set()
+            for t in tasks:
+                in_src = False
+                for s_attr in _EXCLUDED_SOURCE_ATTRS:
+                    rel_s = self._rel_under_dir(getattr(t, s_attr, ""), self.sources_dir)
+                    if rel_s is not None and self._matches_folder_prefix(rel_s.parent.as_posix(), old_clean):
+                        in_src = True
+                        break
+                grp_match = self._matches_folder_prefix(t.source_group, old_clean) or self._matches_folder_prefix(
+                    t.custom_group, old_clean
+                )
+                if in_src or grp_match:
+                    affected_tasks.append(t)
+                    affected_ids.add(t.task_id)
+
+            protected = self._collect_protected_norms_excluding(affected_ids, tasks)
+            plan: List[Tuple[Path, Path]] = []
+            moved_src_keys: Set[str] = set()
+            skipped_shared: List[str] = []
+            prune_by_base: Dict[Path, List[Path]] = {
+                self.sources_dir: [],
+                self.parts_dir: [],
+                self.drawings_dir: [],
+            }
+
+            # 1. Plan directory-tree moves across Sources, Parts, and Drawings
+            for base_dir in (self.sources_dir, self.parts_dir, self.drawings_dir):
+                p_dirs, err = self._plan_dir_tree_moves(
+                    base_dir,
+                    old_clean,
+                    new_clean,
+                    protected,
+                    moved_src_keys,
+                    plan,
+                    skipped_shared,
+                )
+                prune_by_base[base_dir].extend(p_dirs)
+                if err:
+                    result["status"] = "error"
+                    result["errors"].append({"path": str(base_dir / old_clean), "error": err})
+                    return result
+
+            # 2. Plan affected task artifact moves (even if previously flat in Parts/Drawings!)
+            target_part_dir = _safe_target_in_dir(self.parts_dir, new_clean)
+            target_drw_dir = _safe_target_in_dir(self.drawings_dir, new_clean)
+            task_attr_targets: List[Tuple[str, Path, Path]] = [
+                ("part_path", self.parts_dir, target_part_dir),
+                ("step_path", self.parts_dir, target_part_dir),
+                ("drawing_path", self.drawings_dir, target_drw_dir),
+                ("pdf_path", self.drawings_dir, target_drw_dir),
+                ("dwg_path", self.drawings_dir, target_drw_dir),
+            ]
+            planned_dst_keys: Set[str] = {os.path.normcase(os.path.abspath(str(d))) for _s, d in plan}
+
+            for t in affected_tasks:
+                for attr, base_dir, dst_root in task_attr_targets:
+                    raw = (getattr(t, attr, "") or "").strip()
+                    if not raw:
+                        continue
+                    rel_under = self._rel_under_dir(raw, base_dir)
+                    if rel_under is None:
+                        continue
+                    fp = Path(raw)
+                    if not fp.is_file():
+                        continue
+                    fp_res = fp.resolve()
+                    fk = os.path.normcase(str(fp_res))
+                    if fk in moved_src_keys:
+                        continue
+                    if fk in protected or _norm_path_key(raw) in protected:
+                        skipped_shared.append(str(fp_res))
+                        continue
+                    dst_cand = dst_root / fp_res.name
+                    dst_key = os.path.normcase(os.path.abspath(str(dst_cand)))
+                    if dst_cand.exists() or dst_key in planned_dst_keys or _is_link_or_reparse_point(dst_cand):
+                        dst_cand = self._allocate_unique_in_pkg(dst_cand)
+                        dst_key = os.path.normcase(os.path.abspath(str(dst_cand)))
+                    plan.append((fp_res, dst_cand))
+                    moved_src_keys.add(fk)
+                    planned_dst_keys.add(dst_key)
+                    prune_by_base[base_dir].append(fp_res.parent)
+
+            completed, errors = self._execute_move_plan_with_rollback(plan)
+            if errors:
+                result["status"] = "error" if not completed else "partial"
+                result["errors"] = errors
+                result["skipped_shared"] = skipped_shared
+                return result
+
+            move_map: Dict[str, str] = {}
+            for src_p, dst_p in completed:
+                dst_str = str(dst_p.resolve())
+                move_map[os.path.normcase(str(src_p))] = dst_str
+                move_map[_norm_path_key(str(src_p))] = dst_str
+
+            # Snapshot mutated task fields in case DB save fails
+            snapshots: List[Tuple[TaskRecord, Dict[str, str]]] = []
+            for t in affected_tasks:
+                snap = {attr: getattr(t, attr) for attr in _ALL_TASK_PATH_ATTRS}
+                snap["source_group"] = t.source_group
+                snap["custom_group"] = t.custom_group
+                snapshots.append((t, snap))
+
+                old_sg = t.source_group
+                if self._matches_folder_prefix(old_sg, old_clean):
+                    t.source_group = self._replace_folder_prefix(old_sg, old_clean, new_clean)
+                if self._matches_folder_prefix(t.custom_group, old_clean):
+                    t.custom_group = self._replace_folder_prefix(t.custom_group, old_clean, new_clean)
+                elif not (t.custom_group or "").strip() and self._matches_folder_prefix(old_sg, old_clean):
+                    t.custom_group = t.source_group
+
+                for attr in _ALL_TASK_PATH_ATTRS:
+                    raw = (getattr(t, attr, "") or "").strip()
+                    if not raw:
+                        continue
+                    mapped = move_map.get(_norm_path_key(raw))
+                    if mapped:
+                        setattr(t, attr, mapped)
+
+            # Also update any non-affected task? Protected files were never moved.
+            # Prune emptied subdirectories strictly under Sources/Parts/Drawings
+            removed_empty: List[str] = []
+            for base_dir, p_list in prune_by_base.items():
+                removed_empty.extend(self._prune_empty_subdirs_under(base_dir, p_list))
+
+            # Ensure empty target source folder exists even if old source folder was empty
+            old_src_dir = _safe_target_in_dir(self.sources_dir, old_clean)
+            if not dst_src_dir.exists() and (not old_src_dir.exists() or any(True for _ in completed)):
+                try:
+                    dst_src_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+            if old_src_dir.is_dir():
+                removed_empty.extend(self._prune_empty_subdirs_under(self.sources_dir, [old_src_dir]))
+
+            try:
+                self.save_tasks(tasks)
+            except (ProjectStoreError, OSError) as exc:
+                for t, snap in snapshots:
+                    for k, v in snap.items():
+                        setattr(t, k, v)
+                for r_src, r_dst in reversed(completed):
+                    try:
+                        if r_dst.exists() and not r_src.exists():
+                            self._safe_move_within_package(r_dst, r_src)
+                    except (ProjectStoreError, OSError):
+                        pass
+                result["status"] = "error"
+                result["errors"].append({"path": str(self.db_path), "error": str(exc)})
+                return result
+
+            result["moved_files"] = len(completed)
+            result["updated_tasks"] = len(affected_tasks)
+            result["removed_empty_dirs"] = removed_empty
+            result["skipped_shared"] = skipped_shared
+            return result
+
+    def move_tasks_to_folder(
+        self,
+        target_tasks: Sequence[TaskRecord],
+        target_rel_folder: str,
+        all_tasks: Sequence[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Move `target_tasks` synchronously across Sources + Parts + Drawings + DB."""
+        target_clean = self._validate_rel_folder(target_rel_folder, allow_root=True)
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "target_folder": target_clean,
+            "moved_files": 0,
+            "updated_tasks": 0,
+            "removed_empty_dirs": [],
+            "skipped_shared": [],
+            "errors": [],
+        }
+        if not target_tasks:
+            return result
+
+        with self._file_io_lock:
+            target_ids = {t.task_id for t in target_tasks}
+            protected = self._collect_protected_norms_excluding(target_ids, all_tasks)
+            src_dest_dir = (
+                self.sources_dir if not target_clean else _safe_target_in_dir(self.sources_dir, target_clean)
+            )
+            part_dest_dir = (
+                self.parts_dir if not target_clean else _safe_target_in_dir(self.parts_dir, target_clean)
+            )
+            drw_dest_dir = (
+                self.drawings_dir if not target_clean else _safe_target_in_dir(self.drawings_dir, target_clean)
+            )
+            for d in (src_dest_dir, part_dest_dir, drw_dest_dir):
+                if self._has_link_component_in_pkg(d):
+                    result["status"] = "error"
+                    result["errors"].append({"path": str(d), "error": "目标目录包含符号链接或联接点"})
+                    return result
+
+            attr_specs: List[Tuple[str, Path, Path]] = [
+                *((a, self.sources_dir, src_dest_dir) for a in _EXCLUDED_SOURCE_ATTRS),
+                ("part_path", self.parts_dir, part_dest_dir),
+                ("step_path", self.parts_dir, part_dest_dir),
+                ("drawing_path", self.drawings_dir, drw_dest_dir),
+                ("pdf_path", self.drawings_dir, drw_dest_dir),
+                ("dwg_path", self.drawings_dir, drw_dest_dir),
+            ]
+            plan: List[Tuple[Path, Path]] = []
+            planned_src_keys: Set[str] = set()
+            planned_dst_keys: Set[str] = set()
+            skipped_shared: List[str] = []
+            prune_by_base: Dict[Path, List[Path]] = {
+                self.sources_dir: [],
+                self.parts_dir: [],
+                self.drawings_dir: [],
+            }
+
+            for t in target_tasks:
+                for attr, base_dir, dst_root in attr_specs:
+                    raw = (getattr(t, attr, "") or "").strip()
+                    if not raw:
+                        continue
+                    rel_under = self._rel_under_dir(raw, base_dir)
+                    if rel_under is None:
+                        continue
+                    fp = Path(raw)
+                    if not fp.is_file():
+                        continue
+                    fp_res = fp.resolve()
+                    fk = os.path.normcase(str(fp_res))
+                    if fk in planned_src_keys:
+                        continue
+                    if fk in protected or _norm_path_key(raw) in protected:
+                        skipped_shared.append(str(fp_res))
+                        continue
+                    if os.path.normcase(str(fp_res.parent)) == os.path.normcase(str(dst_root.resolve())):
+                        continue
+                    dst_cand = dst_root / fp_res.name
+                    dst_key = os.path.normcase(os.path.abspath(str(dst_cand)))
+                    if dst_cand.exists() or dst_key in planned_dst_keys or _is_link_or_reparse_point(dst_cand):
+                        dst_cand = self._allocate_unique_in_pkg(dst_cand)
+                        dst_key = os.path.normcase(os.path.abspath(str(dst_cand)))
+                    plan.append((fp_res, dst_cand))
+                    planned_src_keys.add(fk)
+                    planned_dst_keys.add(dst_key)
+                    prune_by_base[base_dir].append(fp_res.parent)
+
+            completed, errors = self._execute_move_plan_with_rollback(plan)
+            if errors:
+                result["status"] = "error" if not completed else "partial"
+                result["errors"] = errors
+                result["skipped_shared"] = skipped_shared
+                return result
+
+            move_map: Dict[str, str] = {}
+            for src_p, dst_p in completed:
+                dst_str = str(dst_p.resolve())
+                move_map[os.path.normcase(str(src_p))] = dst_str
+                move_map[_norm_path_key(str(src_p))] = dst_str
+
+            snapshots: List[Tuple[TaskRecord, Dict[str, str]]] = []
+            for t in target_tasks:
+                snap = {attr: getattr(t, attr) for attr in _ALL_TASK_PATH_ATTRS}
+                snap["source_group"] = t.source_group
+                snap["custom_group"] = t.custom_group
+                snapshots.append((t, snap))
+
+                old_sg = (t.source_group or "").strip()
+                t.source_group = target_clean
+                old_cg = (t.custom_group or "").strip()
+                if not old_cg or old_cg.lower() == old_sg.lower():
+                    t.custom_group = target_clean
+
+                for attr in _ALL_TASK_PATH_ATTRS:
+                    raw = (getattr(t, attr, "") or "").strip()
+                    if not raw:
+                        continue
+                    mapped = move_map.get(_norm_path_key(raw))
+                    if mapped:
+                        setattr(t, attr, mapped)
+
+            removed_empty: List[str] = []
+            for base_dir, p_list in prune_by_base.items():
+                removed_empty.extend(self._prune_empty_subdirs_under(base_dir, p_list))
+
+            if target_clean:
+                src_dest_dir.mkdir(parents=True, exist_ok=True)
+
+            try:
+                self.save_tasks(all_tasks)
+            except (ProjectStoreError, OSError) as exc:
+                for t, snap in snapshots:
+                    for k, v in snap.items():
+                        setattr(t, k, v)
+                for r_src, r_dst in reversed(completed):
+                    try:
+                        if r_dst.exists() and not r_src.exists():
+                            self._safe_move_within_package(r_dst, r_src)
+                    except (ProjectStoreError, OSError):
+                        pass
+                result["status"] = "error"
+                result["errors"].append({"path": str(self.db_path), "error": str(exc)})
+                return result
+
+            result["moved_files"] = len(completed)
+            result["updated_tasks"] = len(target_tasks)
+            result["removed_empty_dirs"] = removed_empty
+            result["skipped_shared"] = skipped_shared
+            return result
+
+    def rename_task_source_file(
+        self,
+        task: TaskRecord,
+        new_filename: str,
+        all_tasks: Sequence[TaskRecord],
+        *,
+        update_drawing_number: bool = True,
+    ) -> Dict[str, Any]:
+        """Rename a task's source file inside `00_原始图纸_Sources/` and update SQLite DB."""
+        result: Dict[str, Any] = {
+            "status": "error",
+            "old_path": "",
+            "new_path": "",
+            "new_filename": "",
+            "drawing_number": task.drawing_number,
+            "errors": [],
+        }
+        src_raw = (task.source_path or task.image_path or "").strip()
+        if not src_raw:
+            result["errors"].append({"path": "", "error": "任务缺少源图纸路径"})
+            return result
+
+        with self._file_io_lock:
+            rel_under = self._rel_under_dir(src_raw, self.sources_dir)
+            if rel_under is None:
+                result["errors"].append({"path": src_raw, "error": "原图不在项目包 00_原始图纸_Sources 内或含符号链接"})
+                return result
+            src_path = Path(src_raw).resolve()
+            if not src_path.is_file():
+                result["errors"].append({"path": src_raw, "error": "源图纸文件不存在"})
+                return result
+
+            protected = self._collect_protected_norms_excluding({task.task_id}, all_tasks)
+            src_key = os.path.normcase(str(src_path))
+            if src_key in protected or _norm_path_key(src_raw) in protected:
+                result["errors"].append({"path": src_raw, "error": "该原图正被其他任务引用，不能直接重命名"})
+                return result
+
+            try:
+                safe_name = self._validate_new_source_filename(new_filename, src_path.suffix)
+            except ProjectStoreError as exc:
+                result["errors"].append({"path": new_filename, "error": str(exc)})
+                return result
+
+            dst_path = src_path.parent / safe_name
+            if dst_path.name == src_path.name and os.path.normcase(str(dst_path.parent)) == os.path.normcase(str(src_path.parent)):
+                result["status"] = "ok"
+                result["old_path"] = str(src_path)
+                result["new_path"] = str(src_path)
+                result["new_filename"] = src_path.name
+                return result
+
+            # Allow case-only rename on Windows; otherwise reject existing target collision
+            same_file_ci = os.path.normcase(str(dst_path)) == os.path.normcase(str(src_path))
+            if not same_file_ci and (dst_path.exists() or _is_link_or_reparse_point(dst_path)):
+                result["errors"].append({"path": str(dst_path), "error": f"同目录已存在同名文件：{safe_name}"})
+                return result
+
+            try:
+                self._safe_move_within_package(src_path, dst_path)
+            except (ProjectStoreError, OSError) as exc:
+                result["errors"].append({"path": str(src_path), "error": str(exc)})
+                return result
+
+            dst_str = str(dst_path.parent.resolve() / safe_name)
+            old_norm = _norm_path_key(str(src_path))
+            snap = {
+                "source_path": task.source_path,
+                "image_path": task.image_path,
+                "dxf_path": task.dxf_path,
+                "drawing_number": task.drawing_number,
+            }
+            if (task.source_path or "").strip() and _norm_path_key(task.source_path) == old_norm:
+                task.source_path = dst_str
+            if (task.image_path or "").strip() and _norm_path_key(task.image_path) == old_norm:
+                task.image_path = dst_str
+            if (task.dxf_path or "").strip() and _norm_path_key(task.dxf_path) == old_norm:
+                task.dxf_path = dst_str
+            if update_drawing_number:
+                guessed = guess_drawing_no_from_filename(safe_name)
+                if guessed:
+                    task.drawing_number = guessed
+
+            try:
+                self.save_tasks(all_tasks)
+            except (ProjectStoreError, OSError) as exc:
+                for k, v in snap.items():
+                    setattr(task, k, v)
+                try:
+                    self._safe_move_within_package(dst_path, src_path)
+                except (ProjectStoreError, OSError):
+                    pass
+                result["errors"].append({"path": str(self.db_path), "error": str(exc)})
+                return result
+
+            result["status"] = "ok"
+            result["old_path"] = str(src_path)
+            result["new_path"] = dst_str
+            result["new_filename"] = safe_name
+            result["drawing_number"] = task.drawing_number
+            return result
+
+    def _move_items_into_trash_batch(
+        self,
+        *,
+        target_tasks: Sequence[TaskRecord],
+        extra_files: Sequence[Tuple[Path, str]],
+        all_tasks: Sequence[TaskRecord],
+        reason: str,
+        prune_candidates_by_base: Dict[Path, List[Path]],
+    ) -> Dict[str, Any]:
+        from .dedup import (
+            QuarantineFileEntry,
+            _QUARANTINE_MODELS_SUBDIR,
+            _QUARANTINE_SOURCES_SUBDIR,
+            _allocate_unique_dest,
+            _new_batch_dir_path,
+            _prune_empty_dirs,
+            _safe_move_file,
+            _sanitize_path_segment,
+            _write_quarantine_manifest,
+        )
+
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "batch_dir": "",
+            "manifest_path": "",
+            "moved_count": 0,
+            "removed_task_ids": [],
+            "removed_empty_dirs": [],
+            "skipped_shared": [],
+            "errors": [],
+            "remaining_tasks": list(all_tasks),
+        }
+        target_ids = {t.task_id for t in target_tasks}
+        protected = self._collect_protected_norms_excluding(target_ids, all_tasks)
+        trash_root = self.trash_dir.resolve()
+        batch_dir = _new_batch_dir_path(trash_root)
+
+        entries: List[QuarantineFileEntry] = []
+        moved_keys: Set[str] = set()
+        skipped_shared: List[str] = []
+        errors: List[Dict[str, str]] = []
+        removable_ids: List[str] = []
+        task_snapshots: List[Dict[str, Any]] = []
+
+        def _trash_one(fp: Path, category: str, subdir_name: str, hint: str, t_obj: Optional[TaskRecord]) -> bool:
+            if self._has_link_component_in_pkg(fp):
+                errors.append({"path": str(fp), "error": "拒绝移动符号链接或联接点"})
+                return False
+            try:
+                fp_res = fp.resolve()
+            except (OSError, ValueError) as exc:
+                errors.append({"path": str(fp), "error": str(exc)})
+                return False
+            fk = os.path.normcase(str(fp_res))
+            if fk in moved_keys:
+                return True
+            if fk in protected or _norm_path_key(str(fp)) in protected:
+                skipped_shared.append(str(fp_res))
+                return True
+            if not fp_res.is_file():
+                return True
+            try:
+                md5_h, sz, _mt = compute_file_md5(fp_res)
+                dst_dir = batch_dir / subdir_name / _sanitize_path_segment(hint, fallback="group")
+                dst_path = _allocate_unique_dest(dst_dir, fp_res.name)
+                _safe_move_file(fp_res, dst_path)
+            except (PermissionError, OSError) as exc:
+                errors.append({"path": str(fp_res), "error": str(exc)})
+                return False
+            entries.append(
+                QuarantineFileEntry(
+                    category=category,  # type: ignore[arg-type]
+                    original_path=str(fp_res),
+                    quarantined_path=str(dst_path.resolve()),
+                    file_size=sz,
+                    file_md5=md5_h,
+                    task_id=t_obj.task_id if t_obj is not None else "",
+                    drawing_number=(t_obj.drawing_number or "").strip() if t_obj is not None else "",
+                    group_id=reason,
+                )
+            )
+            moved_keys.add(fk)
+            return True
+
+        for t in target_tasks:
+            t_ok = True
+            hint = t.effective_group() or t.drawing_number or "items"
+            for attr in _EXCLUDED_SOURCE_ATTRS:
+                raw = (getattr(t, attr, "") or "").strip()
+                if not raw:
+                    continue
+                rel = self._rel_under_dir(raw, self.sources_dir)
+                if rel is None:
+                    continue
+                fp = Path(raw)
+                if fp.is_file():
+                    prune_candidates_by_base.setdefault(self.sources_dir, []).append(fp.resolve().parent)
+                    if not _trash_one(fp, "source_drawing", _QUARANTINE_SOURCES_SUBDIR, hint, t):
+                        t_ok = False
+            for attr, base_dir in (
+                ("part_path", self.parts_dir),
+                ("step_path", self.parts_dir),
+                ("drawing_path", self.drawings_dir),
+                ("pdf_path", self.drawings_dir),
+                ("dwg_path", self.drawings_dir),
+            ):
+                raw = (getattr(t, attr, "") or "").strip()
+                if not raw:
+                    continue
+                rel = self._rel_under_dir(raw, base_dir)
+                if rel is None:
+                    continue
+                fp = Path(raw)
+                if fp.is_file():
+                    prune_candidates_by_base.setdefault(base_dir, []).append(fp.resolve().parent)
+                    if not _trash_one(fp, "model_3d_or_drawing", _QUARANTINE_MODELS_SUBDIR, hint, t):
+                        t_ok = False
+            if t_ok:
+                removable_ids.append(t.task_id)
+                task_snapshots.append(t.model_dump())
+
+        for fp, category in extra_files:
+            subdir_name = (
+                _QUARANTINE_SOURCES_SUBDIR if category == "source_drawing" else _QUARANTINE_MODELS_SUBDIR
+            )
+            hint = fp.parent.name or "folder"
+            _trash_one(fp, category, subdir_name, hint, None)
+
+        removed_empty: List[str] = []
+        for base_dir, p_list in prune_candidates_by_base.items():
+            removed_empty.extend(self._prune_empty_subdirs_under(base_dir, p_list))
+
+        if entries or removed_empty:
+            manifest_path = _write_quarantine_manifest(
+                batch_dir,
+                trash_root,
+                entries,
+                active_package_root=self.root,
+                reason=reason,
+                removed_empty_dirs=removed_empty,
+                task_snapshots=task_snapshots,
+            )
+            result["batch_dir"] = str(batch_dir.resolve())
+            result["manifest_path"] = str(manifest_path.resolve())
+        else:
+            _prune_empty_dirs(batch_dir, remove_root_if_empty=True)
+
+        rem_set = set(removable_ids)
+        remaining_tasks = [x for x in all_tasks if x.task_id not in rem_set]
+        if rem_set:
+            try:
+                self.save_tasks(remaining_tasks)
+            except (ProjectStoreError, OSError) as exc:
+                errors.append({"path": str(self.db_path), "error": str(exc)})
+                # Roll back moved files, recreated empty directories, and batch manifest/dir.
+                if result["batch_dir"]:
+                    from .dedup import restore_quarantine_batch
+
+                    try:
+                        rb_rep = restore_quarantine_batch(result["batch_dir"], allowed_root=self.root)
+                        for rb_p, rb_msg in rb_rep.failed:
+                            errors.append({"path": rb_p, "error": f"回滚失败：{rb_msg}"})
+                    except Exception as rb_exc:
+                        errors.append({"path": result["batch_dir"], "error": f"回滚失败：{rb_exc}"})
+                result["batch_dir"] = ""
+                result["manifest_path"] = ""
+                result["moved_count"] = 0
+                result["removed_task_ids"] = []
+                result["removed_empty_dirs"] = []
+                result["skipped_shared"] = skipped_shared
+                result["errors"] = errors
+                result["remaining_tasks"] = list(all_tasks)
+                result["status"] = "error"
+                return result
+
+        result["moved_count"] = len(entries)
+        result["removed_task_ids"] = removable_ids
+        result["removed_empty_dirs"] = removed_empty
+        result["skipped_shared"] = skipped_shared
+        result["errors"] = errors
+        result["remaining_tasks"] = remaining_tasks
+        if errors:
+            result["status"] = "partial" if (entries or removable_ids) else "error"
+        return result
+
+    def move_tasks_to_trash(
+        self,
+        target_tasks: Sequence[TaskRecord],
+        all_tasks: Sequence[TaskRecord],
+        *,
+        reason: str = "manual_delete",
+    ) -> Dict[str, Any]:
+        """Move `target_tasks`'s package files into `99_回收站_Trash/` with task snapshots and prune empty dirs."""
+        if not target_tasks:
+            return {
+                "status": "ok",
+                "batch_dir": "",
+                "manifest_path": "",
+                "moved_count": 0,
+                "removed_task_ids": [],
+                "removed_empty_dirs": [],
+                "skipped_shared": [],
+                "errors": [],
+                "remaining_tasks": list(all_tasks),
+            }
+        with self._file_io_lock:
+            return self._move_items_into_trash_batch(
+                target_tasks=target_tasks,
+                extra_files=(),
+                all_tasks=all_tasks,
+                reason=reason,
+                prune_candidates_by_base={},
+            )
+
+    def move_folder_to_trash(
+        self,
+        rel_folder: str,
+        all_tasks: Sequence[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Move a folder and its tasks across Sources + Parts + Drawings into `99_回收站_Trash/`."""
+        clean = self._validate_rel_folder(rel_folder, allow_root=False)
+        with self._file_io_lock:
+            target_tasks: List[TaskRecord] = []
+            for t in all_tasks:
+                rel_s = self._rel_under_dir(t.source_path or t.image_path, self.sources_dir)
+                in_src = rel_s is not None and self._matches_folder_prefix(rel_s.parent.as_posix(), clean)
+                if in_src or self._matches_folder_prefix(t.source_group, clean):
+                    target_tasks.append(t)
+
+            extra_files: List[Tuple[Path, str]] = []
+            prune_map: Dict[Path, List[Path]] = {}
+            for base_dir, category in (
+                (self.sources_dir, "source_drawing"),
+                (self.parts_dir, "model_3d_or_drawing"),
+                (self.drawings_dir, "model_3d_or_drawing"),
+            ):
+                folder_p = _safe_target_in_dir(base_dir, clean)
+                if not folder_p.is_dir() or self._has_link_component_in_pkg(folder_p):
+                    continue
+                prune_map.setdefault(base_dir, []).append(folder_p)
+                for cur_dir, dirnames, filenames in os.walk(folder_p, followlinks=False):
+                    cur_p = Path(cur_dir)
+                    if self._has_link_component_in_pkg(cur_p):
+                        continue
+                    dirnames[:] = [dn for dn in sorted(dirnames) if not _is_link_or_reparse_point(cur_p / dn)]
+                    prune_map[base_dir].append(cur_p)
+                    for fn in sorted(filenames):
+                        fp = cur_p / fn
+                        if not _is_link_or_reparse_point(fp):
+                            extra_files.append((fp, category))
+
+            return self._move_items_into_trash_batch(
+                target_tasks=target_tasks,
+                extra_files=extra_files,
+                all_tasks=all_tasks,
+                reason=f"trash_folder:{clean}",
+                prune_candidates_by_base=prune_map,
+            )
+
+    def restore_trash_batch_into_package(
+        self,
+        batch_dir: Path | str,
+        all_tasks: List[TaskRecord],
+    ) -> Dict[str, Any]:
+        """Restore files, recreated dirs, and `task_snapshots` from a Trash/Quarantine batch into this package."""
+        from .dedup import _find_batch_manifest, restore_quarantine_batch
+
+        raw_batch = str(batch_dir or "").strip()
+        if not raw_batch or "\x00" in raw_batch:
+            return {
+                "status": "error",
+                "batch_dir": raw_batch,
+                "restored_files": 0,
+                "restored_tasks": 0,
+                "skipped_conflict": [],
+                "skipped_missing": [],
+                "failed": [(raw_batch, "批次路径无效")],
+                "errors": ["批次路径无效"],
+                "summary": "批次路径无效",
+            }
+
+        with self._file_io_lock:
+            b_cand = Path(raw_batch)
+            if (
+                not b_cand.is_absolute()
+                or ".." in b_cand.parts
+                or _is_link_or_reparse_point(b_cand)
+                or not b_cand.is_dir()
+            ):
+                msg = f"拒绝还原无效或含符号链接的批次目录：{raw_batch}"
+                return {
+                    "status": "error",
+                    "batch_dir": raw_batch,
+                    "restored_files": 0,
+                    "restored_tasks": 0,
+                    "skipped_conflict": [],
+                    "skipped_missing": [],
+                    "failed": [(raw_batch, msg)],
+                    "errors": [msg],
+                    "summary": msg,
+                }
+
+            b_res = b_cand.resolve()
+            allowed_parents: List[Path] = []
+            for p_dir in (self.trash_dir, self.quarantine_dir):
+                if not _is_link_or_reparse_point(p_dir):
+                    allowed_parents.append(p_dir.resolve())
+            if not any(b_res.parent == ap and not self._has_link_component_in_pkg(b_res) for ap in allowed_parents):
+                msg = f"安全拒绝：批次目录不在当前项目包回收站或隔离区一级目录内：{b_res}"
+                return {
+                    "status": "error",
+                    "batch_dir": str(b_res),
+                    "restored_files": 0,
+                    "restored_tasks": 0,
+                    "skipped_conflict": [],
+                    "skipped_missing": [],
+                    "failed": [(str(b_res), msg)],
+                    "errors": [msg],
+                    "summary": msg,
+                }
+
+            snapshots: List[Dict[str, Any]] = []
+            manifest_entries: List[Dict[str, Any]] = []
+            mf = _find_batch_manifest(b_res)
+            if mf is not None:
+                try:
+                    raw = json.loads(mf.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        if isinstance(raw.get("task_snapshots"), list):
+                            snapshots = [s for s in raw["task_snapshots"] if isinstance(s, dict)]
+                        if isinstance(raw.get("entries"), list):
+                            manifest_entries = [e for e in raw["entries"] if isinstance(e, dict)]
+                except (OSError, ValueError, TypeError):
+                    snapshots = []
+                    manifest_entries = []
+
+            rep = restore_quarantine_batch(b_res, allowed_root=self.root)
+            errors: List[str] = [f"{p}: {msg}" for p, msg in rep.failed]
+
+            # Identify any task_id whose file failed, conflicted, or was missing during restore.
+            problem_paths: Set[str] = set()
+            for p_str, _msg in rep.failed:
+                if p_str:
+                    problem_paths.add(_norm_path_key(p_str))
+            for orig_str, q_str in rep.skipped_conflict:
+                if orig_str:
+                    problem_paths.add(_norm_path_key(orig_str))
+                if q_str:
+                    problem_paths.add(_norm_path_key(q_str))
+            for m_str in rep.skipped_missing:
+                if m_str:
+                    problem_paths.add(_norm_path_key(m_str))
+
+            failed_task_ids: Set[str] = set()
+            if problem_paths:
+                for entry in manifest_entries:
+                    tid = str(entry.get("task_id") or "").strip()
+                    if not tid:
+                        continue
+                    orig_k = _norm_path_key(str(entry.get("original_path") or ""))
+                    q_k = _norm_path_key(str(entry.get("quarantined_path") or ""))
+                    if (orig_k and orig_k in problem_paths) or (q_k and q_k in problem_paths):
+                        failed_task_ids.add(tid)
+
+            existing_ids = {t.task_id for t in all_tasks}
+            orig_len = len(all_tasks)
+            restored_tasks = 0
+            for snap in snapshots:
+                try:
+                    t_rec = TaskRecord.model_validate(snap)
+                except (ValidationError, ValueError, TypeError) as exc:
+                    errors.append(f"恢复任务记录失败：{exc}")
+                    continue
+                if t_rec.task_id in existing_ids:
+                    continue
+                if t_rec.task_id in failed_task_ids:
+                    errors.append(f"任务 {t_rec.task_id} 存在未成功还原的文件，已跳过恢复任务记录")
+                    continue
+                for attr in _ALL_TASK_PATH_ATTRS:
+                    raw_p = (getattr(t_rec, attr, "") or "").strip()
+                    if raw_p and _is_link_or_reparse_point(raw_p):
+                        setattr(t_rec, attr, "")
+                all_tasks.append(t_rec)
+                existing_ids.add(t_rec.task_id)
+                restored_tasks += 1
+
+            if restored_tasks > 0:
+                try:
+                    self.save_tasks(all_tasks)
+                except (ProjectStoreError, OSError) as exc:
+                    del all_tasks[orig_len:]
+                    restored_tasks = 0
+                    errors.append(f"保存恢复后的任务到数据库失败：{exc}")
+
+            status = "ok"
+            if errors:
+                status = "partial" if (rep.restored_count > 0 or restored_tasks > 0) else "error"
+            return {
+                "status": status,
+                "batch_dir": rep.batch_dir,
+                "restored_files": rep.restored_count,
+                "restored_tasks": restored_tasks,
+                "skipped_conflict": list(rep.skipped_conflict),
+                "skipped_missing": list(rep.skipped_missing),
+                "failed": list(rep.failed),
+                "errors": errors,
+                "summary": rep.summary_line(),
+            }
 
 
 # ======================================================================

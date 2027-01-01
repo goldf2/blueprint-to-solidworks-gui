@@ -205,7 +205,7 @@ class CostAnalysisChartsWidget(QWidget):
         ax_left.set_yticklabels(labels)
         ax_left.invert_yaxis()
         ax_left.set_xlabel("金额 (RMB)")
-        ax_left.set_title("直接制造成本构成明细", fontsize=11, fontweight="bold", pad=8)
+        ax_left.set_title("直接制造成本构成明细", fontsize=10, fontweight="bold", pad=6)
 
         max_v = max(values) if values else 1.0
         ax_left.set_xlim(0, max_v * 1.24 if max_v > 0 else 10.0)
@@ -242,7 +242,7 @@ class CostAnalysisChartsWidget(QWidget):
         ax_right.set_xticks(x_pos)
         ax_right.set_xticklabels(cmp_labels, fontsize=8.5)
         ax_right.set_ylabel("金额 (RMB)")
-        ax_right.set_title("原表参考 vs 核算成本与商业报价对比", fontsize=11, fontweight="bold", pad=8)
+        ax_right.set_title("原表参考 vs 核算成本与商业报价对比", fontsize=10, fontweight="bold", pad=6)
         max_c = max(cmp_vals) if cmp_vals else 1.0
         ax_right.set_ylim(0, max_c * 1.18 if max_c > 0 else 10.0)
         for bar, val in zip(c_bars, cmp_vals):
@@ -257,7 +257,7 @@ class CostAnalysisChartsWidget(QWidget):
                 fontweight="bold",
             )
 
-        self.figure.tight_layout(pad=1.6)
+        self.figure.tight_layout(pad=1.0, w_pad=1.5)
         self.canvas.draw()
 
 
