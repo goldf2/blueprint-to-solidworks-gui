@@ -1,0 +1,165 @@
+import { useEffect, useState } from "react";
+import { ZoomIn, ZoomOut, Maximize2, RotateCw, ImageOff } from "lucide-react";
+import { readLocalFileBlobUrl } from "../api";
+
+interface BlueprintViewportProps {
+  imagePath: string;
+  rotationDeg: number;
+  updatedToken: string;
+  onRotate: () => void;
+  rotating: boolean;
+}
+
+export function BlueprintViewport({
+  imagePath,
+  rotationDeg,
+  updatedToken,
+  onRotate,
+  rotating,
+}: BlueprintViewportProps) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [scale, setScale] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
+  useEffect(() => {
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  }, [imagePath]);
+
+  useEffect(() => {
+    let active = true;
+    let currentUrl: string | null = null;
+    setError("");
+    setBlobUrl(null);
+
+    if (!imagePath) {
+      return undefined;
+    }
+
+    setLoading(true);
+    readLocalFileBlobUrl(imagePath)
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        currentUrl = url;
+        setBlobUrl(url);
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (currentUrl) {
+        URL.revokeObjectURL(currentUrl);
+      }
+    };
+  }, [imagePath, rotationDeg, updatedToken]);
+
+  if (!imagePath) {
+    return (
+      <div className="viewport-empty">
+        <ImageOff size={28} />
+        <div>未选择蓝图文件</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="viewport-surface">
+      <div className="viewport-toolbar">
+        <div className="viewport-toolbar-left">
+          <span className="viewport-chip">角度 {rotationDeg} deg</span>
+          <span className="viewport-chip">缩放 {Math.round(scale * 100)}%</span>
+        </div>
+        <div className="viewport-toolbar-right">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setScale((s) => Math.max(0.25, Number((s - 0.25).toFixed(2))))}
+            title="缩小"
+          >
+            <ZoomOut size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setScale((s) => Math.min(5, Number((s + 0.25).toFixed(2))))}
+            title="放大"
+          >
+            <ZoomIn size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              setScale(1);
+              setPan({ x: 0, y: 0 });
+            }}
+            title="适配窗口"
+          >
+            <Maximize2 size={13} />
+            <span>适配</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={rotating}
+            onClick={onRotate}
+            title="顺时针旋转 90 度"
+          >
+            <RotateCw size={13} />
+            <span>旋转 90</span>
+          </button>
+        </div>
+      </div>
+
+      <div
+        className="viewport-body blueprint-stage"
+        onWheel={(e) => {
+          e.preventDefault();
+          const delta = e.deltaY < 0 ? 0.15 : -0.15;
+          setScale((s) => Math.max(0.25, Math.min(5, Number((s + delta).toFixed(2)))));
+        }}
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          setDragging({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
+        }}
+        onMouseMove={(e) => {
+          if (!dragging) return;
+          setPan({
+            x: dragging.origX + (e.clientX - dragging.startX),
+            y: dragging.origY + (e.clientY - dragging.startY),
+          });
+        }}
+        onMouseUp={() => setDragging(null)}
+        onMouseLeave={() => setDragging(null)}
+      >
+        {blobUrl ? (
+          <img
+            src={blobUrl}
+            alt="原始蓝图"
+            draggable={false}
+            className="blueprint-img"
+            style={{
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
+              cursor: dragging ? "grabbing" : "grab",
+            }}
+          />
+        ) : null}
+        {loading ? <div className="viewport-overlay">正在加载蓝图...</div> : null}
+        {error ? <div className="viewport-banner-warn">{error}</div> : null}
+      </div>
+    </div>
+  );
+}

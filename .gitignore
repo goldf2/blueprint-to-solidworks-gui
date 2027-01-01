@@ -38,3 +38,11 @@ _previews/
 Thumbs.db
 .vscode/
 .idea/
+
+# Studio client build artifacts
+mac_client/.build/
+mac_client/.swiftpm/
+win_client/node_modules/
+win_client/dist/
+win_client/src-tauri/target/
+win_client/src-tauri/resources/studio_bridge/

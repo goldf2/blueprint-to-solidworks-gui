@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -23,15 +24,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, TypeVar
 
-from .cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
-from .config import AppConfig
-from .image_utils import save_oriented_copy
-from .model_router import AUTO_MODEL_SENTINEL, normalize_model_setting
-from .physics_validator import validate_blueprint_spec
-from .schemas import BlueprintSpec, QAReport, is_non_part_spec
-from .sidecar import (
+from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
+from bp2sw.config import AppConfig
+from bp2sw.image_utils import save_oriented_copy
+from bp2sw.model_router import AUTO_MODEL_SENTINEL, normalize_model_setting
+from bp2sw.physics_validator import validate_blueprint_spec
+from bp2sw.schemas import BlueprintSpec, QAReport, is_non_part_spec
+from bp2sw.sidecar import (
     OUTPUT_LAYOUTS,
     SIDECAR_SCHEMA_VERSION,
     SidecarArtifacts,
@@ -47,19 +48,49 @@ from .sidecar import (
     verify_sidecar_freshness,
     write_sidecar_atomic,
 )
-from .sw_remote import (
+from bp2sw.sw_remote import (
     JOB_ID_RE,
     RemoteSWClient,
     is_loopback_host,
     parse_pairing_payload,
     validate_remote_url,
 )
-from .version import APP_VERSION
+from bp2sw.version import APP_VERSION
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_STUDIO_CONFIG_PATH: Path = Path.home() / ".bp2sw_studio_config.json"
 MAX_REQUEST_BYTES: int = 16 * 1024 * 1024  # 16 MB
+MAX_MEDIA_FILE_BYTES: int = 100 * 1024 * 1024  # 100 MB
+VALID_SW_EXECUTION_MODES: Tuple[str, ...] = ("local", "remote")
+_ALLOWED_MEDIA_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".stl",
+        ".pdf",
+        ".svg",
+        ".json",
+    }
+)
+_MEDIA_CONTENT_TYPES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".svg": "image/svg+xml",
+    ".stl": "model/stl",
+    ".pdf": "application/pdf",
+    ".json": "application/json",
+}
 VALID_AI_ENGINES: Tuple[str, ...] = (
     "antigravity_cli",
     "codex_cli",
@@ -72,10 +103,25 @@ _SECRET_CONFIG_FIELDS = frozenset({"sw_remote_token", "gemini_api_key", "openai_
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _MAX_JOB_RECORDS = 512
 
+_T = TypeVar("_T")
 JobKind = Literal["analyze", "build", "qa"]
 JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 AgentFactory = Callable[[AppConfig], Any]
 SWClientFactory = Callable[[AppConfig], Any]
+LocalSWEngineFactory = Callable[[AppConfig], Any]
+
+
+def default_studio_sw_mode() -> str:
+    """Return the default SolidWorks execution mode for the current OS."""
+    return "local" if sys.platform == "win32" else "remote"
+
+
+class _BridgeHttpError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.message = str(message)
+
 
 _ARTIFACT_FIELDS: Tuple[str, ...] = (
     "part",
@@ -98,9 +144,12 @@ _BOOL_CONFIG_FIELDS: Tuple[str, ...] = (
     "export_pdf",
     "export_dwg",
     "auto_qa_after_sw",
+    "sw_headless_mode",
+    "sw_close_on_exit",
 )
 
 _STR_CONFIG_FIELDS: Tuple[str, ...] = (
+    "sw_execution_mode",
     "sw_remote_url",
     "sw_remote_token",
     "output_layout",
@@ -274,6 +323,9 @@ def _compute_mass_diff_pct(
 
 @dataclass
 class StudioConfig:
+    sw_execution_mode: str = field(default_factory=default_studio_sw_mode)
+    sw_headless_mode: bool = True
+    sw_close_on_exit: bool = False
     sw_remote_url: str = ""
     sw_remote_token: str = ""
     sw_remote_timeout_sec: int = 600
@@ -318,6 +370,11 @@ class StudioConfig:
 
         if "sw_remote_timeout_sec" in updates:
             data["sw_remote_timeout_sec"] = _clamp_timeout(updates["sw_remote_timeout_sec"])
+
+        if data["sw_execution_mode"] not in VALID_SW_EXECUTION_MODES:
+            raise ValueError(
+                f"不支持的 sw_execution_mode: {data['sw_execution_mode']!r}（可选: {VALID_SW_EXECUTION_MODES}）"
+            )
 
         if data["output_layout"] not in OUTPUT_LAYOUTS:
             raise ValueError(
@@ -427,7 +484,9 @@ def build_app_config(
         export_dwg=bool(cfg.export_dwg),
         export_stl_preview=bool(export_stl_preview),
         auto_qa_after_sw=bool(cfg.auto_qa_after_sw),
-        sw_execution_mode="remote",
+        sw_execution_mode=cfg.sw_execution_mode,
+        sw_headless_mode=bool(cfg.sw_headless_mode),
+        sw_close_on_exit=bool(cfg.sw_close_on_exit),
         sw_remote_url=cfg.sw_remote_url,
         sw_remote_token=cfg.sw_remote_token,
         sw_remote_timeout_sec=int(cfg.sw_remote_timeout_sec),
@@ -437,19 +496,19 @@ def build_app_config(
 def _default_agent_factory(app_cfg: AppConfig) -> Any:
     engine = (app_cfg.ai_engine or "").strip().lower()
     if engine == "antigravity_cli":
-        from .antigravity_agent import AntigravityCLIAgent
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
 
         return AntigravityCLIAgent(app_cfg, ignore_global_cancel=True)
     if engine == "codex_cli":
-        from .openai_agent import CodexCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
 
         return CodexCLIAgent(app_cfg, ignore_global_cancel=True)
     if engine == "gemini_api":
-        from .gemini_agent import GeminiBlueprintAgent
+        from bp2sw.gemini_agent import GeminiBlueprintAgent
 
         return GeminiBlueprintAgent(app_cfg)
     if engine == "openai_api":
-        from .openai_agent import OpenAICompatibleAgent
+        from bp2sw.openai_agent import OpenAICompatibleAgent
 
         return OpenAICompatibleAgent(app_cfg)
     raise ValueError(f"不支持的 AI 引擎: {app_cfg.ai_engine!r}")
@@ -457,6 +516,12 @@ def _default_agent_factory(app_cfg: AppConfig) -> Any:
 
 def _default_sw_client_factory(app_cfg: AppConfig) -> RemoteSWClient:
     return RemoteSWClient(app_cfg)
+
+
+def _default_local_sw_engine_factory(app_cfg: AppConfig) -> Any:
+    from bp2sw.sw_engine import SolidWorksEngine
+
+    return SolidWorksEngine(app_cfg, manage_com=False)
 
 
 def _normalize_qa_status(raw: str) -> str:
@@ -616,6 +681,49 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, self._owner.get_config_dict())
                 return
 
+            if path == "/local/file":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                raw_paths = qs.get("path")
+                if not raw_paths:
+                    self._send_error_json(400, "缺少 path 查询参数")
+                    return
+                try:
+                    resolved, content_type, file_size = self._owner._resolve_allowed_media_file(
+                        raw_paths[0]
+                    )
+                    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(resolved), open_flags)
+                    try:
+                        fh = os.fdopen(fd, "rb")
+                    except Exception:
+                        os.close(fd)
+                        raise
+                except _BridgeHttpError as exc:
+                    self._send_error_json(exc.status_code, exc.message)
+                    return
+                except FileNotFoundError:
+                    self._send_error_json(404, "文件不存在")
+                    return
+                except OSError as exc:
+                    self._send_error_json(403, f"无法读取文件: {exc}")
+                    return
+                with fh:
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(file_size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    remaining = file_size
+                    while remaining > 0:
+                        chunk = fh.read(min(remaining, 65536))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                return
+
             m_job = re.fullmatch(r"/local/jobs/([^/]+)", path)
             if m_job:
                 job_id = m_job.group(1)
@@ -664,6 +772,13 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                     if body is None:
                         return
                     self._send_json(200, self._owner.test_remote(body))
+                    return
+
+                if path == "/local/sw/local-test":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.test_local_sw())
                     return
 
                 if path == "/local/workspace/scan":
@@ -745,6 +860,7 @@ class StudioBridgeServer:
         token: Optional[str] = None,
         agent_factory: Optional[AgentFactory] = None,
         sw_client_factory: Optional[SWClientFactory] = None,
+        local_sw_engine_factory: Optional[LocalSWEngineFactory] = None,
     ) -> None:
         cleaned_host = str(host or "127.0.0.1").strip()
         if not is_loopback_host(cleaned_host):
@@ -759,8 +875,11 @@ class StudioBridgeServer:
         self.token: str = token if (token and isinstance(token, str)) else secrets.token_urlsafe(32)
         self._agent_factory: AgentFactory = agent_factory or _default_agent_factory
         self._sw_client_factory: SWClientFactory = sw_client_factory or _default_sw_client_factory
+        self._local_sw_engine_factory: Optional[LocalSWEngineFactory] = local_sw_engine_factory
 
         self._lock = threading.Lock()
+        self._local_sw_lock = threading.Lock()
+        self._allowed_roots: Set[Path] = set()
         self._config: StudioConfig = load_studio_config(self.config_path)
         self._jobs: Dict[str, _StudioJob] = {}
         self._httpd: Optional[_StudioHTTPServer] = None
@@ -840,10 +959,177 @@ class StudioBridgeServer:
             "ok": True,
             "app_version": APP_VERSION,
             "python_version": sys.version.split()[0],
+            "platform": sys.platform,
+            "local_sw_supported": bool(
+                sys.platform == "win32" or self._local_sw_engine_factory is not None
+            ),
             "agy_cli_path": _detect_executable(cfg.agy_cli_path, ("agy",)),
             "codex_cli_path": _detect_executable(cfg.codex_cli_path, ("codex", "codex.cmd")),
             "active_jobs": active_jobs,
         }
+
+    def _register_allowed_root(self, path: Path) -> None:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        with self._lock:
+            self._allowed_roots.add(resolved)
+
+    def _resolve_allowed_media_file(self, raw_path: str) -> Tuple[Path, str, int]:
+        if not isinstance(raw_path, str):
+            raise _BridgeHttpError(400, "path 参数必须是字符串")
+        cleaned = raw_path.strip()
+        if not cleaned:
+            raise _BridgeHttpError(400, "path 参数不能为空")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise _BridgeHttpError(400, "path 包含非法控制字符")
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            raise _BridgeHttpError(400, "path 必须是绝对路径")
+        if candidate.is_symlink():
+            raise _BridgeHttpError(403, "禁止访问符号链接文件")
+        try:
+            exists = candidate.exists()
+        except OSError as exc:
+            raise _BridgeHttpError(400, f"无效路径: {exc}") from exc
+        if not exists:
+            raise _BridgeHttpError(404, "文件不存在")
+        if not candidate.is_file():
+            raise _BridgeHttpError(403, "目标不是常规文件")
+
+        try:
+            resolved = candidate.resolve()
+        except OSError as exc:
+            raise _BridgeHttpError(403, f"无法解析文件路径: {exc}") from exc
+
+        with self._lock:
+            allowed_roots = list(self._allowed_roots)
+        matching_roots = [r for r in allowed_roots if resolved.is_relative_to(r)]
+        if not matching_roots:
+            raise _BridgeHttpError(403, "禁止访问工作区白名单之外的文件")
+
+        safe_under_any_root = False
+        for root in matching_roots:
+            anc: Optional[Path] = None
+            for parent in (candidate, *candidate.parents):
+                try:
+                    if parent.resolve() == root:
+                        anc = parent
+                        break
+                except OSError:
+                    continue
+            if anc is None:
+                continue
+            if anc != candidate and anc.is_symlink():
+                continue
+            cur = candidate
+            has_symlink = False
+            while cur != anc:
+                if cur.is_symlink():
+                    has_symlink = True
+                    break
+                cur = cur.parent
+            if not has_symlink:
+                safe_under_any_root = True
+                break
+        if not safe_under_any_root:
+            raise _BridgeHttpError(403, "禁止通过符号链接访问文件")
+
+        ext = resolved.suffix.lower()
+        content_type = _MEDIA_CONTENT_TYPES.get(ext)
+        if ext not in _ALLOWED_MEDIA_EXTS or content_type is None:
+            raise _BridgeHttpError(403, f"不支持的媒体文件扩展名: {ext or '(none)'}")
+
+        try:
+            st = resolved.stat()
+        except OSError as exc:
+            raise _BridgeHttpError(404, f"无法读取文件信息: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise _BridgeHttpError(403, "目标不是常规文件")
+        if st.st_size > MAX_MEDIA_FILE_BYTES:
+            raise _BridgeHttpError(
+                413,
+                f"文件超过大小上限 ({MAX_MEDIA_FILE_BYTES // (1024 * 1024)} MB)",
+            )
+        return resolved, content_type, int(st.st_size)
+
+    def _run_with_local_sw_engine(
+        self,
+        app_cfg: AppConfig,
+        fn: Callable[[Any], _T],
+    ) -> _T:
+        with self._local_sw_lock:
+            pythoncom_mod: Any = None
+            com_initialized = False
+            try:
+                import pythoncom as _pythoncom
+
+                pythoncom_mod = _pythoncom
+            except ImportError:
+                pythoncom_mod = None
+            if pythoncom_mod is not None:
+                pythoncom_mod.CoInitialize()
+                com_initialized = True
+            engine: Any = None
+            try:
+                factory = self._local_sw_engine_factory or _default_local_sw_engine_factory
+                engine = factory(app_cfg)
+                return fn(engine)
+            finally:
+                if engine is not None:
+                    try:
+                        close_fn = getattr(engine, "close", None)
+                        shutdown_fn = getattr(engine, "shutdown", None)
+                        if callable(close_fn):
+                            _call_accepting_kwargs(
+                                close_fn,
+                                close_owned_sw=bool(app_cfg.sw_close_on_exit),
+                            )
+                        elif callable(shutdown_fn):
+                            _call_accepting_kwargs(
+                                shutdown_fn,
+                                close_owned_sw=bool(app_cfg.sw_close_on_exit),
+                            )
+                    except Exception as exc:
+                        logger.warning("Local SW engine cleanup failed: %s", exc)
+                if com_initialized and pythoncom_mod is not None:
+                    try:
+                        pythoncom_mod.CoUninitialize()
+                    except Exception as exc:
+                        logger.warning("pythoncom.CoUninitialize failed: %s", exc)
+
+    def test_local_sw(self) -> Dict[str, Any]:
+        if sys.platform != "win32" and self._local_sw_engine_factory is None:
+            return {
+                "ok": False,
+                "supported": False,
+                "version": "",
+                "message": "本机 SolidWorks 仅支持 Windows，请使用远程 SW 建模机模式。",
+            }
+        cfg = dataclasses.replace(self._get_config(), sw_execution_mode="local")
+        try:
+            with tempfile.TemporaryDirectory(prefix="bp2sw_local_probe_") as tmp_dir:
+                app_cfg = build_app_config(cfg, output_dir=Path(tmp_dir))
+
+                def _probe(engine: Any) -> Dict[str, Any]:
+                    ok, msg = engine.connect()
+                    return {
+                        "ok": bool(ok),
+                        "supported": True,
+                        "version": str(getattr(engine, "connected_version", "") or ""),
+                        "message": str(msg),
+                    }
+
+                return self._run_with_local_sw_engine(app_cfg, _probe)
+        except Exception as exc:
+            logger.exception("Local SolidWorks connection test failed")
+            return {
+                "ok": False,
+                "supported": True,
+                "version": "",
+                "message": f"本机 SolidWorks 连接异常: {exc}",
+            }
 
     def _probe_remote(self, url: str, token: str, timeout_sec: int) -> Dict[str, Any]:
         cfg = self._get_config()
@@ -1139,8 +1425,32 @@ class StudioBridgeServer:
                 continue
             target = Path(cleaned)
             if target.is_dir():
+                target_resolved = target.resolve()
+                self._register_allowed_root(target_resolved)
                 for entry in scan_blueprints_with_sidecars(target, recursive=recursive):
                     src_resolved = entry.source_path.resolve()
+                    if (
+                        not entry.source_path.is_symlink()
+                        and src_resolved.is_relative_to(target_resolved)
+                    ):
+                        self._register_allowed_root(src_resolved.parent)
+                        if (
+                            entry.sidecar_path is not None
+                            and not entry.sidecar_path.is_symlink()
+                        ):
+                            sc_parent = entry.sidecar_path.parent.resolve()
+                            if sc_parent.is_relative_to(target_resolved):
+                                self._register_allowed_root(sc_parent)
+                            if entry.sidecar is not None:
+                                out_target = resolve_output_layout_paths(
+                                    src_resolved, entry.sidecar.output_layout
+                                )
+                                out_dir_resolved = out_target.out_dir.resolve()
+                                if (
+                                    not out_target.out_dir.is_symlink()
+                                    and out_dir_resolved.is_relative_to(target_resolved)
+                                ):
+                                    self._register_allowed_root(out_dir_resolved)
                     key = os.path.normcase(str(src_resolved))
                     if key in seen:
                         continue
@@ -1155,6 +1465,13 @@ class StudioBridgeServer:
                     )
             elif target.is_file() and target.suffix.lower() in ALL_SUPPORTED_EXTS:
                 src_resolved = target.resolve()
+                if not target.is_symlink():
+                    self._register_allowed_root(src_resolved.parent)
+                    sc_path = find_sidecar_for_source(src_resolved)
+                    if sc_path is not None and not sc_path.is_symlink():
+                        sc_parent = sc_path.parent.resolve()
+                        if sc_parent.is_relative_to(src_resolved.parent):
+                            self._register_allowed_root(sc_parent)
                 key = os.path.normcase(str(src_resolved))
                 if key in seen:
                     continue
@@ -1172,6 +1489,9 @@ class StudioBridgeServer:
             raise ValueError("delta_deg 必须是 90 的整数倍")
 
         sc_path, doc, target = self._load_or_init_sidecar(src)
+        self._register_allowed_root(src.parent)
+        self._register_allowed_root(sc_path.parent)
+        self._register_allowed_root(target.out_dir)
         old_rot = int(doc.source.rotation_deg)
         new_rot = (old_rot + delta_deg) % 360
 
@@ -1252,7 +1572,10 @@ class StudioBridgeServer:
             except Exception as exc:
                 raise ValueError(f"spec_json 校验失败: {exc}") from exc
 
-        sc_path, doc, _target = self._load_or_init_sidecar(src)
+        sc_path, doc, target = self._load_or_init_sidecar(src)
+        self._register_allowed_root(src.parent)
+        self._register_allowed_root(sc_path.parent)
+        self._register_allowed_root(target.out_dir)
 
         eff_spec = parsed_spec
         if eff_spec is None and isinstance(doc.spec, dict):
@@ -1402,18 +1725,21 @@ class StudioBridgeServer:
         cfg: StudioConfig,
         log_cb: Callable[[str], None],
     ) -> Any:
-        if src.suffix.lower() == ".dwg" and cfg.sw_remote_url:
-            try:
-                log_cb("尝试通过远程 SW 建模机转码 DWG...")
-                app_cfg = build_app_config(cfg, output_dir=tmp_dir)
-                client = self._sw_client_factory(app_cfg)
-                cache_dir = tmp_dir / "_remote_dwg"
-                ing = client.ingest_dwg(src, cache_dir)
-                if ing.render_png_path and os.path.isfile(ing.render_png_path):
-                    return ing
-                log_cb("远程 DWG 转码未返回预览图，回退至本地解析")
-            except Exception as exc:
-                log_cb(f"远程 DWG 转码不可用，回退至本地解析: {exc}")
+        if src.suffix.lower() == ".dwg":
+            if cfg.sw_execution_mode == "local":
+                return ingest_source_file(str(src), str(tmp_dir))
+            if cfg.sw_remote_url:
+                try:
+                    log_cb("尝试通过远程 SW 建模机转码 DWG...")
+                    app_cfg = build_app_config(cfg, output_dir=tmp_dir)
+                    client = self._sw_client_factory(app_cfg)
+                    cache_dir = tmp_dir / "_remote_dwg"
+                    ing = client.ingest_dwg(src, cache_dir)
+                    if ing.render_png_path and os.path.isfile(ing.render_png_path):
+                        return ing
+                    log_cb("远程 DWG 转码未返回预览图，回退至本地解析")
+                except Exception as exc:
+                    log_cb(f"远程 DWG 转码不可用，回退至本地解析: {exc}")
         return ingest_source_file(str(src), str(tmp_dir))
 
     def _run_qa_internal(
@@ -1498,10 +1824,13 @@ class StudioBridgeServer:
         repair_feedback = body.get("repair_feedback", "")
         if not isinstance(repair_feedback, str):
             raise ValueError("repair_feedback 必须是字符串")
+        self._register_allowed_root(src.parent)
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
             cfg = self._get_config()
             sc_path, doc, target = self._load_or_init_sidecar(src)
+            self._register_allowed_root(sc_path.parent)
+            self._register_allowed_root(target.out_dir)
             with tempfile.TemporaryDirectory(prefix="bp2sw_analyze_") as tmp_str:
                 tmp_dir = Path(tmp_str)
                 if job.cancel_event.is_set():
@@ -1641,6 +1970,7 @@ class StudioBridgeServer:
         repair_mode = body.get("repair_mode", "rebuild_3d")
         if not isinstance(repair_mode, str) or repair_mode not in VALID_REPAIR_MODES:
             raise ValueError(f"不支持的 repair_mode: {repair_mode!r}（可选: {VALID_REPAIR_MODES}）")
+        self._register_allowed_root(src.parent)
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
             cfg = self._get_config()
@@ -1653,11 +1983,19 @@ class StudioBridgeServer:
             spec = BlueprintSpec.model_validate(doc.spec)
             if is_non_part_spec(spec):
                 raise ValueError("非零件图无需执行 SolidWorks 建模")
-            if not cfg.sw_remote_url:
-                raise ValueError("尚未配置远程 SolidWorks 建模机地址，请先配对或设置 sw_remote_url")
+            if cfg.sw_execution_mode == "local":
+                if sys.platform != "win32" and self._local_sw_engine_factory is None:
+                    raise ValueError(
+                        "当前非 Windows 系统，无法使用本机 SolidWorks 模式，请切换为远程 SW 建模机模式"
+                    )
+            else:
+                if not cfg.sw_remote_url:
+                    raise ValueError("尚未配置远程 SolidWorks 建模机地址，请先配对或设置 sw_remote_url")
 
             target = resolve_output_layout_paths(src, doc.output_layout)
             sc_dir = sc_path.parent
+            self._register_allowed_root(sc_dir)
+            self._register_allowed_root(target.out_dir)
             source_dxf_path = _safe_resolve_under(sc_dir, doc.modeling.artifacts.dxf)
             existing_part_path = (
                 _safe_resolve_under(sc_dir, doc.modeling.artifacts.part)
@@ -1672,18 +2010,82 @@ class StudioBridgeServer:
                     output_dir=staging_dir,
                     export_stl_preview=True,
                 )
-                client = self._sw_client_factory(app_cfg)
-                log_cb(f"正在派发远程 SW 建模 ({repair_mode}): {src.name}")
-                out = client.build_part_and_drawing(
-                    app_cfg,
-                    spec,
-                    custom_script=doc.modeling.custom_script,
-                    source_dxf_path=source_dxf_path,
-                    log_cb=log_cb,
-                    repair_mode=repair_mode,
-                    existing_part_path=existing_part_path,
-                    cancel_event=job.cancel_event,
-                )
+                if cfg.sw_execution_mode == "local":
+                    def _run_local(engine: Any) -> Any:
+                        ok, conn_msg = engine.connect()
+                        if not ok:
+                            raise RuntimeError(f"本机 SolidWorks 连接失败: {conn_msg}")
+                        if (
+                            repair_mode == "reannotate_2d"
+                            and existing_part_path
+                            and os.path.isfile(existing_part_path)
+                        ):
+                            drws_dir = staging_dir / "drawings"
+                            prev_dir = staging_dir / "_previews"
+                            drws_dir.mkdir(parents=True, exist_ok=True)
+                            prev_dir.mkdir(parents=True, exist_ok=True)
+                            base_name = (
+                                target.drawing_path.stem
+                                or Path(existing_part_path).stem
+                                or "drawing"
+                            )
+                            out_drw = (
+                                str(drws_dir / f"{base_name}.SLDDRW")
+                                if cfg.export_slddrw
+                                else ""
+                            )
+                            out_pdf = (
+                                str(drws_dir / f"{base_name}.pdf")
+                                if cfg.export_pdf
+                                else ""
+                            )
+                            out_dwg = (
+                                str(drws_dir / f"{base_name}.dwg")
+                                if cfg.export_dwg
+                                else ""
+                            )
+                            need_drw = bool(
+                                cfg.export_slddrw or cfg.export_pdf or cfg.export_dwg
+                            )
+                            prev_drw = (
+                                str(prev_dir / f"{base_name}_drw.png")
+                                if need_drw
+                                else ""
+                            )
+                            log_cb(
+                                f"正在本机 SolidWorks 仅重出 2D 工程图: {Path(existing_part_path).name}"
+                            )
+                            return engine.rebuild_drawing_only(
+                                existing_part_path,
+                                spec,
+                                out_drw,
+                                out_pdf,
+                                out_dwg,
+                                prev_drw,
+                                log_cb,
+                            )
+                        log_cb(f"正在本机 SolidWorks 执行建模 ({repair_mode}): {src.name}")
+                        return engine.build_part_and_drawing(
+                            spec,
+                            custom_script=doc.modeling.custom_script,
+                            source_dxf_path=source_dxf_path,
+                            log_cb=log_cb,
+                        )
+
+                    out = self._run_with_local_sw_engine(app_cfg, _run_local)
+                else:
+                    client = self._sw_client_factory(app_cfg)
+                    log_cb(f"正在派发远程 SW 建模 ({repair_mode}): {src.name}")
+                    out = client.build_part_and_drawing(
+                        app_cfg,
+                        spec,
+                        custom_script=doc.modeling.custom_script,
+                        source_dxf_path=source_dxf_path,
+                        log_cb=log_cb,
+                        repair_mode=repair_mode,
+                        existing_part_path=existing_part_path,
+                        cancel_event=job.cancel_event,
+                    )
                 if job.cancel_event.is_set():
                     raise RuntimeError("任务已取消")
 
@@ -1764,6 +2166,7 @@ class StudioBridgeServer:
 
     def submit_qa_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
         src = _validate_existing_file(body.get("source_path"))
+        self._register_allowed_root(src.parent)
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
             cfg = self._get_config()
@@ -1772,6 +2175,8 @@ class StudioBridgeServer:
                 raise ValueError("尚未生成 sidecar 文件，请先完成识图与建模")
             doc = read_sidecar(sc_path)
             target = resolve_output_layout_paths(src, doc.output_layout)
+            self._register_allowed_root(sc_path.parent)
+            self._register_allowed_root(target.out_dir)
             with tempfile.TemporaryDirectory(prefix="bp2sw_qa_") as tmp_str:
                 updated_doc = self._run_qa_internal(
                     src,

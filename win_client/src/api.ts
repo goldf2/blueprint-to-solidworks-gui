@@ -1,0 +1,171 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  BridgeConfig,
+  BridgeStatus,
+  JobCancelResponse,
+  JobEnqueueResponse,
+  JobStatus,
+  LocalHealth,
+  LocalSWTestResponse,
+  RemoteProbeResponse,
+  RepairMode,
+  TaskMutationResponse,
+  WorkspaceScanResponse,
+} from "./types";
+
+export class BridgeHttpError extends Error {
+  public readonly statusCode: number | null;
+
+  constructor(message: string, statusCode: number | null) {
+    super(message);
+    this.name = "BridgeHttpError";
+    this.statusCode = statusCode;
+  }
+
+  get isNonRetriableClientError(): boolean {
+    return (
+      this.statusCode !== null &&
+      this.statusCode >= 400 &&
+      this.statusCode < 500 &&
+      this.statusCode !== 408 &&
+      this.statusCode !== 429
+    );
+  }
+}
+
+export function parseBridgeError(err: unknown): BridgeHttpError {
+  if (err instanceof BridgeHttpError) return err;
+  const raw = err instanceof Error ? err.message : String(err);
+  const match = /^HTTP\s+(\d{3}):\s*(.*)$/s.exec(raw);
+  if (match) {
+    return new BridgeHttpError(match[2] || raw, Number(match[1]));
+  }
+  return new BridgeHttpError(raw, null);
+}
+
+export interface FramedBinaryFile {
+  bytes: Uint8Array;
+  contentType: string;
+}
+
+export function parseFramedBinary(buffer: ArrayBuffer): FramedBinaryFile {
+  if (buffer.byteLength < 4) {
+    throw new Error("本地文件二进制响应格式无效");
+  }
+  const view = new DataView(buffer);
+  const ctLen = view.getUint32(0, true);
+  if (4 + ctLen > buffer.byteLength) {
+    throw new Error("本地文件 Content-Type 长度越界");
+  }
+  const ctBytes = new Uint8Array(buffer, 4, ctLen);
+  const contentType = new TextDecoder("utf-8").decode(ctBytes).trim() || "application/octet-stream";
+  const bytes = new Uint8Array(buffer, 4 + ctLen);
+  return { bytes, contentType };
+}
+
+export function inferMimeFromPath(filePath: string, fallback: string): string {
+  if (fallback && fallback !== "application/octet-stream") {
+    return fallback;
+  }
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".bmp")) return "image/bmp";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".stl")) return "model/stl";
+  return fallback || "application/octet-stream";
+}
+
+export async function getBridgeStatus(): Promise<BridgeStatus> {
+  return invoke<BridgeStatus>("get_bridge_status");
+}
+
+export async function bridgeRequest<T>(
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown
+): Promise<T> {
+  try {
+    return await invoke<T>("bridge_request", {
+      method,
+      path,
+      body: body ?? null,
+    });
+  } catch (err) {
+    throw parseBridgeError(err);
+  }
+}
+
+export async function readLocalFileBytes(filePath: string): Promise<FramedBinaryFile> {
+  try {
+    const raw = await invoke<ArrayBuffer | Uint8Array>("bridge_read_file", { path: filePath });
+    const buffer =
+      raw instanceof Uint8Array
+        ? raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+        : raw;
+    const parsed = parseFramedBinary(buffer as ArrayBuffer);
+    return {
+      bytes: parsed.bytes,
+      contentType: inferMimeFromPath(filePath, parsed.contentType),
+    };
+  } catch (err) {
+    throw parseBridgeError(err);
+  }
+}
+
+export async function readLocalFileBlobUrl(filePath: string): Promise<string> {
+  const { bytes, contentType } = await readLocalFileBytes(filePath);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: contentType });
+  return URL.createObjectURL(blob);
+}
+
+export async function revealInExplorer(filePath: string): Promise<void> {
+  await invoke("reveal_in_explorer", { path: filePath });
+}
+
+export const bridgeApi = {
+  health: () => bridgeRequest<LocalHealth>("GET", "/local/health"),
+  getConfig: () => bridgeRequest<BridgeConfig>("GET", "/local/config"),
+  saveConfig: (config: Partial<BridgeConfig>) =>
+    bridgeRequest<BridgeConfig>("POST", "/local/config", config),
+  testLocalSW: () => bridgeRequest<LocalSWTestResponse>("POST", "/local/sw/local-test", {}),
+  pairRemote: (pairing: string) =>
+    bridgeRequest<RemoteProbeResponse>("POST", "/local/remote/pair", { pairing }),
+  testRemote: (url?: string, token?: string) =>
+    bridgeRequest<RemoteProbeResponse>("POST", "/local/remote/test", {
+      url: url ?? undefined,
+      token: token ?? undefined,
+    }),
+  scanWorkspace: (paths: string[], recursive = true) =>
+    bridgeRequest<WorkspaceScanResponse>("POST", "/local/workspace/scan", { paths, recursive }),
+  rotateTask: (source_path: string, delta_deg = 90) =>
+    bridgeRequest<TaskMutationResponse>("POST", "/local/tasks/rotate", { source_path, delta_deg }),
+  saveTaskSpec: (payload: {
+    source_path: string;
+    spec_json?: string;
+    custom_script?: string;
+    notes?: string;
+  }) => bridgeRequest<TaskMutationResponse>("POST", "/local/tasks/spec", payload),
+  enqueueAnalyze: (source_path: string, repair_feedback = "") =>
+    bridgeRequest<JobEnqueueResponse>("POST", "/local/tasks/analyze", {
+      source_path,
+      repair_feedback,
+    }),
+  enqueueBuild: (source_path: string, repair_mode: RepairMode = "rebuild_3d") =>
+    bridgeRequest<JobEnqueueResponse>("POST", "/local/tasks/build", {
+      source_path,
+      repair_mode,
+    }),
+  enqueueQA: (source_path: string) =>
+    bridgeRequest<JobEnqueueResponse>("POST", "/local/tasks/qa", { source_path }),
+  pollJob: (jobId: string, logOffset = 0) =>
+    bridgeRequest<JobStatus>(
+      "GET",
+      `/local/jobs/${encodeURIComponent(jobId)}?log_offset=${Math.max(0, logOffset)}`
+    ),
+  cancelJob: (jobId: string) =>
+    bridgeRequest<JobCancelResponse>("POST", `/local/jobs/${encodeURIComponent(jobId)}/cancel`, {}),
+};

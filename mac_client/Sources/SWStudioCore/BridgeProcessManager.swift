@@ -40,6 +40,7 @@ public final class BridgeProcessManager {
     public private(set) var currentHandshake: ReadyHandshake?
     public private(set) var repoRoot: URL?
     public private(set) var pythonPath: String?
+    public private(set) var sidecarPath: String?
 
     public init() {}
 
@@ -60,33 +61,48 @@ public final class BridgeProcessManager {
     ) throws -> ReadyHandshake {
         stop()
 
-        guard let resolvedRoot = repoRootOverride ?? Self.discoverRepoRoot() else {
-            throw BridgeProcessError.repoRootNotFound
-        }
-        guard let resolvedPython = pythonPathOverride ?? Self.discoverPython(repoRoot: resolvedRoot) else {
-            throw BridgeProcessError.pythonNotFound
-        }
-
         let proc = Process()
         let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()
 
-        proc.executableURL = URL(fileURLWithPath: resolvedPython)
-        proc.arguments = ["-u", "-m", "bp2sw.studio_bridge", "--port", "0", "--exit-on-stdin-eof"]
-        proc.currentDirectoryURL = resolvedRoot
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        var resolvedRoot: URL?
+        var resolvedPython: String?
+        var resolvedSidecar: String?
 
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-        if let existingPP = env["PYTHONPATH"], !existingPP.isEmpty {
-            env["PYTHONPATH"] = "\(resolvedRoot.path):\(existingPP)"
+
+        if repoRootOverride == nil,
+           pythonPathOverride == nil,
+           let bundledSidecar = Self.discoverBundledSidecar() {
+            proc.executableURL = bundledSidecar
+            proc.arguments = ["--port", "0", "--exit-on-stdin-eof"]
+            proc.currentDirectoryURL = bundledSidecar.deletingLastPathComponent()
+            resolvedSidecar = bundledSidecar.path
         } else {
-            env["PYTHONPATH"] = resolvedRoot.path
+            guard let root = repoRootOverride ?? Self.discoverRepoRoot() else {
+                throw BridgeProcessError.repoRootNotFound
+            }
+            guard let python = pythonPathOverride ?? Self.discoverPython(repoRoot: root) else {
+                throw BridgeProcessError.pythonNotFound
+            }
+            resolvedRoot = root
+            resolvedPython = python
+            proc.executableURL = URL(fileURLWithPath: python)
+            proc.arguments = ["-u", "-m", "bp2sw.studio_bridge", "--port", "0", "--exit-on-stdin-eof"]
+            proc.currentDirectoryURL = root
+            if let existingPP = env["PYTHONPATH"], !existingPP.isEmpty {
+                env["PYTHONPATH"] = "\(root.path):\(existingPP)"
+            } else {
+                env["PYTHONPATH"] = root.path
+            }
         }
+
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
         proc.environment = env
 
         let readyLock = NSCondition()
@@ -155,6 +171,7 @@ public final class BridgeProcessManager {
         stderrPipe = errPipe
         repoRoot = resolvedRoot
         pythonPath = resolvedPython
+        sidecarPath = resolvedSidecar
         lock.unlock()
 
         do {
@@ -265,6 +282,28 @@ public final class BridgeProcessManager {
             throw BridgeProcessError.invalidReadyLine(line)
         }
         return handshake
+    }
+
+    public static func discoverBundledSidecar(
+        resourceURL: URL? = Bundle.main.resourceURL,
+        executableURL: URL? = Bundle.main.executableURL,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        var candidates: [URL] = []
+        if let resourceURL {
+            candidates.append(resourceURL.appendingPathComponent("studio_bridge/bp2sw-studio-bridge"))
+        }
+        if let executableURL {
+            let siblingResources = executableURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/studio_bridge/bp2sw-studio-bridge")
+            candidates.append(siblingResources)
+        }
+        for candidate in candidates where fileManager.isExecutableFile(atPath: candidate.path) {
+            return candidate
+        }
+        return nil
     }
 
     public static func discoverRepoRoot(

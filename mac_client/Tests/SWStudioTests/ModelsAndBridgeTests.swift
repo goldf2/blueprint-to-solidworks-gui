@@ -274,4 +274,46 @@ final class ModelsAndBridgeTests: XCTestCase {
         XCTAssertEqual(Set(engineIDs), ["antigravity_cli", "codex_cli", "gemini_api", "openai_api"])
         XCTAssertFalse(engineIDs.contains("antigravity_bridge"))
     }
+
+    func testDiscoverBundledSidecarFromResourcesAndExecutableSibling() throws {
+        let fm = FileManager.default
+        let tmpApp = fm.temporaryDirectory.appendingPathComponent("swstudio-app-\(UUID().uuidString).app")
+        defer { try? fm.removeItem(at: tmpApp) }
+
+        let macOSDir = tmpApp.appendingPathComponent("Contents/MacOS")
+        let sidecarDir = tmpApp.appendingPathComponent("Contents/Resources/studio_bridge")
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sidecarDir, withIntermediateDirectories: true)
+
+        let fakeExec = macOSDir.appendingPathComponent("SWStudioApp")
+        let sidecar = sidecarDir.appendingPathComponent("bp2sw-studio-bridge")
+        try Data("#!/bin/sh\n".utf8).write(to: sidecar)
+
+        // Non-executable file must not be picked.
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: sidecar.path)
+        XCTAssertNil(
+            BridgeProcessManager.discoverBundledSidecar(
+                resourceURL: tmpApp.appendingPathComponent("Contents/Resources"),
+                executableURL: fakeExec,
+                fileManager: fm
+            )
+        )
+
+        // Executable sidecar in resourceURL is discovered.
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sidecar.path)
+        let viaResource = BridgeProcessManager.discoverBundledSidecar(
+            resourceURL: tmpApp.appendingPathComponent("Contents/Resources"),
+            executableURL: nil,
+            fileManager: fm
+        )
+        XCTAssertEqual(viaResource?.standardizedFileURL.path, sidecar.standardizedFileURL.path)
+
+        // Executable sidecar via ../Resources relative to executableURL is discovered.
+        let viaSibling = BridgeProcessManager.discoverBundledSidecar(
+            resourceURL: nil,
+            executableURL: fakeExec,
+            fileManager: fm
+        )
+        XCTAssertEqual(viaSibling?.standardizedFileURL.path, sidecar.standardizedFileURL.path)
+    }
 }

@@ -1,0 +1,444 @@
+name: Build & Publish SW Studio 3-Target Release
+
+on:
+  push:
+    tags:
+      - "sw-studio-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. sw-studio-v1.3.3)"
+        required: true
+        default: "sw-studio-v1.3.3"
+      publish_release:
+        description: "Upload built artifacts to GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-verify:
+    name: test-and-verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compile and run core unit tests
+        run: |
+          python -m compileall -q main.py bp2sw sw_server tests
+          python -m unittest tests.test_sw_server_and_sidecar tests.test_studio_bridge tests.test_sw_remote tests.test_macos_compat
+
+      - name: Check zero emojis and script line endings
+        shell: python
+        run: |
+          import pathlib
+          import re
+          import sys
+
+          emoji_re = re.compile(
+              "["
+              "\U0001F300-\U0001FAFF"
+              "\U00002600-\U000027BF"
+              "\U0001F1E6-\U0001F1FF"
+              "\U0000FE0F"
+              "]"
+          )
+          roots = [
+              pathlib.Path("win_client"),
+              pathlib.Path("mac_client"),
+              pathlib.Path(".github/workflows/release-sw-studio.yml"),
+          ]
+          exts = {".rs", ".ts", ".tsx", ".css", ".html", ".json", ".yml", ".ps1", ".md", ".swift"}
+          skip_dirs = {"node_modules", "dist", "target", ".build", ".git", "icons"}
+          errors = []
+          for root in roots:
+              files = [root] if root.is_file() else sorted(root.rglob("*"))
+              for p in files:
+                  if not p.is_file():
+                      continue
+                  if any(part in skip_dirs for part in p.parts):
+                      continue
+                  if p.suffix.lower() not in exts:
+                      continue
+                  data = p.read_bytes()
+                  text = data.decode("utf-8")
+                  if emoji_re.search(text):
+                      errors.append(f"Emoji detected in {p}")
+                  if p.name == "dev_win_client.ps1":
+                      stripped = data.replace(b"\r\n", b"")
+                      if b"\n" in stripped:
+                          errors.append(f"Bare LF detected in {p}")
+                  if p.name == "release-sw-studio.yml":
+                      if b"\r" in data:
+                          errors.append(f"CR detected in {p}")
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+          print("Zero-emoji and line-ending checks passed.")
+
+  build-sw-server-win64:
+    name: build-sw-server-win64
+    needs: test-and-verify
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          if (-not ($tag -match '^[A-Za-z0-9._-]+$')) {
+            throw "Invalid release tag characters."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build SWModelingServer with PyInstaller
+        run: pyinstaller --clean --noconfirm sw_server/packaging/sw_server.spec
+
+      - name: Smoke-test SWModelingServer (--help)
+        shell: pwsh
+        run: |
+          $exe = "dist\SWModelingServer\SWModelingServer.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built exe: $exe" }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "SWModelingServer --help failed with exit code $LASTEXITCODE" }
+
+      - name: Package SWModelingServer ZIP and SHA-256
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "release_artifacts" | Out-Null
+          $zipName = "SWModelingServer-$env:TAG-win64.zip"
+          $zipPath = Join-Path "release_artifacts" $zipName
+          Compress-Archive -Path "dist\SWModelingServer" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+
+      - name: Upload SWModelingServer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sw-server-win64
+          path: release_artifacts/*
+          if-no-files-found: error
+
+  build-mac-client-arm64:
+    name: build-mac-client-arm64
+    needs: test-and-verify
+    runs-on: macos-14
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*|"")
+              echo "Invalid release tag characters." >&2
+              exit 1
+              ;;
+          esac
+          VER="${TAG#sw-studio-v}"
+          VER="${VER#v}"
+          printf "tag=%s\n" "$TAG" >> "$GITHUB_OUTPUT"
+          printf "ver=%s\n" "$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build studio_bridge sidecar with PyInstaller
+        run: pyinstaller --clean --noconfirm packaging/studio_bridge.spec
+
+      - name: Test and build macOS Swift client
+        run: |
+          cd mac_client
+          swift test
+          swift build -c release
+
+      - name: Assemble SWStudio.app and smoke-test sidecar
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          APP_VER: ${{ steps.meta.outputs.ver }}
+        run: |
+          APP_DIR="dist/SWStudio.app"
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/studio_bridge"
+          cp "mac_client/.build/release/SWStudioApp" "$APP_DIR/Contents/MacOS/SWStudioApp"
+          chmod +x "$APP_DIR/Contents/MacOS/SWStudioApp"
+          cp -R "dist/bp2sw-studio-bridge/." "$APP_DIR/Contents/Resources/studio_bridge/"
+          chmod +x "$APP_DIR/Contents/Resources/studio_bridge/bp2sw-studio-bridge"
+          "$APP_DIR/Contents/Resources/studio_bridge/bp2sw-studio-bridge" --help
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>SW Studio</string>
+            <key>CFBundleDisplayName</key>
+            <string>SW Studio</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.bp2sw.studio</string>
+            <key>CFBundleExecutable</key>
+            <string>SWStudioApp</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>14.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          mkdir -p release_artifacts
+          ZIP_NAME="SWStudio-${TAG}-macos-arm64.zip"
+          ditto -c -k --keepParent "$APP_DIR" "release_artifacts/${ZIP_NAME}"
+          (cd release_artifacts && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+
+      - name: Upload macOS client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-client-arm64
+          path: release_artifacts/*
+          if-no-files-found: error
+
+  build-win-client-x64:
+    name: build-win-client-x64
+    needs: test-and-verify
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          if (-not ($tag -match '^[A-Za-z0-9._-]+$')) {
+            throw "Invalid release tag characters."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build studio_bridge sidecar into Tauri resources
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm packaging/studio_bridge.spec
+          $dest = "win_client\src-tauri\resources\studio_bridge"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -Recurse -Force "dist\bp2sw-studio-bridge\*" $dest
+          & (Join-Path $dest "bp2sw-studio-bridge.exe") --help
+          if ($LASTEXITCODE -ne 0) { throw "bp2sw-studio-bridge --help failed with exit code $LASTEXITCODE" }
+
+      - name: Test and build Tauri Windows installers
+        shell: pwsh
+        run: |
+          Push-Location "win_client"
+          try {
+            if (Test-Path "package-lock.json") {
+              npm ci
+            } else {
+              npm install
+            }
+            if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+            npm test
+            if ($LASTEXITCODE -ne 0) { throw "npm test failed" }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+            Push-Location "src-tauri"
+            try {
+              cargo test
+              if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+            } finally {
+              Pop-Location
+            }
+            npx tauri build --config src-tauri/tauri.release.conf.json --bundles nsis,msi
+            if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Collect Windows installers and SHA-256 checksums
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "release_artifacts" | Out-Null
+          $bundles = @()
+          $bundles += Get-ChildItem -Path "win_client\src-tauri\target\release\bundle\nsis" -Filter "*.exe" -ErrorAction SilentlyContinue
+          $bundles += Get-ChildItem -Path "win_client\src-tauri\target\release\bundle\msi" -Filter "*.msi" -ErrorAction SilentlyContinue
+          if ($bundles.Count -eq 0) {
+            throw "No NSIS or MSI installer artifacts found."
+          }
+          foreach ($file in $bundles) {
+            $ext = $file.Extension.ToLower()
+            $targetName = "SWStudio-$env:TAG-win64-setup$ext"
+            if ($ext -eq ".msi") {
+              $targetName = "SWStudio-$env:TAG-win64$ext"
+            }
+            $dst = Join-Path "release_artifacts" $targetName
+            Copy-Item -Force $file.FullName $dst
+            $hash = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
+            "$hash  $targetName" | Out-File -FilePath "$dst.sha256" -Encoding ascii
+          }
+
+      - name: Upload Windows client artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-client-x64
+          path: release_artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: publish-release
+    needs: [build-sw-server-win64, build-mac-client-arm64, build-win-client-x64]
+    if: github.event_name == 'push' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_artifacts
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*|"")
+              echo "Invalid release tag characters." >&2
+              exit 1
+              ;;
+          esac
+          printf "tag=%s\n" "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -la release_artifacts
+          IS_PRERELEASE="false"
+          VER="${TAG#sw-studio-}"
+          case "$VER" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_artifacts/* --clobber
+          else
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" release_artifacts/* --title "SW Studio $TAG" --generate-notes --prerelease
+            else
+              gh release create "$TAG" release_artifacts/* --title "SW Studio $TAG" --generate-notes
+            fi
+          fi

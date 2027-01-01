@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -11,19 +12,27 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest import mock
 
 from PIL import Image
 
 from bp2sw.config import AppConfig
 from bp2sw.schemas import BlueprintSpec, HoleSpec, PlateSpec, QAIssue, QAReport
 from bp2sw.sidecar import read_sidecar
-from bp2sw.studio_bridge import StudioBridgeServer
+from bp2sw.studio_bridge import (
+    MAX_MEDIA_FILE_BYTES,
+    StudioBridgeServer,
+    StudioConfig,
+    build_app_config,
+    default_studio_sw_mode,
+)
 from bp2sw.sw_engine import BuildOutput
 from bp2sw.sw_remote import RemoteSWModelingServer
 
@@ -882,11 +891,646 @@ class TestStudioBridge(unittest.TestCase):
                     stream.close()
 
     def test_zero_emojis_in_bridge_and_tests(self) -> None:
-        for rel in ("bp2sw/studio_bridge.py", "tests/test_studio_bridge.py"):
-            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        for rel in (
+            "bp2sw/studio_bridge.py",
+            "tests/test_studio_bridge.py",
+            "packaging/studio_bridge.spec",
+        ):
+            file_path = REPO_ROOT / rel
+            if not file_path.is_file():
+                self.fail(f"Missing expected file: {rel}")
+            content = file_path.read_text(encoding="utf-8")
             match = EMOJI_RE.search(content)
             if match is not None:
                 self.fail(f"Found emoji {match.group(0)!r} in {rel}")
+
+    def test_sw_execution_mode_defaults_validation_and_persistence(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertEqual(default_studio_sw_mode(), "local")
+            win_cfg = StudioConfig()
+            self.assertEqual(win_cfg.sw_execution_mode, "local")
+            self.assertTrue(win_cfg.sw_headless_mode)
+            self.assertFalse(win_cfg.sw_close_on_exit)
+
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(default_studio_sw_mode(), "remote")
+            mac_cfg = StudioConfig()
+            self.assertEqual(mac_cfg.sw_execution_mode, "remote")
+
+        code, health = _http_json(self.base_url, "/local/health", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(health["platform"], sys.platform)
+        self.assertEqual(health["local_sw_supported"], sys.platform == "win32")
+
+        code, updated = _http_json(
+            self.base_url,
+            "/local/config",
+            method="POST",
+            token=self.token,
+            payload={
+                "sw_execution_mode": "local",
+                "sw_headless_mode": False,
+                "sw_close_on_exit": True,
+            },
+        )
+        self.assertEqual(code, 200, msg=updated)
+        self.assertEqual(updated["sw_execution_mode"], "local")
+        self.assertFalse(updated["sw_headless_mode"])
+        self.assertTrue(updated["sw_close_on_exit"])
+
+        reloaded = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(reloaded["sw_execution_mode"], "local")
+        self.assertFalse(reloaded["sw_headless_mode"])
+        self.assertTrue(reloaded["sw_close_on_exit"])
+
+        app_cfg = build_app_config(
+            StudioConfig(
+                sw_execution_mode="local",
+                sw_headless_mode=False,
+                sw_close_on_exit=True,
+            ),
+            output_dir=self.root / "out",
+        )
+        self.assertEqual(app_cfg.sw_execution_mode, "local")
+        self.assertFalse(app_cfg.sw_headless_mode)
+        self.assertTrue(app_cfg.sw_close_on_exit)
+
+        for bad_payload in (
+            {"sw_execution_mode": "hybrid"},
+            {"sw_execution_mode": ""},
+            {"sw_headless_mode": "false"},
+            {"sw_headless_mode": 0},
+            {"sw_close_on_exit": "true"},
+            {"sw_close_on_exit": 1},
+        ):
+            code_bad, err = _http_json(
+                self.base_url,
+                "/local/config",
+                method="POST",
+                token=self.token,
+                payload=bad_payload,
+            )
+            self.assertEqual(code_bad, 400, msg=f"Expected 400 for {bad_payload}: {err}")
+
+    def test_local_sw_test_unsupported_on_non_windows(self) -> None:
+        code_unauth, _ = _http_json(
+            self.base_url,
+            "/local/sw/local-test",
+            method="POST",
+            token=None,
+            payload={},
+        )
+        self.assertEqual(code_unauth, 401)
+
+        with mock.patch.object(sys, "platform", "darwin"):
+            code, resp = _http_json(
+                self.base_url,
+                "/local/sw/local-test",
+                method="POST",
+                token=self.token,
+                payload={},
+            )
+        self.assertEqual(code, 200, msg=resp)
+        self.assertFalse(resp["ok"])
+        self.assertFalse(resp["supported"])
+        self.assertEqual(resp["version"], "")
+        self.assertIn("Windows", resp["message"])
+
+    def test_local_sw_test_with_injected_engine_and_sta_cleanup(self) -> None:
+        events: List[str] = []
+
+        class _ClosableEngine:
+            def __init__(self, cfg: AppConfig) -> None:
+                self.cfg = cfg
+                self.connected_version = ""
+
+            def connect(self) -> Tuple[bool, str]:
+                events.append("connect_ok")
+                self.connected_version = "SOLIDWORKS 2025"
+                return True, "connected"
+
+            def close(self, close_owned_sw: bool = False) -> None:
+                events.append(f"close:{close_owned_sw}")
+                self.connected_version = ""
+
+        class _FailingShutdownEngine:
+            def __init__(self, cfg: AppConfig) -> None:
+                self.cfg = cfg
+                self.connected_version = ""
+
+            def connect(self) -> Tuple[bool, str]:
+                events.append("connect_fail")
+                return False, "SW not running"
+
+            def shutdown(self) -> None:
+                events.append("shutdown")
+
+        fake_pythoncom = types.SimpleNamespace(
+            CoInitialize=lambda: events.append("co_init"),
+            CoUninitialize=lambda: events.append("co_uninit"),
+        )
+
+        engine_mode = {"fail": False}
+
+        def _factory(cfg: AppConfig) -> Any:
+            return _FailingShutdownEngine(cfg) if engine_mode["fail"] else _ClosableEngine(cfg)
+
+        local_bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "local_sw_cfg.json",
+            agent_factory=lambda _cfg: self.fake_agent,
+            local_sw_engine_factory=_factory,
+        )
+        host, port, tok = local_bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            _, health = _http_json(base, "/local/health", token=tok)
+            self.assertTrue(health["local_sw_supported"])
+
+            _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={"sw_close_on_exit": True},
+            )
+            with mock.patch.dict(sys.modules, {"pythoncom": fake_pythoncom}):
+                code, ok_resp = _http_json(
+                    base,
+                    "/local/sw/local-test",
+                    method="POST",
+                    token=tok,
+                    payload={},
+                )
+                self.assertEqual(code, 200, msg=ok_resp)
+                self.assertTrue(ok_resp["ok"])
+                self.assertTrue(ok_resp["supported"])
+                self.assertEqual(ok_resp["version"], "SOLIDWORKS 2025")
+                self.assertEqual(ok_resp["message"], "connected")
+                self.assertEqual(events, ["co_init", "connect_ok", "close:True", "co_uninit"])
+
+                events.clear()
+                engine_mode["fail"] = True
+                code, fail_resp = _http_json(
+                    base,
+                    "/local/sw/local-test",
+                    method="POST",
+                    token=tok,
+                    payload={},
+                )
+                self.assertEqual(code, 200, msg=fail_resp)
+                self.assertFalse(fail_resp["ok"])
+                self.assertTrue(fail_resp["supported"])
+                self.assertEqual(fail_resp["version"], "")
+                self.assertEqual(fail_resp["message"], "SW not running")
+                self.assertEqual(events, ["co_init", "connect_fail", "shutdown", "co_uninit"])
+        finally:
+            local_bridge.stop()
+
+    def test_local_sw_build_rejects_on_non_windows_without_factory(self) -> None:
+        src = _make_rect_png(self.root / "local_reject" / "plate.png")
+        _http_json(
+            self.base_url,
+            "/local/config",
+            method="POST",
+            token=self.token,
+            payload={"sw_execution_mode": "local"},
+        )
+        _http_json(
+            self.base_url,
+            "/local/tasks/spec",
+            method="POST",
+            token=self.token,
+            payload={
+                "source_path": str(src),
+                "spec_json": _make_plate_spec("LR-01", "板").model_dump_json(),
+            },
+        )
+        with mock.patch.object(sys, "platform", "darwin"):
+            code, sub = _http_json(
+                self.base_url,
+                "/local/tasks/build",
+                method="POST",
+                token=self.token,
+                payload={"source_path": str(src), "repair_mode": "rebuild_3d"},
+            )
+            self.assertEqual(code, 202, msg=sub)
+            res = self._wait_job(sub["job_id"])
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("非 Windows", res["error"])
+
+    def test_local_sw_e2e_rebuild_3d_reannotate_2d_and_lock_serialization(self) -> None:
+        lock = threading.Lock()
+        state = {"active": 0, "max_active": 0, "reannotate_calls": 0}
+        reannotate_args: List[Dict[str, Any]] = []
+
+        class _SerializedLocalEngine(_FakeSWEngine):
+            def build_part_and_drawing(
+                self,
+                spec: BlueprintSpec,
+                custom_script: str = "",
+                source_dxf_path: str = "",
+                log_cb: Optional[Callable[[str], None]] = None,
+                output_subdir: str = "",
+                preview_tag: str = "",
+            ) -> BuildOutput:
+                with lock:
+                    state["active"] += 1
+                    state["max_active"] = max(state["max_active"], state["active"])
+                try:
+                    time.sleep(0.15)
+                    return super().build_part_and_drawing(
+                        spec,
+                        custom_script=custom_script,
+                        source_dxf_path=source_dxf_path,
+                        log_cb=log_cb,
+                        output_subdir=output_subdir,
+                        preview_tag=preview_tag,
+                    )
+                finally:
+                    with lock:
+                        state["active"] -= 1
+
+            def rebuild_drawing_only(
+                self,
+                part_path: str | Path,
+                spec: BlueprintSpec,
+                out_drw: str | Path,
+                out_pdf: str | Path,
+                out_dwg: str | Path,
+                prev_drw: str | Path,
+                progress_cb: Optional[Callable[[str], None]] = None,
+            ) -> BuildOutput:
+                with lock:
+                    state["reannotate_calls"] += 1
+                reannotate_args.append(
+                    {
+                        "part_path": str(part_path),
+                        "out_drw": str(out_drw),
+                        "out_pdf": str(out_pdf),
+                        "out_dwg": str(out_dwg),
+                        "prev_drw": str(prev_drw),
+                    }
+                )
+                if out_drw:
+                    Path(out_drw).parent.mkdir(parents=True, exist_ok=True)
+                    Path(out_drw).write_bytes(b"SLDDRW-REANNOTATED")
+                if out_pdf:
+                    Path(out_pdf).parent.mkdir(parents=True, exist_ok=True)
+                    Path(out_pdf).write_bytes(b"%PDF-1.4\n% REANNOTATED-PDF\n")
+                if out_dwg:
+                    Path(out_dwg).parent.mkdir(parents=True, exist_ok=True)
+                    Path(out_dwg).write_bytes(b"DWG-REANNOTATED")
+                if prev_drw:
+                    _make_rect_png(Path(prev_drw), (64, 64))
+                if progress_cb:
+                    progress_cb("reannotate ok")
+                return BuildOutput(
+                    part_path=str(part_path),
+                    drawing_path=str(out_drw),
+                    pdf_path=str(out_pdf),
+                    dwg_path=str(out_dwg),
+                    preview_3d_path="",
+                    preview_drw_path=str(prev_drw),
+                    drawing_only=True,
+                    calculated_mass_kg=0.39,
+                    features=["DrawingUpdated"],
+                    log_lines=["reannotate ok"],
+                )
+
+        local_bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "local_e2e_cfg.json",
+            agent_factory=lambda _cfg: self.fake_agent,
+            local_sw_engine_factory=lambda cfg: _SerializedLocalEngine(cfg),
+        )
+        host, port, tok = local_bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={
+                    "sw_execution_mode": "local",
+                    "output_layout": "per_file_folder",
+                    "export_sldprt": True,
+                    "export_step": True,
+                    "export_slddrw": True,
+                    "export_pdf": True,
+                    "export_dwg": False,
+                },
+            )
+            src1 = _make_rect_png(self.root / "local_ws" / "part1.png")
+            src2 = _make_rect_png(self.root / "local_ws" / "part2.png")
+            for idx, src in enumerate((src1, src2), start=1):
+                _http_json(
+                    base,
+                    "/local/tasks/spec",
+                    method="POST",
+                    token=tok,
+                    payload={
+                        "source_path": str(src),
+                        "spec_json": _make_plate_spec(f"LC-{idx}", f"零件{idx}").model_dump_json(),
+                    },
+                )
+
+            _, sub1 = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src1), "repair_mode": "rebuild_3d"},
+            )
+            _, sub2 = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src2), "repair_mode": "rebuild_3d"},
+            )
+
+            deadline = time.monotonic() + 10.0
+            results: Dict[str, Dict[str, Any]] = {}
+            while len(results) < 2 and time.monotonic() < deadline:
+                for jid in (sub1["job_id"], sub2["job_id"]):
+                    if jid in results:
+                        continue
+                    _, snap = _http_json(base, f"/local/jobs/{jid}", token=tok)
+                    if snap["status"] in ("completed", "failed", "cancelled"):
+                        results[jid] = snap
+                time.sleep(0.05)
+
+            self.assertEqual(len(results), 2)
+            self.assertEqual(state["max_active"], 1, msg="Local SW STA lock did not serialize builds")
+            r1 = results[sub1["job_id"]]
+            self.assertEqual(r1["status"], "completed", msg=r1)
+            t1 = r1["task"]
+            for key in ("part_path", "step_path", "drawing_path", "pdf_path", "stl_preview_path"):
+                self.assertTrue(Path(t1[key]).is_file(), msg=f"Missing {key}: {t1[key]}")
+            sc1 = read_sidecar(Path(t1["sidecar_path"]))
+            self.assertEqual(sc1.modeling.status, "completed")
+            self.assertTrue(sc1.modeling.artifacts.stl_preview.startswith(".preview/"))
+
+            # Reannotate 2D uses existing part and respects export flags (export_dwg=False).
+            _, rsub = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src1), "repair_mode": "reannotate_2d"},
+            )
+            deadline = time.monotonic() + 10.0
+            re_res: Dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                _, snap = _http_json(base, f"/local/jobs/{rsub['job_id']}", token=tok)
+                if snap["status"] in ("completed", "failed", "cancelled"):
+                    re_res = snap
+                    break
+                time.sleep(0.05)
+            self.assertEqual(re_res["status"], "completed", msg=re_res)
+            self.assertEqual(state["reannotate_calls"], 1)
+            self.assertEqual(reannotate_args[0]["out_dwg"], "")
+            self.assertTrue(reannotate_args[0]["out_drw"].endswith(".SLDDRW"))
+            self.assertTrue(reannotate_args[0]["out_pdf"].endswith(".pdf"))
+            self.assertIn(b"REANNOTATED-PDF", Path(re_res["task"]["pdf_path"]).read_bytes())
+            self.assertEqual(Path(re_res["task"]["part_path"]).read_bytes(), b"SLDPRT-FAKE")
+            self.assertTrue(read_sidecar(Path(re_res["task"]["sidecar_path"])).modeling.drawing_only)
+        finally:
+            local_bridge.stop()
+
+    def test_dwg_ingest_local_mode_skips_remote_client(self) -> None:
+        dwg_path = self.root / "dwg_ws" / "sample.dwg"
+        dwg_path.parent.mkdir(parents=True, exist_ok=True)
+        dwg_path.write_bytes(b"AC1032FAKE")
+        rendered = _make_rect_png(self.root / "dwg_ws" / "rendered.png")
+
+        client_calls: List[str] = []
+
+        class _MockSWClient:
+            def __init__(self, _cfg: AppConfig) -> None:
+                pass
+
+            def ingest_dwg(self, _src: Path, _cache: Path) -> Any:
+                client_calls.append("remote_dwg")
+                return types.SimpleNamespace(
+                    render_png_path=str(rendered),
+                    source_kind="dwg",
+                    dxf_path="",
+                    vector_summary="",
+                    title_block_attrs={},
+                )
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "dwg_cfg.json",
+            agent_factory=lambda _cfg: self.fake_agent,
+            sw_client_factory=lambda cfg: _MockSWClient(cfg),
+        )
+        local_cfg = StudioConfig(
+            sw_execution_mode="local",
+            sw_remote_url="http://127.0.0.1:9999",
+        )
+        fake_ing = types.SimpleNamespace(render_png_path=str(rendered))
+        with mock.patch("bp2sw.studio_bridge.ingest_source_file", return_value=fake_ing) as m_ingest:
+            out_local = bridge._ingest_for_analysis(
+                dwg_path, self.root / "tmp_l", local_cfg, lambda _m: None
+            )
+        self.assertIs(out_local, fake_ing)
+        self.assertEqual(client_calls, [])
+        m_ingest.assert_called_once()
+
+        remote_cfg = StudioConfig(
+            sw_execution_mode="remote",
+            sw_remote_url="http://127.0.0.1:9999",
+        )
+        out_remote = bridge._ingest_for_analysis(
+            dwg_path, self.root / "tmp_r", remote_cfg, lambda _m: None
+        )
+        self.assertEqual(client_calls, ["remote_dwg"])
+        self.assertEqual(out_remote.render_png_path, str(rendered))
+
+    def test_local_file_endpoint_security_and_content_types(self) -> None:
+        ws = self.root / "media_ws"
+        png_file = _make_rect_png(ws / "part.png", size=(32, 24))
+        pdf_file = _make_minimal_pdf(ws / "part.pdf", marker=b"SERVED-PDF")
+        stl_file = ws / "part" / ".preview" / "part_preview.stl"
+        stl_file.parent.mkdir(parents=True, exist_ok=True)
+        stl_bytes = b"solid tri\nendsolid tri\n"
+        stl_file.write_bytes(stl_bytes)
+        py_file = ws / "evil.py"
+        py_file.write_text("print('hi')\n", encoding="utf-8")
+
+        outside_png = _make_rect_png(self.root / "outside_secret.png", size=(16, 16))
+        link_file = ws / "link_to_outside.png"
+        link_file.symlink_to(outside_png)
+        outside_dir = self.root / "outside_dir"
+        outside_dir_png = _make_rect_png(outside_dir / "hidden.png", size=(16, 16))
+        link_dir = ws / "link_dir"
+        link_dir.symlink_to(outside_dir)
+
+        def _fetch(
+            raw_path: Optional[str],
+            *,
+            token: Optional[str] = self.token,
+        ) -> Tuple[int, Dict[str, str], bytes]:
+            query = ""
+            if raw_path is not None:
+                query = "?" + urllib.parse.urlencode({"path": raw_path})
+            headers: Dict[str, str] = {}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(f"{self.base_url}/local/file{query}", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    return int(resp.status), hdrs, resp.read()
+            except urllib.error.HTTPError as exc:
+                hdrs = {k.lower(): v for k, v in exc.headers.items()}
+                return int(exc.code), hdrs, exc.read()
+
+        # Scan registers ws; update_task_spec registers part's out_dir (covering .preview/*.stl).
+        code, scan_resp = _http_json(
+            self.base_url,
+            "/local/workspace/scan",
+            method="POST",
+            token=self.token,
+            payload={"paths": [str(ws)], "recursive": True},
+        )
+        self.assertEqual(code, 200, msg=scan_resp)
+        code, spec_resp = _http_json(
+            self.base_url,
+            "/local/tasks/spec",
+            method="POST",
+            token=self.token,
+            payload={
+                "source_path": str(png_file),
+                "spec_json": _make_plate_spec("MF-01", "介质板").model_dump_json(),
+            },
+        )
+        self.assertEqual(code, 200, msg=spec_resp)
+
+        # 401 unauth
+        st, _, _ = _fetch(str(png_file), token=None)
+        self.assertEqual(st, 401)
+        st, _, _ = _fetch(str(png_file), token="wrong-tok")
+        self.assertEqual(st, 401)
+
+        # 400 invalid / missing / relative / control chars
+        st, _, _ = _fetch(None)
+        self.assertEqual(st, 400)
+        st, _, _ = _fetch("")
+        self.assertEqual(st, 400)
+        st, _, _ = _fetch("relative/part.png")
+        self.assertEqual(st, 400)
+        st, _, _ = _fetch(str(png_file) + "\x00.png")
+        self.assertEqual(st, 400)
+
+        # 403 outside allowed roots
+        st, _, _ = _fetch(str(outside_png))
+        self.assertEqual(st, 403)
+
+        # 403 disallowed ext
+        st, _, _ = _fetch(str(py_file))
+        self.assertEqual(st, 403)
+
+        # 403 symlink file and symlink parent dir
+        st, _, _ = _fetch(str(link_file))
+        self.assertEqual(st, 403)
+        st, _, _ = _fetch(str(link_dir / outside_dir_png.name))
+        self.assertEqual(st, 403)
+
+        # 404 missing file inside allowed root
+        st, _, _ = _fetch(str(ws / "does_not_exist.png"))
+        self.assertEqual(st, 404)
+
+        # 413 oversized (mocked stat)
+        real_stat = Path.stat
+        png_targets = {str(png_file), str(png_file.resolve())}
+
+        def _fake_stat(self_path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+            st_res = real_stat(self_path, *args, **kwargs)
+            if os.fspath(self_path) in png_targets and kwargs.get("follow_symlinks", True):
+                vals = list(st_res)
+                vals[stat.ST_SIZE] = MAX_MEDIA_FILE_BYTES + 1
+                return os.stat_result(vals)
+            return st_res
+
+        with mock.patch.object(Path, "stat", _fake_stat):
+            st, _, _ = _fetch(str(png_file))
+        self.assertEqual(st, 413)
+
+        # 200 valid PNG, STL, PDF with accurate headers
+        for target_p, expected_ct, expected_bytes in (
+            (png_file, "image/png", png_file.read_bytes()),
+            (stl_file, "model/stl", stl_bytes),
+            (pdf_file, "application/pdf", pdf_file.read_bytes()),
+        ):
+            st, hdrs, body = _fetch(str(target_p))
+            self.assertEqual(st, 200, msg=f"Failed serving {target_p}: {body[:200]!r}")
+            self.assertEqual(hdrs.get("content-type"), expected_ct)
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(body, expected_bytes)
+
+    def test_studio_bridge_spec_ast_excludes_and_hiddenimports(self) -> None:
+        spec_path = REPO_ROOT / "packaging" / "studio_bridge.spec"
+        self.assertTrue(spec_path.is_file(), msg=f"Missing {spec_path}")
+        source = spec_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(spec_path))
+
+        excludes_found: List[str] = []
+        hiddenimports_found: List[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "excludes":
+                        if isinstance(node.value, (ast.List, ast.Tuple)):
+                            excludes_found.extend(
+                                elt.value
+                                for elt in node.value.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            )
+                    if isinstance(tgt, ast.Name) and tgt.id == "hiddenimports":
+                        if isinstance(node.value, (ast.List, ast.Tuple)):
+                            hiddenimports_found.extend(
+                                elt.value
+                                for elt in node.value.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            )
+
+        for req_excl in ("PySide6", "shiboken6", "mfg_quote", "tkinter", "PyQt5", "PyQt6"):
+            self.assertIn(req_excl, excludes_found, msg=f"Missing exclude: {req_excl}")
+
+        bp2sw_imports = [m for m in hiddenimports_found if m.startswith("bp2sw.")]
+        self.assertIn("bp2sw.studio_bridge", bp2sw_imports)
+        for mod_name in bp2sw_imports:
+            rel_parts = mod_name.split(".")
+            mod_file = REPO_ROOT.joinpath(*rel_parts).with_suffix(".py")
+            pkg_init = REPO_ROOT.joinpath(*rel_parts) / "__init__.py"
+            self.assertTrue(
+                mod_file.is_file() or pkg_init.is_file(),
+                msg=f"Hiddenimport module does not exist: {mod_name}",
+            )
+
+        self.assertIn('name="bp2sw-studio-bridge"', source)
+        self.assertIn("console=True", source)
+        self.assertIn("exclude_binaries=True", source)
+
+    def test_cli_help_exits_zero_without_ready(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "bp2sw.studio_bridge", "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertNotIn("READY ", proc.stdout)
 
 
 if __name__ == "__main__":
