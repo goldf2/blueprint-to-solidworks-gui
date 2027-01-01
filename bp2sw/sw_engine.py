@@ -5631,6 +5631,7 @@ class SolidWorksEngine:
         log_cb: Optional[Callable[[str], None]] = None,
         output_subdir: str = "",
         preview_tag: str = "",
+        source_path: str = "",
     ) -> BuildOutput:
         if is_non_part_spec(spec):
             raise NonPartDrawingError(format_non_part_skip_reason(spec))
@@ -5647,28 +5648,51 @@ class SolidWorksEngine:
             if log_cb:
                 log_cb(msg)
 
-        out_root = Path(self.cfg.output_dir)
-        parts_dir = self.cfg.resolve_parts_dir()
-        drws_dir = self.cfg.resolve_drawings_dir()
-        subdir_clean = ""
-        if output_subdir and output_subdir.strip():
-            subdir_clean = sanitize_filename(
-                output_subdir.replace("/", "_").replace("\\", "_")
-            ).strip(". ")[:48]
-            if subdir_clean and subdir_clean not in (".", ".."):
-                cand_parts = (parts_dir / subdir_clean).resolve()
-                cand_drws = (drws_dir / subdir_clean).resolve()
-                if cand_parts.is_relative_to(parts_dir.resolve()) and cand_drws.is_relative_to(drws_dir.resolve()):
-                    parts_dir = parts_dir / subdir_clean
-                    drws_dir = drws_dir / subdir_clean
-        prev_dir = out_root / "_previews"
-        for d in (out_root, parts_dir, drws_dir, prev_dir):
-            d.mkdir(parents=True, exist_ok=True)
-
+        use_sidecar = False
         dn = sanitize_sw_note_text((spec.drawing_number or "").strip()).strip()
         pn = sanitize_sw_note_text((spec.part_name or "").strip()).strip()
         base_name = sanitize_filename("_".join(p for p in (dn, pn) if p) or "Part")
         prev_suffix = f"_{sanitize_filename(preview_tag)[:16]}" if (preview_tag and preview_tag.strip()) else ""
+
+        if (
+            getattr(self.cfg, "output_layout_mode", "centralized") == "sidecar"
+            and source_path
+            and os.path.isfile(source_path)
+        ):
+            from .sidecar_store import ensure_companion_dirs, resolve_companion_layout
+
+            layout = resolve_companion_layout(source_path)
+            sc_ok, sc_err = ensure_companion_dirs(layout)
+            if sc_ok:
+                out_root = layout.companion_dir
+                parts_dir = layout.companion_dir
+                drws_dir = layout.companion_dir
+                prev_dir = layout.preview_dir
+                base_name = layout.sldprt_path.stem
+                prev_suffix = ""
+                use_sidecar = True
+            else:
+                emit(f"[警告] 原图目录不可写，无法创建伴生输出文件夹，已回退到集中输出目录: {sc_err}")
+
+        if not use_sidecar:
+            out_root = Path(self.cfg.output_dir)
+            parts_dir = self.cfg.resolve_parts_dir()
+            drws_dir = self.cfg.resolve_drawings_dir()
+            subdir_clean = ""
+            if output_subdir and output_subdir.strip():
+                subdir_clean = sanitize_filename(
+                    output_subdir.replace("/", "_").replace("\\", "_")
+                ).strip(". ")[:48]
+                if subdir_clean and subdir_clean not in (".", ".."):
+                    cand_parts = (parts_dir / subdir_clean).resolve()
+                    cand_drws = (drws_dir / subdir_clean).resolve()
+                    if cand_parts.is_relative_to(parts_dir.resolve()) and cand_drws.is_relative_to(drws_dir.resolve()):
+                        parts_dir = parts_dir / subdir_clean
+                        drws_dir = drws_dir / subdir_clean
+            prev_dir = out_root / "_previews"
+            for d in (out_root, parts_dir, drws_dir, prev_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
         need_keep_prt = bool(self.cfg.export_sldprt or self.cfg.export_slddrw)
         need_drw = bool(self.cfg.export_slddrw or self.cfg.export_pdf or self.cfg.export_dwg)
         if not (need_keep_prt or self.cfg.export_step or need_drw):

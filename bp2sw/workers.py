@@ -317,6 +317,7 @@ def _call_build_part_and_drawing(
     log_cb,
     output_subdir: str = "",
     preview_tag: str = "",
+    source_path: str = "",
 ):
     """Call engine.build_part_and_drawing passing optional disambiguation kwargs when supported."""
     params = inspect.signature(engine.build_part_and_drawing).parameters
@@ -330,6 +331,8 @@ def _call_build_part_and_drawing(
         kwargs["output_subdir"] = output_subdir
     if has_var_kw or "preview_tag" in params:
         kwargs["preview_tag"] = preview_tag
+    if source_path and (has_var_kw or "source_path" in params):
+        kwargs["source_path"] = source_path
     return engine.build_part_and_drawing(spec, **kwargs)
 
 
@@ -424,21 +427,39 @@ def _resolve_reannotate_output_paths(
     spec: BlueprintSpec,
 ) -> Tuple[str, str, str, str]:
     """Resolve (out_drw, out_pdf, out_dwg, prev_drw) for drawing-only regeneration."""
-    out_root = Path(cmd_cfg.output_dir)
-    drws_dir = cmd_cfg.resolve_drawings_dir()
-    if task.source_group and task.source_group.strip():
-        subdir_clean = sanitize_filename(
-            task.source_group.replace("/", "_").replace("\\", "_")
-        ).strip(". ")[:48]
-        if subdir_clean and subdir_clean not in (".", ".."):
-            cand_drws = (drws_dir / subdir_clean).resolve()
-            if cand_drws.is_relative_to(drws_dir.resolve()):
-                drws_dir = drws_dir / subdir_clean
-    prev_dir = out_root / "_previews"
-    dn = (spec.drawing_number or task.drawing_number or "").strip()
-    pn = (spec.part_name or task.part_name or "").strip()
-    base_name = sanitize_filename("_".join(p for p in (dn, pn) if p) or Path(task.part_path).stem or "Part")
-    prev_suffix = f"_{sanitize_filename(task.task_id)[:16]}" if (task.task_id and task.task_id.strip()) else ""
+    use_sidecar = False
+    if (
+        getattr(cmd_cfg, "output_layout_mode", "centralized") == "sidecar"
+        and task.source_path
+        and os.path.isfile(task.source_path)
+    ):
+        from .sidecar_store import ensure_companion_dirs, resolve_companion_layout
+
+        layout = resolve_companion_layout(task.source_path)
+        sc_ok, _sc_err = ensure_companion_dirs(layout)
+        if sc_ok:
+            drws_dir = layout.companion_dir
+            prev_dir = layout.preview_dir
+            base_name = layout.slddrw_path.stem
+            prev_suffix = ""
+            use_sidecar = True
+
+    if not use_sidecar:
+        out_root = Path(cmd_cfg.output_dir)
+        drws_dir = cmd_cfg.resolve_drawings_dir()
+        if task.source_group and task.source_group.strip():
+            subdir_clean = sanitize_filename(
+                task.source_group.replace("/", "_").replace("\\", "_")
+            ).strip(". ")[:48]
+            if subdir_clean and subdir_clean not in (".", ".."):
+                cand_drws = (drws_dir / subdir_clean).resolve()
+                if cand_drws.is_relative_to(drws_dir.resolve()):
+                    drws_dir = drws_dir / subdir_clean
+        prev_dir = out_root / "_previews"
+        dn = (spec.drawing_number or task.drawing_number or "").strip()
+        pn = (spec.part_name or task.part_name or "").strip()
+        base_name = sanitize_filename("_".join(p for p in (dn, pn) if p) or Path(task.part_path).stem or "Part")
+        prev_suffix = f"_{sanitize_filename(task.task_id)[:16]}" if (task.task_id and task.task_id.strip()) else ""
 
     out_drw = task.drawing_path or (str(drws_dir / f"{base_name}.SLDDRW") if cmd_cfg.export_slddrw else "")
     out_pdf = task.pdf_path or (str(drws_dir / f"{base_name}.pdf") if cmd_cfg.export_pdf else "")
@@ -2107,6 +2128,7 @@ class SolidWorksQueueWorker(QThread):
                             repair_mode="reannotate_2d",
                             existing_part_path=task.part_path,
                             cancel_event=cmd_cancel,
+                            source_path=task.source_path,
                         )
                     else:
                         out_drw, out_pdf, out_dwg, prev_drw = _resolve_reannotate_output_paths(
@@ -2305,6 +2327,7 @@ class SolidWorksQueueWorker(QThread):
                             output_subdir=task.source_group,
                             preview_tag=task.task_id,
                             cancel_event=cmd_cancel,
+                            source_path=task.source_path,
                         )
                     else:
                         out = self._run_engine_with_watchdog(
@@ -2324,6 +2347,7 @@ class SolidWorksQueueWorker(QThread):
                                 ),
                                 output_subdir=task.source_group,
                                 preview_tag=task.task_id,
+                                source_path=task.source_path,
                             ),
                         )
                     failed_boss_cnt = int(getattr(out, "failed_boss_count", 0) or 0)

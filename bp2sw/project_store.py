@@ -4139,6 +4139,7 @@ def save_folder_manifest(
     output_dir: str = "",
     bom_path: str = "",
     merge_existing: bool = True,
+    protect_rich: bool = True,
 ) -> Tuple[bool, str]:
     """Atomically write `.bp2sw_folder.json` inside `folder_path`; return `(ok, error_msg)`."""
     folder = Path(folder_path)
@@ -4179,6 +4180,51 @@ def save_folder_manifest(
             except OSError:
                 pass
         old_key = lower_to_key.get(filename.lower())
+        if merge_existing and protect_rich and old_key is not None:
+            prev = files_map.get(old_key)
+            if isinstance(prev, dict):
+                prev_is_rich = (
+                    bool(str(prev.get("spec_json") or "").strip())
+                    or bool(str(prev.get("part_path") or "").strip())
+                    or "完成" in str(prev.get("sw_status") or "")
+                    or "完成" in str(prev.get("analyze_status") or "")
+                )
+                manual_np_flipped = bool(prev.get("manual_non_part")) != bool(task.manual_non_part)
+                incoming_is_stub = (
+                    not (task.spec_json or "").strip()
+                    and not (task.part_path or "").strip()
+                    and (task.analyze_status or "") in ("", "待识图")
+                    and (task.sw_status or "") in ("", "待建模")
+                    and not bool(task.manual_non_part)
+                    and not manual_np_flipped
+                )
+                if prev_is_rich and incoming_is_stub:
+                    prev_md5 = str(prev.get("file_md5") or "").strip().lower()
+                    cur_md5 = (task.file_md5 or "").strip().lower()
+                    if prev_md5 and cur_md5:
+                        same_file = prev_md5 == cur_md5
+                    else:
+                        try:
+                            prev_sz = int(prev.get("file_size") or 0)
+                            prev_mt = int(prev.get("mtime_ns") or 0)
+                        except (TypeError, ValueError):
+                            prev_sz = 0
+                            prev_mt = 0
+                        cur_sz = int(task.file_size or 0)
+                        cur_mt = int(task.file_mtime_ns or 0)
+                        same_file = (
+                            prev_sz > 0
+                            and prev_mt > 0
+                            and prev_sz == cur_sz
+                            and prev_mt == cur_mt
+                        )
+                    if same_file:
+                        logger.info(
+                            "已保护目录清单中的既有进度条目，跳过空占位覆盖：%s / %s",
+                            folder,
+                            filename,
+                        )
+                        continue
         if old_key is not None and old_key != filename:
             files_map.pop(old_key, None)
         files_map[filename] = _task_to_manifest_entry(task, now)
@@ -4215,6 +4261,7 @@ def sync_folder_manifests_for_tasks(
     *,
     output_dir: str = "",
     bom_path: str = "",
+    protect_rich: bool = True,
 ) -> List[Tuple[str, str]]:
     """Sync `.bp2sw_folder.json` for every non-cache local source folder referenced by `tasks`."""
     by_folder: Dict[str, Tuple[Path, List[TaskRecord]]] = {}
@@ -4238,6 +4285,7 @@ def sync_folder_manifests_for_tasks(
             output_dir=output_dir,
             bom_path=bom_path,
             merge_existing=True,
+            protect_rich=protect_rich,
         )
         if not ok:
             warnings.append((str(folder), err))

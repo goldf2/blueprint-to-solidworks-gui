@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -61,6 +62,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStatusBar,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -151,6 +153,13 @@ from ..schemas import (
     normalize_task_tags,
 )
 from ..sw_engine import BuildOutput
+from ..sidecar_store import (
+    ensure_companion_dirs,
+    hydrate_task_from_sidecar,
+    resolve_companion_layout,
+    save_sidecar_json,
+    sync_sidecars_for_tasks,
+)
 from ..sw_remote import RemoteSWModelingServer
 from ..task_queue import ManagedRunQueue, QueueEntryView, format_auto_tier_label
 from ..updater import UpdateInfo
@@ -354,6 +363,48 @@ def _task_source_key(task: TaskRecord) -> str:
     if src:
         return os.path.normcase(os.path.abspath(src))
     return f"__no_path__:{task.task_id}"
+
+
+def _write_folder_state_safely(
+    state_file: Path,
+    tasks_list: Sequence[TaskRecord],
+    *,
+    allow_empty_overwrite: bool,
+) -> Tuple[bool, str]:
+    """Atomically write folder-mode state JSON while blocking accidental empty overwrites."""
+    try:
+        existing_size = state_file.stat().st_size
+        is_existing = state_file.is_file()
+    except FileNotFoundError:
+        is_existing = False
+        existing_size = 0
+    if len(tasks_list) == 0 and not allow_empty_overwrite and is_existing and existing_size > 16:
+        return (
+            False,
+            f"[状态保护] 已阻止空列表覆盖已有项目进度文件 {state_file.name}。",
+        )
+    if is_existing and existing_size > 1024:
+        bak_path = state_file.with_name(state_file.name + ".bak")
+        tmp_bak = state_file.parent / (
+            f".{bak_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+        )
+        try:
+            shutil.copyfile(state_file, tmp_bak)
+            os.replace(tmp_bak, bak_path)
+        except OSError as exc:
+            logger.warning("备份项目进度文件失败 (%s -> %s): %s", state_file, bak_path, exc)
+            try:
+                if tmp_bak.exists():
+                    tmp_bak.unlink()
+            except OSError:
+                pass
+    payload = [t.model_dump() for t in tasks_list]
+    atomic_write_text(
+        state_file,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return True, ""
 
 
 def filter_dropped_paths(paths: List[str]) -> Tuple[List[str], List[str], List[str]]:
@@ -830,6 +881,7 @@ class MainWindow(QMainWindow):
         self.bom_data: Dict[str, Dict] = {}
         self.current_task_id: Optional[str] = None
         self._active_runnables = []
+        self._live_runnable_ids: Set[int] = set()
         self._batch_cancel_events: List[threading.Event] = []
         self._pending_reanalyze_snapshots: Dict[str, dict] = {}
         self._qa_repair_pending_build: Set[str] = set()
@@ -856,6 +908,20 @@ class MainWindow(QMainWindow):
         self._sw_aux_fallback: bool = False
         self._theme_actions: Dict[str, QAction] = {}
         self._activity_running = False
+        self._activity_slow = False
+        self._batch_run_started_at: float = 0.0
+        self._batch_completed_count: int = 0
+        self._batch_last_progress_at: float = 0.0
+        self._batch_ok_count: int = 0
+        self._batch_fail_count: int = 0
+        self._batch_skip_count: int = 0
+        self._batch_was_active: bool = False
+        self._batch_last_stage_label: str = ""
+        self._batch_cancelled_by_user: bool = False
+        self._batch_total_target: int = 0
+        self._stage_active_cache: Dict[str, bool] = {}
+        self._stage_tip_cache: Dict[str, str] = {}
+        self._tray_icon: Optional[QSystemTrayIcon] = None
         self._import_worker: Optional[ImportIngestWorker] = None
         self._archive_worker: Optional[PackageReconcileArchiveWorker] = None
         self._package_scope_generation: int = 0
@@ -869,8 +935,10 @@ class MainWindow(QMainWindow):
         self._closing: bool = False
         self._saving_state: bool = False
         self._state_dirty: bool = False
+        self._user_cleared_all_tasks: bool = False
         self._save_state_lock = threading.Lock()
         self._save_state_commit_lock = threading.Lock()
+        self._sidecar_write_versions: Dict[str, int] = {}
         self._save_state_seq: int = 0
         self._save_state_committed_seq: int = 0
         self._save_state_thread: Optional[threading.Thread] = None
@@ -1566,6 +1634,13 @@ class MainWindow(QMainWindow):
         self.btn_remove_task.setToolTip("从列表中移除当前选中任务 (Del)")
         self.btn_remove_task.clicked.connect(self._remove_selected_task)
 
+        self.btn_filter_active = QPushButton("进行中")
+        self.btn_filter_active.setCheckable(True)
+        self.btn_filter_active.setFixedHeight(26)
+        self.btn_filter_active.setToolTip("仅显示正在运行或排队中的任务")
+        self.btn_filter_active.toggled.connect(self._apply_table_filter)
+
+        action_filter_row.addWidget(self.btn_filter_active)
         action_filter_row.addWidget(self.btn_select_menu)
         action_filter_row.addWidget(self.btn_remove_task)
         left_vbox.addLayout(action_filter_row)
@@ -2172,10 +2247,186 @@ class MainWindow(QMainWindow):
             self.theme_changed.emit(palette.id)
 
     def _set_activity_running_style(self, running: bool):
+        changed = (
+            self._activity_running != running
+            or self.lbl_activity.property("running") != ("true" if running else "false")
+        )
         self._activity_running = running
-        self.lbl_activity.setProperty("running", "true" if running else "false")
-        self.lbl_activity.style().unpolish(self.lbl_activity)
-        self.lbl_activity.style().polish(self.lbl_activity)
+        if changed:
+            self.lbl_activity.setProperty("running", "true" if running else "false")
+            self.lbl_activity.style().unpolish(self.lbl_activity)
+            self.lbl_activity.style().polish(self.lbl_activity)
+
+    def _set_activity_slow_style(self, slow: bool):
+        want = "true" if slow else "false"
+        changed = self._activity_slow != slow or self.lbl_activity.property("slow") != want
+        self._activity_slow = slow
+        if changed:
+            self.lbl_activity.setProperty("slow", want)
+            self.lbl_activity.style().unpolish(self.lbl_activity)
+            self.lbl_activity.style().polish(self.lbl_activity)
+
+    def _record_batch_progress(self, outcome: str) -> None:
+        now = time.time()
+        if not self._batch_was_active:
+            return
+        self._batch_completed_count += 1
+        self._batch_last_progress_at = now
+        if outcome == "ok":
+            self._batch_ok_count += 1
+        elif outcome == "fail":
+            self._batch_fail_count += 1
+        elif outcome == "skip":
+            self._batch_skip_count += 1
+
+    def _compute_active_stage_state(self) -> Tuple[str, Dict[str, bool], int]:
+        flags: Dict[str, bool] = {"ai": False, "sw": False, "redrw": False, "qa": False}
+        queued_total = 0
+
+        sw_model_tids: Set[str] = set()
+        sw_redrw_tids: Set[str] = set()
+        if callable(getattr(self.sw_worker, "list_queue_snapshot", None)):
+            try:
+                sw_rows = self.sw_worker.list_queue_snapshot()
+            except Exception:
+                sw_rows = []
+            for row in sw_rows:
+                state = str(row.get("state") or "")
+                row_tid = str(row.get("task_id") or "")
+                if state != "running":
+                    queued_total += 1
+                if str(row.get("repair_mode") or "") == "reannotate_2d":
+                    flags["redrw"] = True
+                    if row_tid:
+                        sw_redrw_tids.add(row_tid)
+                else:
+                    flags["sw"] = True
+                    if row_tid:
+                        sw_model_tids.add(row_tid)
+
+        for kind, tid in self._running_jobs:
+            if kind == "ai":
+                flags["ai"] = True
+            elif kind == "qa":
+                flags["qa"] = True
+            elif kind == "sw":
+                if tid in sw_redrw_tids and tid not in sw_model_tids:
+                    flags["redrw"] = True
+                else:
+                    flags["sw"] = True
+
+        run_q_running, run_q_queued = self._run_queue.counts()
+        queued_total += run_q_queued
+        try:
+            for entry in self._run_queue.snapshot():
+                if entry.kind == "ai":
+                    flags["ai"] = True
+                elif entry.kind == "qa":
+                    flags["qa"] = True
+        except Exception:
+            pass
+
+        stage_parts: List[str] = []
+        if flags["ai"]:
+            stage_parts.append("识图")
+        if flags["sw"]:
+            stage_parts.append("SW建模")
+        if flags["redrw"]:
+            stage_parts.append("仅重出工程图")
+        if flags["qa"]:
+            stage_parts.append("视觉质检")
+        if not stage_parts:
+            if any(k == "import" for k, _t in self._running_jobs):
+                stage_parts.append("导入解析")
+            elif any(k == "archive" for k, _t in self._running_jobs):
+                stage_parts.append("归档比对")
+        return " + ".join(stage_parts) if stage_parts else "处理中", flags, run_q_running + queued_total
+
+    def _refresh_toolbar_stage_indicators(self, active_flags: Dict[str, bool]) -> None:
+        stage_specs = (
+            ("ai", "btn_analyze_batch", "当前运行中：AI 并发识图", "当前未运行（队列空闲，不会自动执行识图）"),
+            ("sw", "btn_sw_batch", "当前运行中：SolidWorks 建模与出图", "当前未运行（队列空闲，不会自动执行 SW 建模）"),
+            ("redrw", "btn_redrw_batch", "当前运行中：仅重出 2D 工程图", "当前未运行（队列空闲，不会自动执行重出图）"),
+            ("qa", "btn_qa_batch", "当前运行中：视觉质检", "当前未运行（队列空闲，不会自动执行视觉质检）"),
+        )
+        for key, attr, active_tip, idle_tip in stage_specs:
+            btn = getattr(self, attr, None)
+            if btn is None or not shiboken6.isValid(btn):
+                continue
+            is_act = bool(active_flags.get(key, False))
+            if self._stage_active_cache.get(key) != is_act:
+                self._stage_active_cache[key] = is_act
+                btn.setProperty("stageActive", "true" if is_act else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+            tip = active_tip if is_act else idle_tip
+            if self._stage_tip_cache.get(key) != tip:
+                self._stage_tip_cache[key] = tip
+                btn.setToolTip(tip)
+
+    def _count_active_or_queued_tasks(self) -> int:
+        running_tids = {tid for kind, tid in self._running_jobs if kind not in ("import", "archive")}
+        count = 0
+        for t in self.tasks:
+            if t.task_id in running_tids:
+                count += 1
+                continue
+            if any(
+                tok in (s or "")
+                for s in (t.analyze_status, t.sw_status, t.qa_status)
+                for tok in ACTIVE_STATUS_TOKENS
+            ):
+                count += 1
+        return count
+
+    def _refresh_active_filter_button(self) -> None:
+        if not hasattr(self, "btn_filter_active") or not shiboken6.isValid(self.btn_filter_active):
+            return
+        cnt = self._count_active_or_queued_tasks()
+        want = f"进行中 ({cnt})" if cnt > 0 else "进行中"
+        if self.btn_filter_active.text() != want:
+            self.btn_filter_active.setText(want)
+
+    def _notify_batch_completed(
+        self,
+        stage_label: str,
+        ok_cnt: int,
+        fail_cnt: int,
+        skip_cnt: int,
+        elapsed_sec: float,
+    ) -> None:
+        elapsed_txt = (
+            f"{elapsed_sec / 60.0:.1f}分" if elapsed_sec >= 60.0 else f"{max(0, int(round(elapsed_sec)))}秒"
+        )
+        parts = [f"成功 {ok_cnt}"]
+        if fail_cnt > 0:
+            parts.append(f"失败 {fail_cnt}")
+        if skip_cnt > 0:
+            parts.append(f"跳过 {skip_cnt}")
+        summary = f"批量{stage_label or '任务'}已完成：{' / '.join(parts)}，耗时 {elapsed_txt}"
+        self.log(f"[批次完成] {summary}")
+        try:
+            QApplication.alert(self, 3000)
+        except Exception:
+            pass
+        if (
+            os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            try:
+                if self._tray_icon is None or not shiboken6.isValid(self._tray_icon):
+                    self._tray_icon = QSystemTrayIcon(self.windowIcon(), self)
+                    self._tray_icon.setToolTip(APP_NAME)
+                if not self._tray_icon.isVisible():
+                    self._tray_icon.show()
+                self._tray_icon.showMessage(
+                    f"{APP_NAME} - 批次完成",
+                    summary,
+                    QSystemTrayIcon.MessageIcon.Information,
+                    5000,
+                )
+            except Exception as exc:
+                logger.debug("System tray notification skipped: %s", exc)
 
     def _set_log_drawer_visible(self, expanded: bool):
         sizes = self.v_split.sizes()
@@ -2281,9 +2532,10 @@ class MainWindow(QMainWindow):
         self._tick_running_progress()
         self._emit_tab_meta()
 
-    def _clear_job_running(self, kind: str, tid: str):
+    def _clear_job_running(self, kind: str, tid: str, *, tick: bool = True):
         self._running_jobs.pop((kind, tid), None)
-        self._tick_running_progress()
+        if tick:
+            self._tick_running_progress()
         self._emit_tab_meta()
 
     def _has_active_or_queued_jobs(self) -> bool:
@@ -2314,25 +2566,87 @@ class MainWindow(QMainWindow):
         if self._closing or not shiboken6.isValid(self):
             return
         self._refresh_stop_button_state()
+        self._refresh_active_filter_button()
         if not (hasattr(self, "progress_bar") and shiboken6.isValid(self.progress_bar)):
             return
+        stage_label, stage_flags, _rq_cnt = self._compute_active_stage_state()
+        self._refresh_toolbar_stage_indicators(stage_flags)
+
         if not self._running_jobs:
-            if self.progress_bar.maximum() == 0:
+            # Check active -> idle transition for batch completion summary & notification
+            still_queued = self._run_queue.counts() != (0, 0) or self._is_sw_build_active()
+            still_importing = (
+                (self._import_worker is not None and self._import_worker.isRunning())
+                or (self._archive_worker is not None and self._archive_worker.isRunning())
+                or bool(self._pending_import_batches)
+            )
+            if self._batch_was_active and not still_queued and not still_importing:
+                ok_c = self._batch_ok_count
+                fail_c = self._batch_fail_count
+                skip_c = self._batch_skip_count
+                total_proc = ok_c + fail_c + skip_c
+                elapsed_s = max(0.0, time.time() - self._batch_run_started_at)
+                last_stage = self._batch_last_stage_label
+                cancelled = self._batch_cancelled_by_user
+                self._batch_was_active = False
+                self._batch_completed_count = 0
+                self._batch_ok_count = 0
+                self._batch_fail_count = 0
+                self._batch_skip_count = 0
+                self._batch_total_target = 0
+                self._batch_last_stage_label = ""
+                self._batch_cancelled_by_user = False
+                if total_proc >= 2 and not cancelled:
+                    self._notify_batch_completed(last_stage, ok_c, fail_c, skip_c, elapsed_s)
+
+            if self.progress_bar.maximum() != 100:
                 self.progress_bar.setRange(0, 100)
             total = len(self.tasks)
             sw_done = sum(1 for t in self.tasks if "完成" in t.sw_status)
             pct = int(sw_done / total * 100) if total else 0
             self.lbl_activity.setText(f"就绪 · SW 完成 {sw_done}/{total}")
             self._set_activity_running_style(False)
+            self._set_activity_slow_style(False)
             self.progress_bar.setFormat("%p%")
             self.progress_bar.setValue(pct)
             return
 
-        # Show live animated progress bar + bright ticking stage label right beside it!
-        if self.progress_bar.maximum() != 0:
-            self.progress_bar.setRange(0, 0)
         now = time.time()
         items = list(self._running_jobs.items())
+        work_items = [(k, v) for k, v in items if k[0] not in ("import", "archive")]
+        if not self._batch_was_active:
+            self._batch_was_active = True
+            self._batch_run_started_at = min(t_start for _k, (_s, t_start) in items)
+            self._batch_last_progress_at = now
+            self._batch_completed_count = 0
+            self._batch_ok_count = 0
+            self._batch_fail_count = 0
+            self._batch_skip_count = 0
+            self._batch_total_target = 0
+            self._batch_cancelled_by_user = False
+        if stage_label:
+            self._batch_last_stage_label = stage_label
+
+        active_and_queued = max(len(work_items), self._count_active_or_queued_tasks())
+        done_cnt = self._batch_completed_count
+        if work_items or done_cnt > 0:
+            self._batch_total_target = max(self._batch_total_target, done_cnt + active_and_queued)
+        total_cnt = self._batch_total_target
+
+        if total_cnt > 1:
+            if self.progress_bar.maximum() != total_cnt:
+                self.progress_bar.setRange(0, total_cnt)
+            self.progress_bar.setFormat(f"{done_cnt}/{total_cnt} (%p%)")
+            self.progress_bar.setValue(min(done_cnt, total_cnt))
+        elif total_cnt == 1 and done_cnt > 0:
+            if self.progress_bar.maximum() != 1:
+                self.progress_bar.setRange(0, 1)
+            self.progress_bar.setFormat(f"{done_cnt}/1 (%p%)")
+            self.progress_bar.setValue(1)
+        else:
+            if self.progress_bar.maximum() != 0:
+                self.progress_bar.setRange(0, 0)
+
         (k0, tid0), (stage0, t_start0) = items[0]
         if k0 == "import":
             dno0 = "导入解析"
@@ -2341,9 +2655,30 @@ class MainWindow(QMainWindow):
         else:
             dno0 = self.task_map[tid0].drawing_number if tid0 in self.task_map else tid0
         el0 = max(0, int(now - t_start0))
+        longest_el = max(max(0, int(now - t_s)) for _k, (_st, t_s) in items)
+        elapsed_batch = max(0.0, now - self._batch_run_started_at)
+        since_last = max(0, int(now - self._batch_last_progress_at))
+
         extra = f" 等 {len(items)} 项并发中" if len(items) > 1 else ""
-        self.lbl_activity.setText(f"运行中 · {dno0}{extra} · {stage0} ({el0}s)")
+        msg_parts = [f"{stage_label} · {dno0}{extra} · {stage0} ({el0}s)"]
+        if total_cnt > 1:
+            msg_parts.append(f"{done_cnt}/{total_cnt}")
+        if done_cnt >= 2 and elapsed_batch >= 10.0:
+            rate_per_min = done_cnt / (elapsed_batch / 60.0)
+            msg_parts.append(f"{rate_per_min:.1f}张/分")
+            remaining = max(0, total_cnt - done_cnt)
+            if remaining > 0 and rate_per_min > 0.0:
+                eta_min = remaining / rate_per_min
+                msg_parts.append(f"约剩{eta_min:.1f}分")
+        if done_cnt >= 1:
+            msg_parts.append(f"上次完成 {since_last}s前")
+
+        is_slow = bool(since_last >= 90 and longest_el >= 90)
+        if is_slow:
+            msg_parts.append(f"当前件耗时较长({longest_el}s)")
+        self.lbl_activity.setText(" · ".join(msg_parts))
         self._set_activity_running_style(True)
+        self._set_activity_slow_style(is_slow)
 
         # Update table status cell text live with compact elapsed seconds
         for (kind, tid), (stage, t_start) in items:
@@ -3078,17 +3413,42 @@ class MainWindow(QMainWindow):
             state_file = self._state_file()
             out_dir = self.cfg.output_dir
             bom_path = self._last_bom_path
+            layout_mode = self.cfg.output_layout_mode
+            snap_sidecar_vers = dict(self._sidecar_write_versions)
+            snap_allow_empty = bool(self._user_cleared_all_tasks)
             self._save_state_seq += 1
             seq = self._save_state_seq
             self._state_dirty = False
             th = threading.Thread(
                 target=self._run_save_state_worker,
-                args=(seq, snap_tasks, pkg_ref, state_file, out_dir, bom_path),
+                args=(
+                    seq,
+                    snap_tasks,
+                    pkg_ref,
+                    state_file,
+                    out_dir,
+                    bom_path,
+                    layout_mode,
+                    snap_sidecar_vers,
+                    snap_allow_empty,
+                ),
                 name="SaveStateWorker",
                 daemon=True,
             )
             self._save_state_thread = th
             th.start()
+
+    def _format_sidecar_skip_warnings(self, sidecar_warnings: Sequence[Tuple[str, str]]) -> List[str]:
+        msgs: List[str] = []
+        for src_str, err_msg in sidecar_warnings:
+            parent_dir = str(Path(src_str).parent)
+            norm_p = os.path.normcase(os.path.abspath(parent_dir))
+            if norm_p not in self._warned_readonly_folders:
+                self._warned_readonly_folders.add(norm_p)
+                msgs.append(
+                    f"[伴生元数据跳过] 无法写入 {parent_dir} 下的 *.bp2sw.json：{err_msg}"
+                )
+        return msgs
 
     def _run_save_state_worker(
         self,
@@ -3098,31 +3458,54 @@ class MainWindow(QMainWindow):
         state_file: Path,
         out_dir: str,
         bom_path: str,
+        layout_mode: str = "centralized",
+        snap_sidecar_vers: Optional[Dict[str, int]] = None,
+        allow_empty_overwrite: bool = False,
     ) -> None:
         log_msgs: List[str] = []
         try:
             with self._save_state_commit_lock:
                 if pkg_ref is not None:
                     pkg_ref.save_tasks(snap_tasks)
+                    if allow_empty_overwrite and len(snap_tasks) == 0:
+                        with self._save_state_lock:
+                            self._user_cleared_all_tasks = False
                 else:
-                    payload = [t.model_dump() for t in snap_tasks]
-                    atomic_write_text(
+                    wrote_ok, protect_msg = _write_folder_state_safely(
                         state_file,
-                        json.dumps(payload, indent=2, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
-                    warnings = sync_folder_manifests_for_tasks(
                         snap_tasks,
-                        output_dir=out_dir,
-                        bom_path=bom_path,
+                        allow_empty_overwrite=allow_empty_overwrite,
                     )
-                    for folder_str, err_msg in warnings:
-                        norm_f = os.path.normcase(os.path.abspath(folder_str))
-                        if norm_f not in self._warned_readonly_folders:
-                            self._warned_readonly_folders.add(norm_f)
-                            log_msgs.append(
-                                f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
-                            )
+                    if not wrote_ok:
+                        logger.warning("%s (%s)", protect_msg, state_file)
+                        log_msgs.append(protect_msg)
+                    else:
+                        if allow_empty_overwrite and len(snap_tasks) == 0:
+                            with self._save_state_lock:
+                                self._user_cleared_all_tasks = False
+                        warnings = sync_folder_manifests_for_tasks(
+                            snap_tasks,
+                            output_dir=out_dir,
+                            bom_path=bom_path,
+                        )
+                        for folder_str, err_msg in warnings:
+                            norm_f = os.path.normcase(os.path.abspath(folder_str))
+                            if norm_f not in self._warned_readonly_folders:
+                                self._warned_readonly_folders.add(norm_f)
+                                log_msgs.append(
+                                    f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
+                                )
+                        if layout_mode == "sidecar":
+                            base_vers = snap_sidecar_vers if snap_sidecar_vers is not None else {}
+                            with self._save_state_lock:
+                                fresh_tasks = [
+                                    t
+                                    for t in snap_tasks
+                                    if self._sidecar_write_versions.get(t.task_id, 0)
+                                    == base_vers.get(t.task_id, 0)
+                                ]
+                            sc_warnings = sync_sidecars_for_tasks(fresh_tasks)
+                            log_msgs.extend(self._format_sidecar_skip_warnings(sc_warnings))
                 with self._save_state_lock:
                     self._save_state_committed_seq = max(self._save_state_committed_seq, seq)
         except Exception as exc:
@@ -3241,31 +3624,51 @@ class MainWindow(QMainWindow):
 
     def _save_state(self):
         self._wait_for_async_save_state(timeout_s=5.0)
+        was_dirty = bool(self._state_dirty)
         self._state_dirty = False
         if self._saving_state:
             return
         self._saving_state = True
         try:
             with self._save_state_commit_lock:
+                allow_empty = bool(self._user_cleared_all_tasks)
                 if self._active_package is not None:
                     self._active_package.save_tasks(self.tasks)
+                    if allow_empty and len(self.tasks) == 0:
+                        self._user_cleared_all_tasks = False
                 else:
-                    payload = [t.model_dump() for t in self.tasks]
-                    atomic_write_text(
-                        self._state_file(),
-                        json.dumps(payload, indent=2, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
-                    warnings = sync_folder_manifests_for_tasks(
+                    state_file = self._state_file()
+                    if not self.tasks and not allow_empty and not was_dirty:
+                        try:
+                            existing_sz = state_file.stat().st_size if state_file.is_file() else 0
+                        except OSError:
+                            existing_sz = 0
+                        if existing_sz <= 16:
+                            return
+                    wrote_ok, protect_msg = _write_folder_state_safely(
+                        state_file,
                         self.tasks,
-                        output_dir=self.cfg.output_dir,
-                        bom_path=self._last_bom_path,
+                        allow_empty_overwrite=allow_empty,
                     )
-                    for folder_str, err_msg in warnings:
-                        norm_f = os.path.normcase(os.path.abspath(folder_str))
-                        if norm_f not in self._warned_readonly_folders:
-                            self._warned_readonly_folders.add(norm_f)
-                            self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
+                    if not wrote_ok:
+                        self.log(protect_msg)
+                    else:
+                        if allow_empty and len(self.tasks) == 0:
+                            self._user_cleared_all_tasks = False
+                        warnings = sync_folder_manifests_for_tasks(
+                            self.tasks,
+                            output_dir=self.cfg.output_dir,
+                            bom_path=self._last_bom_path,
+                        )
+                        for folder_str, err_msg in warnings:
+                            norm_f = os.path.normcase(os.path.abspath(folder_str))
+                            if norm_f not in self._warned_readonly_folders:
+                                self._warned_readonly_folders.add(norm_f)
+                                self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
+                        if self.cfg.output_layout_mode == "sidecar":
+                            sc_warnings = sync_sidecars_for_tasks(self.tasks)
+                            for msg in self._format_sidecar_skip_warnings(sc_warnings):
+                                self.log(msg)
         except Exception as e:
             try:
                 self.log(f"[状态保存失败] {e}")
@@ -3282,10 +3685,17 @@ class MainWindow(QMainWindow):
                 normalized = 0
                 for item in raw:
                     t = TaskRecord.model_validate(item)
+                    if self.cfg.output_layout_mode == "sidecar" and self._active_package is None:
+                        try:
+                            hydrate_task_from_sidecar(t)
+                        except Exception as exc:
+                            logger.debug("Sidecar hydrate skipped for %s: %s", t.source_path, exc)
                     if _normalize_loaded_task_statuses(t):
                         normalized += 1
                     self.tasks.append(t)
                     self.task_map[t.task_id] = t
+                if self.tasks:
+                    self._user_cleared_all_tasks = False
                 recovered = reconcile_tasks_with_disk_outputs(self.tasks, self.cfg)
                 self._rebuild_table()
                 self._refresh_stop_button_state()
@@ -3344,6 +3754,8 @@ class MainWindow(QMainWindow):
                     normalized += 1
                 self.tasks.append(t)
                 self.task_map[t.task_id] = t
+            if self.tasks:
+                self._user_cleared_all_tasks = False
             bom_p = pkg.resolve_bom_path()
             if bom_p is not None:
                 try:
@@ -3466,6 +3878,7 @@ class MainWindow(QMainWindow):
         self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
         self.tasks.clear()
         self.task_map.clear()
+        self._user_cleared_all_tasks = False
         self.bom_data.clear()
         self._last_bom_path = ""
         self._spec_valid_cache.clear()
@@ -3522,6 +3935,7 @@ class MainWindow(QMainWindow):
         self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
         self.tasks.clear()
         self.task_map.clear()
+        self._user_cleared_all_tasks = False
         self.bom_data.clear()
         self._last_bom_path = ""
         self._spec_valid_cache.clear()
@@ -3536,6 +3950,8 @@ class MainWindow(QMainWindow):
             _normalize_loaded_task_statuses(t)
             self.tasks.append(t)
             self.task_map[t.task_id] = t
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         bom_p = new_pkg.resolve_bom_path()
         if bom_p is not None:
             try:
@@ -3662,6 +4078,8 @@ class MainWindow(QMainWindow):
         self._flush_pending_persistence_before_switch(save_state=False, flush_excel=True)
         self.tasks = packed_tasks
         self.task_map = {t.task_id: t for t in self.tasks}
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         self._last_bom_path = new_bom_path
         self._spec_valid_cache.clear()
         self._qa_repair_pending_build.clear()
@@ -3687,6 +4105,7 @@ class MainWindow(QMainWindow):
         self._restore_standalone_output_scope()
         self.tasks.clear()
         self.task_map.clear()
+        self._user_cleared_all_tasks = False
         self.bom_data.clear()
         self._last_bom_path = ""
         self._spec_valid_cache.clear()
@@ -3951,6 +4370,8 @@ class MainWindow(QMainWindow):
             _normalize_loaded_task_statuses(t)
         self.tasks = loaded
         self.task_map = {t.task_id: t for t in self.tasks}
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         self._spec_valid_cache.clear()
         self._pending_reanalyze_snapshots.clear()
         self._qa_repair_pending_build.clear()
@@ -4014,6 +4435,8 @@ class MainWindow(QMainWindow):
             _normalize_loaded_task_statuses(t)
         self.tasks = loaded
         self.task_map = {t.task_id: t for t in self.tasks}
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         self._spec_valid_cache.clear()
         self._pending_reanalyze_snapshots.clear()
         self._qa_repair_pending_build.clear()
@@ -4113,6 +4536,7 @@ class MainWindow(QMainWindow):
                 )
                 self.tasks.append(t)
                 self.task_map[t.task_id] = t
+                self._user_cleared_all_tasks = False
                 self._rebuild_table()
 
             val = validate_blueprint_spec(res.spec)
@@ -4258,6 +4682,8 @@ class MainWindow(QMainWindow):
             for t in batch_tasks:
                 self.tasks.append(t)
                 self.task_map[t.task_id] = t
+            if self.tasks:
+                self._user_cleared_all_tasks = False
 
         if self._active_package is not None and batch_tasks:
             batch_ids = {t.task_id for t in batch_tasks}
@@ -4613,9 +5039,15 @@ class MainWindow(QMainWindow):
                 if esrc and os.path.normcase(os.path.abspath(esrc)) == key:
                     return
         self._enrich_task_from_bom(task, overwrite_existing=False)
+        if self.cfg.output_layout_mode == "sidecar" and self._active_package is None:
+            try:
+                hydrate_task_from_sidecar(task)
+            except Exception as exc:
+                logger.debug("Sidecar hydrate on import skipped for %s: %s", src, exc)
         self._apply_filename_non_part_rule(task)
         self.tasks.append(task)
         self.task_map[task.task_id] = task
+        self._user_cleared_all_tasks = False
         self._current_import_tasks.append(task)
         self._import_dirty_count += 1
         if task.source_kind != "image":
@@ -4784,6 +5216,7 @@ class MainWindow(QMainWindow):
                     continue
                 self.tasks.append(archived_t)
                 self.task_map[archived_t.task_id] = archived_t
+                self._user_cleared_all_tasks = False
                 live_t = archived_t
             else:
                 init_t = res.initial_by_id.get(archived_t.task_id)
@@ -5353,6 +5786,7 @@ class MainWindow(QMainWindow):
                 )
                 self.tasks.append(target)
                 self.task_map[target.task_id] = target
+                self._user_cleared_all_tasks = False
                 added += 1
             else:
                 target.rotation_deg = rot
@@ -5700,6 +6134,16 @@ class MainWindow(QMainWindow):
         self.btn_sw_batch.setText(f"2. SW建模出图 ({n_sw})")
         self.btn_redrw_batch.setText(f"重出图 ({n_redrw})")
         self.btn_qa_batch.setText(f"3. 视觉质检 ({n_qa})")
+        self._refresh_active_filter_button()
+
+    def _is_task_active_or_running(self, t: TaskRecord) -> bool:
+        if any(tid == t.task_id for kind, tid in self._running_jobs if kind not in ("import", "archive")):
+            return True
+        return any(
+            tok in (s or "")
+            for s in (t.analyze_status, t.sw_status, t.qa_status)
+            for tok in ACTIVE_STATUS_TOKENS
+        )
 
     def _should_hide_task_row(
         self,
@@ -5708,6 +6152,13 @@ class MainWindow(QMainWindow):
         query: str,
         selected_group: str,
     ) -> bool:
+        if (
+            hasattr(self, "btn_filter_active")
+            and shiboken6.isValid(self.btn_filter_active)
+            and self.btn_filter_active.isChecked()
+            and not self._is_task_active_or_running(t)
+        ):
+            return True
         eff_grp = t.effective_group()
         if selected_group and eff_grp != selected_group:
             return True
@@ -6692,6 +7143,7 @@ class MainWindow(QMainWindow):
 
     def _set_tasks_manual_non_part(self, task_list: Sequence[TaskRecord], is_non_part: bool) -> int:
         changed = 0
+        reset_tasks: List[TaskRecord] = []
         pkg_mode = self._active_package is not None and self._active_package.is_package_mode()
         fs_touched = False
         moved_cnt = 0
@@ -6736,6 +7188,7 @@ class MainWindow(QMainWindow):
                         t.sw_status = "待建模"
                         t.qa_status = "未质检"
                         t.notes = "已人工恢复按零件处理，请重新识图"
+                        reset_tasks.append(t)
                     else:
                         if "跳过" in (t.analyze_status or ""):
                             if not _restore_prior_complete_status_if_valid(t, require_custom_script=False):
@@ -6765,6 +7218,21 @@ class MainWindow(QMainWindow):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._show_task_details(self.task_map[self.current_task_id])
         self._save_state()
+        if reset_tasks and self._active_package is None:
+            with self._save_state_commit_lock:
+                reset_warnings = sync_folder_manifests_for_tasks(
+                    reset_tasks,
+                    output_dir=self.cfg.output_dir,
+                    bom_path=self._last_bom_path,
+                    protect_rich=False,
+                )
+            for folder_str, err_msg in reset_warnings:
+                norm_f = os.path.normcase(os.path.abspath(folder_str))
+                if norm_f not in self._warned_readonly_folders:
+                    self._warned_readonly_folders.add(norm_f)
+                    self.log(
+                        f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
+                    )
         if changed:
             action_txt = "标记为非零件图（跳过建模）" if is_non_part else "恢复按零件处理"
             extra = ""
@@ -6888,6 +7356,7 @@ class MainWindow(QMainWindow):
             self.current_task_id = self.tasks[next_idx].task_id
         else:
             self.current_task_id = None
+            self._user_cleared_all_tasks = True
         self._rebuild_table()
         self._save_state()
         if len(to_remove) == 1:
@@ -6908,6 +7377,7 @@ class MainWindow(QMainWindow):
             self._default_unchecked_task_ids.clear()
             self._auto_filename_skipped_ids.clear()
             self.current_task_id = None
+            self._user_cleared_all_tasks = True
             self._rebuild_table()
             self._save_state()
 
@@ -7348,6 +7818,47 @@ class MainWindow(QMainWindow):
                 (not is_np) and (bool(t.preview_drw_path) or is_qa_failed(t.qa_status))
             )
 
+    def _save_task_sidecar_if_enabled(self, t: TaskRecord) -> None:
+        if self.cfg.output_layout_mode != "sidecar" or self._active_package is not None:
+            return
+        src = (t.source_path or "").strip()
+        if not src:
+            return
+        layout = resolve_companion_layout(src)
+        ok, err = ensure_companion_dirs(layout)
+        if not ok:
+            norm_dir = os.path.normcase(os.path.abspath(str(Path(src).parent)))
+            if norm_dir not in self._warned_readonly_folders:
+                self._warned_readonly_folders.add(norm_dir)
+                self.log(f"[伴生目录跳过] 无法创建 {layout.companion_dir}（可能为只读目录）：{err}")
+            return
+        img_src = (t.image_path or "").strip()
+        if img_src and os.path.isfile(img_src):
+            try:
+                if os.path.normcase(os.path.abspath(img_src)) != os.path.normcase(
+                    os.path.abspath(str(layout.preview_upright_png))
+                ):
+                    rot = int(t.rotation_deg or 0) % 360
+                    if rot != 0:
+                        from PIL import Image
+
+                        with Image.open(img_src) as im:
+                            im.rotate(-rot, expand=True).save(layout.preview_upright_png, format="PNG")
+                    elif not layout.preview_upright_png.is_file():
+                        shutil.copy2(img_src, layout.preview_upright_png)
+            except Exception as exc:
+                logger.debug("Upright preview copy skipped for %s: %s", src, exc)
+        with self._save_state_commit_lock:
+            ok_save, save_err = save_sidecar_json(t, layout=layout)
+            if ok_save:
+                with self._save_state_lock:
+                    self._sidecar_write_versions[t.task_id] = (
+                        self._sidecar_write_versions.get(t.task_id, 0) + 1
+                    )
+        if not ok_save:
+            for msg in self._format_sidecar_skip_warnings([(src, save_err)]):
+                self.log(msg)
+
     def _on_manual_rotation(self, new_deg: int):
         if self.current_task_id and self.current_task_id in self.task_map:
             t = self.task_map[self.current_task_id]
@@ -7363,6 +7874,7 @@ class MainWindow(QMainWindow):
             self._rendered_tab_specs.pop(3, None)
             if self.center_tabs.currentIndex() == 3:
                 self._load_tab_images(3, force=True)
+            self._save_task_sidecar_if_enabled(t)
             self._save_state()
 
     def _refresh_token_stats(self):
@@ -7427,7 +7939,7 @@ class MainWindow(QMainWindow):
         self._refresh_selection_and_pipeline_counts()
         buildable = max(total - sw_skip, 0)
         if not self._running_jobs:
-            if self.progress_bar.maximum() == 0:
+            if self.progress_bar.maximum() != 100:
                 self.progress_bar.setRange(0, 100)
             self.progress_bar.setFormat(f"SW 总体完成进度: {sw_done}/{buildable} (%p%)")
             self.progress_bar.setValue(int(sw_done / buildable * 100) if buildable else 0)
@@ -7467,6 +7979,7 @@ class MainWindow(QMainWindow):
         if t.file_md5:
             t.md5_state = "exact"
         self._refresh_task_row(t.task_id)
+        self._save_task_sidecar_if_enabled(t)
         self.log(f"[{t.drawing_number}] 已应用人工编辑的规格 JSON，理论质量={val.estimated_mass_kg} kg。")
 
     def _apply_edited_script(self):
@@ -7714,14 +8227,46 @@ class MainWindow(QMainWindow):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._dispatch_analyze([self.task_map[self.current_task_id]])
 
-    def _release_runnable(self, runnable):
+    def _is_runnable_live(self, runnable: Any) -> bool:
+        if self._closing or not shiboken6.isValid(self):
+            return False
+        if id(runnable) not in self._live_runnable_ids:
+            return False
+        is_cancelled = getattr(runnable, "_is_cancelled", None)
+        if callable(is_cancelled) and is_cancelled():
+            return False
+        return True
+
+    def _release_runnable(
+        self,
+        runnable,
+        fallback_key: Optional[Tuple[str, str]] = None,
+        *,
+        tick: bool = True,
+    ):
+        self._live_runnable_ids.discard(id(runnable))
         if runnable in self._active_runnables:
             self._active_runnables.remove(runnable)
-        q_key = self._runnable_queue_keys.pop(id(runnable), None)
+        owned_q_key = self._runnable_queue_keys.pop(id(runnable), None)
+        q_key = owned_q_key or fallback_key
+        if q_key is None:
+            try:
+                q_key = getattr(runnable, "_bp2sw_queue_key", None)
+            except RuntimeError:
+                q_key = None
+        if owned_q_key is not None:
+            self._run_queue.mark_finished(owned_q_key[0], owned_q_key[1])
         if q_key is not None:
-            self._run_queue.mark_finished(q_key[0], q_key[1])
-            self._drain_run_queue()
-            self._refresh_queue_ui()
+            still_owned = any(
+                id(r) in self._live_runnable_ids and self._runnable_queue_keys.get(id(r)) == q_key
+                for r in self._active_runnables
+            )
+            if not still_owned and q_key in self._running_jobs:
+                self._clear_job_running(q_key[0], q_key[1], tick=False)
+                if tick:
+                    self._tick_running_progress()
+        self._drain_run_queue()
+        self._refresh_queue_ui()
 
     def _drain_run_queue(self) -> int:
         if self._closing or not shiboken6.isValid(self):
@@ -7754,16 +8299,26 @@ class MainWindow(QMainWindow):
                     force_auto_build=bool(p_dict.get("force_auto_build", False)),
                     ignore_global_cancel=True,
                 )
-                runnable.signals.started.connect(self._on_ai_started)
-                runnable.signals.progress.connect(self._on_ai_progress)
-                runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
+                runnable._bp2sw_queue_key = (kind, tid)
+                self._live_runnable_ids.add(id(runnable))
+                runnable.signals.started.connect(
+                    lambda _tid, _r=runnable: self._on_ai_started(_tid) if self._is_runnable_live(_r) else None
+                )
+                runnable.signals.progress.connect(
+                    lambda _tid, msg, _r=runnable: self._on_ai_progress(_tid, msg) if self._is_runnable_live(_r) else None
+                )
+                runnable.signals.spec_ready.connect(
+                    lambda _tid, sj, rot, val, _r=runnable: self._on_ai_spec_ready(_tid, sj, rot, val) if self._is_runnable_live(_r) else None
+                )
                 runnable.signals.finished.connect(
                     lambda _tid, sj, rot, val, scr, _r=runnable: self._handle_ai_finished(_r, _tid, sj, rot, val, scr)
                 )
                 runnable.signals.failed.connect(
                     lambda _tid, err, _r=runnable: self._handle_ai_failed(_r, _tid, err)
                 )
-                runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+                runnable.signals.settled.connect(
+                    lambda _r=runnable, _k=(kind, tid): self._release_runnable(_r, fallback_key=_k)
+                )
             else:
                 self._remember_prior_qa_status(t)
                 t.qa_status = "质检中..."
@@ -7777,10 +8332,16 @@ class MainWindow(QMainWindow):
                     cancel_event=cancel_ev,
                     ignore_global_cancel=True,
                 )
-                runnable.signals.progress.connect(lambda _tid, msg: self._set_job_running("qa", _tid, msg))
+                runnable._bp2sw_queue_key = (kind, tid)
+                self._live_runnable_ids.add(id(runnable))
+                runnable.signals.progress.connect(
+                    lambda _tid, msg, _r=runnable: self._set_job_running("qa", _tid, msg) if self._is_runnable_live(_r) else None
+                )
                 runnable.signals.finished.connect(lambda _tid, rep, _r=runnable: self._handle_qa_finished(_r, _tid, rep))
                 runnable.signals.failed.connect(lambda _tid, err, _r=runnable: self._handle_qa_failed(_r, _tid, err))
-                runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+                runnable.signals.settled.connect(
+                    lambda _r=runnable, _k=(kind, tid): self._release_runnable(_r, fallback_key=_k)
+                )
 
             runnable.setAutoDelete(False)
             self._active_runnables.append(runnable)
@@ -7800,12 +8361,13 @@ class MainWindow(QMainWindow):
         self._refresh_token_stats()
 
     def _handle_ai_finished(self, runnable, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
-        self._release_runnable(runnable)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
         if self._closing or not shiboken6.isValid(self):
             return
-        self._clear_job_running("ai", tid)
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
+            self._tick_running_progress()
             return
         self._on_ai_finished(
             tid,
@@ -7815,19 +8377,24 @@ class MainWindow(QMainWindow):
             custom_script,
             force_auto_build=bool(getattr(runnable, "force_auto_build", False)),
         )
+        self._tick_running_progress()
 
     def _handle_ai_failed(self, runnable, tid: str, err: str):
-        self._release_runnable(runnable)
-        self._clear_job_running("ai", tid)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
             self._schedule_save_state()
+            self._tick_running_progress()
             return
         self._on_ai_failed(
             tid,
             err,
             is_qa_repair=bool(getattr(runnable, "force_auto_build", False)),
         )
+        self._tick_running_progress()
 
     def _on_ai_started(self, tid: str):
         if self._closing or not shiboken6.isValid(self):
@@ -7973,6 +8540,8 @@ class MainWindow(QMainWindow):
         if t.file_md5:
             t.md5_state = "exact"
         self._refresh_task_row(tid)
+        self._record_batch_progress("ok")
+        self._save_task_sidecar_if_enabled(t)
         if is_np:
             self.log(f"[识图完成] {t.drawing_number} {t.part_name} -> 非零件图，已跳过 3D 建模（{notes}）")
         else:
@@ -8021,6 +8590,7 @@ class MainWindow(QMainWindow):
                 t.analyze_status = "失败"
                 t.notes = err.splitlines()[0][:160]
             self._refresh_task_row(tid)
+            self._record_batch_progress("fail")
             self.log(f"[视觉质检自动纠错失败] {t.drawing_number}: {err}（已保留纠错前的有效规格与脚本）")
             return
         if tid not in self._qa_repair_pending_build:
@@ -8028,6 +8598,7 @@ class MainWindow(QMainWindow):
         t.analyze_status = "失败"
         t.notes = err.splitlines()[0][:160]
         self._refresh_task_row(tid)
+        self._record_batch_progress("fail")
         self.log(f"[识图失败] {t.drawing_number}: {err}")
 
     # ---- Visual QA ----
@@ -8134,21 +8705,29 @@ class MainWindow(QMainWindow):
             self.log(f"已派发 {len(ready)} 项并发视觉质检任务。")
 
     def _handle_qa_finished(self, runnable, tid: str, report: QAReport):
-        self._release_runnable(runnable)
-        self._clear_job_running("qa", tid)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
+            self._tick_running_progress()
             return
         self._on_qa_finished(tid, report)
+        self._tick_running_progress()
 
     def _handle_qa_failed(self, runnable, tid: str, err: str):
-        self._release_runnable(runnable)
-        self._clear_job_running("qa", tid)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
             self._schedule_save_state()
+            self._tick_running_progress()
             return
         self._on_qa_failed(tid, err)
+        self._tick_running_progress()
 
     def _run_batch_qa(self):
         checked = self._get_checked_tasks()
@@ -8290,6 +8869,7 @@ class MainWindow(QMainWindow):
         if marker not in cur_sum:
             t.qa_summary = f"{cur_sum}\n{marker}".strip() if cur_sum else marker
         self._refresh_task_row(t.task_id)
+        self._save_task_sidecar_if_enabled(t)
         self.log(f"[质检人工通过] {t.drawing_number} 已手动标记为通过。")
 
     def _mark_qa_passed_manually(self) -> None:
@@ -8372,6 +8952,8 @@ class MainWindow(QMainWindow):
             lines.append(f"- [{iss.severity.upper()}] {iss.description}" + (f" -> 建议：{iss.suggested_fix}" if iss.suggested_fix else ""))
         t.qa_summary = "\n".join(lines)
         self._refresh_task_row(tid)
+        self._record_batch_progress("ok")
+        self._save_task_sidecar_if_enabled(t)
         self.log(f"[视觉质检] {t.drawing_number}: {t.qa_status} | {report.summary}")
 
         if (
@@ -8441,6 +9023,7 @@ class MainWindow(QMainWindow):
         t.qa_status = "质检失败"
         t.qa_summary = err
         self._refresh_task_row(tid)
+        self._record_batch_progress("fail")
         self.log(f"[视觉质检失败] {t.drawing_number}: {err}")
         if is_quota_exhausted_error(err) and not self._quota_breaker_tripped:
             self._quota_breaker_tripped = True
@@ -8972,10 +9555,11 @@ class MainWindow(QMainWindow):
     def _on_sw_skipped(self, tid: str, reason: str):
         if self._closing or not shiboken6.isValid(self):
             return
-        self._clear_job_running("sw", tid)
+        self._clear_job_running("sw", tid, tick=False)
         self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
+            self._tick_running_progress()
             return
         t.sw_status = SW_STATUS_SKIPPED
         t.qa_status = SW_STATUS_SKIPPED
@@ -8985,6 +9569,8 @@ class MainWindow(QMainWindow):
         self._refresh_task_row(tid, persist=False)
         self._schedule_save_state()
         self.log(f"[SW跳过] {t.drawing_number}: {reason}")
+        self._record_batch_progress("skip")
+        self._tick_running_progress()
 
     def _on_sw_connection_changed(self, ok: bool, msg: str):
         if self._closing or not shiboken6.isValid(self):
@@ -9032,9 +9618,10 @@ class MainWindow(QMainWindow):
     def _on_sw_finished(self, tid: str, out: BuildOutput, final_script: str):
         if self._closing or not shiboken6.isValid(self):
             return
-        self._clear_job_running("sw", tid)
+        self._clear_job_running("sw", tid, tick=False)
         t = self.task_map.get(tid)
         if not t:
+            self._tick_running_progress()
             return
         t.sw_status = "完成"
         t.rework_pending = False
@@ -9076,6 +9663,7 @@ class MainWindow(QMainWindow):
         if final_script:
             t.custom_script = final_script
         self._refresh_task_row(tid, refresh_fs=True)
+        self._save_task_sidecar_if_enabled(t)
         exported_labels = [
             lbl for lbl, p in (
                 (".SLDPRT", t.part_path if is_drawing_only else out.part_path),
@@ -9111,14 +9699,17 @@ class MainWindow(QMainWindow):
         if not qa_dispatched and ("自愈纠错" in t.qa_status or "重出2D" in t.qa_status):
             t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
             self._refresh_task_row(tid)
+        self._record_batch_progress("ok")
+        self._tick_running_progress()
 
     def _on_sw_failed(self, tid: str, err: str):
         if self._closing or not shiboken6.isValid(self):
             return
-        self._clear_job_running("sw", tid)
+        self._clear_job_running("sw", tid, tick=False)
         self._qa_repair_pending_build.discard(tid)
         t = self.task_map.get(tid)
         if not t:
+            self._tick_running_progress()
             return
         t.sw_status = "失败"
         t.rework_pending = False
@@ -9127,6 +9718,8 @@ class MainWindow(QMainWindow):
         t.notes = err[:180]
         self._refresh_task_row(tid)
         self.log(f"[SW失败] {t.drawing_number}: {err}")
+        self._record_batch_progress("fail")
+        self._tick_running_progress()
 
     def _is_any_queue_paused(self) -> bool:
         sw_paused = (
@@ -9271,6 +9864,10 @@ class MainWindow(QMainWindow):
 
         if self._queue_dialog is not None and shiboken6.isValid(self._queue_dialog) and self._queue_dialog.isVisible():
             self._queue_dialog.refresh_queue()
+        if hasattr(self, "btn_analyze_batch") and shiboken6.isValid(self.btn_analyze_batch):
+            _stage_lbl, stage_flags, _cnt = self._compute_active_stage_state()
+            self._refresh_toolbar_stage_indicators(stage_flags)
+        self._refresh_active_filter_button()
 
     def _open_task_queue_dialog(self) -> None:
         if self._queue_dialog is None or not shiboken6.isValid(self._queue_dialog):
@@ -9496,6 +10093,7 @@ class MainWindow(QMainWindow):
 
     def _stop_queues(self, reason: Optional[str] = None):
         self._queues_cancelled = True
+        self._batch_cancelled_by_user = True
         self._qa_repair_pending_build.clear()
         removed_run = self._run_queue.clear_all()
         prev_qa_by_tid: Dict[str, str] = {}
@@ -9508,6 +10106,7 @@ class MainWindow(QMainWindow):
                 prev_qa = str(payload.get("prev_qa_status") or "").strip()
                 if prev_qa:
                     prev_qa_by_tid[tid] = prev_qa
+        self._live_runnable_ids.clear()
         self._runnable_queue_keys.clear()
         self._pending_import_batches.clear()
         self._pending_import_scanned_dirs.clear()
@@ -9524,13 +10123,13 @@ class MainWindow(QMainWindow):
         self._batch_cancel_events.clear()
         for r in list(self._active_runnables):
             if not shiboken6.isValid(r):
-                self._release_runnable(r)
+                self._release_runnable(r, tick=False)
                 continue
             try:
                 if self.thread_pool.tryTake(r):
-                    self._release_runnable(r)
+                    self._release_runnable(r, tick=False)
             except RuntimeError:
-                self._release_runnable(r)
+                self._release_runnable(r, tick=False)
         self.thread_pool.clear()
         AntigravityCLIAgent.cancel_for_event(self._project_cancel_event, blocking=False)
         CodexCLIAgent.cancel_for_event(self._project_cancel_event, blocking=False)
@@ -9628,6 +10227,18 @@ class MainWindow(QMainWindow):
         self._open_path_external(t.pdf_path, "PDF")
 
     def _open_output_folder(self):
+        if (
+            self.cfg.output_layout_mode == "sidecar"
+            and self._active_package is None
+            and self.current_task_id
+            and self.current_task_id in self.task_map
+        ):
+            t = self.task_map[self.current_task_id]
+            if t.source_path:
+                comp_dir = resolve_companion_layout(t.source_path).companion_dir
+                if comp_dir.is_dir():
+                    self._open_path_external(str(comp_dir), "伴生输出文件夹")
+                    return
         Path(self.cfg.output_dir).mkdir(parents=True, exist_ok=True)
         self._open_path_external(self.cfg.output_dir, "输出文件夹")
 
@@ -9796,6 +10407,7 @@ class MainWindow(QMainWindow):
         self._package_scope_generation += 1
         self._qa_repair_pending_build.clear()
         self._run_queue.clear_all()
+        self._live_runnable_ids.clear()
         self._runnable_queue_keys.clear()
         if self._queue_dialog is not None and shiboken6.isValid(self._queue_dialog):
             self._queue_dialog.close()
@@ -9898,6 +10510,14 @@ class MainWindow(QMainWindow):
                 self.quote_workbench.shutdown_workers()
             except Exception as exc:
                 logger.warning("Failed shutting down embedded quote workbench on close: %s", exc)
+        if self._tray_icon is not None:
+            try:
+                if shiboken6.isValid(self._tray_icon):
+                    self._tray_icon.hide()
+                    self._tray_icon.deleteLater()
+            except Exception:
+                pass
+            self._tray_icon = None
         return True
 
     def close_for_shell(self) -> bool:

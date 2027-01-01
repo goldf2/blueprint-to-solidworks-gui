@@ -125,6 +125,11 @@ SW_EXECUTION_MODES: Dict[str, str] = {
     "disabled": "仅识图与工艺模式（免 SW / 不连接）",
 }
 
+OUTPUT_LAYOUT_MODES: Dict[str, str] = {
+    "centralized": "集中输出目录（按 01_三维模型 / 03_工程图 分类）",
+    "sidecar": "原图同名子文件夹（原图旁自动建 <图名>/ 与 .bp2sw.json）",
+}
+
 AVAILABLE_GEMINI_MODELS: List[str] = [
     AUTO_MODEL_SENTINEL,
     "gemini-4-neon",
@@ -341,6 +346,7 @@ class AppConfig:
     output_dir: str = str(
         Path.home() / "Documents" / "Blueprint2SolidWorks_Output"
     )
+    output_layout_mode: str = "centralized"
     use_type_subfolders: bool = True
     parts_output_dir: str = ""
     drawings_output_dir: str = ""
@@ -401,6 +407,8 @@ class AppConfig:
         self.sw_remote_token = str(self.sw_remote_token or "").strip()
         if self.sw_launch_policy not in SW_LAUNCH_POLICIES:
             self.sw_launch_policy = "attach_or_spawn"
+        if self.output_layout_mode not in OUTPUT_LAYOUT_MODES:
+            self.output_layout_mode = "centralized"
         self.active_package_path = str(self.active_package_path or "").strip()
         try:
             self.max_db_backups = max(1, int(self.max_db_backups))

@@ -818,7 +818,7 @@ class MultiProjectShellWindow(QMainWindow):
                     fallback_pkg = cand_active
             self.open_project_tab(
                 package_path=fallback_pkg or None,
-                skip_startup_restore=self._skip_startup_restore or (not fallback_pkg),
+                skip_startup_restore=self._skip_startup_restore or (initial_package_paths is not None and not fallback_pkg),
                 persist_session=False,
             )
 
