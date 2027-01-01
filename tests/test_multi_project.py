@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import os
 import re
 import tempfile
@@ -1265,6 +1266,81 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 shell.close()
                 shell.deleteLater()
                 QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_startup_restores_folder_mode_state_when_no_packages_open(self) -> None:
+        out_dir = self.root / "folder_out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        expected_tasks = [
+            TaskRecord(task_id="fm1", drawing_number="FM-01", part_name="底板", image_path=""),
+            TaskRecord(task_id="fm2", drawing_number="FM-02", part_name="支架", image_path=""),
+        ]
+        state_file = out_dir / "bp2sw_project_state.json"
+        state_file.write_text(
+            json.dumps([t.model_dump() for t in expected_tasks], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        AppConfig(
+            output_dir=str(out_dir),
+            active_package_path="",
+            open_project_tabs=[],
+        ).save()
+
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(
+                skip_startup_restore=False,
+                skip_auto_update_check=True,
+            )
+            try:
+                self.assertEqual(shell.tab_count(), 1)
+                active = shell.active_window()
+                self.assertIsNotNone(active)
+                assert active is not None
+                self.assertEqual(len(active.tasks), 2)
+                self.assertEqual(
+                    [t.drawing_number for t in active.tasks],
+                    ["FM-01", "FM-02"],
+                )
+            finally:
+                shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                AntigravityCLIAgent.reset_cancel()
+                CodexCLIAgent.reset_cancel()
+
+            shell2 = MultiProjectShellWindow(
+                skip_startup_restore=True,
+                skip_auto_update_check=True,
+            )
+            try:
+                self.assertEqual(shell2.tab_count(), 1)
+                active2 = shell2.active_window()
+                self.assertIsNotNone(active2)
+                assert active2 is not None
+                self.assertEqual(len(active2.tasks), 0)
+            finally:
+                shell2.close()
+                shell2.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                AntigravityCLIAgent.reset_cancel()
+                CodexCLIAgent.reset_cancel()
+
+            shell3 = MultiProjectShellWindow(
+                skip_startup_restore=False,
+                skip_auto_update_check=True,
+                initial_package_paths=[],
+            )
+            try:
+                self.assertEqual(shell3.tab_count(), 1)
+                active3 = shell3.active_window()
+                self.assertIsNotNone(active3)
+                assert active3 is not None
+                self.assertEqual(len(active3.tasks), 0)
+            finally:
+                shell3.close()
+                shell3.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                AntigravityCLIAgent.reset_cancel()
+                CodexCLIAgent.reset_cancel()
 
 
 if __name__ == "__main__":
