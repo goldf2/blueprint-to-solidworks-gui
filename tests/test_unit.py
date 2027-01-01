@@ -3774,9 +3774,9 @@ class TestOversizedScanAndQuotaGuards(unittest.TestCase):
                 stop_reasons = []
                 orig_stop = win._stop_queues
 
-                def spy_stop(reason=None):
+                def spy_stop(reason=None, preserve_quota_banner=False):
                     stop_reasons.append(reason)
-                    return orig_stop(reason=reason)
+                    return orig_stop(reason=reason, preserve_quota_banner=preserve_quota_banner)
 
                 with patch.object(win, "_stop_queues", side_effect=spy_stop), \
                      patch.object(AntigravityCLIAgent, "cancel_all_running"):
@@ -28782,6 +28782,391 @@ class TestStateOverwriteAndManifestGuards(unittest.TestCase):
             self.assertFalse(fl_entry["manual_non_part"])
             self.assertEqual(fl_entry["analyze_status"], "待识图")
             self.assertEqual(fl_entry["spec_json"], "")
+
+
+class TestBatchDispatchPerformanceAndQuotaAlert(unittest.TestCase):
+    """Tests for cached/optional image probing, batched dispatch UI guards, and quota rollback/alert."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="antigravity_cli",
+                agy_model="gemini-helium-low",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow(skip_startup_restore=True)
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_probe_image_flag_and_stat_keyed_cache(self):
+        from PIL import Image
+        import bp2sw.model_router as mr
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "bp_sample.png"
+            im = Image.new("RGB", (64, 64), (255, 255, 255))
+            im.save(img_path, format="PNG")
+            im.close()
+
+            with patch.object(mr, "_probe_image_complexity") as mock_probe:
+                mr.assess_analyze_complexity(image_path=str(img_path), probe_image=False)
+                mock_probe.assert_not_called()
+                mr.route_model_for_analyze("antigravity_cli", image_path=str(img_path), probe_image=False)
+                mock_probe.assert_not_called()
+
+            with mr._IMAGE_PROBE_CACHE_LOCK:
+                mr._IMAGE_PROBE_CACHE.clear()
+
+            orig_open = Image.open
+            open_calls = []
+
+            def spy_open(*args, **kwargs):
+                open_calls.append(args[0])
+                return orig_open(*args, **kwargs)
+
+            with patch("PIL.Image.open", side_effect=spy_open):
+                r1 = mr._probe_image_complexity(str(img_path))
+                r2 = mr._probe_image_complexity(str(img_path))
+                self.assertEqual(r1, r2)
+                self.assertEqual(len(open_calls), 1)
+
+                # Changing mtime_ns invalidates cache and forces re-decode
+                st = os.stat(img_path)
+                os.utime(img_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+                mr._probe_image_complexity(str(img_path))
+                self.assertEqual(len(open_calls), 2)
+
+                # Changing size invalidates cache and forces re-decode
+                im2 = Image.new("RGB", (160, 160), (20, 20, 20))
+                im2.save(img_path, format="PNG")
+                im2.close()
+                r4 = mr._probe_image_complexity(str(img_path))
+                self.assertEqual(len(open_calls), 3)
+                self.assertGreater(r4[0], 0)
+
+    def test_dispatch_qa_55_tasks_skips_image_probe_schedules_save_and_batches_table(self):
+        import bp2sw.model_router as mr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_img = root / "orig.png"
+            drw_img = root / "drw.png"
+            src_img.write_bytes(b"png-src")
+            drw_img.write_bytes(b"png-drw")
+
+            win = self._make_window(root)
+            try:
+                tasks = [
+                    TaskRecord(
+                        task_id=f"qa_{i:02d}",
+                        drawing_number=f"QA-{i:02d}",
+                        part_name="底板",
+                        image_path=str(src_img),
+                        source_path=str(src_img),
+                        preview_drw_path=str(drw_img),
+                        analyze_status="完成",
+                        sw_status="完成",
+                        qa_status="未质检",
+                    )
+                    for i in range(55)
+                ]
+                win.tasks = tasks
+                win.task_map = {t.task_id: t for t in tasks}
+                win._rebuild_table()
+                self.assertTrue(win.tbl.updatesEnabled())
+
+                updates_seen = []
+                orig_populate = win._populate_row
+
+                def spy_populate(row, task, **kwargs):
+                    updates_seen.append(win.tbl.updatesEnabled())
+                    return orig_populate(row, task, **kwargs)
+
+                with patch.object(mr, "_probe_image_complexity") as mock_probe, \
+                     patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_drain_run_queue"), \
+                     patch.object(win, "_save_state") as mock_sync_save, \
+                     patch.object(win, "_schedule_save_state") as mock_async_save, \
+                     patch.object(win, "_populate_row", side_effect=spy_populate):
+                    win._dispatch_qa(tasks, interactive=True)
+
+                mock_probe.assert_not_called()
+                mock_sync_save.assert_not_called()
+                mock_async_save.assert_called()
+                self.assertEqual(len(updates_seen), 55)
+                self.assertTrue(all(v is False for v in updates_seen))
+                self.assertTrue(win.tbl.updatesEnabled())
+            finally:
+                self._close_window(win)
+
+    def test_quota_markers_and_qa_rollback_with_persistent_amber_banner(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent, is_quota_exhausted_error
+
+        for marker in (
+            "Individual quota reached",
+            "quota reached",
+            "quota exhausted",
+            "usage limit exceeded",
+            "exceeded your current quota",
+            "too many requests",
+            "配额已达上限",
+            "配额不足",
+            "额度受限",
+            "额度不足",
+        ):
+            self.assertTrue(is_quota_exhausted_error(marker), f"missed marker: {marker!r}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t1 = TaskRecord(
+                    task_id="q1",
+                    drawing_number="D-01",
+                    image_path=str(root / "d1.png"),
+                    qa_status="未质检",
+                    qa_summary="历史备注保留1",
+                    qa_score=None,
+                )
+                t2 = TaskRecord(
+                    task_id="q2",
+                    drawing_number="D-02",
+                    image_path=str(root / "d2.png"),
+                    qa_status="待复检",
+                    qa_summary="历史备注保留2",
+                    qa_score=78,
+                )
+                win.tasks = [t1, t2]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                # Simulate queued QA transition remembering prior statuses
+                win._remember_prior_qa_status(t1, "未质检")
+                win._remember_prior_qa_status(t2, "待复检")
+                t1.qa_status = "质检中..."
+                t2.qa_status = "排队中"
+
+                stop_calls = []
+                orig_stop = win._stop_queues
+
+                def spy_stop(reason=None, *, preserve_quota_banner=False):
+                    stop_calls.append((reason, preserve_quota_banner))
+                    return orig_stop(reason=reason, preserve_quota_banner=preserve_quota_banner)
+
+                with patch.object(win, "_stop_queues", side_effect=spy_stop), \
+                     patch.object(AntigravityCLIAgent, "cancel_all_running"):
+                    win._on_qa_failed("q1", "Individual quota reached for this account")
+                    win._on_qa_failed("q2", "quota exhausted")
+
+                self.assertEqual(len(stop_calls), 1)
+                self.assertTrue(stop_calls[0][1])
+                self.assertIn("质检", stop_calls[0][0])
+                self.assertEqual(t1.qa_status, "未质检")
+                self.assertEqual(t1.qa_summary, "历史备注保留1")
+                self.assertEqual(t2.qa_status, "待复检")
+                self.assertEqual(t2.qa_summary, "历史备注保留2")
+                self.assertEqual(t2.qa_score, 78)
+
+                # Banner stays visible with amber warning style while idle
+                self.assertIn("配额受限已暂停", win._quota_paused_banner)
+                self.assertIn("Antigravity CLI / gemini-helium-low", win._quota_paused_banner)
+                win._tick_running_progress()
+                self.assertEqual(win.lbl_activity.text(), win._quota_paused_banner)
+                self.assertEqual(win.lbl_activity.property("slow"), "true")
+
+                # New dispatch clears banner
+                src_img = root / "bp.png"
+                src_img.write_bytes(b"png")
+                t1.image_path = str(src_img)
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_drain_run_queue"), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._dispatch_analyze([t1])
+                self.assertEqual(win._quota_paused_banner, "")
+                win._tick_running_progress()
+                self.assertTrue(win.lbl_activity.text().startswith("就绪"))
+                self.assertEqual(win.lbl_activity.property("slow"), "false")
+            finally:
+                self._close_window(win)
+
+    def test_sw_quota_error_restores_status_and_rework_qa_status(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                part_file = root / "done.SLDPRT"
+                part_file.write_bytes(b"sldprt-placeholder")
+
+                t_done = TaskRecord(
+                    task_id="sw_done",
+                    drawing_number="S-01",
+                    image_path=str(root / "s1.png"),
+                    part_path=str(part_file),
+                    sw_status="建模中...",
+                    qa_status="自愈纠错(1)",
+                    qa_score=72,
+                    rework_pending=True,
+                )
+                win._remember_prior_qa_status(t_done, "未通过(72)")
+                t_new = TaskRecord(
+                    task_id="sw_new",
+                    drawing_number="S-02",
+                    image_path=str(root / "s2.png"),
+                    part_path="",
+                    sw_status="建模中...",
+                    qa_status="未质检",
+                )
+                win.tasks = [t_done, t_new]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                with patch.object(AntigravityCLIAgent, "cancel_all_running"):
+                    win._on_sw_failed("sw_done", "usage limit reached")
+                    win._on_sw_failed("sw_new", "quota exhausted")
+
+                self.assertTrue(win._quota_breaker_tripped)
+                self.assertEqual(t_done.sw_status, "完成")
+                self.assertFalse(t_done.rework_pending)
+                self.assertEqual(t_done.qa_status, "未通过(72)")
+                self.assertEqual(t_new.sw_status, "待建模")
+                self.assertIn("SW建模脚本", win._quota_paused_banner)
+            finally:
+                self._close_window(win)
+
+    def test_on_ai_finished_respects_quota_trip_and_manual_dispatch_rearms_breaker(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.physics_validator import validate_blueprint_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_img = root / "bp.png"
+            src_img.write_bytes(b"png")
+            spec_obj = BlueprintSpec(
+                drawing_number="QR-01",
+                part_name="安装板",
+                material="Q235-A",
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=10),
+            )
+            spec_json = spec_obj.model_dump_json()
+
+            win = self._make_window(root)
+            try:
+                win.cfg.auto_build_sw_after_analyze = True
+                t_ai = TaskRecord(
+                    task_id="ai_fin",
+                    drawing_number="QR-01",
+                    image_path=str(src_img),
+                    source_path=str(src_img),
+                    analyze_status="识图中...",
+                    sw_status="待建模",
+                )
+                t_sw = TaskRecord(
+                    task_id="sw_man",
+                    drawing_number="QR-02",
+                    image_path=str(src_img),
+                    source_path=str(src_img),
+                    spec_json=spec_json,
+                    analyze_status="完成",
+                    sw_status="待建模",
+                )
+                t_prio = TaskRecord(
+                    task_id="ai_prio",
+                    drawing_number="QR-03",
+                    image_path=str(src_img),
+                    source_path=str(src_img),
+                    analyze_status="待识图",
+                    sw_status="待建模",
+                )
+                win.tasks = [t_ai, t_sw, t_prio]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                # 1) In-flight _on_ai_finished after quota trip must NOT clear banner or call _dispatch_sw
+                banner = "配额受限已暂停 (蓝图识图 · Antigravity CLI / gemini-helium-low) · 请切换模型/引擎或等待重置"
+                win._queues_cancelled = True
+                win._quota_breaker_tripped = True
+                win._quota_paused_banner = banner
+                fake_val = validate_blueprint_spec(spec_obj)
+                with patch.object(win, "_dispatch_sw") as mock_dispatch_sw:
+                    win._on_ai_finished(
+                        "ai_fin",
+                        spec_json,
+                        0,
+                        fake_val,
+                        "",
+                        force_auto_build=True,
+                    )
+                mock_dispatch_sw.assert_not_called()
+                self.assertEqual(win._quota_paused_banner, banner)
+                self.assertTrue(win._quota_breaker_tripped)
+
+                # 2) Manual _dispatch_sw re-arms _quota_breaker_tripped so a subsequent quota error trips again
+                with patch.object(win.sw_worker, "enqueue_build", return_value=True), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._dispatch_sw([t_sw])
+                self.assertFalse(win._quota_breaker_tripped)
+                self.assertEqual(win._quota_paused_banner, "")
+
+                with patch.object(AntigravityCLIAgent, "cancel_all_running"), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._on_sw_failed("sw_man", "quota exhausted")
+                self.assertTrue(win._quota_breaker_tripped)
+                self.assertIn("SW建模脚本", win._quota_paused_banner)
+
+                # 3) _enqueue_selected_priority also re-arms _quota_breaker_tripped so a subsequent quota error trips again
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_drain_run_queue"), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._enqueue_selected_priority([t_prio])
+                self.assertFalse(win._quota_breaker_tripped)
+                self.assertEqual(win._quota_paused_banner, "")
+
+                with patch.object(AntigravityCLIAgent, "cancel_all_running"):
+                    win._on_ai_failed("ai_prio", "quota exhausted")
+                self.assertTrue(win._quota_breaker_tripped)
+                self.assertIn("蓝图识图", win._quota_paused_banner)
+            finally:
+                self._close_window(win)
 
 
 def tearDownModule() -> None:

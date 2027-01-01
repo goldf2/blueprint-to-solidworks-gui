@@ -497,6 +497,7 @@ class GeminiBlueprintAgent:
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
         generated_3d_back_png_path: str = "",
+        qa_context: str = "",
     ) -> QAReport:
         """Visually compare the original scanned blueprint against the generated SolidWorks drawing and/or 3D preview."""
         if progress_cb:
@@ -587,6 +588,7 @@ class GeminiBlueprintAgent:
         if spec:
             ctx = f"\n参考规格：图号 {spec.drawing_number}，名称 {spec.part_name}，材料 {spec.material}，重量 {spec.blueprint_weight_kg}kg。"
 
+        qa_ctx_block = f"\n{qa_context.strip()}" if (qa_context or "").strip() else ""
         prompt_text = (
             "请对比以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
             + "\n".join(f"- {d}" for d in img_descs)
@@ -596,6 +598,7 @@ class GeminiBlueprintAgent:
             "\n请分别填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
             "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（生成工程图已标出总数），"
             "并为每条 `issues` 注明 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+            + qa_ctx_block
         )
 
         qa_model = (self.cfg.qa_model or self.cfg.gemini_model).strip()

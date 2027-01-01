@@ -407,6 +407,7 @@ def _build_qa_composite_prompt(
     has_3d: bool,
     spec: Optional[BlueprintSpec],
     has_dual_3d: bool = False,
+    qa_context: str = "",
 ) -> str:
     panel_descs: List[str] = [
         "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
@@ -423,6 +424,7 @@ def _build_qa_composite_prompt(
         if spec is not None
         else ""
     )
+    qa_ctx_block = f"\n{qa_context.strip()}" if (qa_context or "").strip() else ""
     prompt = (
         "请仔细审查附图中的多宫格视觉对比拼图（各面板顶部深色标题栏标明了来源），"
         "同时核对 3D 实体几何造型与 2D 国标工程图精度：\n"
@@ -433,6 +435,7 @@ def _build_qa_composite_prompt(
         "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+        + qa_ctx_block
     )
     return prompt + _schema_instruction(QAReport)
 
@@ -445,6 +448,7 @@ def _build_qa_multi_image_prompt(
     spec: Optional[BlueprintSpec],
     has_dual_3d: bool = False,
     has_separate_back_3d: bool = False,
+    qa_context: str = "",
 ) -> str:
     img_descs: List[str] = ["图片1：原始完整机械蓝图（参考标准）"]
     idx = 2
@@ -469,6 +473,7 @@ def _build_qa_multi_image_prompt(
         if spec is not None
         else ""
     )
+    qa_ctx_block = f"\n{qa_context.strip()}" if (qa_context or "").strip() else ""
     prompt = (
         "请对比以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
         + "\n".join(f"- {d}" for d in img_descs)
@@ -478,6 +483,7 @@ def _build_qa_multi_image_prompt(
         "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+        + qa_ctx_block
     )
     return prompt + _schema_instruction(QAReport)
 
@@ -871,6 +877,7 @@ class OpenAICompatibleAgent:
         part_crop_path: str = "",
         cancel_event: Optional[threading.Event] = None,
         generated_3d_back_png_path: str = "",
+        qa_context: str = "",
     ) -> QAReport:
         self._check_cancelled(cancel_event)
         if progress_cb:
@@ -927,6 +934,7 @@ class OpenAICompatibleAgent:
                     spec=spec,
                     has_dual_3d=has_dual_3d,
                     has_separate_back_3d=has_sep_back,
+                    qa_context=qa_context,
                 )
                 multi_ready = True
             except Exception as exc:
@@ -951,6 +959,7 @@ class OpenAICompatibleAgent:
                     has_3d=(has_3d or has_3d_back),
                     spec=spec,
                     has_dual_3d=(has_3d and has_3d_back),
+                    qa_context=qa_context,
                 )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1702,6 +1711,7 @@ class CodexCLIAgent:
         part_crop_path: str = "",
         cancel_event: Optional[threading.Event] = None,
         generated_3d_back_png_path: str = "",
+        qa_context: str = "",
     ) -> QAReport:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
@@ -1770,6 +1780,7 @@ class CodexCLIAgent:
                     spec=spec,
                     has_dual_3d=has_dual_3d,
                     has_separate_back_3d=has_sep_back,
+                    qa_context=qa_context,
                 )
                 multi_ready = True
             except Exception as exc:
@@ -1794,6 +1805,7 @@ class CodexCLIAgent:
                     has_3d=(has_3d or has_3d_back),
                     spec=spec,
                     has_dual_3d=(has_3d and has_3d_back),
+                    qa_context=qa_context,
                 )
 
             full_prompt = (

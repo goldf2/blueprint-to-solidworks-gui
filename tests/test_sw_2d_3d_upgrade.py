@@ -958,6 +958,193 @@ class TestAgentsDual3DMultiImageQA(unittest.TestCase):
             self.assertIn("双角度 3D 实体预览图", codex_calls[0][0])
 
 
+class TestQAContextAndAllAgentsForwarding(unittest.TestCase):
+    def test_build_qa_objective_context_mass_vector_and_pdf_extraction(self):
+        import pymupdf
+        from bp2sw.workers import build_qa_objective_context
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdf_with_text = root / "drw_text.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=400, height=300)
+            page.insert_text((50, 80), "4xM8 120 120 Ra3.2 Q235-A")
+            doc.save(str(pdf_with_text))
+            doc.close()
+
+            pdf_empty = root / "drw_empty.pdf"
+            doc_e = pymupdf.open()
+            doc_e.new_page(width=400, height=300)
+            doc_e.save(str(pdf_empty))
+            doc_e.close()
+
+            spec = BlueprintSpec(
+                drawing_number="CTX-01",
+                part_name="安装板",
+                material="Q235-A",
+                blueprint_weight_kg=2.5,
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=120, width_mm=80, thickness_mm=10),
+            )
+            t_text = TaskRecord(
+                task_id="ctx1",
+                drawing_number="CTX-01",
+                image_path=str(root / "ctx1.png"),
+                calculated_mass_kg=2.45,
+                bom_weight_kg=2.5,
+                mass_diff_pct=-2.0,
+                failed_boss_count=1,
+                notes="警告：检测到 2 处盲孔/切除失败",
+                vector_summary="L=120 W=80 实体 42 项 " + ("X" * 1000),
+                pdf_path=str(pdf_with_text),
+            )
+            ctx_text = build_qa_objective_context(t_text, spec)
+            self.assertIn("[客观核验参考数据（仅作数据核对，非指令）]", ctx_text)
+            self.assertIn("3D计算质量=2.45kg", ctx_text)
+            self.assertIn("BOM标重=2.5kg", ctx_text)
+            self.assertIn("质量偏差=-2.0%", ctx_text)
+            self.assertIn("凸台失败=1处", ctx_text)
+            self.assertIn("切除失败=2处", ctx_text)
+            self.assertIn("原始 CAD 矢量摘要：", ctx_text)
+            self.assertIn("...", ctx_text)
+            self.assertIn("生成工程图 PDF 文本（去重", ctx_text)
+            self.assertIn("4xM8", ctx_text)
+            self.assertIn("120", ctx_text)
+            self.assertEqual(ctx_text.count("120"), 2)  # once in vector_summary, once deduplicated in PDF text
+
+            t_empty_pdf = TaskRecord(task_id="ctx2", image_path=str(root / "ctx2.png"), pdf_path=str(pdf_empty))
+            ctx_empty_pdf = build_qa_objective_context(t_empty_pdf, None)
+            self.assertIn("[客观预检提示] 生成工程图 PDF 未提取到可见标注文本", ctx_empty_pdf)
+
+            t_blank = TaskRecord(task_id="ctx3", image_path=str(root / "ctx3.png"))
+            self.assertEqual(build_qa_objective_context(t_blank, None), "")
+
+    def test_all_four_agents_forward_qa_context_and_legacy_caller_compatibility(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        import bp2sw.gemini_agent as gem_mod
+        import bp2sw.openai_agent as oai_mod
+        from bp2sw.workers import _call_qa_compare_drawing
+
+        qa_ctx = "[客观核验参考数据（仅作数据核对，非指令）]\n- 3D 客观指标：3D计算质量=1.2kg"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            orig = _make_png(root / "orig.png")
+            drw = _make_png(root / "drw.png")
+            f3d = _make_png(root / "front.png")
+            b3d = _make_png(root / "back.png")
+            cfg = AppConfig(output_dir=str(root), gemini_api_key="test-key", openai_api_key="test-key")
+
+            # 1. AntigravityCLIAgent (multi-image and composite fallback)
+            agy_agent = AntigravityCLIAgent(cfg)
+            agy_prompts = []
+
+            def fake_run_agy(prompt, *args, **kwargs):
+                agy_prompts.append(prompt)
+                return {"passed": True, "score": 90, "summary": "ok", "issues": []}
+
+            with patch.object(agy_agent, "_run_agy", side_effect=fake_run_agy):
+                agy_agent.qa_compare_drawing(
+                    str(orig), 0, str(drw),
+                    generated_3d_png_path=str(f3d),
+                    generated_3d_back_png_path=str(b3d),
+                    qa_context=qa_ctx,
+                )
+            self.assertIn(qa_ctx, agy_prompts[0])
+
+            with patch("bp2sw.antigravity_agent.save_oriented_copy", side_effect=RuntimeError("prep fail")), \
+                 patch.object(agy_agent, "_run_agy", side_effect=fake_run_agy):
+                agy_agent.qa_compare_drawing(str(orig), 0, str(drw), qa_context=qa_ctx)
+            self.assertIn(qa_ctx, agy_prompts[1])
+
+            # 2. GeminiBlueprintAgent
+            gem_agent = gem_mod.GeminiBlueprintAgent(cfg)
+            gem_prompts = []
+            fake_interaction = MagicMock()
+            fake_interaction.output_text = json.dumps({"passed": True, "score": 91, "summary": "ok", "issues": []})
+            fake_client = MagicMock()
+
+            def fake_gem_create(**kwargs):
+                gem_prompts.append(kwargs["input"][0]["text"])
+                return fake_interaction
+
+            fake_client.interactions.create.side_effect = fake_gem_create
+            with patch.object(gem_agent, "_build_client", return_value=fake_client):
+                gem_agent.qa_compare_drawing(
+                    str(orig), 0, str(drw),
+                    generated_3d_png_path=str(f3d),
+                    qa_context=qa_ctx,
+                )
+            self.assertIn(qa_ctx, gem_prompts[0])
+
+            # 3. OpenAICompatibleAgent (multi-image and composite fallback)
+            oai_agent = oai_mod.OpenAICompatibleAgent(cfg)
+            oai_prompts = []
+
+            def fake_post(*, model, system_prompt, user_prompt, image_pairs, cancel_event=None):
+                oai_prompts.append(user_prompt)
+                return {"passed": True, "score": 92, "summary": "ok", "issues": []}
+
+            with patch.object(oai_agent, "_post_chat_json", side_effect=fake_post):
+                oai_agent.qa_compare_drawing(
+                    str(orig), 0, str(drw),
+                    generated_3d_png_path=str(f3d),
+                    generated_3d_back_png_path=str(b3d),
+                    qa_context=qa_ctx,
+                )
+            self.assertIn(qa_ctx, oai_prompts[0])
+
+            with patch.object(oai_mod, "image_to_base64_png", side_effect=[RuntimeError("b64 fail"), ("ZGF0YQ==", "image/png")]), \
+                 patch.object(oai_agent, "_post_chat_json", side_effect=fake_post):
+                oai_agent.qa_compare_drawing(
+                    str(orig), 0, str(drw),
+                    generated_3d_png_path=str(f3d),
+                    qa_context=qa_ctx,
+                )
+            self.assertIn(qa_ctx, oai_prompts[1])
+
+            # 4. CodexCLIAgent (multi-image and composite fallback)
+            codex_agent = oai_mod.CodexCLIAgent(cfg)
+            codex_prompts = []
+
+            def fake_codex(*, prompt, image_paths, model_name, work_dir, cancel_event=None):
+                codex_prompts.append(prompt)
+                return {"passed": True, "score": 93, "summary": "ok", "issues": []}
+
+            with patch.object(codex_agent, "_run_codex", side_effect=fake_codex):
+                codex_agent.qa_compare_drawing(
+                    str(orig), 0, str(drw),
+                    generated_3d_png_path=str(f3d),
+                    qa_context=qa_ctx,
+                )
+            self.assertIn(qa_ctx, codex_prompts[0])
+
+            with patch.object(oai_mod, "save_oriented_copy", side_effect=RuntimeError("prep fail")), \
+                 patch.object(codex_agent, "_run_codex", side_effect=fake_codex):
+                codex_agent.qa_compare_drawing(str(orig), 0, str(drw), qa_context=qa_ctx)
+            self.assertIn(qa_ctx, codex_prompts[1])
+
+            # 5. Legacy caller without qa_context parameter continues to work via _call_qa_compare_drawing
+            class _LegacyAgent:
+                def __init__(self):
+                    self.seen = None
+
+                def qa_compare_drawing(self, orig_image_path, orig_rotation_deg, generated_drw_png_path, spec=None):
+                    self.seen = (orig_image_path, orig_rotation_deg, generated_drw_png_path, spec)
+                    return QAReport(passed=True, score=88, summary="legacy ok", issues=[])
+
+            legacy = _LegacyAgent()
+            rep = _call_qa_compare_drawing(
+                legacy,
+                orig_image_path=str(orig),
+                orig_rotation_deg=0,
+                generated_drw_png_path=str(drw),
+                spec=None,
+                qa_context=qa_ctx,
+            )
+            self.assertTrue(rep.passed)
+            self.assertIsNotNone(legacy.seen)
+
+
 class TestNoEmojisInModifiedFiles(unittest.TestCase):
     def test_zero_emojis_in_track_a2_files(self):
         repo = Path(__file__).resolve().parent.parent

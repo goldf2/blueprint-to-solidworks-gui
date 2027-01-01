@@ -115,6 +115,15 @@ _QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
     "rate_limit_exceeded",
     "code 429",
     "rate limit",
+    "quota reached",
+    "quota exhausted",
+    "usage limit",
+    "exceeded your current quota",
+    "too many requests",
+    "配额已达上限",
+    "配额不足",
+    "额度受限",
+    "额度不足",
 )
 
 
@@ -1577,6 +1586,7 @@ class AntigravityCLIAgent:
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
         generated_3d_back_png_path: str = "",
+        qa_context: str = "",
     ) -> QAReport:
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
@@ -1606,6 +1616,7 @@ class AntigravityCLIAgent:
         crop_ref: Optional[str] = None
         dual_ref: Optional[str] = None
         ctx = f"\n参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
+        qa_ctx_block = f"\n{qa_context.strip()}" if (qa_context or "").strip() else ""
         qa_angle_rule = (
             "务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
             "请在高分辨率原图上直接核对尺寸数字，避免因缩放误读。"
@@ -1702,6 +1713,7 @@ class AntigravityCLIAgent:
                     "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
                     "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
                     "请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
+                    + qa_ctx_block
                 )
 
                 add_dirs = []
@@ -1749,6 +1761,7 @@ class AntigravityCLIAgent:
                     "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
                     "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
                     "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
+                    + qa_ctx_block
                 )
                 add_dirs = [str(dirs["tmp"])]
 

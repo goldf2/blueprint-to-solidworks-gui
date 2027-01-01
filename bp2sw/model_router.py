@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -268,10 +269,25 @@ def _matched_keywords(text: str, keywords: Sequence[str]) -> List[str]:
     return hits
 
 
+_IMAGE_PROBE_CACHE_MAX = 2048
+_IMAGE_PROBE_CACHE_LOCK = threading.Lock()
+_IMAGE_PROBE_CACHE: Dict[Tuple[str, int, int], Tuple[int, str]] = {}
+
+
 def _probe_image_complexity(image_path: str) -> Tuple[int, str]:
-    """Optional fast ink/edge density probe using Pillow. Never raises."""
+    """Optional fast ink/edge density probe using Pillow with bounded stat-keyed cache. Never raises."""
     if not image_path or not os.path.isfile(image_path):
         return 0, ""
+    try:
+        st = os.stat(image_path)
+    except OSError:
+        return 0, ""
+    cache_key = (os.path.normcase(os.path.abspath(image_path)), int(st.st_size), int(st.st_mtime_ns))
+    with _IMAGE_PROBE_CACHE_LOCK:
+        cached = _IMAGE_PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     try:
         from PIL import Image  # type: ignore[import-not-found]
     except Exception:
@@ -283,7 +299,12 @@ def _probe_image_complexity(image_path: str) -> Tuple[int, str]:
             gray.thumbnail((600, 600))
             w, h = gray.size
             if w < 8 or h < 8:
-                return 0, ""
+                result = (0, "")
+                with _IMAGE_PROBE_CACHE_LOCK:
+                    while len(_IMAGE_PROBE_CACHE) >= _IMAGE_PROBE_CACHE_MAX and cache_key not in _IMAGE_PROBE_CACHE:
+                        del _IMAGE_PROBE_CACHE[next(iter(_IMAGE_PROBE_CACHE))]
+                    _IMAGE_PROBE_CACHE[cache_key] = result
+                return result
             raw = gray.tobytes()
 
         step = 2 if (w * h) > 90000 else 1
@@ -310,14 +331,21 @@ def _probe_image_complexity(image_path: str) -> Tuple[int, str]:
                         edge_count += 1
 
         if total_samples <= 0:
-            return 0, ""
-        ink_ratio = ink_count / float(total_samples)
-        edge_density = (edge_count / float(edge_pairs)) if edge_pairs > 0 else 0.0
-        if ink_ratio >= 0.085 or edge_density >= 0.095:
-            return 25, f"图面极密(墨迹{ink_ratio * 100:.1f}%)"
-        if ink_ratio >= 0.045 or edge_density >= 0.050:
-            return 12, f"图面较密(墨迹{ink_ratio * 100:.1f}%)"
-        return 0, ""
+            result = (0, "")
+        else:
+            ink_ratio = ink_count / float(total_samples)
+            edge_density = (edge_count / float(edge_pairs)) if edge_pairs > 0 else 0.0
+            if ink_ratio >= 0.085 or edge_density >= 0.095:
+                result = (25, f"图面极密(墨迹{ink_ratio * 100:.1f}%)")
+            elif ink_ratio >= 0.045 or edge_density >= 0.050:
+                result = (12, f"图面较密(墨迹{ink_ratio * 100:.1f}%)")
+            else:
+                result = (0, "")
+        with _IMAGE_PROBE_CACHE_LOCK:
+            while len(_IMAGE_PROBE_CACHE) >= _IMAGE_PROBE_CACHE_MAX and cache_key not in _IMAGE_PROBE_CACHE:
+                del _IMAGE_PROBE_CACHE[next(iter(_IMAGE_PROBE_CACHE))]
+            _IMAGE_PROBE_CACHE[cache_key] = result
+        return result
     except Exception as exc:
         logger.debug("Image complexity probe skipped (%s): %s", image_path, exc)
         return 0, ""
@@ -366,6 +394,7 @@ def assess_analyze_complexity(
     vector_summary: str = "",
     repair_feedback: str = "",
     previous_spec: Optional[BlueprintSpec] = None,
+    probe_image: bool = True,
 ) -> Tuple[int, ModelTier, List[str], bool]:
     """Deterministically score Stage-1 blueprint analysis complexity (0..100)."""
     hint = bom_hint if isinstance(bom_hint, dict) else {}
@@ -415,11 +444,12 @@ def assess_analyze_complexity(
         score += 15
         reasons.append(f"图幅{m_sheet.group(1).upper()}")
 
-    img_bonus, img_reason = _probe_image_complexity(path_str)
-    if img_bonus > 0:
-        score += img_bonus
-        if img_reason:
-            reasons.append(img_reason)
+    if probe_image:
+        img_bonus, img_reason = _probe_image_complexity(path_str)
+        if img_bonus > 0:
+            score += img_bonus
+            if img_reason:
+                reasons.append(img_reason)
 
     eff_vec = (vector_summary or str(hint.get("vector_summary") or "")).strip()
     vec_bonus, vec_reasons = _parse_vector_summary_score(eff_vec)
@@ -590,6 +620,7 @@ def route_model_for_analyze(
     vector_summary: str = "",
     repair_feedback: str = "",
     previous_spec: Optional[BlueprintSpec] = None,
+    probe_image: bool = True,
 ) -> ModelRoutingDecision:
     """Compute Stage-1 routing decision including model name and timeout floor."""
     score, tier, reasons, escalated = assess_analyze_complexity(
@@ -598,6 +629,7 @@ def route_model_for_analyze(
         vector_summary=vector_summary,
         repair_feedback=repair_feedback,
         previous_spec=previous_spec,
+        probe_image=probe_image,
     )
     model = resolve_model_for_tier(engine, tier)
     timeout_floor_s = recommended_timeout_s_for_model(model, base_timeout_ms)
