@@ -2772,14 +2772,13 @@ class MainWindow(QMainWindow):
                 if self.workspace_tabs.currentIndex() != 0:
                     self.workspace_tabs.setCurrentIndex(0)
             else:
-                norm_section = "process" if section == "cost" else section
-                self._shell_section = norm_section
-                if norm_section == "process":
-                    self._last_quote_section = "process"
+                self._shell_section = section
+                if section in ("process", "cost"):
+                    self._last_quote_section = section
                 wb = self.ensure_quote_workbench()
                 wb.set_shell_section(section)
                 if hasattr(self, "quote_sync_bar"):
-                    self.quote_sync_bar.setVisible(norm_section != "master")
+                    self.quote_sync_bar.setVisible(section != "master")
                 if hasattr(self, "lbl_quote_status_unified"):
                     self.lbl_quote_status_unified.setVisible(True)
                 if self.workspace_tabs.currentIndex() != 1:

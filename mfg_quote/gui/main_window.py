@@ -961,12 +961,11 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         cs_lay.addWidget(self.lbl_compact_summary, 1)
-        self.btn_goto_cost_analysis = QPushButton("BOM 组件报价")
+        self.btn_goto_cost_analysis = QPushButton("前往报价")
         self.btn_goto_cost_analysis.setProperty("compact", "true")
         self.btn_goto_cost_analysis.setFixedHeight(22)
-        self.btn_goto_cost_analysis.clicked.connect(
-            lambda: self.tabs.setCurrentIndex(3)
-        )
+        self.btn_goto_cost_analysis.setToolTip("切换到报价工作台（BOM 组件打包报价）")
+        self.btn_goto_cost_analysis.clicked.connect(self._on_goto_cost_analysis_clicked)
         cs_lay.addWidget(self.btn_goto_cost_analysis, 0)
         self.compact_summary_bar.setVisible(False)
         main_lay.addWidget(self.compact_summary_bar)
@@ -1506,9 +1505,16 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _section_for_tab_index(tab_index: int) -> str:
+        if tab_index in (0, 1):
+            return "process"
         if tab_index == 2:
             return "master"
+        if tab_index in (3, 5):
+            return "cost"
         return "process"
+
+    def _on_goto_cost_analysis_clicked(self) -> None:
+        self._navigate_to_tab(3)
 
     def _navigate_to_tab(self, tab_index: int) -> None:
         if tab_index == 4:
@@ -1519,6 +1525,12 @@ class MainWindow(QMainWindow):
                 self.set_shell_section(target_section)
                 self.shell_section_requested.emit(target_section)
         self.tabs.setCurrentIndex(tab_index)
+
+    def _apply_quote_tab_labels(self, *, compact_cost: bool) -> None:
+        if 3 < self.tabs.count():
+            self.tabs.setTabText(3, "1. BOM 组件打包报价" if compact_cost else "3. BOM 组件打包报价")
+        if 5 < self.tabs.count():
+            self.tabs.setTabText(5, "2. 外购件与标准件" if compact_cost else "4. 外购件与标准件")
 
     def set_shell_chrome_compact(self, enabled: bool) -> None:
         """Toggle compact chrome when hosted inside MultiProjectShellWindow's activity rail."""
@@ -1553,6 +1565,7 @@ class MainWindow(QMainWindow):
             self._act_cb_cost_scheme.setVisible(True)
             self._act_btn_cost_schemes.setVisible(True)
             self._act_cb_rate_profile.setVisible(True)
+            self._apply_quote_tab_labels(compact_cost=False)
             self.tabs.tabBar().setVisible(True)
             for i in range(self.tabs.count()):
                 self.tabs.setTabVisible(i, i != 4)
@@ -1564,27 +1577,51 @@ class MainWindow(QMainWindow):
             self._refresh_theme_icons()
 
     def set_shell_section(self, section: str) -> None:
-        """Switch visible tabs and chrome for shell sections: unified process (or legacy cost alias) and master."""
-        raw_sec = section if section in ("process", "cost", "master") else "process"
-        if raw_sec in ("process", "cost"):
+        """Switch visible tabs and chrome for shell sections: process, cost, or master."""
+        sec = section if section in ("process", "cost", "master") else "process"
+        if sec == "process":
             self._shell_section = "process"
-            visible_indices = (0, 1, 3, 5)
+            visible_indices = (0, 1)
             self.main_toolbar.setVisible(True)
-            self._act_btn_project_library.setVisible(not self._shell_chrome_compact)
-            self._act_lbl_cost_scheme.setVisible(True)
-            self._act_cb_cost_scheme.setVisible(True)
-            self._act_btn_cost_schemes.setVisible(True)
-            self._act_cb_rate_profile.setVisible(not self._shell_chrome_compact)
-            for card in (self._kpi_card_quote, self._kpi_card_self, self._kpi_card_pur):
-                card.setVisible(not self._process_only_mode)
+            show_standalone = not self._shell_chrome_compact
+            self._act_btn_project_library.setVisible(show_standalone)
+            self._act_cb_rate_profile.setVisible(show_standalone)
+            self._act_btn_presets.setVisible(show_standalone)
+            self._act_btn_theme_menu.setVisible(show_standalone)
+            self._act_lbl_cost_scheme.setVisible(show_standalone)
+            self._act_cb_cost_scheme.setVisible(show_standalone)
+            self._act_btn_cost_schemes.setVisible(show_standalone)
+            self._apply_quote_tab_labels(compact_cost=False)
             self.kpi_strip.setVisible(False if self._shell_chrome_compact else self._ui_prefs.show_kpi_strip)
             for i in visible_indices:
                 if i < self.tabs.count():
                     self.tabs.setTabVisible(i, True)
-            if raw_sec == "cost" and 3 < self.tabs.count():
-                self.tabs.setCurrentIndex(3)
-            elif self.tabs.currentIndex() not in visible_indices:
+            if self.tabs.currentIndex() not in visible_indices:
                 self.tabs.setCurrentIndex(0)
+            for i in range(self.tabs.count()):
+                if i not in visible_indices:
+                    self.tabs.setTabVisible(i, False)
+            self.compact_summary_bar.setVisible(self._shell_chrome_compact)
+            self.tabs.tabBar().setVisible(True)
+        elif sec == "cost":
+            self._shell_section = "cost"
+            visible_indices = (3, 5)
+            self.main_toolbar.setVisible(True)
+            show_standalone = not self._shell_chrome_compact
+            self._act_btn_project_library.setVisible(show_standalone)
+            self._act_cb_rate_profile.setVisible(show_standalone)
+            self._act_btn_presets.setVisible(show_standalone)
+            self._act_btn_theme_menu.setVisible(show_standalone)
+            self._act_lbl_cost_scheme.setVisible(True)
+            self._act_cb_cost_scheme.setVisible(True)
+            self._act_btn_cost_schemes.setVisible(True)
+            self._apply_quote_tab_labels(compact_cost=self._shell_chrome_compact)
+            self.kpi_strip.setVisible(False if self._shell_chrome_compact else self._ui_prefs.show_kpi_strip)
+            for i in visible_indices:
+                if i < self.tabs.count():
+                    self.tabs.setTabVisible(i, True)
+            if self.tabs.currentIndex() not in visible_indices:
+                self.tabs.setCurrentIndex(3)
             for i in range(self.tabs.count()):
                 if i not in visible_indices:
                     self.tabs.setTabVisible(i, False)
@@ -3385,8 +3422,13 @@ class MainWindow(QMainWindow):
             target_sec = self._section_for_tab_index(tab_index)
             self.set_shell_section(target_sec)
             self.shell_section_requested.emit(target_sec)
-        if self._shell_chrome_compact and self._shell_section == "process":
-            self.compact_summary_bar.setVisible(tab_index != 3)
+        if self._shell_chrome_compact:
+            if self._shell_section == "cost":
+                self.compact_summary_bar.setVisible(tab_index != 3)
+            elif self._shell_section == "process":
+                self.compact_summary_bar.setVisible(True)
+            else:
+                self.compact_summary_bar.setVisible(False)
         if self.result is None:
             return
         if tab_index != 0:

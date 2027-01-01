@@ -2029,8 +2029,14 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertIsNotNone(wb.result)
                 full_quote = wb.result.grand_total_quote
                 self.assertIn("默认全套方案 (3/3)", wb.lbl_compact_summary.text())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                wb.set_shell_section("cost")
+                self.app.processEvents()
                 self.assertTrue(wb._act_cb_cost_scheme.isVisible())
                 self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                wb.set_shell_section("process")
+                self.app.processEvents()
                 self.assertEqual(wb.parts_table.columnCount(), 18)
                 self.assertEqual(wb.parts_table.horizontalHeader().visualIndex(17), 1)
 
@@ -2282,6 +2288,8 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertTrue(sw._act_btn_project_library.isVisible())
                 self.assertTrue(sw._act_cb_rate_profile.isVisible())
                 self.assertTrue(sw._act_lbl_cost_scheme.isVisible())
+                self.assertEqual(sw.tabs.tabText(3), "3. BOM 组件打包报价")
+                self.assertEqual(sw.tabs.tabText(5), "4. 外购件与标准件")
                 self.assertFalse(sw.tabs.isTabVisible(4))
                 self.assertEqual(sw.rate_settings.sub_tabs.tabText(4), "报价费率与汇总")
             finally:
@@ -2294,18 +2302,27 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
             wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
             try:
                 wb.set_shell_chrome_compact(True)
-                wb.set_shell_section("cost")  # legacy alias routes to process + Tab 3
+                wb.set_shell_section("cost")
                 wb.resize(1280, 760)
                 wb.show()
                 wb.load_external_parts(parts, project_name="BOM打包测试", export_dir=root / "exp")
                 self.app.processEvents()
 
-                self.assertEqual(wb._shell_section, "process")
+                self.assertEqual(wb._shell_section, "cost")
                 self.assertEqual(wb.tabs.currentIndex(), 3)
-                self.assertFalse(wb.tabs.isTabVisible(4))
+                self.assertEqual(wb.tabs.tabText(3), "1. BOM 组件打包报价")
+                self.assertEqual(wb.tabs.tabText(5), "2. 外购件与标准件")
+                for idx in (3, 5):
+                    self.assertTrue(wb.tabs.isTabVisible(idx))
+                for idx in (0, 1, 2, 4):
+                    self.assertFalse(wb.tabs.isTabVisible(idx))
                 self.assertFalse(wb._act_btn_project_library.isVisible())
                 self.assertFalse(wb._act_cb_rate_profile.isVisible())
+                self.assertFalse(wb._act_btn_presets.isVisible())
+                self.assertFalse(wb._act_btn_theme_menu.isVisible())
                 self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
+                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
                 self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
                 self.assertTrue(wb.compact_summary_bar.isHidden())
 
@@ -2364,21 +2381,53 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertNotIn("SCH-A", wb._active_costing_scheme().excluded_drawing_nos)
                 self.assertNotIn("SCH-D", wb._active_costing_scheme().excluded_drawing_nos)
 
-                # Double-click part in bom_parts_table jumps to Tab 0 selecting that part
+                # Double-click part in bom_parts_table switches section cost -> process, emits signal, selects part on Tab 0
+                emitted_sections = []
+                wb.shell_section_requested.connect(emitted_sections.append)
                 part_row_d = next(
                     r for r in range(panel.bom_parts_table.rowCount())
                     if panel.bom_parts_table.item(r, 1).text() == "SCH-D"
                 )
                 panel.bom_parts_table.cellDoubleClicked.emit(part_row_d, 1)
                 self.app.processEvents()
+                self.assertEqual(wb._shell_section, "process")
+                self.assertIn("process", emitted_sections)
                 self.assertEqual(wb.tabs.currentIndex(), 0)
                 self.assertEqual(wb._selected_drawing_no, "SCH-D")
+                for idx in (0, 1):
+                    self.assertTrue(wb.tabs.isTabVisible(idx))
+                for idx in (2, 3, 4, 5):
+                    self.assertFalse(wb.tabs.isTabVisible(idx))
+                self.assertFalse(wb._act_lbl_cost_scheme.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+
+                # Clicking btn_goto_cost_analysis transitions back to "cost" / Tab 3
+                emitted_sections.clear()
+                wb.btn_goto_cost_analysis.click()
+                self.app.processEvents()
+                self.assertEqual(wb._shell_section, "cost")
+                self.assertIn("cost", emitted_sections)
+                self.assertEqual(wb.tabs.currentIndex(), 3)
 
                 # Include all components restores full quote
-                wb.tabs.setCurrentIndex(3)
                 panel.btn_include_all_components.click()
                 self.app.processEvents()
                 self.assertAlmostEqual(wb.result.grand_total_quote, full_quote, places=2)
+
+                # Toggling compact chrome off restores standalone tab labels & toolbar controls (Tab 4 still hidden)
+                wb.set_shell_chrome_compact(False)
+                self.assertEqual(wb.tabs.tabText(3), "3. BOM 组件打包报价")
+                self.assertEqual(wb.tabs.tabText(5), "4. 外购件与标准件")
+                self.assertFalse(wb.tabs.isTabVisible(4))
+                self.assertTrue(wb._act_btn_project_library.isVisible())
+                self.assertTrue(wb._act_cb_rate_profile.isVisible())
+                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("cost")
+                self.assertEqual(wb.tabs.tabText(3), "1. BOM 组件打包报价")
+                self.assertEqual(wb.tabs.tabText(5), "2. 外购件与标准件")
+                self.assertFalse(wb.tabs.isTabVisible(4))
 
                 # Verify customer quote HTML & Excel contain BOM breakdown and zero fake 日历天
                 q_html, q_xlsx = export_customer_quote(
