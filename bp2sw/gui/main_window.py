@@ -357,6 +357,48 @@ def _task_source_key(task: TaskRecord) -> str:
     return f"__no_path__:{task.task_id}"
 
 
+def _write_folder_state_safely(
+    state_file: Path,
+    tasks_list: Sequence[TaskRecord],
+    *,
+    allow_empty_overwrite: bool,
+) -> Tuple[bool, str]:
+    """Atomically write folder-mode state JSON while blocking accidental empty overwrites."""
+    try:
+        existing_size = state_file.stat().st_size
+        is_existing = state_file.is_file()
+    except FileNotFoundError:
+        is_existing = False
+        existing_size = 0
+    if len(tasks_list) == 0 and not allow_empty_overwrite and is_existing and existing_size > 16:
+        return (
+            False,
+            f"[状态保护] 已阻止空列表覆盖已有项目进度文件 {state_file.name}。",
+        )
+    if is_existing and existing_size > 1024:
+        bak_path = state_file.with_name(state_file.name + ".bak")
+        tmp_bak = state_file.parent / (
+            f".{bak_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+        )
+        try:
+            shutil.copyfile(state_file, tmp_bak)
+            os.replace(tmp_bak, bak_path)
+        except OSError as exc:
+            logger.warning("备份项目进度文件失败 (%s -> %s): %s", state_file, bak_path, exc)
+            try:
+                if tmp_bak.exists():
+                    tmp_bak.unlink()
+            except OSError:
+                pass
+    payload = [t.model_dump() for t in tasks_list]
+    atomic_write_text(
+        state_file,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return True, ""
+
+
 def filter_dropped_paths(paths: List[str]) -> Tuple[List[str], List[str], List[str]]:
     """Classify dropped local paths into (cad_or_image_files, bom_xlsx_files, directories)."""
     media_files: List[str] = []
@@ -885,6 +927,7 @@ class MainWindow(QMainWindow):
         self._closing: bool = False
         self._saving_state: bool = False
         self._state_dirty: bool = False
+        self._user_cleared_all_tasks: bool = False
         self._save_state_lock = threading.Lock()
         self._save_state_commit_lock = threading.Lock()
         self._sidecar_write_versions: Dict[str, int] = {}
@@ -3363,12 +3406,23 @@ class MainWindow(QMainWindow):
             bom_path = self._last_bom_path
             layout_mode = self.cfg.output_layout_mode
             snap_sidecar_vers = dict(self._sidecar_write_versions)
+            snap_allow_empty = bool(self._user_cleared_all_tasks)
             self._save_state_seq += 1
             seq = self._save_state_seq
             self._state_dirty = False
             th = threading.Thread(
                 target=self._run_save_state_worker,
-                args=(seq, snap_tasks, pkg_ref, state_file, out_dir, bom_path, layout_mode, snap_sidecar_vers),
+                args=(
+                    seq,
+                    snap_tasks,
+                    pkg_ref,
+                    state_file,
+                    out_dir,
+                    bom_path,
+                    layout_mode,
+                    snap_sidecar_vers,
+                    snap_allow_empty,
+                ),
                 name="SaveStateWorker",
                 daemon=True,
             )
@@ -3397,42 +3451,52 @@ class MainWindow(QMainWindow):
         bom_path: str,
         layout_mode: str = "centralized",
         snap_sidecar_vers: Optional[Dict[str, int]] = None,
+        allow_empty_overwrite: bool = False,
     ) -> None:
         log_msgs: List[str] = []
         try:
             with self._save_state_commit_lock:
                 if pkg_ref is not None:
                     pkg_ref.save_tasks(snap_tasks)
-                else:
-                    payload = [t.model_dump() for t in snap_tasks]
-                    atomic_write_text(
-                        state_file,
-                        json.dumps(payload, indent=2, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
-                    warnings = sync_folder_manifests_for_tasks(
-                        snap_tasks,
-                        output_dir=out_dir,
-                        bom_path=bom_path,
-                    )
-                    for folder_str, err_msg in warnings:
-                        norm_f = os.path.normcase(os.path.abspath(folder_str))
-                        if norm_f not in self._warned_readonly_folders:
-                            self._warned_readonly_folders.add(norm_f)
-                            log_msgs.append(
-                                f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
-                            )
-                    if layout_mode == "sidecar":
-                        base_vers = snap_sidecar_vers if snap_sidecar_vers is not None else {}
+                    if allow_empty_overwrite and len(snap_tasks) == 0:
                         with self._save_state_lock:
-                            fresh_tasks = [
-                                t
-                                for t in snap_tasks
-                                if self._sidecar_write_versions.get(t.task_id, 0)
-                                == base_vers.get(t.task_id, 0)
-                            ]
-                        sc_warnings = sync_sidecars_for_tasks(fresh_tasks)
-                        log_msgs.extend(self._format_sidecar_skip_warnings(sc_warnings))
+                            self._user_cleared_all_tasks = False
+                else:
+                    wrote_ok, protect_msg = _write_folder_state_safely(
+                        state_file,
+                        snap_tasks,
+                        allow_empty_overwrite=allow_empty_overwrite,
+                    )
+                    if not wrote_ok:
+                        logger.warning("%s (%s)", protect_msg, state_file)
+                        log_msgs.append(protect_msg)
+                    else:
+                        if allow_empty_overwrite and len(snap_tasks) == 0:
+                            with self._save_state_lock:
+                                self._user_cleared_all_tasks = False
+                        warnings = sync_folder_manifests_for_tasks(
+                            snap_tasks,
+                            output_dir=out_dir,
+                            bom_path=bom_path,
+                        )
+                        for folder_str, err_msg in warnings:
+                            norm_f = os.path.normcase(os.path.abspath(folder_str))
+                            if norm_f not in self._warned_readonly_folders:
+                                self._warned_readonly_folders.add(norm_f)
+                                log_msgs.append(
+                                    f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
+                                )
+                        if layout_mode == "sidecar":
+                            base_vers = snap_sidecar_vers if snap_sidecar_vers is not None else {}
+                            with self._save_state_lock:
+                                fresh_tasks = [
+                                    t
+                                    for t in snap_tasks
+                                    if self._sidecar_write_versions.get(t.task_id, 0)
+                                    == base_vers.get(t.task_id, 0)
+                                ]
+                            sc_warnings = sync_sidecars_for_tasks(fresh_tasks)
+                            log_msgs.extend(self._format_sidecar_skip_warnings(sc_warnings))
                 with self._save_state_lock:
                     self._save_state_committed_seq = max(self._save_state_committed_seq, seq)
         except Exception as exc:
@@ -3557,29 +3621,36 @@ class MainWindow(QMainWindow):
         self._saving_state = True
         try:
             with self._save_state_commit_lock:
+                allow_empty = bool(self._user_cleared_all_tasks)
                 if self._active_package is not None:
                     self._active_package.save_tasks(self.tasks)
+                    if allow_empty and len(self.tasks) == 0:
+                        self._user_cleared_all_tasks = False
                 else:
-                    payload = [t.model_dump() for t in self.tasks]
-                    atomic_write_text(
+                    wrote_ok, protect_msg = _write_folder_state_safely(
                         self._state_file(),
-                        json.dumps(payload, indent=2, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
-                    warnings = sync_folder_manifests_for_tasks(
                         self.tasks,
-                        output_dir=self.cfg.output_dir,
-                        bom_path=self._last_bom_path,
+                        allow_empty_overwrite=allow_empty,
                     )
-                    for folder_str, err_msg in warnings:
-                        norm_f = os.path.normcase(os.path.abspath(folder_str))
-                        if norm_f not in self._warned_readonly_folders:
-                            self._warned_readonly_folders.add(norm_f)
-                            self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
-                    if self.cfg.output_layout_mode == "sidecar":
-                        sc_warnings = sync_sidecars_for_tasks(self.tasks)
-                        for msg in self._format_sidecar_skip_warnings(sc_warnings):
-                            self.log(msg)
+                    if not wrote_ok:
+                        self.log(protect_msg)
+                    else:
+                        if allow_empty and len(self.tasks) == 0:
+                            self._user_cleared_all_tasks = False
+                        warnings = sync_folder_manifests_for_tasks(
+                            self.tasks,
+                            output_dir=self.cfg.output_dir,
+                            bom_path=self._last_bom_path,
+                        )
+                        for folder_str, err_msg in warnings:
+                            norm_f = os.path.normcase(os.path.abspath(folder_str))
+                            if norm_f not in self._warned_readonly_folders:
+                                self._warned_readonly_folders.add(norm_f)
+                                self.log(f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}")
+                        if self.cfg.output_layout_mode == "sidecar":
+                            sc_warnings = sync_sidecars_for_tasks(self.tasks)
+                            for msg in self._format_sidecar_skip_warnings(sc_warnings):
+                                self.log(msg)
         except Exception as e:
             try:
                 self.log(f"[状态保存失败] {e}")
@@ -3605,6 +3676,8 @@ class MainWindow(QMainWindow):
                         normalized += 1
                     self.tasks.append(t)
                     self.task_map[t.task_id] = t
+                if self.tasks:
+                    self._user_cleared_all_tasks = False
                 recovered = reconcile_tasks_with_disk_outputs(self.tasks, self.cfg)
                 self._rebuild_table()
                 self._refresh_stop_button_state()
@@ -3663,6 +3736,8 @@ class MainWindow(QMainWindow):
                     normalized += 1
                 self.tasks.append(t)
                 self.task_map[t.task_id] = t
+            if self.tasks:
+                self._user_cleared_all_tasks = False
             bom_p = pkg.resolve_bom_path()
             if bom_p is not None:
                 try:
@@ -3785,6 +3860,7 @@ class MainWindow(QMainWindow):
         self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
         self.tasks.clear()
         self.task_map.clear()
+        self._user_cleared_all_tasks = False
         self.bom_data.clear()
         self._last_bom_path = ""
         self._spec_valid_cache.clear()
@@ -3841,6 +3917,7 @@ class MainWindow(QMainWindow):
         self._enter_package_output_scope(new_pkg.root, snapshot_standalone=True)
         self.tasks.clear()
         self.task_map.clear()
+        self._user_cleared_all_tasks = False
         self.bom_data.clear()
         self._last_bom_path = ""
         self._spec_valid_cache.clear()
@@ -3855,6 +3932,8 @@ class MainWindow(QMainWindow):
             _normalize_loaded_task_statuses(t)
             self.tasks.append(t)
             self.task_map[t.task_id] = t
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         bom_p = new_pkg.resolve_bom_path()
         if bom_p is not None:
             try:
@@ -3981,6 +4060,8 @@ class MainWindow(QMainWindow):
         self._flush_pending_persistence_before_switch(save_state=False, flush_excel=True)
         self.tasks = packed_tasks
         self.task_map = {t.task_id: t for t in self.tasks}
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         self._last_bom_path = new_bom_path
         self._spec_valid_cache.clear()
         self._qa_repair_pending_build.clear()
@@ -4006,6 +4087,7 @@ class MainWindow(QMainWindow):
         self._restore_standalone_output_scope()
         self.tasks.clear()
         self.task_map.clear()
+        self._user_cleared_all_tasks = False
         self.bom_data.clear()
         self._last_bom_path = ""
         self._spec_valid_cache.clear()
@@ -4270,6 +4352,8 @@ class MainWindow(QMainWindow):
             _normalize_loaded_task_statuses(t)
         self.tasks = loaded
         self.task_map = {t.task_id: t for t in self.tasks}
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         self._spec_valid_cache.clear()
         self._pending_reanalyze_snapshots.clear()
         self._qa_repair_pending_build.clear()
@@ -4333,6 +4417,8 @@ class MainWindow(QMainWindow):
             _normalize_loaded_task_statuses(t)
         self.tasks = loaded
         self.task_map = {t.task_id: t for t in self.tasks}
+        if self.tasks:
+            self._user_cleared_all_tasks = False
         self._spec_valid_cache.clear()
         self._pending_reanalyze_snapshots.clear()
         self._qa_repair_pending_build.clear()
@@ -4432,6 +4518,7 @@ class MainWindow(QMainWindow):
                 )
                 self.tasks.append(t)
                 self.task_map[t.task_id] = t
+                self._user_cleared_all_tasks = False
                 self._rebuild_table()
 
             val = validate_blueprint_spec(res.spec)
@@ -4577,6 +4664,8 @@ class MainWindow(QMainWindow):
             for t in batch_tasks:
                 self.tasks.append(t)
                 self.task_map[t.task_id] = t
+            if self.tasks:
+                self._user_cleared_all_tasks = False
 
         if self._active_package is not None and batch_tasks:
             batch_ids = {t.task_id for t in batch_tasks}
@@ -4940,6 +5029,7 @@ class MainWindow(QMainWindow):
         self._apply_filename_non_part_rule(task)
         self.tasks.append(task)
         self.task_map[task.task_id] = task
+        self._user_cleared_all_tasks = False
         self._current_import_tasks.append(task)
         self._import_dirty_count += 1
         if task.source_kind != "image":
@@ -5108,6 +5198,7 @@ class MainWindow(QMainWindow):
                     continue
                 self.tasks.append(archived_t)
                 self.task_map[archived_t.task_id] = archived_t
+                self._user_cleared_all_tasks = False
                 live_t = archived_t
             else:
                 init_t = res.initial_by_id.get(archived_t.task_id)
@@ -5677,6 +5768,7 @@ class MainWindow(QMainWindow):
                 )
                 self.tasks.append(target)
                 self.task_map[target.task_id] = target
+                self._user_cleared_all_tasks = False
                 added += 1
             else:
                 target.rotation_deg = rot
@@ -7033,6 +7125,7 @@ class MainWindow(QMainWindow):
 
     def _set_tasks_manual_non_part(self, task_list: Sequence[TaskRecord], is_non_part: bool) -> int:
         changed = 0
+        reset_tasks: List[TaskRecord] = []
         pkg_mode = self._active_package is not None and self._active_package.is_package_mode()
         fs_touched = False
         moved_cnt = 0
@@ -7077,6 +7170,7 @@ class MainWindow(QMainWindow):
                         t.sw_status = "待建模"
                         t.qa_status = "未质检"
                         t.notes = "已人工恢复按零件处理，请重新识图"
+                        reset_tasks.append(t)
                     else:
                         if "跳过" in (t.analyze_status or ""):
                             if not _restore_prior_complete_status_if_valid(t, require_custom_script=False):
@@ -7106,6 +7200,21 @@ class MainWindow(QMainWindow):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._show_task_details(self.task_map[self.current_task_id])
         self._save_state()
+        if reset_tasks and self._active_package is None:
+            with self._save_state_commit_lock:
+                reset_warnings = sync_folder_manifests_for_tasks(
+                    reset_tasks,
+                    output_dir=self.cfg.output_dir,
+                    bom_path=self._last_bom_path,
+                    protect_rich=False,
+                )
+            for folder_str, err_msg in reset_warnings:
+                norm_f = os.path.normcase(os.path.abspath(folder_str))
+                if norm_f not in self._warned_readonly_folders:
+                    self._warned_readonly_folders.add(norm_f)
+                    self.log(
+                        f"[目录清单跳过] 无法写入 {folder_str} 的 .bp2sw_folder.json（可能为只读目录）：{err_msg}"
+                    )
         if changed:
             action_txt = "标记为非零件图（跳过建模）" if is_non_part else "恢复按零件处理"
             extra = ""
@@ -7229,6 +7338,7 @@ class MainWindow(QMainWindow):
             self.current_task_id = self.tasks[next_idx].task_id
         else:
             self.current_task_id = None
+            self._user_cleared_all_tasks = True
         self._rebuild_table()
         self._save_state()
         if len(to_remove) == 1:
@@ -7249,6 +7359,7 @@ class MainWindow(QMainWindow):
             self._default_unchecked_task_ids.clear()
             self._auto_filename_skipped_ids.clear()
             self.current_task_id = None
+            self._user_cleared_all_tasks = True
             self._rebuild_table()
             self._save_state()
 
@@ -10307,7 +10418,13 @@ class MainWindow(QMainWindow):
             CodexCLIAgent.cancel_all_running()
         if self.thread_pool.waitForDone(3000):
             self._active_runnables.clear()
-        self._save_state()
+        if (
+            self._active_package is not None
+            or self._state_dirty
+            or self._user_cleared_all_tasks
+            or (bool(self.tasks) and not self._skip_startup_restore)
+        ):
+            self._save_state()
         if self._active_package is not None:
             try:
                 self._active_package.close()
