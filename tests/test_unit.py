@@ -27752,6 +27752,1038 @@ class TestV133Rc4P0P1Fixes(unittest.TestCase):
                 self._close_window(win)
 
 
+class TestAntiFreezeUXAndSidecarLayout(unittest.TestCase):
+    """Tests for heartbeat/rate/ETA/slow warning, active filter, toolbar stage highlights, completion alert, and sidecar GUI hooks."""
+
+    def _make_window(self, root: Path, *, layout_mode: str = "centralized"):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                output_layout_mode=layout_mode,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_heartbeat_rate_eta_slow_amber_and_toolbar_stage_active(self):
+        import time
+        from PySide6.QtWidgets import QToolButton
+        from bp2sw.gui.styles import THEME_ORDER
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                win.resize(1280, 760)
+                win.show()
+                win._app_ref.processEvents()
+
+                # Populate 4 tasks
+                for idx in range(4):
+                    t = TaskRecord(
+                        task_id=f"u{idx}",
+                        drawing_number=f"UX-{idx:02d}",
+                        part_name=f"件{idx}",
+                        image_path="",
+                    )
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._rebuild_table(refresh_fs=False)
+
+                # Simulate running AI batch with 2 completed over 30s and 2 remaining
+                now = time.time()
+                win._running_jobs = {
+                    ("ai", "u2"): ("AI读取蓝图尺寸中...", now - 15),
+                    ("ai", "u3"): ("AI读取蓝图尺寸中...", now - 10),
+                }
+                win._batch_was_active = True
+                win._batch_run_started_at = now - 30
+                win._batch_last_progress_at = now - 5
+                win._batch_completed_count = 2
+                win._batch_ok_count = 2
+                win._batch_total_target = 4
+                win._tick_running_progress()
+
+                txt = win.lbl_activity.text()
+                self.assertIn("识图", txt)
+                self.assertIn("2/4", txt)
+                self.assertIn("张/分", txt)
+                self.assertIn("约剩", txt)
+                self.assertIn("上次完成", txt)
+                self.assertEqual(win.lbl_activity.property("slow"), "false")
+                self.assertEqual(win.progress_bar.maximum(), 4)
+                self.assertEqual(win.progress_bar.value(), 2)
+                self.assertEqual(win.btn_analyze_batch.property("stageActive"), "true")
+                self.assertEqual(win.btn_sw_batch.property("stageActive"), "false")
+                self.assertIn("当前运行中", win.btn_analyze_batch.toolTip())
+                self.assertIn("当前未运行", win.btn_sw_batch.toolTip())
+
+                # Toolbar fits <= 1280px across all 4 themes even with active stage border
+                for tid in THEME_ORDER:
+                    win._apply_theme(tid, save=False)
+                    win._app_ref.processEvents()
+                    self.assertLessEqual(win.main_toolbar.sizeHint().width(), 1280)
+                    ext_btn = win.main_toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
+                    if ext_btn is not None:
+                        self.assertFalse(ext_btn.isVisible())
+
+                # Slow item amber warning when both since_last_progress >= 90s and longest >= 90s
+                win._running_jobs = {("ai", "u2"): ("AI读取蓝图尺寸中...", now - 120)}
+                win._batch_last_progress_at = now - 95
+                win._tick_running_progress()
+                self.assertEqual(win.lbl_activity.property("slow"), "true")
+                self.assertIn("当前件耗时较长", win.lbl_activity.text())
+            finally:
+                self._close_window(win)
+
+    def test_active_filter_button_filters_and_updates_count(self):
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t0 = TaskRecord(task_id="a0", drawing_number="F-00", part_name="空闲件", image_path="", analyze_status="完成")
+                t1 = TaskRecord(task_id="a1", drawing_number="F-01", part_name="排队件", image_path="", analyze_status="排队中")
+                t2 = TaskRecord(task_id="a2", drawing_number="F-02", part_name="运行件", image_path="", sw_status="建模中...")
+                for t in (t0, t1, t2):
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._running_jobs = {("sw", "a2"): ("SW建模", 100.0)}
+                win._rebuild_table(refresh_fs=False)
+                win._refresh_active_filter_button()
+
+                self.assertEqual(win.btn_filter_active.text(), "进行中 (2)")
+                win.btn_filter_active.setChecked(True)
+                win._app_ref.processEvents()
+                self.assertTrue(win.tbl.isRowHidden(0))
+                self.assertFalse(win.tbl.isRowHidden(1))
+                self.assertFalse(win.tbl.isRowHidden(2))
+
+                win.btn_filter_active.setChecked(False)
+                win._app_ref.processEvents()
+                self.assertFalse(win.tbl.isRowHidden(0))
+            finally:
+                self._close_window(win)
+
+    def test_batch_completion_notification_and_cancel_skip(self):
+        import time
+        from PySide6.QtWidgets import QApplication
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t1 = TaskRecord(task_id="b1", drawing_number="B-01", part_name="件1", image_path="")
+                t2 = TaskRecord(task_id="b2", drawing_number="B-02", part_name="件2", image_path="")
+                for t in (t1, t2):
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._rebuild_table(refresh_fs=False)
+
+                # Non-cancelled completion of >= 2 items triggers summary log + QApplication.alert
+                win._running_jobs = {("sw", "b1"): ("建模", time.time() - 5), ("sw", "b2"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                win._batch_ok_count = 1
+                win._batch_fail_count = 1
+                win._batch_completed_count = 2
+                win._running_jobs.clear()
+                with patch.object(QApplication, "alert") as mock_alert:
+                    win._tick_running_progress()
+                mock_alert.assert_called_once()
+                self.assertIn("[批次完成]", win.log_box.toPlainText())
+                self.assertIn("成功 1", win.log_box.toPlainText())
+                self.assertIn("失败 1", win.log_box.toPlainText())
+
+                # User-cancelled batch MUST NOT alert
+                win.log_box.clear()
+                win._running_jobs = {("sw", "b1"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                win._batch_ok_count = 2
+                win._batch_completed_count = 2
+                win._batch_cancelled_by_user = True
+                win._running_jobs.clear()
+                with patch.object(QApplication, "alert") as mock_alert_cancel:
+                    win._tick_running_progress()
+                mock_alert_cancel.assert_not_called()
+                self.assertNotIn("[批次完成]", win.log_box.toPlainText())
+            finally:
+                self._close_window(win)
+
+    def test_sidecar_gui_hooks_save_hydrate_and_open_folder(self):
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sidecar_store import load_sidecar_json, resolve_companion_layout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "SC-01.png"
+            src.write_bytes(b"fake-png-data")
+            win = self._make_window(root, layout_mode="sidecar")
+            try:
+                t = TaskRecord(
+                    task_id="sc1",
+                    drawing_number="SC-01",
+                    part_name="挡板",
+                    image_path=str(src),
+                    source_path=str(src),
+                )
+                win.tasks.append(t)
+                win.task_map[t.task_id] = t
+                win.current_task_id = t.task_id
+                win._rebuild_table(refresh_fs=False)
+
+                # Manual QA pass saves sidecar
+                win._mark_task_qa_passed_manually(t)
+                data = load_sidecar_json(src)
+                self.assertIsNotNone(data)
+                assert data is not None
+                self.assertEqual(data["qa_status"], "通过(人工)")
+
+                # _open_output_folder opens companion dir in sidecar mode
+                comp_dir = resolve_companion_layout(src).companion_dir
+                with patch.object(win, "_open_path_external") as mock_open:
+                    win._open_output_folder()
+                mock_open.assert_called_once_with(str(comp_dir), "伴生输出文件夹")
+            finally:
+                self._close_window(win)
+
+    def test_reannotate_only_job_highlights_only_redraw_button(self):
+        import time
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t = TaskRecord(task_id="r1", drawing_number="RD-01", part_name="端盖", image_path="")
+                win.tasks.append(t)
+                win.task_map[t.task_id] = t
+                win._running_jobs = {("sw", "r1"): ("重出工程图...", time.time() - 3)}
+                with patch.object(
+                    win.sw_worker,
+                    "list_queue_snapshot",
+                    return_value=[{"task_id": "r1", "state": "running", "repair_mode": "reannotate_2d"}],
+                    create=True,
+                ):
+                    stage_label, flags, _cnt = win._compute_active_stage_state()
+                    win._refresh_toolbar_stage_indicators(flags)
+                self.assertEqual(stage_label, "仅重出工程图")
+                self.assertTrue(flags["redrw"])
+                self.assertFalse(flags["sw"])
+                self.assertEqual(win.btn_redrw_batch.property("stageActive"), "true")
+                self.assertEqual(win.btn_sw_batch.property("stageActive"), "false")
+            finally:
+                self._close_window(win)
+
+    def test_sw_finish_order_and_auto_qa_defers_batch_completion_alert(self):
+        import time
+        from PySide6.QtWidgets import QApplication
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src1 = root / "S-01.png"
+            src2 = root / "S-02.png"
+            prev1 = root / "S-01_drw.png"
+            src1.write_bytes(b"img1")
+            src2.write_bytes(b"img2")
+            prev1.write_bytes(b"drw1")
+            win = self._make_window(root)
+            try:
+                win.cfg.auto_qa_after_sw = False
+                t1 = TaskRecord(task_id="s1", drawing_number="S-01", part_name="件1", image_path=str(src1), source_path=str(src1))
+                t2 = TaskRecord(task_id="s2", drawing_number="S-02", part_name="件2", image_path=str(src2), source_path=str(src2))
+                for t in (t1, t2):
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._rebuild_table(refresh_fs=False)
+
+                # Start batch of 2 SW tasks; finish t1 then t2
+                win._running_jobs = {("sw", "s1"): ("建模", time.time() - 5), ("sw", "s2"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                out1 = BuildOutput(part_path="", step_path="", drawing_path="", pdf_path="", dwg_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=1.0, features=[], log_lines=[])
+                win._on_sw_finished("s1", out1, "")
+                win.log_box.clear()
+                with patch.object(QApplication, "alert") as mock_alert:
+                    win._on_sw_finished("s2", out1, "")
+                mock_alert.assert_called_once()
+                log_txt = win.log_box.toPlainText()
+                self.assertEqual(t2.sw_status, "完成")
+                self.assertIn("[SW完成]", log_txt)
+                self.assertIn("[批次完成]", log_txt)
+                self.assertLess(log_txt.index("[SW完成]"), log_txt.index("[批次完成]"))
+
+                # When auto_qa_after_sw dispatches QA, batch completion MUST NOT fire prematurely
+                win.log_box.clear()
+                win.cfg.auto_qa_after_sw = True
+                win.cfg.ai_engine = "gemini_api"
+                win._running_jobs = {("sw", "s1"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                win._batch_ok_count = 1
+                win._batch_completed_count = 1
+                out_qa = BuildOutput(part_path="", step_path="", drawing_path="", pdf_path="", dwg_path="", preview_3d_path="", preview_drw_path=str(prev1), calculated_mass_kg=1.0, features=[], log_lines=[])
+
+                def _fake_dispatch_qa(tasks, interactive=False):
+                    win._running_jobs[("qa", tasks[0].task_id)] = ("质检中...", time.time())
+
+                with patch.object(win, "_check_engine_ready", return_value=True), patch.object(
+                    win, "_dispatch_qa", side_effect=_fake_dispatch_qa
+                ), patch.object(QApplication, "alert") as mock_alert_qa:
+                    win._on_sw_finished("s1", out_qa, "")
+                mock_alert_qa.assert_not_called()
+                self.assertNotIn("[批次完成]", win.log_box.toPlainText())
+            finally:
+                self._close_window(win)
+
+    def test_sidecar_warning_dedupe_by_parent_and_stale_snapshot_guard(self):
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sidecar_store import load_sidecar_json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ro_dir = root / "ro_folder"
+            ro_dir.mkdir()
+            f1 = ro_dir / "W-01.png"
+            f2 = ro_dir / "W-02.png"
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+            win = self._make_window(root, layout_mode="sidecar")
+            try:
+                msgs = win._format_sidecar_skip_warnings([(str(f1), "denied"), (str(f2), "denied")])
+                self.assertEqual(len(msgs), 1)
+                self.assertIn("[伴生元数据跳过]", msgs[0])
+                self.assertIn("*.bp2sw.json", msgs[0])
+                self.assertNotIn(".bp2sw_folder.json", msgs[0])
+
+                # Stale snapshot in _run_save_state_worker must NOT overwrite newer GUI sidecar write
+                t_old = TaskRecord(task_id="st1", drawing_number="OLD-01", image_path=str(f1), source_path=str(f1))
+                t_new = TaskRecord(task_id="st1", drawing_number="NEW-01", image_path=str(f1), source_path=str(f1))
+                win.tasks.append(t_new)
+                win.task_map["st1"] = t_new
+                snap_vers = dict(win._sidecar_write_versions)
+                win._save_task_sidecar_if_enabled(t_new)
+                win._run_save_state_worker(
+                    seq=1,
+                    snap_tasks=[t_old],
+                    pkg_ref=None,
+                    state_file=win._state_file(),
+                    out_dir=str(win.cfg.output_dir),
+                    bom_path="",
+                    layout_mode="sidecar",
+                    snap_sidecar_vers=snap_vers,
+                )
+                saved = load_sidecar_json(f1)
+                assert saved is not None
+                self.assertEqual(saved["drawing_number"], "NEW-01")
+            finally:
+                self._close_window(win)
+
+
+class TestGhostRunnableCleanup(unittest.TestCase):
+    """Regressions for ghost running jobs after _stop_queues(), cancel-only settled, and same-tid restarts."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="gemini_api",
+                gemini_api_key="test-key",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def _make_tasks_and_spec(self, root: Path):
+        img_ai = root / "GA-01.png"
+        img_qa = root / "GQ-01.png"
+        drw_qa = root / "GQ-01_drw.png"
+        img_ai.write_bytes(b"img-ai")
+        img_qa.write_bytes(b"img-qa")
+        drw_qa.write_bytes(b"drw-qa")
+        spec_plate = BlueprintSpec(
+            drawing_number="GA-01",
+            part_name="底板",
+            material="Q235-A",
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=10),
+        )
+        t_ai = TaskRecord(
+            task_id="g_ai",
+            drawing_number="GA-01",
+            part_name="底板",
+            image_path=str(img_ai),
+            source_path=str(img_ai),
+        )
+        t_qa = TaskRecord(
+            task_id="g_qa",
+            drawing_number="GQ-01",
+            part_name="端盖",
+            image_path=str(img_qa),
+            source_path=str(img_qa),
+            preview_drw_path=str(drw_qa),
+        )
+        return t_ai, t_qa, spec_plate, validate_blueprint_spec(spec_plate)
+
+    def test_late_signals_after_stop_do_not_resurrect_running_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, spec_plate, val = self._make_tasks_and_spec(root)
+                spec_json = spec_plate.model_dump_json(indent=2)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started = []
+                with patch.object(win.thread_pool, "start", side_effect=started.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                self.assertEqual(len(started), 2)
+                r_ai, r_qa = started
+                r_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+
+                # Stop while both runnables remain in-flight (tryTake returns False)
+                with patch.object(win.thread_pool, "tryTake", return_value=False), \
+                     patch.object(win.thread_pool, "clear"):
+                    win._stop_queues()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [r_ai, r_qa])
+
+                # Late queued signals from cancelled runnables must NOT resurrect _running_jobs
+                r_ai.signals.started.emit(t_ai.task_id)
+                r_ai.signals.progress.emit(t_ai.task_id, "晚到的AI进度")
+                r_ai.signals.spec_ready.emit(t_ai.task_id, spec_json, 0, val)
+                r_qa.signals.progress.emit(t_qa.task_id, "晚到的QA进度")
+                win._app_ref.processEvents()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(t_ai.analyze_status, "待识图")
+                self.assertEqual(t_qa.qa_status, "未质检")
+
+                # Settled releases Python references cleanly
+                r_ai.signals.settled.emit()
+                r_qa.signals.settled.emit()
+                win._app_ref.processEvents()
+                self.assertEqual(win._active_runnables, [])
+            finally:
+                self._close_window(win)
+
+    def test_cancelled_runnables_emitting_only_settled_clear_running_jobs_and_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, _spec_plate, _val = self._make_tasks_and_spec(root)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started = []
+                with patch.object(win.thread_pool, "start", side_effect=started.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                self.assertEqual(len(started), 2)
+                r_ai, r_qa = started
+                r_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertEqual(len(win._running_jobs), 2)
+                self.assertTrue(win.btn_stop.isEnabled())
+
+                # Simulate cancelled worker threads returning early with ONLY settled emitted
+                r_ai._cancel_event.set()
+                r_qa._cancel_event.set()
+                r_ai.signals.settled.emit()
+                r_qa.signals.settled.emit()
+                win._app_ref.processEvents()
+
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [])
+                self.assertEqual(win._live_runnable_ids, set())
+                self.assertEqual(win.progress_bar.maximum(), 100)
+                self.assertEqual(win.progress_bar.value(), 0)
+            finally:
+                self._close_window(win)
+
+    def test_restarted_same_tid_is_isolated_from_old_cancelled_runnable_signals(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, spec_plate, val = self._make_tasks_and_spec(root)
+                spec_json = spec_plate.model_dump_json(indent=2)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started_old = []
+                with patch.object(win.thread_pool, "start", side_effect=started_old.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                old_ai, old_qa = started_old
+
+                # Stop while old runnables are still in-flight
+                with patch.object(win.thread_pool, "tryTake", return_value=False), \
+                     patch.object(win.thread_pool, "clear"):
+                    win._stop_queues()
+
+                # Immediately restart the SAME task_ids
+                started_new = []
+                with patch.object(win.thread_pool, "start", side_effect=started_new.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                new_ai, new_qa = started_new
+                new_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+                self.assertTrue(win._run_queue.is_active("ai", t_ai.task_id))
+                self.assertTrue(win._run_queue.is_active("qa", t_qa.task_id))
+
+                new_ai_stage = win._running_jobs[("ai", t_ai.task_id)][0]
+                new_qa_stage = win._running_jobs[("qa", t_qa.task_id)][0]
+
+                with patch.object(win, "_on_ai_finished") as mock_ai_fin, \
+                     patch.object(win, "_on_qa_finished") as mock_qa_fin:
+                    old_ai.signals.started.emit(t_ai.task_id)
+                    old_ai.signals.progress.emit(t_ai.task_id, "旧AI进度")
+                    old_ai.signals.spec_ready.emit(t_ai.task_id, spec_json, 0, val)
+                    old_ai.signals.finished.emit(t_ai.task_id, spec_json, 0, val, "")
+                    old_ai.signals.settled.emit()
+
+                    old_qa.signals.progress.emit(t_qa.task_id, "旧QA进度")
+                    old_qa.signals.finished.emit(t_qa.task_id, QAReport(passed=True, score=99, summary="old", issues=[]))
+                    old_qa.signals.settled.emit()
+                    win._app_ref.processEvents()
+
+                    mock_ai_fin.assert_not_called()
+                    mock_qa_fin.assert_not_called()
+                    self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                    self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+                    self.assertEqual(win._running_jobs[("ai", t_ai.task_id)][0], new_ai_stage)
+                    self.assertEqual(win._running_jobs[("qa", t_qa.task_id)][0], new_qa_stage)
+                    self.assertTrue(win._run_queue.is_active("ai", t_ai.task_id))
+                    self.assertTrue(win._run_queue.is_active("qa", t_qa.task_id))
+                    self.assertEqual(win._active_runnables, [new_ai, new_qa])
+
+                    # Now the NEW live runnables complete normally
+                    new_ai.signals.finished.emit(t_ai.task_id, spec_json, 0, val, "")
+                    new_ai.signals.settled.emit()
+                    new_qa.signals.finished.emit(t_qa.task_id, QAReport(passed=True, score=95, summary="new", issues=[]))
+                    new_qa.signals.settled.emit()
+                    win._app_ref.processEvents()
+
+                    mock_ai_fin.assert_called_once()
+                    mock_qa_fin.assert_called_once()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [])
+                self.assertEqual(win._run_queue.counts(), (0, 0))
+            finally:
+                self._close_window(win)
+
+
+class TestStateOverwriteAndManifestGuards(unittest.TestCase):
+    """Regressions preventing accidental empty state overwrites and blank manifest clobbering."""
+
+    def _make_window(self, root: Path, *, skip_startup_restore: bool = False):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="gemini_api",
+                gemini_api_key="test-key",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow(skip_startup_restore=skip_startup_restore)
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def _sample_spec_json(self, drawing_number: str = "G-01") -> str:
+        return BlueprintSpec(
+            drawing_number=drawing_number,
+            part_name="安装板",
+            material="Q235",
+            category="plate_with_holes",
+            plate=PlateSpec(
+                length_mm=100.0,
+                width_mm=60.0,
+                thickness_mm=10.0,
+            ),
+        ).model_dump_json()
+
+    def _write_large_state_file(self, out_dir: Path) -> Tuple[Path, str]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        spec_j = self._sample_spec_json("ST-01")
+        tasks = [
+            TaskRecord(
+                task_id=f"t{i}",
+                drawing_number=f"ST-{i:02d}",
+                part_name="安装板",
+                material="Q235",
+                image_path="",
+                spec_json=spec_j,
+                analyze_status="完成",
+                sw_status="完成",
+                part_path=str(out_dir / f"ST-{i:02d}.SLDPRT"),
+            )
+            for i in range(4)
+        ]
+        raw = json.dumps([t.model_dump() for t in tasks], indent=2, ensure_ascii=False)
+        self.assertGreater(len(raw.encode("utf-8")), 1024)
+        sf = out_dir / "bp2sw_project_state.json"
+        sf.write_text(raw, encoding="utf-8")
+        return sf, raw
+
+    def test_close_empty_untouched_window_preserves_state_and_skips_manifest_sync(self):
+        import bp2sw.gui.main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf, orig_raw = self._write_large_state_file(root / "out")
+            win = self._make_window(root, skip_startup_restore=True)
+            self.assertEqual(len(win.tasks), 0)
+            self.assertFalse(win._user_cleared_all_tasks)
+            with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf, patch.object(
+                mw_mod, "sync_sidecars_for_tasks"
+            ) as mock_sync_sc:
+                self._close_window(win)
+            self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+            mock_sync_mf.assert_not_called()
+            mock_sync_sc.assert_not_called()
+
+    def test_direct_empty_save_state_and_worker_block_overwrite_and_skip_sync(self):
+        import bp2sw.gui.main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf, orig_raw = self._write_large_state_file(root / "out")
+            win = self._make_window(root, skip_startup_restore=True)
+            try:
+                win.cfg.output_layout_mode = "sidecar"
+                win.log_box.clear()
+                with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf, patch.object(
+                    mw_mod, "sync_sidecars_for_tasks"
+                ) as mock_sync_sc:
+                    win._save_state()
+                self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+                self.assertIn("[状态保护]", win.log_box.toPlainText())
+                mock_sync_mf.assert_not_called()
+                mock_sync_sc.assert_not_called()
+
+                async_logs = []
+                win._async_log_requested.connect(async_logs.append)
+                with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf, patch.object(
+                    mw_mod, "sync_sidecars_for_tasks"
+                ) as mock_sync_sc:
+                    win._run_save_state_worker(
+                        seq=1,
+                        snap_tasks=[],
+                        pkg_ref=None,
+                        state_file=sf,
+                        out_dir=str(root / "out"),
+                        bom_path="",
+                        layout_mode="sidecar",
+                        snap_sidecar_vers={},
+                        allow_empty_overwrite=False,
+                    )
+                win._app_ref.processEvents()
+                self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+                self.assertTrue(any("[状态保护]" in m for m in async_logs))
+                mock_sync_mf.assert_not_called()
+                mock_sync_sc.assert_not_called()
+            finally:
+                self._close_window(win)
+
+    def test_explicit_remove_all_persists_empty_and_creates_bak_then_resets_flag(self):
+        from PySide6.QtWidgets import QMessageBox
+        import bp2sw.gui.main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf, orig_raw = self._write_large_state_file(root / "out")
+            win = self._make_window(root, skip_startup_restore=False)
+            try:
+                self.assertEqual(len(win.tasks), 4)
+                win.tbl.selectAll()
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    win._remove_selected_task()
+                self.assertEqual(len(win.tasks), 0)
+                self.assertEqual(json.loads(sf.read_text(encoding="utf-8")), [])
+                bak = sf.with_name(sf.name + ".bak")
+                self.assertTrue(bak.is_file())
+                self.assertEqual(bak.read_text(encoding="utf-8"), orig_raw)
+                self.assertFalse(win._user_cleared_all_tasks)
+
+                # Once reset, a subsequent blank-state _save_state() on a restored non-empty file is blocked again
+                sf.write_text(orig_raw, encoding="utf-8")
+                with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf:
+                    win._save_state()
+                self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+                mock_sync_mf.assert_not_called()
+            finally:
+                self._close_window(win)
+
+    def test_save_folder_manifest_protects_rich_entry_from_blank_stub(self):
+        from bp2sw.project_store import (
+            compute_file_md5,
+            load_folder_manifest,
+            save_folder_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "drawings"
+            folder.mkdir()
+            img = folder / "M-01.png"
+            img.write_bytes(b"fake-png-content-v1")
+            md5_v1, sz_v1, mt_v1 = compute_file_md5(img)
+            rich_spec = self._sample_spec_json("M-01")
+            rich_part = str(folder / "M-01.SLDPRT")
+
+            t_rich = TaskRecord(
+                task_id="r1",
+                drawing_number="M-01",
+                part_name="安装板",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5=md5_v1,
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                spec_json=rich_spec,
+                part_path=rich_part,
+                analyze_status="完成",
+                sw_status="完成",
+            )
+            ok, err = save_folder_manifest(folder, [t_rich], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+
+            # 1) Blank stub with matching MD5 (case-insensitive) preserves rich entry
+            t_stub_md5 = TaskRecord(
+                task_id="s1",
+                drawing_number="M-01",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5=md5_v1.upper(),
+                file_size=0,
+                file_mtime_ns=0,
+                analyze_status="待识图",
+                sw_status="待建模",
+            )
+            ok, err = save_folder_manifest(folder, [t_stub_md5], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertIsNotNone(loaded)
+            entry = loaded["files"]["M-01.png"]
+            self.assertEqual(entry["spec_json"], rich_spec)
+            self.assertEqual(entry["part_path"], rich_part)
+            self.assertEqual(entry["sw_status"], "完成")
+
+            # 2) Blank stub with missing MD5 but matching (file_size, mtime_ns) preserves rich entry
+            t_stub_stat = TaskRecord(
+                task_id="s2",
+                drawing_number="M-01",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5="",
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                analyze_status="待识图",
+                sw_status="待建模",
+            )
+            with patch("bp2sw.project_store.compute_file_md5", side_effect=OSError("skip hash")):
+                ok, err = save_folder_manifest(folder, [t_stub_stat], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertEqual(loaded["files"]["M-01.png"]["spec_json"], rich_spec)
+
+            # 3) Blank stub with DIFFERENT MD5 (even if size/mtime match) updates normally
+            t_stub_diff = TaskRecord(
+                task_id="s3",
+                drawing_number="M-01",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5="deadbeef" * 4,
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                analyze_status="待识图",
+                sw_status="待建模",
+            )
+            ok, err = save_folder_manifest(folder, [t_stub_diff], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertEqual(loaded["files"]["M-01.png"]["spec_json"], "")
+            self.assertEqual(loaded["files"]["M-01.png"]["analyze_status"], "待识图")
+
+            # Restore rich entry, then verify incoming task with real progress updates normally
+            ok, err = save_folder_manifest(folder, [t_rich], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            updated_spec = self._sample_spec_json("M-01-REV")
+            t_prog = TaskRecord(
+                task_id="p1",
+                drawing_number="M-01-REV",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5=md5_v1,
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                spec_json=updated_spec,
+                analyze_status="完成",
+                sw_status="待建模",
+            )
+            ok, err = save_folder_manifest(folder, [t_prog], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertEqual(loaded["files"]["M-01.png"]["drawing_number"], "M-01-REV")
+            self.assertEqual(loaded["files"]["M-01.png"]["spec_json"], updated_spec)
+
+    def test_manual_non_part_reset_and_flag_flips_persist_in_manifest(self):
+        from bp2sw.project_store import (
+            compute_file_md5,
+            load_folder_manifest,
+            save_folder_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / "drawings"
+            folder.mkdir()
+            img_ai = folder / "NP-01.png"
+            img_ai.write_bytes(b"fake-non-part-png")
+            md5_ai, sz_ai, mt_ai = compute_file_md5(img_ai)
+            np_spec_json = BlueprintSpec(
+                drawing_number="NP-01",
+                part_name="总装图",
+                material="",
+                category="non_part_drawing",
+                non_part_reason="总装配图",
+            ).model_dump_json()
+
+            img_flip = folder / "FL-01.png"
+            img_flip.write_bytes(b"fake-flip-png")
+            md5_fl, sz_fl, mt_fl = compute_file_md5(img_flip)
+            rich_spec = self._sample_spec_json("FL-01")
+
+            # 1) AI non-part prev explicitly reset via _set_tasks_manual_non_part(..., False)
+            t_ai_np = TaskRecord(
+                task_id="np1",
+                drawing_number="NP-01",
+                part_name="总装图",
+                image_path=str(img_ai),
+                source_path=str(img_ai),
+                file_md5=md5_ai,
+                file_size=sz_ai,
+                file_mtime_ns=mt_ai,
+                spec_json=np_spec_json,
+                analyze_status="完成(非零件图)",
+                sw_status="已跳过",
+                qa_status="已跳过",
+                manual_non_part=False,
+            )
+            ok, err = save_folder_manifest(folder, [t_ai_np], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+
+            win = self._make_window(root, skip_startup_restore=True)
+            try:
+                win.tasks.append(t_ai_np)
+                win.task_map[t_ai_np.task_id] = t_ai_np
+                win._rebuild_table(refresh_fs=False)
+                changed = win._set_tasks_manual_non_part([t_ai_np], False)
+                self.assertEqual(changed, 1)
+                loaded = load_folder_manifest(folder)
+                self.assertIsNotNone(loaded)
+                np_entry = loaded["files"]["NP-01.png"]
+                self.assertEqual(np_entry["analyze_status"], "待识图")
+                self.assertEqual(np_entry["sw_status"], "待建模")
+                self.assertEqual(np_entry["spec_json"], "")
+            finally:
+                self._close_window(win)
+
+            # 2) Same-MD5 manual_non_part flips (False -> True and True -> False) must persist
+            t_base = TaskRecord(
+                task_id="fl0",
+                drawing_number="FL-01",
+                part_name="安装板",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                spec_json=rich_spec,
+                analyze_status="完成",
+                sw_status="完成",
+                manual_non_part=False,
+            )
+            ok, err = save_folder_manifest(folder, [t_base], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+
+            t_flip_true = TaskRecord(
+                task_id="fl1",
+                drawing_number="FL-01",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                analyze_status="待识图",
+                sw_status="待建模",
+                manual_non_part=True,
+            )
+            ok, err = save_folder_manifest(folder, [t_flip_true], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertTrue(loaded["files"]["FL-01.png"]["manual_non_part"])
+
+            # Seed a rich entry with manual_non_part=True, then flip True -> False with a blank stub
+            t_rich_np = TaskRecord(
+                task_id="fl2",
+                drawing_number="FL-01",
+                part_name="安装板",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                spec_json=rich_spec,
+                analyze_status="完成",
+                sw_status="完成",
+                manual_non_part=True,
+            )
+            ok, err = save_folder_manifest(folder, [t_rich_np], output_dir=str(root / "out"), merge_existing=True, protect_rich=False)
+            self.assertTrue(ok, err)
+
+            t_flip_false = TaskRecord(
+                task_id="fl3",
+                drawing_number="FL-01",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                analyze_status="待识图",
+                sw_status="待建模",
+                manual_non_part=False,
+            )
+            ok, err = save_folder_manifest(folder, [t_flip_false], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            fl_entry = loaded["files"]["FL-01.png"]
+            self.assertFalse(fl_entry["manual_non_part"])
+            self.assertEqual(fl_entry["analyze_status"], "待识图")
+            self.assertEqual(fl_entry["spec_json"], "")
+
+
 def tearDownModule() -> None:
     """Deterministically destroy leftover Qt objects before Python/shiboken finalization."""
     if "PySide6.QtWidgets" not in sys.modules:

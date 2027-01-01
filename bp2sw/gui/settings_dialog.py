@@ -44,6 +44,7 @@ from ..config import (
     AVAILABLE_OPENAI_MODELS,
     AVAILABLE_RESOLUTIONS,
     AVAILABLE_THINKING_LEVELS,
+    OUTPUT_LAYOUT_MODES,
     SW_EXECUTION_MODES,
     SW_LAUNCH_POLICIES,
     AppConfig,
@@ -528,6 +529,23 @@ class SettingsDialog(QDialog):
         mode_spacer.setFixedHeight(6)
         form_sw.addRow(mode_spacer)
 
+        self.cb_output_layout_mode = QComboBox()
+        _configure_wide_combo(self.cb_output_layout_mode)
+        self._output_layout_keys = list(OUTPUT_LAYOUT_MODES.keys())
+        for layout_key in self._output_layout_keys:
+            self.cb_output_layout_mode.addItem(OUTPUT_LAYOUT_MODES[layout_key], layout_key)
+        ol_idx = (
+            self._output_layout_keys.index(cfg.output_layout_mode)
+            if cfg.output_layout_mode in self._output_layout_keys
+            else 0
+        )
+        self.cb_output_layout_mode.setCurrentIndex(ol_idx)
+        self.cb_output_layout_mode.setToolTip(
+            "集中输出目录：所有模型/工程图统一输出到主输出文件夹；\n"
+            "原图同名子文件夹：在每张原图旁自动创建 <图名>/（含 .bp2sw.json 与隐藏 .preview/），原图只读不修改。"
+        )
+        form_sw.addRow("输出目录结构:", self.cb_output_layout_mode)
+
         self.ed_out_dir = QLineEdit(cfg.output_dir)
         form_sw.addRow("主输出文件夹:", self._browse_row(self.ed_out_dir, is_dir=True))
 
@@ -890,6 +908,7 @@ class SettingsDialog(QDialog):
             return
 
         self.cfg.output_dir = out_dir
+        self.cfg.output_layout_mode = str(self.cb_output_layout_mode.currentData() or "centralized")
         self.cfg.use_type_subfolders = self.chk_subfolders.isChecked()
         self.cfg.parts_output_dir = self.ed_parts_dir.text().strip()
         self.cfg.drawings_output_dir = self.ed_drws_dir.text().strip()
