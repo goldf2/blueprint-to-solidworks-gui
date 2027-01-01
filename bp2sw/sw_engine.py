@@ -1,7 +1,7 @@
 """
-SolidWorks 2025/2026 COM Parametric Modeling & GB Engineering Drawing Engine.
+SolidWorks 2016–2026 COM Parametric Modeling & GB Engineering Drawing Engine.
 
-Battle-tested against Chinese SolidWorks 2025/2026 (v33/v34):
+Battle-tested against Chinese SolidWorks 2016–2026 (v24–v34):
 - Safe CDispatch unwrap helper (never calls CDispatch.__call__ or bool())
 - AddToDB=True during sketches to prevent UI snapping bugs
 - Auto-resolves localized view names (*前视/*左视/*等轴测 or *Front/*Left/*Isometric)
@@ -55,9 +55,13 @@ logger = logging.getLogger(__name__)
 
 from .cad_ingest import _is_frame_insert
 from .config import (
+    SW_PREFERRED_VERSIONS,
+    SW_SUPPORTED_YEARS,
     AppConfig,
     detect_solidworks_templates,
+    solidworks_major_from_year,
     solidworks_year_from_revision,
+    solidworks_year_from_template_path,
 )
 from .schemas import (
     BlueprintSpec,
@@ -80,7 +84,25 @@ SW_PROG_IDS: Tuple[str, ...] = (
     "SldWorks.Application.33",  # SolidWorks 2025
     "SldWorks.Application.32",  # SolidWorks 2024
     "SldWorks.Application.31",  # SolidWorks 2023
+    "SldWorks.Application.30",  # SolidWorks 2022
+    "SldWorks.Application.29",  # SolidWorks 2021
+    "SldWorks.Application.28",  # SolidWorks 2020
+    "SldWorks.Application.27",  # SolidWorks 2019
+    "SldWorks.Application.26",  # SolidWorks 2018
+    "SldWorks.Application.25",  # SolidWorks 2017
+    "SldWorks.Application.24",  # SolidWorks 2016
 )
+
+
+def resolve_sw_prog_ids(preferred_version: str = "auto") -> Tuple[str, ...]:
+    """Return target COM ProgID tuple for 'auto' or a pinned SolidWorks year ('2016'..'2026')."""
+    cleaned = str(preferred_version or "").strip().lower()
+    if not cleaned or cleaned == "auto" or cleaned not in SW_PREFERRED_VERSIONS:
+        return SW_PROG_IDS
+    major = solidworks_major_from_year(int(cleaned))
+    if major is None:
+        return SW_PROG_IDS
+    return (f"SldWorks.Application.{major}",)
 _SW_DEFAULT_TEMPLATE_PART = 8      # swDefaultTemplatePart
 _SW_DEFAULT_TEMPLATE_DRAWING = 10  # swDefaultTemplateDrawing
 _SW_INPUT_DIM_VAL_ON_CREATE = 10   # swUserPreferenceToggle_e.swInputDimValOnCreate
@@ -549,34 +571,36 @@ def _should_skip_redundant_assoc_callout(
     return lbl in env_labels
 
 
-def find_sldworks_executable() -> Optional[str]:
-    """Locate local SLDWORKS.exe via HKCR CLSID LocalServer32 registry keys, then standard install roots."""
-    if winreg is not None:
-        for prog_id in SW_PROG_IDS:
-            try:
-                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, f"{prog_id}\\CLSID") as clsid_key:
-                    clsid_val, _ = winreg.QueryValueEx(clsid_key, "")
-                clsid = str(clsid_val or "").strip()
-                if not clsid:
-                    continue
-                with winreg.OpenKey(
-                    winreg.HKEY_CLASSES_ROOT, f"CLSID\\{clsid}\\LocalServer32"
-                ) as srv_key:
-                    srv_val, _ = winreg.QueryValueEx(srv_key, "")
-                raw_cmd = os.path.expandvars(str(srv_val or "").strip())
-                if not raw_cmd:
-                    continue
-                if raw_cmd.startswith('"'):
-                    end_q = raw_cmd.find('"', 1)
-                    exe_path = raw_cmd[1:end_q].strip() if end_q > 1 else raw_cmd.strip('"').strip()
-                else:
-                    exe_match = re.match(r"^(.+?\.exe)(?:\s|$)", raw_cmd, flags=re.IGNORECASE)
-                    exe_path = exe_match.group(1).strip() if exe_match else raw_cmd
-                if exe_path and os.path.isfile(exe_path):
-                    return exe_path
-            except (OSError, TypeError):
-                continue
+def _lookup_progid_executable(prog_id: str) -> Optional[str]:
+    if winreg is None:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, f"{prog_id}\\CLSID") as clsid_key:
+            clsid_val, _ = winreg.QueryValueEx(clsid_key, "")
+        clsid = str(clsid_val or "").strip()
+        if not clsid:
+            return None
+        with winreg.OpenKey(
+            winreg.HKEY_CLASSES_ROOT, f"CLSID\\{clsid}\\LocalServer32"
+        ) as srv_key:
+            srv_val, _ = winreg.QueryValueEx(srv_key, "")
+        raw_cmd = os.path.expandvars(str(srv_val or "").strip())
+        if not raw_cmd:
+            return None
+        if raw_cmd.startswith('"'):
+            end_q = raw_cmd.find('"', 1)
+            exe_path = raw_cmd[1:end_q].strip() if end_q > 1 else raw_cmd.strip('"').strip()
+        else:
+            exe_match = re.match(r"^(.+?\.exe)(?:\s|$)", raw_cmd, flags=re.IGNORECASE)
+            exe_path = exe_match.group(1).strip() if exe_match else raw_cmd
+        if exe_path and os.path.isfile(exe_path):
+            return exe_path
+    except (OSError, TypeError):
+        return None
+    return None
 
+
+def _solidworks_install_roots() -> List[str]:
     roots: List[str] = []
     for raw_root in (
         os.environ.get("PROGRAMFILES"),
@@ -585,8 +609,27 @@ def find_sldworks_executable() -> Optional[str]:
     ):
         if raw_root and raw_root not in roots:
             roots.append(raw_root)
+    return roots
 
-    for root in roots:
+
+def detect_installed_solidworks_versions() -> List[Dict[str, object]]:
+    """Detect locally installed SolidWorks 2016–2026 releases sorted descending by year."""
+    found: Dict[int, Dict[str, object]] = {}
+    for year in SW_SUPPORTED_YEARS:
+        major = solidworks_major_from_year(year)
+        if major is None:
+            continue
+        prog_id = f"SldWorks.Application.{major}"
+        exe_path = _lookup_progid_executable(prog_id)
+        if exe_path:
+            found[year] = {
+                "year": year,
+                "major": major,
+                "prog_id": prog_id,
+                "exe_path": exe_path,
+            }
+
+    for root in _solidworks_install_roots():
         corp_dir = os.path.join(root, "SOLIDWORKS Corp")
         if not os.path.isdir(corp_dir):
             continue
@@ -599,6 +642,64 @@ def find_sldworks_executable() -> Optional[str]:
             ]
         except OSError:
             continue
+        for d in subdirs:
+            m = re.search(r"(20\d{2})", d)
+            if not m:
+                continue
+            year = int(m.group(1))
+            if year in found or year not in SW_SUPPORTED_YEARS:
+                continue
+            major = solidworks_major_from_year(year)
+            if major is None:
+                continue
+            candidate = os.path.join(corp_dir, d, "SLDWORKS.exe")
+            if os.path.isfile(candidate):
+                found[year] = {
+                    "year": year,
+                    "major": major,
+                    "prog_id": f"SldWorks.Application.{major}",
+                    "exe_path": candidate,
+                }
+
+    return [found[y] for y in sorted(found.keys(), reverse=True)]
+
+
+def find_sldworks_executable(preferred_version: str = "auto") -> Optional[str]:
+    """Locate local SLDWORKS.exe via HKCR CLSID LocalServer32 registry keys, then standard install roots."""
+    prog_ids = resolve_sw_prog_ids(preferred_version)
+    if winreg is not None:
+        for prog_id in prog_ids:
+            exe_path = _lookup_progid_executable(prog_id)
+            if exe_path:
+                return exe_path
+
+    pinned = str(preferred_version or "").strip().lower()
+    pinned_year_int: Optional[int] = (
+        int(pinned) if (pinned != "auto" and pinned in SW_PREFERRED_VERSIONS) else None
+    )
+
+    for root in _solidworks_install_roots():
+        corp_dir = os.path.join(root, "SOLIDWORKS Corp")
+        if not os.path.isdir(corp_dir):
+            continue
+        try:
+            subdirs = [
+                d
+                for d in os.listdir(corp_dir)
+                if d.lower().startswith("solidworks")
+                and os.path.isdir(os.path.join(corp_dir, d))
+            ]
+        except OSError:
+            continue
+        if pinned_year_int is not None:
+            matched_subdirs: List[str] = []
+            for d in subdirs:
+                m = re.search(r"(20\d{2})", d)
+                if m and int(m.group(1)) == pinned_year_int:
+                    matched_subdirs.append(d)
+            subdirs = matched_subdirs
+            if not subdirs:
+                continue
         subdirs.sort(
             key=lambda name: (tuple(int(n) for n in re.findall(r"\d+", name)), name.lower()),
             reverse=True,
@@ -1450,7 +1551,7 @@ class SolidWorksEngine:
         keep_minimized_visible: bool = False,
     ) -> Tuple[bool, str]:
         """Launch an isolated `SLDWORKS.exe /r` child process and bind exclusively via its ROT PID moniker."""
-        exe_path = find_sldworks_executable()
+        exe_path = find_sldworks_executable(self.cfg.sw_preferred_version)
         if not exe_path:
             return False, "未找到本地 SLDWORKS.exe，无法拉起独立并发实例。"
 
@@ -1643,11 +1744,35 @@ class SolidWorksEngine:
             self._coinitialized = True
         self._empty = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
 
+        pref_ver = str(self.cfg.sw_preferred_version or "").strip().lower()
+        pinned_year_int: Optional[int] = (
+            int(pref_ver) if (pref_ver != "auto" and pref_ver in SW_PREFERRED_VERSIONS) else None
+        )
+
         # Reuse an already-live COM connection where appropriate to avoid leaking hidden
         # instances or losing ownership of an engine-spawned SW process.
         if self.sw is not None:
             if self._is_sw_alive(self.sw):
-                if self._owns_sw_process:
+                live_year = self.connected_year
+                if live_year is None and pinned_year_int is not None:
+                    try:
+                        live_year = solidworks_year_from_revision(str(unwrap(self.sw.RevisionNumber)))
+                    except Exception as exc:
+                        logger.debug("Could not read RevisionNumber on live SW check: %s", exc)
+                if pinned_year_int is not None and live_year != pinned_year_int:
+                    logger.debug(
+                        "Live SW year %s does not match pinned version %s; detaching before reconnect.",
+                        live_year,
+                        pinned_year_int,
+                    )
+                    if self._owns_sw_process:
+                        self._try_exit_app(self.sw)
+                    self.sw = None
+                    self._owns_sw_process = False
+                    self.connected_version = ""
+                    self.connected_year = None
+                    self.connected_pid = None
+                elif self._owns_sw_process:
                     if self.cfg.sw_headless_mode:
                         return self._finalize_connection(
                             self.sw,
@@ -1680,6 +1805,7 @@ class SolidWorksEngine:
                 self.sw = None
                 self._owns_sw_process = False
 
+        prog_ids = resolve_sw_prog_ids(self.cfg.sw_preferred_version)
         if self.cfg.sw_headless_mode:
             if self.cfg.sw_launch_policy == "spawn_dedicated":
                 if avoid_pids is not None:
@@ -1694,7 +1820,7 @@ class SolidWorksEngine:
                     (lambda pid: win32com.client.Dispatch(pid)),
                 )
                 for getter in spawn_getters:
-                    for prog_id in SW_PROG_IDS:
+                    for prog_id in prog_ids:
                         spawned_app = None
                         try:
                             app = getter(prog_id)
@@ -1708,7 +1834,7 @@ class SolidWorksEngine:
                             continue
             else:
                 # attach_or_spawn: attach to running SW first WITHOUT flipping Visible=False
-                for prog_id in SW_PROG_IDS:
+                for prog_id in prog_ids:
                     try:
                         app = win32com.client.GetObject(Class=prog_id)
                         if app is not None:
@@ -1716,7 +1842,7 @@ class SolidWorksEngine:
                     except Exception as exc:
                         logger.debug("Headless attach failed for %s: %s", prog_id, exc)
                         continue
-                for prog_id in SW_PROG_IDS:
+                for prog_id in prog_ids:
                     spawned_app = None
                     try:
                         app = win32com.client.Dispatch(prog_id)
@@ -1730,7 +1856,7 @@ class SolidWorksEngine:
                         continue
         else:
             # Interactive mode: preserve existing attach-first behavior
-            for prog_id in SW_PROG_IDS:
+            for prog_id in prog_ids:
                 try:
                     app = win32com.client.GetObject(Class=prog_id)
                     if app is not None:
@@ -1740,7 +1866,7 @@ class SolidWorksEngine:
                 except Exception as exc:
                     logger.debug("Interactive attach failed for %s: %s", prog_id, exc)
                     continue
-            for prog_id in SW_PROG_IDS:
+            for prog_id in prog_ids:
                 spawned_app = None
                 try:
                     app = win32com.client.Dispatch(prog_id)
@@ -1759,7 +1885,10 @@ class SolidWorksEngine:
         self.connected_version = ""
         self.connected_year = None
         self.connected_pid = None
-        return False, "无法连接 SolidWorks，请先启动 SolidWorks (2025 / 2026 或兼容版本)。"
+        pref_ver = str(self.cfg.sw_preferred_version or "").strip().lower()
+        if pref_ver and pref_ver != "auto":
+            return False, f"无法连接指定的 SolidWorks {pref_ver}，请先启动对应版本或将【目标 SolidWorks 版本】设为自动检测。"
+        return False, "无法连接 SolidWorks，请先启动 SolidWorks (2016–2026)。"
 
     def shutdown(self, close_owned_sw: Optional[bool] = None) -> None:
         """Idempotently release COM references and optionally exit only an engine-owned SW instance."""
@@ -1879,6 +2008,145 @@ class SolidWorksEngine:
         except Exception as exc:
             logger.debug("CloseDoc(%r) skipped: %s", title, exc)
 
+    @staticmethod
+    def _extract_positive_mass(val: object) -> Optional[float]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0:
+            return float(val)
+        return None
+
+    def _compute_doc_mass_kg(self, doc) -> float:
+        """Compute part mass (kg) across SolidWorks 2016–2026 COM APIs."""
+        ext = getattr(doc, "Extension", None)
+        if ext is None:
+            return 0.0
+
+        def _try_mp2() -> Optional[float]:
+            fn = getattr(ext, "CreateMassProperty2", None)
+            if fn is None:
+                return None
+            mp = unwrap(fn)
+            if not mp:
+                return None
+            try:
+                _ = unwrap(mp.Recalculate)
+            except Exception as exc:
+                logger.debug("CreateMassProperty2.Recalculate skipped: %s", exc)
+            return self._extract_positive_mass(unwrap(getattr(mp, "Mass", None)))
+
+        def _try_mp1() -> Optional[float]:
+            fn = getattr(ext, "CreateMassProperty", None)
+            if fn is None:
+                return None
+            mp = unwrap(fn)
+            if not mp:
+                return None
+            try:
+                # True = MKS system units (kg / m / rad); False = active document units (e.g. grams on MMGS)
+                mp.UseSystemUnits = True
+            except Exception as exc:
+                logger.debug("CreateMassProperty.UseSystemUnits skipped: %s", exc)
+            return self._extract_positive_mass(unwrap(getattr(mp, "Mass", None)))
+
+        def _try_get_mp_array(method_name: str, with_accuracy: bool) -> Optional[float]:
+            fn = getattr(ext, method_name, None)
+            if not callable(fn):
+                return None
+            if win32com is not None and pythoncom is not None:
+                status = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            else:
+                status = 0
+            res = fn(1, status, False) if with_accuracy else fn(1, status)
+            if isinstance(res, (tuple, list)) and len(res) > 5:
+                return self._extract_positive_mass(res[5])
+            return None
+
+        if self.connected_year is not None and self.connected_year < 2020:
+            attempts = (
+                ("CreateMassProperty", _try_mp1),
+                ("CreateMassProperty2", _try_mp2),
+                ("GetMassProperties2", lambda: _try_get_mp_array("GetMassProperties2", True)),
+                ("GetMassProperties", lambda: _try_get_mp_array("GetMassProperties", False)),
+            )
+        else:
+            attempts = (
+                ("CreateMassProperty2", _try_mp2),
+                ("CreateMassProperty", _try_mp1),
+                ("GetMassProperties2", lambda: _try_get_mp_array("GetMassProperties2", True)),
+                ("GetMassProperties", lambda: _try_get_mp_array("GetMassProperties", False)),
+            )
+
+        for name, getter in attempts:
+            try:
+                mass = getter()
+                if mass is not None:
+                    return mass
+            except Exception as exc:
+                logger.debug("%s failed: %s", name, exc)
+        return 0.0
+
+    def _set_view_display_mode(
+        self,
+        view,
+        use_parent: bool,
+        mode: int,
+        facetted: bool,
+        edges: bool,
+        cosmetic_thread_quality: bool = False,
+    ) -> None:
+        """Set drawing view display mode across SW 2016–2020 (SetDisplayMode3) and SW 2021+ (SetDisplayMode4)."""
+        if view is None:
+            return
+        if self.connected_year is not None and self.connected_year < 2021:
+            order = ("SetDisplayMode3", "SetDisplayMode4")
+        else:
+            order = ("SetDisplayMode4", "SetDisplayMode3")
+        last_exc: Optional[Exception] = None
+        for method_name in order:
+            fn = getattr(view, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                if method_name == "SetDisplayMode4":
+                    fn(use_parent, mode, facetted, edges, cosmetic_thread_quality)
+                else:
+                    fn(use_parent, mode, facetted, edges)
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.debug("%s failed, trying fallback: %s", method_name, exc)
+        if last_exc is not None:
+            raise last_exc
+
+    @staticmethod
+    def _get_sheet_properties(sheet):
+        """Read drawing sheet properties via GetProperties2 (SW 2016+) with GetProperties fallback."""
+        get_p2 = getattr(sheet, "GetProperties2", None)
+        if get_p2 is not None:
+            try:
+                props = unwrap(get_p2)
+                if props is not None:
+                    return props
+            except Exception as exc:
+                logger.debug("GetProperties2 failed, falling back to GetProperties: %s", exc)
+        return unwrap(sheet.GetProperties)
+
+    @staticmethod
+    def _set_custom_property(cpm, key: str, value: str) -> None:
+        """Write custom property via Add3 (SW 2014+) with Add2 + Set fallback."""
+        add3 = getattr(cpm, "Add3", None)
+        if callable(add3):
+            try:
+                add3(key, 30, value, 1)
+                return
+            except Exception as exc:
+                logger.debug("CustomPropertyManager.Add3 failed for %s, falling back to Add2/Set: %s", key, exc)
+        add2 = getattr(cpm, "Add2", None)
+        if callable(add2):
+            add2(key, 30, value)
+        set_fn = getattr(cpm, "Set", None)
+        if callable(set_fn):
+            set_fn(key, value)
+
     def _save_doc_silent(
         self,
         doc,
@@ -1888,32 +2156,53 @@ class SolidWorksEngine:
         required: bool = True,
         label: str = "",
     ) -> bool:
-        """Save doc silently via Extension.SaveAs3 when headless dialog suppression is active, else doc.SaveAs."""
+        """Save doc silently via Extension.SaveAs3/SaveAs2/SaveAs when headless dialog suppression is active, else doc.SaveAs."""
         err_prefix = f"SolidWorks 保存 {label} 失败" if label else "SolidWorks 保存文件失败"
         prev_state = _snapshot_file_state(path)
-        save_as3_err: Optional[object] = None
+        save_ext_err: Optional[Tuple[str, object]] = None
         if self.cfg.sw_headless_mode and self.cfg.sw_suppress_dialogs:
             ext = getattr(doc, "Extension", None)
-            save_as3 = getattr(ext, "SaveAs3", None) if ext is not None else None
-            if callable(save_as3):
-                errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                try:
-                    ok = save_as3(path, 0, _SW_SAVE_AS_OPTIONS_SILENT, None, None, errs, warns)
-                    if ok:
-                        if not required or (os.path.isfile(path) and os.path.getsize(path) > 0):
-                            return True
+            if ext is not None:
+                if self.connected_year is not None and self.connected_year < 2019:
+                    ext_candidates: Tuple[str, ...] = ("SaveAs",)
+                elif self.connected_year is not None and self.connected_year < 2020:
+                    ext_candidates = ("SaveAs2", "SaveAs")
+                else:
+                    ext_candidates = ("SaveAs3", "SaveAs2", "SaveAs")
+
+                for method_name in ext_candidates:
+                    save_fn = getattr(ext, method_name, None)
+                    if not callable(save_fn):
+                        continue
+                    errs = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                    warns = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+                    try:
+                        if method_name == "SaveAs3":
+                            ok = save_fn(path, 0, _SW_SAVE_AS_OPTIONS_SILENT, None, None, errs, warns)
+                        elif method_name == "SaveAs2":
+                            ok = save_fn(path, 0, _SW_SAVE_AS_OPTIONS_SILENT, None, "", False, errs, warns)
+                        else:
+                            ok = save_fn(path, 0, _SW_SAVE_AS_OPTIONS_SILENT, None, errs, warns)
+
+                        if isinstance(ok, bool) and ok:
+                            if not required or (os.path.isfile(path) and os.path.getsize(path) > 0):
+                                return True
+                            if logs is not None:
+                                logs.append(f"{method_name} 返回成功但文件缺失或为空，回退至 SaveAs: {Path(path).name}")
+                            if method_name == "SaveAs3":
+                                break
+                        elif ok is False:
+                            err_val = getattr(errs, "value", errs)
+                            if method_name == "SaveAs3" or save_ext_err is None:
+                                save_ext_err = (method_name, err_val)
+                            if logs is not None:
+                                logs.append(f"{method_name} 返回 False (err={err_val})，回退至 SaveAs: {Path(path).name}")
+                            if method_name == "SaveAs3":
+                                break
+                    except Exception as exc:
+                        logger.debug("%s failed for %s, trying fallback: %s", method_name, path, exc)
                         if logs is not None:
-                            logs.append(f"SaveAs3 返回成功但文件缺失或为空，回退至 SaveAs: {Path(path).name}")
-                    else:
-                        err_val = getattr(errs, "value", errs)
-                        save_as3_err = err_val
-                        if logs is not None:
-                            logs.append(f"SaveAs3 返回 False (err={err_val})，回退至 SaveAs: {Path(path).name}")
-                except Exception as exc:
-                    logger.debug("SaveAs3 failed for %s, falling back to SaveAs: %s", path, exc)
-                    if logs is not None:
-                        logs.append(f"SaveAs3 不可用，回退至 SaveAs ({Path(path).name}): {exc}")
+                            logs.append(f"{method_name} 不可用，回退至 SaveAs ({Path(path).name}): {exc}")
         res = doc.SaveAs(path)
         save_as_rc = res
         if isinstance(res, bool):
@@ -1940,8 +2229,8 @@ class SolidWorksEngine:
             except OSError:
                 lock_exists = False
             detail_parts: List[str] = []
-            if save_as3_err is not None:
-                detail_parts.append(f"SaveAs3 err={save_as3_err}")
+            if save_ext_err is not None:
+                detail_parts.append(f"{save_ext_err[0]} err={save_ext_err[1]}")
             has_int_rc = (not save_ok) and isinstance(save_as_rc, int)
             if not save_ok and not has_int_rc:
                 detail_parts.append(f"SaveAs rc={save_as_rc}")
@@ -1988,41 +2277,85 @@ class SolidWorksEngine:
         self._save_doc_silent(doc, png_path, logs, required=False)
         return png_path
 
+    def _is_template_compatible_with_year(self, path_str: str) -> bool:
+        """Return True when path_str is not a standard ProgramData template newer than connected_year."""
+        if self.connected_year is None:
+            return True
+        tpl_year = solidworks_year_from_template_path(path_str)
+        return tpl_year is None or tpl_year <= self.connected_year
+
     def _resolve_template(
         self,
         configured_path: str,
         role: str,
         logs: Optional[List[str]] = None,
     ) -> str:
-        """Resolve an existing SolidWorks template path with local/COM fallbacks."""
+        """Resolve an existing SolidWorks template path compatible with connected_year."""
         cfg_path = (configured_path or "").strip()
-        if cfg_path and os.path.isfile(cfg_path):
+        cfg_compat = self._is_template_compatible_with_year(cfg_path)
+        if cfg_path and os.path.isfile(cfg_path) and cfg_compat:
             return cfg_path
+        if not cfg_compat and logs is not None:
+            tpl_year = solidworks_year_from_template_path(cfg_path)
+            logs.append(
+                f"[警告] 配置的模板属于 SolidWorks {tpl_year}，高于当前连接的 SolidWorks {self.connected_year}（低版本无法打开高版本模板），正在查找兼容模板: {cfg_path}"
+            )
 
-        detected = detect_solidworks_templates(preferred_year=self.connected_year)
+        try:
+            detected = detect_solidworks_templates(
+                preferred_year=self.connected_year,
+                max_year=self.connected_year,
+            )
+        except TypeError:
+            detected = detect_solidworks_templates(preferred_year=self.connected_year)
         fallback_roles = (role,) if role == "part" else (role, "a4" if role == "a3" else "a3")
         for cand_role in fallback_roles:
             cand = detected.get(cand_role, "")
-            if cand and os.path.isfile(cand):
-                if logs is not None:
-                    logs.append(f"模板路径不存在，已自动切换为本机 SolidWorks 模板: {cand}")
-                return cand
+            if not cand or not os.path.isfile(cand):
+                continue
+            if not self._is_template_compatible_with_year(cand):
+                continue
+            if logs is not None:
+                logs.append(f"模板路径不存在或不兼容，已自动切换为本机 SolidWorks 模板: {cand}")
+            return cand
 
         if self.sw is not None:
             pref_id = _SW_DEFAULT_TEMPLATE_PART if role == "part" else _SW_DEFAULT_TEMPLATE_DRAWING
             try:
                 pref_path = str(self.sw.GetUserPreferenceStringValue(pref_id) or "").strip()
                 if pref_path and os.path.isfile(pref_path):
+                    if self._is_template_compatible_with_year(pref_path):
+                        if logs is not None:
+                            logs.append(f"模板路径不存在或不兼容，已自动切换为 SolidWorks 默认模板: {pref_path}")
+                        return pref_path
                     if logs is not None:
-                        logs.append(f"模板路径不存在，已自动切换为 SolidWorks 默认模板: {pref_path}")
-                    return pref_path
+                        logs.append(
+                            f"[警告] 跳过不兼容的高版本默认模板（SolidWorks {solidworks_year_from_template_path(pref_path)} > {self.connected_year}）: {pref_path}"
+                        )
             except Exception as exc:
                 if logs is not None:
                     logs.append(f"读取 SolidWorks 默认模板首选项失败 (id={pref_id}): {exc}")
 
+            doc_type = 1 if role == "part" else 3
+            try:
+                com_tpl = self.sw.GetDocumentTemplate(doc_type, "", 0, 0.0, 0.0)
+                if isinstance(com_tpl, str) and com_tpl.strip() and os.path.isfile(com_tpl.strip()):
+                    tpl_resolved = com_tpl.strip()
+                    if self._is_template_compatible_with_year(tpl_resolved):
+                        if logs is not None:
+                            logs.append(f"模板路径不存在或不兼容，已通过 GetDocumentTemplate 获取默认模板: {tpl_resolved}")
+                        return tpl_resolved
+                    if logs is not None:
+                        logs.append(
+                            f"[警告] 跳过 GetDocumentTemplate 返回的不兼容高版本模板（SolidWorks {solidworks_year_from_template_path(tpl_resolved)} > {self.connected_year}）: {tpl_resolved}"
+                        )
+            except Exception as exc:
+                if logs is not None:
+                    logs.append(f"调用 SolidWorks GetDocumentTemplate 失败 (type={doc_type}): {exc}")
+
         missing_label = cfg_path or f"(未配置 {role} 模板)"
         raise FileNotFoundError(
-            f"找不到 SolidWorks 模板文件: {missing_label}。"
+            f"找不到兼容的 SolidWorks 模板文件: {missing_label}。"
             "请在【系统设置】中配置有效路径，或点击【自动探测本机模板】。"
         )
 
@@ -2976,7 +3309,7 @@ class SolidWorksEngine:
     ) -> str:
         """
         Import 2D vector entities (SPLINE / LINE / ARC / CIRCLE / LWPOLYLINE / ELLIPSE) from a DXF
-        (or AutoCAD-converted DWG) directly into a native SolidWorks 2025/2026 sketch on `plane` (in meters).
+        (or AutoCAD-converted DWG) directly into a native SolidWorks 2016–2026 sketch on `plane` (in meters).
         Preserves exact NURBS SPLINE curves via `sm.CreateSpline2` with zero popup dialogs!
         """
         import ezdxf
@@ -4230,7 +4563,7 @@ class SolidWorksEngine:
             except Exception as exc:
                 logger.debug("SetUserPreferenceInteger(28, 0, 2) skipped: %s", exc)
             sheet = unwrap(drw.GetCurrentSheet)
-            sh_props = unwrap(sheet.GetProperties2)
+            sh_props = self._get_sheet_properties(sheet)
             sh_w_mm = sh_props[5] * 1000.0
             sh_h_mm = sh_props[6] * 1000.0
             is_landscape_a4 = (not use_a3) and (sh_w_mm >= 250.0)
@@ -4275,7 +4608,7 @@ class SolidWorksEngine:
                 v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.87) / 1000.0, (sh_h_mm * 0.69) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.5, scale_dec * 0.45)
-                    v_iso.SetDisplayMode4(False, 3, False, True, False)
+                    self._set_view_display_mode(v_iso, False, 3, False, True, False)
 
                 _ = unwrap(drw.EditRebuild3)
 
@@ -4366,7 +4699,7 @@ class SolidWorksEngine:
                 v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.37) / 1000.0, (sh_h_mm * 0.42) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.25, scale_dec * 0.75)
-                    v_iso.SetDisplayMode4(False, 3, False, True, False)
+                    self._set_view_display_mode(v_iso, False, 3, False, True, False)
 
                 _ = unwrap(drw.EditRebuild3)
 
@@ -4438,7 +4771,7 @@ class SolidWorksEngine:
                     v_front.UseSheetScale = 1
                     if s.end_bolt_holes or s.radial_holes:
                         try:
-                            v_front.SetDisplayMode4(False, 1, False, True, False)
+                            self._set_view_display_mode(v_front, False, 1, False, True, False)
                         except Exception as exc:
                             logger.debug("v_front hidden lines toggle skipped: %s", exc)
                 _ = unwrap(drw.EditRebuild3)
@@ -4452,7 +4785,7 @@ class SolidWorksEngine:
                 v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.55, scale_dec * 0.55)
-                    v_iso.SetDisplayMode4(False, 3, False, True, False)
+                    self._set_view_display_mode(v_iso, False, 3, False, True, False)
 
                 try:
                     drw.Extension.SetUserPreferenceToggle(29, 0, True)
@@ -4721,7 +5054,7 @@ class SolidWorksEngine:
                 v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.86) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.55, scale_dec * 0.55)
-                    v_iso.SetDisplayMode4(False, 3, False, True, False)
+                    self._set_view_display_mode(v_iso, False, 3, False, True, False)
                 _ = unwrap(drw.EditRebuild3)
 
                 L = bf.total_length_mm
@@ -4895,7 +5228,7 @@ class SolidWorksEngine:
                 v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                 if v_iso:
                     v_iso.ScaleDecimal = min(0.35, scale_dec * 0.75)
-                    v_iso.SetDisplayMode4(False, 3, False, True, False)
+                    self._set_view_display_mode(v_iso, False, 3, False, True, False)
                 _ = unwrap(drw.EditRebuild3)
 
                 if v_front:
@@ -4954,7 +5287,7 @@ class SolidWorksEngine:
                         v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * 0.85) / 1000.0, (sh_h_mm * 0.72) / 1000.0, 0.0)
                         if v_iso:
                             v_iso.ScaleDecimal = min(0.65, scale_dec * 0.65)
-                            v_iso.SetDisplayMode4(False, 3, False, True, False)
+                            self._set_view_display_mode(v_iso, False, 3, False, True, False)
                         _ = unwrap(drw.EditRebuild3)
 
                         disc_od_dim = None
@@ -5040,7 +5373,7 @@ class SolidWorksEngine:
                         v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                         if v_iso:
                             v_iso.ScaleDecimal = min(0.55, scale_dec * 0.55)
-                            v_iso.SetDisplayMode4(False, 3, False, True, False)
+                            self._set_view_display_mode(v_iso, False, 3, False, True, False)
                         _ = unwrap(drw.EditRebuild3)
 
                         shaft_od_dim = None
@@ -5139,7 +5472,7 @@ class SolidWorksEngine:
                             v_right.UseSheetScale = 1
                             tracked_views["right"] = v_right
                             try:
-                                v_right.SetDisplayMode4(False, 1, False, True, False)
+                                self._set_view_display_mode(v_right, False, 1, False, True, False)
                             except Exception as exc:
                                 logger.debug("v_right hidden lines toggle skipped: %s", exc)
                     v_top = None
@@ -5195,20 +5528,20 @@ class SolidWorksEngine:
                                 if v_right:
                                     v_right.UseSheetScale = 1
                                     tracked_views["right"] = v_right
-                                    v_right.SetDisplayMode4(False, 1, False, True, False)
+                                    self._set_view_display_mode(v_right, False, 1, False, True, False)
                                     logs.append("提示：A-A 剖视图未生成，已回退至含隐藏线右视图")
                             except Exception as exc:
                                 logger.debug("Fallback hidden-lines right view skipped: %s", exc)
                         elif v_sec_custom is None and v_right is not None:
                             try:
-                                v_right.SetDisplayMode4(False, 1, False, True, False)
+                                self._set_view_display_mode(v_right, False, 1, False, True, False)
                             except Exception as exc:
                                 logger.debug("Existing v_right hidden-lines toggle skipped: %s", exc)
                     v_sec = v_sec_custom or v_sec
                     v_iso = drw.CreateDrawViewFromModelView3(part_path, view_names["iso"], (sh_w_mm * iso_x_frac) / 1000.0, (sh_h_mm * iso_y_frac) / 1000.0, 0.0)
                     if v_iso:
                         v_iso.ScaleDecimal = min(0.55, scale_dec * 0.75)
-                        v_iso.SetDisplayMode4(False, 3, False, True, False)
+                        self._set_view_display_mode(v_iso, False, 3, False, True, False)
                         tracked_views["iso"] = v_iso
                     _ = unwrap(drw.EditRebuild3)
                     custom_non_rev_outlines["front"] = self._get_view_outline_mm(v_front)
@@ -5742,14 +6075,7 @@ class SolidWorksEngine:
                     _ = unwrap(doc.EditRebuild3)
 
                     # Calculate actual 3D mass
-                    mass_kg = 0.0
-                    try:
-                        mp = unwrap(doc.Extension.CreateMassProperty2)
-                        if mp:
-                            _ = unwrap(mp.Recalculate)
-                            mass_kg = float(mp.Mass)
-                    except Exception as exc:
-                        logger.debug("CreateMassProperty2 failed: %s", exc)
+                    mass_kg = self._compute_doc_mass_kg(doc)
 
                     if mass_kg <= 1e-6:
                         zero_msg = "3D 建模结果实体质量为 0（可能草图未闭合、旋转轴错误或特征创建失败），已中止空零件出图。"
@@ -5773,7 +6099,7 @@ class SolidWorksEngine:
                         "共X张": "1",
                         "版本": "A",
                     }.items():
-                        cpm.Add3(k, 30, sanitize_sw_note_text(str(v)), 1)
+                        self._set_custom_property(cpm, k, sanitize_sw_note_text(str(v)))
 
                     view_names = self._resolve_model_view_names(doc)
 
@@ -6026,13 +6352,7 @@ class SolidWorksEngine:
                     if (not was_already_open) and unconsumed_sketches > 0:
                         self._hide_unconsumed_sketches(doc)
 
-                    try:
-                        mp = unwrap(doc.Extension.CreateMassProperty2)
-                        if mp:
-                            _ = unwrap(mp.Recalculate)
-                            mass_kg = float(mp.Mass)
-                    except Exception as exc:
-                        logger.debug("CreateMassProperty2 skipped in rebuild_drawing_only: %s", exc)
+                    mass_kg = self._compute_doc_mass_kg(doc)
 
                     try:
                         f = unwrap(doc.FirstFeature)

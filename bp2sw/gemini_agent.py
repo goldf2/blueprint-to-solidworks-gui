@@ -69,7 +69,7 @@ BLUEPRINT_SYSTEM_PROMPT = """你是一位精通中国机械制图国家标准（
    - 可选输出 `machining_features` 对象（如 `blank_type`、`gear_teeth`、`gear_module`、`hole_count`、`tapped_count`、`keyway`、`oil_groove`），在同一次识图中记录典型机加工特征（无则返回空或省略）。
 """
 
-CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin32）建模专家。
+CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2016–2026 Python COM（pywin32）建模专家。
 请根据给定的零件结构化规格，编写一段干净、可靠、可直接执行的 Python 代码，在已新建的空白中文 SolidWorks 零件文档 `doc` 中构建准确的 3D 实体。
 
 运行上下文已提供以下变量和辅助函数（不要重新 import 或新建/保存/关闭 doc）：
@@ -79,7 +79,7 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin3
 - `fm`: `doc.FeatureManager`
 - `empty`: `VARIANT(VT_DISPATCH, None)`（已提供 `VARIANT`、`make_variant(vt, val)` 及 `VT_ARRAY`/`VT_DISPATCH`/`VT_R8`/`VT_I4`/`VT_BSTR`/`VT_BYREF` 常量，禁止引用 `win32com`/`pythoncom`）
 - `math`: Python 标准库 `math`
-- `unwrap(v)`: 安全读取 SW 2025/2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
+- `unwrap(v)`: 安全读取 SW 2016–2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
 - `select_plane(doc, ["前视基准面", "Front Plane"])`: 选中基准面（支持 `前视基准面`/`上视基准面`/`右视基准面`）
 - `find_last_sketch(doc)`: 获取特征树中最后一个草图名称
 - `extrude_boss(doc, sk_name, depth_mm, mid_plane=False)`: 拉伸凸台（单位 mm；`mid_plane=False` 沿草图法向 `+Normal` 拉伸）
@@ -87,7 +87,8 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin3
 - `extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False, allow_auto_flip=True)`: 给定深度拉伸切除（单位 mm；SolidWorks 盲孔切除默认沿 `-Normal`，未切入实体时 `allow_auto_flip=True` 会自动翻转方向重试）
 - `revolve_boss(doc, sk_name, angle_deg=360.0)`: 绕草图中心线旋转凸台
 
-CRITICAL SolidWorks 2025/2026 COM 规则：
+CRITICAL SolidWorks 2016–2026 COM 规则：
+0. 跨版本兼容：避免使用仅 SW 2020+/2021+ 可用的 API（如 `CreateMassProperty2`、`SaveAs3`、`SetDisplayMode4`、`FeatureCut4`、`HoleWizard6`），优先使用已提供的辅助函数或 SW 2016+ 通用 API（如 `FeatureExtrusion2`、`FeatureCut3`、`FeatureRevolve2`、`InsertRefPlane`）。
 1. 所有草图绘制坐标单位均为 **米（mm / 1000.0）**！
 2. 严禁直接调用无参 COM 属性加括号（如 `doc.EditRebuild3()` 会报 `'bool' object is not callable`），必须用 `unwrap(doc.EditRebuild3)`！
 3. 草图绘制完必须调用 `sm.InsertSketch(True)` 退出草图，再调用 `extrude_boss` / `revolve_boss` / `extrude_cut_through_all`。
@@ -410,11 +411,11 @@ class GeminiBlueprintAgent:
             else:
                 text_parts.append(
                     f"\n视觉QA复核修正要求：\n{previous_error}\n"
-                    "请结合上述视觉QA复核意见，生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。"
+                    "请结合上述视觉QA复核意见，生成在 SolidWorks 2016–2026 中准确建模的完整 Python 脚本。"
                 )
         else:
             text_parts.append(
-                "\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本，"
+                "\n请生成在 SolidWorks 2016–2026 中准确建模的完整 Python 脚本，"
                 "并同步输出完整的 `drawing_annotations`（覆盖原蓝图全部尺寸/孔标/螺纹/倒角/圆角/PCD/公差）"
                 "与 `drawing_views`（视图与剖视规划）。"
             )

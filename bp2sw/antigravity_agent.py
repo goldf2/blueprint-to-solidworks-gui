@@ -1512,7 +1512,8 @@ class AntigravityCLIAgent:
             )
             vec_block = f"\nCAD 矢量解析摘要：{vector_summary}" if vector_summary.strip() else ""
             prompt = (
-                "你是中文 SolidWorks 2025/2026 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
+                "你是中文 SolidWorks 2016–2026 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
+                "跨版本兼容要求：避免使用仅 SW 2020+/2021+ 可用的 API（如 CreateMassProperty2、SaveAs3、SetDisplayMode4、FeatureCut4、HoleWizard6），优先使用已提供的辅助函数或 SW 2016+ 通用 API（如 FeatureExtrusion2、FeatureCut3、FeatureRevolve2、InsertRefPlane）。\n"
                 "执行环境已提供变量与辅助函数（禁止重新 import 或新建/保存/关闭 doc）：\n"
                 "- sw, doc, sm (=doc.SketchManager, 已设 AddToDB=True), fm (=doc.FeatureManager), math, unwrap\n"
                 "- empty: VARIANT(VT_DISPATCH, None)（已提供 VARIANT、make_variant(vt, val) 及 VT_ARRAY/VT_DISPATCH/VT_R8/VT_I4/VT_BSTR/VT_BYREF 常量；严禁 import 或引用 win32com/pythoncom）\n"

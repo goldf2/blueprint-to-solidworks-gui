@@ -1020,7 +1020,7 @@ class MainWindow(QMainWindow):
             self.sw_worker.task_skipped.connect(self._on_sw_skipped)
         self.sw_worker.task_failed.connect(self._on_sw_failed)
 
-        self.setWindowTitle(f"蓝图转 SolidWorks 智能工作台 v{APP_VERSION} (Antigravity / Gemini + SolidWorks 2025/2026)")
+        self.setWindowTitle(f"蓝图转 SolidWorks 智能工作台 v{APP_VERSION} (Antigravity / Gemini + SolidWorks 2016–2026)")
         self.setAcceptDrops(True)
         self.resize(1540, 920)
         self._build_ui()

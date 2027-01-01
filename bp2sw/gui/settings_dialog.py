@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import sys
 from typing import Optional
 
@@ -48,6 +49,7 @@ from ..config import (
     QA_ACCEPTANCE_MODES,
     SW_EXECUTION_MODES,
     SW_LAUNCH_POLICIES,
+    SW_PREFERRED_VERSIONS,
     AppConfig,
     detect_solidworks_templates,
 )
@@ -60,6 +62,8 @@ from ..openai_agent import CodexCLIAgent
 from ..sw_remote import RemoteSWClient, validate_remote_url
 from .icons import make_icon
 from .styles import THEME_ORDER, THEMES, ThemePalette, get_theme_palette
+
+logger = logging.getLogger(__name__)
 
 
 def _wrap_scroll(page: QWidget) -> QScrollArea:
@@ -485,6 +489,37 @@ class SettingsDialog(QDialog):
         self.cb_sw_execution_mode.setCurrentIndex(m_idx)
         mode_form.addRow("SW 执行模式:", self.cb_sw_execution_mode)
 
+        installed_sw_years: set[int] = set()
+        try:
+            from ..sw_engine import detect_installed_solidworks_versions
+
+            for entry in detect_installed_solidworks_versions():
+                yr = entry.get("year")
+                if isinstance(yr, int):
+                    installed_sw_years.add(yr)
+        except Exception as exc:
+            logger.debug("Failed to detect installed SolidWorks versions: %s", exc)
+
+        self.cb_sw_preferred_version = QComboBox()
+        _configure_wide_combo(self.cb_sw_preferred_version)
+        self._sw_version_keys = list(SW_PREFERRED_VERSIONS.keys())
+        for ver_key in self._sw_version_keys:
+            label = SW_PREFERRED_VERSIONS[ver_key]
+            if ver_key != "auto":
+                try:
+                    if int(ver_key) in installed_sw_years:
+                        label = f"{label} (已安装)"
+                except ValueError:
+                    pass
+            self.cb_sw_preferred_version.addItem(label, ver_key)
+        v_idx = (
+            self._sw_version_keys.index(cfg.sw_preferred_version)
+            if cfg.sw_preferred_version in self._sw_version_keys
+            else 0
+        )
+        self.cb_sw_preferred_version.setCurrentIndex(v_idx)
+        mode_form.addRow("目标 SolidWorks 版本:", self.cb_sw_preferred_version)
+
         if sys.platform != "win32":
             os_mode_hint = QLabel(
                 "提示：当前系统（macOS/Linux）不支持本地 SolidWorks COM 接口。"
@@ -727,7 +762,15 @@ class SettingsDialog(QDialog):
         root.addWidget(buttons)
 
     def _detect_sw_templates(self) -> None:
-        detected = detect_solidworks_templates()
+        selected_ver = str(self.cb_sw_preferred_version.currentData() or "auto").strip().lower()
+        if selected_ver and selected_ver != "auto":
+            try:
+                year_val = int(selected_ver)
+                detected = detect_solidworks_templates(preferred_year=year_val, max_year=year_val)
+            except ValueError:
+                detected = detect_solidworks_templates()
+        else:
+            detected = detect_solidworks_templates()
         mapping = (
             ("part", self.ed_part_tpl, "零件模板"),
             ("a3", self.ed_a3_tpl, "A3 工程图模板"),
@@ -959,6 +1002,7 @@ class SettingsDialog(QDialog):
             resolved_sw_remote_url = ""
 
         self.cfg.sw_execution_mode = selected_sw_mode
+        self.cfg.sw_preferred_version = str(self.cb_sw_preferred_version.currentData() or "auto")
         self.cfg.sw_connect_on_startup = self.chk_sw_connect_on_startup.isChecked()
         self.cfg.sw_remote_url = resolved_sw_remote_url
         self.cfg.sw_remote_token = self.ed_sw_remote_token.text().strip()

@@ -83,6 +83,16 @@ SW_EXECUTION_MODES: Dict[str, str] = {
     "disabled": "仅识图与工艺模式（免 SW / 不连接）",
 }
 
+SW_MIN_SUPPORTED_YEAR: int = 2016
+SW_MAX_SUPPORTED_YEAR: int = 2026
+SW_SUPPORTED_YEARS: Tuple[int, ...] = tuple(
+    range(SW_MAX_SUPPORTED_YEAR, SW_MIN_SUPPORTED_YEAR - 1, -1)
+)
+SW_PREFERRED_VERSIONS: Dict[str, str] = {
+    "auto": "自动检测（优先已运行 / 最新已安装）",
+    **{str(y): f"SolidWorks {y} (v{y - 1992})" for y in SW_SUPPORTED_YEARS},
+}
+
 OUTPUT_LAYOUT_MODES: Dict[str, str] = {
     "centralized": "集中输出目录（按 01_三维模型 / 03_工程图 分类）",
     "sidecar": "原图同名子文件夹（原图旁自动建 <图名>/ 与 .bp2sw.json）",
@@ -150,7 +160,7 @@ DEFAULT_DRAWING_A4_TEMPLATE = r"C:\ProgramData\SolidWorks\SOLIDWORKS 2025\templa
 _SW_REVISION_MAJOR_RE = re.compile(r"^\s*(\d+)(?:\.\d+)*\b")
 _SW_YEAR_DIR_RE = re.compile(r"^solidworks\s+(\d{4})$", re.IGNORECASE)
 _STANDARD_SW_TPL_RE = re.compile(
-    r"(?:^|[\\/])programdata[\\/]+solidworks[\\/]+solidworks\s+\d{4}[\\/]+templates(?:[\\/]|$)",
+    r"(?:^|[\\/])programdata[\\/]+solidworks[\\/]+solidworks\s+(\d{4})[\\/]+templates(?:[\\/]|$)",
     re.IGNORECASE,
 )
 
@@ -176,9 +186,29 @@ def solidworks_year_from_revision(revision: str) -> Optional[int]:
     if not match:
         return None
     major = int(match.group(1))
-    if 25 <= major <= 60:
+    if 24 <= major <= 60:
         return major + 1992
     return None
+
+
+def solidworks_major_from_year(year: int) -> Optional[int]:
+    """Map a SolidWorks release year (2016..2052) to COM major version (24..60)."""
+    if isinstance(year, bool) or not isinstance(year, int):
+        return None
+    if SW_MIN_SUPPORTED_YEAR <= year <= 2052:
+        return year - 1992
+    return None
+
+
+def solidworks_year_from_template_path(path_str: str) -> Optional[int]:
+    """Extract release year from a standard ProgramData SolidWorks template path, else None."""
+    cleaned = (path_str or "").strip()
+    if not cleaned:
+        return None
+    match = _STANDARD_SW_TPL_RE.search(cleaned)
+    if not match:
+        return None
+    return int(match.group(1))
 
 
 def is_standard_sw_template_path(path_str: str) -> bool:
@@ -201,6 +231,7 @@ def _pick_template(files: List[Path], patterns: Tuple[str, ...]) -> Optional[Pat
 def detect_solidworks_templates(
     preferred_year: Optional[int] = None,
     program_data_dir: Optional[Path] = None,
+    max_year: Optional[int] = None,
 ) -> Dict[str, str]:
     """Scan ProgramData\\SOLIDWORKS\\SOLIDWORKS <YYYY>\\templates for local template files."""
     base_pd = (
@@ -220,9 +251,12 @@ def detect_solidworks_templates(
         m = _SW_YEAR_DIR_RE.match(child.name)
         if not m:
             continue
+        year_val = int(m.group(1))
+        if max_year is not None and year_val > max_year:
+            continue
         tpl_dir = child / "templates"
         if tpl_dir.is_dir():
-            version_dirs.append((int(m.group(1)), tpl_dir))
+            version_dirs.append((year_val, tpl_dir))
 
     version_dirs.sort(key=lambda item: item[0], reverse=True)
     if preferred_year is not None:
@@ -322,6 +356,7 @@ class AppConfig:
     export_progress_xlsx: bool = True
 
     sw_execution_mode: str = ""
+    sw_preferred_version: str = "auto"
     sw_connect_on_startup: bool = False
     sw_remote_url: str = ""
     sw_remote_token: str = ""
@@ -366,6 +401,8 @@ class AppConfig:
         self.sw_remote_url = str(self.sw_remote_url or "").strip().rstrip("/")
         if self.sw_execution_mode not in SW_EXECUTION_MODES:
             self.sw_execution_mode = default_sw_execution_mode(self.sw_remote_url)
+        pref_ver = str(self.sw_preferred_version or "").strip().lower()
+        self.sw_preferred_version = pref_ver if pref_ver in SW_PREFERRED_VERSIONS else "auto"
         self.sw_connect_on_startup = bool(self.sw_connect_on_startup)
         self.sw_remote_token = str(self.sw_remote_token or "").strip()
         if self.sw_launch_policy not in SW_LAUNCH_POLICIES:

@@ -273,7 +273,8 @@ def build_script_patch_prompt(
     )
 
     return (
-        "你是中文 SolidWorks 2025/2026 Python COM 局部增量修补专家。\n"
+        "你是中文 SolidWorks 2016–2026 Python COM 局部增量修补专家。\n"
+        "跨版本兼容要求：避免使用仅 SW 2020+/2021+ 可用的 API（如 CreateMassProperty2、SaveAs3、SetDisplayMode4、FeatureCut4、HoleWizard6），优先使用已提供的辅助函数或 SW 2016+ 通用 API（如 FeatureExtrusion2、FeatureCut3、FeatureRevolve2、InsertRefPlane）。\n"
         "现有 `base_script` 已经成功构建了零件主体，请**冻结并保留所有已验证正常工作的特征**，严禁无故重写或删除已有主体代码。\n"
         "请严格输出符合 `ScriptPatchResponse` JSON Schema 的最小外科式补丁：\n"
         "1. **优先使用 `mode='append'`**：仅在 `append_code` 中编写缺失特征（如漏画的孔、槽、倒角、凸台、筋板）追加到脚本末尾；"

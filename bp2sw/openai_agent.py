@@ -383,11 +383,12 @@ def _build_script_user_prompt(
         else:
             text_parts.append(
                 f"\n视觉QA复核修正要求：\n{previous_error}\n"
-                "请结合上述视觉QA复核意见，生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。"
+                "请结合上述视觉QA复核意见，生成在 SolidWorks 2016–2026 中准确建模的完整 Python 脚本。"
             )
     else:
         text_parts.append(
-            "\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本，"
+            "\n请生成在 SolidWorks 2016–2026 中准确建模的完整 Python 脚本，"
+            "避免使用仅 SW 2020+/2021+ 可用的 API（如 `CreateMassProperty2`、`SaveAs3`、`SetDisplayMode4`、`FeatureCut4`、`HoleWizard6`），优先使用已提供的辅助函数或 SW 2016+ 通用 API（如 `FeatureExtrusion2`、`FeatureCut3`、`FeatureRevolve2`、`InsertRefPlane`）；"
             "注意 `extrude_boss(..., mid_plane=False)` 沿 `+Normal` 而盲孔切除默认沿 `-Normal`，"
             "通孔/通窗优先使用 `extrude_cut_through_all`，`extrude_cut_blind` 已内置 `allow_auto_flip=True` 自动翻转重试；"
             "并同步输出完整的 `drawing_annotations`（匹配原蓝图标注总数）与 `drawing_views`。"
