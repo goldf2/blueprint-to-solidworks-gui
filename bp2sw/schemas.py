@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -473,6 +473,33 @@ def format_non_part_skip_reason(spec: BlueprintSpec) -> str:
 
 
 _VALID_QA_ISSUE_CATEGORIES = frozenset({"geometry_3d", "drawing_2d", "title_block", ""})
+_VALID_DEFECT_TYPES = frozenset(
+    {"missing_feature", "wrong_dimension", "missing_annotation", "layout_overlap", ""}
+)
+
+
+def _coerce_norm_bbox(val: object) -> Optional[List[int]]:
+    """Coerce an untrusted normalized bbox [y1, x1, y2, x2] in [0, 1000], or None if invalid/degenerate."""
+    if val is None or val == "" or val == []:
+        return None
+    if not isinstance(val, (list, tuple)) or len(val) != 4:
+        return None
+    coords: List[int] = []
+    for elem in val:
+        if isinstance(elem, bool) or not isinstance(elem, (int, float)):
+            return None
+        f = float(elem)
+        if not math.isfinite(f):
+            return None
+        coords.append(max(0, min(1000, int(round(f)))))
+    y1, x1, y2, x2 = coords
+    if y1 > y2:
+        y1, y2 = y2, y1
+    if x1 > x2:
+        x1, x2 = x2, x1
+    if (y2 - y1) < 5 or (x2 - x1) < 5:
+        return None
+    return [y1, x1, y2, x2]
 
 
 def _coerce_optional_score(val: object) -> Optional[int]:
@@ -531,6 +558,22 @@ class QAIssue(BaseModel):
         default="",
         description="Optional defect category: 'geometry_3d', 'drawing_2d', 'title_block', or ''.",
     )
+    bbox_orig: Optional[List[int]] = Field(
+        default=None,
+        description="原蓝图（扶正后完整图）缺陷区域归一化坐标 [y1, x1, y2, x2] (0-1000)",
+    )
+    bbox_gen: Optional[List[int]] = Field(
+        default=None,
+        description="SW 生成工程图/预览对应缺陷区域归一化坐标 [y1, x1, y2, x2] (0-1000)",
+    )
+    defect_type: str = Field(
+        default="",
+        description="缺陷类型: 'missing_feature' | 'wrong_dimension' | 'missing_annotation' | 'layout_overlap' | ''",
+    )
+    source: str = Field(
+        default="ai",
+        description="标记来源: 'ai' | 'manual'",
+    )
 
     @field_validator("category", mode="before")
     @classmethod
@@ -547,6 +590,76 @@ class QAIssue(BaseModel):
         if any(k in cleaned for k in ("2d", "draw", "dim", "annot", "工程图", "标注")):
             return "drawing_2d"
         return ""
+
+    @field_validator("bbox_orig", "bbox_gen", mode="before")
+    @classmethod
+    def _validate_bbox(cls, v: object) -> Optional[List[int]]:
+        return _coerce_norm_bbox(v)
+
+    @field_validator("defect_type", mode="before")
+    @classmethod
+    def _validate_defect_type(cls, v: object) -> str:
+        if not isinstance(v, str):
+            return ""
+        cleaned = v.strip().lower()
+        if cleaned in _VALID_DEFECT_TYPES:
+            return cleaned
+        if any(k in cleaned for k in ("漏特征", "缺失", "少孔", "漏槽", "倒角", "missing_feature", "missing_feat")):
+            return "missing_feature"
+        if any(k in cleaned for k in ("漏标", "标注", "missing_annot", "annot")):
+            return "missing_annotation"
+        if any(k in cleaned for k in ("重叠", "遮挡", "越界", "overlap")):
+            return "layout_overlap"
+        if any(k in cleaned for k in ("尺寸", "直径", "长度", "公差", "wrong_dim", "dim")):
+            return "wrong_dimension"
+        return ""
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def _validate_source(cls, v: object) -> str:
+        if isinstance(v, str):
+            low = v.strip().lower()
+            if "manual" in low or "人工" in low:
+                return "manual"
+        return "ai"
+
+
+def format_qa_issues_for_patch(issues: Sequence[QAIssue]) -> str:
+    """Format numbered QAIssue items for surgical incremental script patching."""
+    sev_map = {"critical": "严重", "warning": "警告", "info": "提示"}
+    cat_map = {
+        "geometry_3d": "3D几何",
+        "drawing_2d": "2D工程图",
+        "title_block": "标题栏",
+        "": "综合",
+    }
+    type_map = {
+        "missing_feature": "漏特征",
+        "wrong_dimension": "尺寸错误",
+        "missing_annotation": "漏标",
+        "layout_overlap": "重叠",
+    }
+    lines: List[str] = []
+    for idx, iss in enumerate(issues, start=1):
+        tags: List[str] = [
+            sev_map.get(iss.severity, iss.severity),
+            cat_map.get(iss.category, "综合"),
+        ]
+        if iss.defect_type and iss.defect_type in type_map:
+            tags.append(type_map[iss.defect_type])
+        if iss.source == "manual":
+            tags.append("人工")
+        desc = (iss.description or "").strip() or "需按红框区域复核并补修"
+        bbox_txt = ""
+        if iss.bbox_orig is not None:
+            y1, x1, y2, x2 = iss.bbox_orig
+            bbox_txt = f" (原图框 [{y1},{x1},{y2},{x2}])"
+        fix = (iss.suggested_fix or "").strip()
+        line = f"#{idx} [{'|'.join(tags)}] {desc}{bbox_txt}"
+        if fix:
+            line += f" -> 建议：{fix}"
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 class QAReport(BaseModel):
@@ -713,6 +826,53 @@ class CustomScriptResponse(BaseModel):
     @field_validator("drawing_views", mode="before")
     @classmethod
     def _validate_script_drawing_views(cls, v: object) -> Optional[DrawingViewPlan]:
+        return _coerce_drawing_views(v)
+
+
+class ScriptEditOp(BaseModel):
+    """Single exact search-and-replace patch operation against the existing base script."""
+
+    search: str = Field(description="原脚本中必须唯一精确匹配的代码片段。")
+    replace: str = Field(description="替换后的代码片段。")
+
+
+class ScriptPatchResponse(BaseModel):
+    """Structured response for surgical incremental SolidWorks script patching."""
+
+    explanation: str = Field(description="简短中文说明本次局部补丁修改内容。")
+    mode: Literal["append", "edit", "full"] = Field(
+        default="append",
+        description="补丁模式：优先 'append'（末尾追加缺失特征），局部改尺寸用 'edit'，仅当无法局部修补时用 'full'。",
+    )
+    append_code: str = Field(
+        default="",
+        description="mode='append' 或 'edit' 时需追加在脚本末尾的纯 Python 代码（不含 markdown 围栏）。",
+    )
+    edits: List[ScriptEditOp] = Field(
+        default_factory=list,
+        description="mode='edit' 时的精确唯一查找替换操作列表。",
+    )
+    full_python_code: str = Field(
+        default="",
+        description="仅在 mode='full' 时提供的完整可执行 Python 代码（不含 markdown 围栏）。",
+    )
+    add_drawing_annotations: List[DrawingDimensionItem] = Field(
+        default_factory=list,
+        description="需新增补充到 2D 工程图的漏标尺寸/孔标/倒角/公差条目。",
+    )
+    drawing_views: Optional[DrawingViewPlan] = Field(
+        default=None,
+        description="如需调整 2D 视图或剖视规划时填写。",
+    )
+
+    @field_validator("add_drawing_annotations", mode="before")
+    @classmethod
+    def _validate_patch_drawing_annotations(cls, v: object) -> List[DrawingDimensionItem]:
+        return _coerce_drawing_annotations(v)
+
+    @field_validator("drawing_views", mode="before")
+    @classmethod
+    def _validate_patch_drawing_views(cls, v: object) -> Optional[DrawingViewPlan]:
         return _coerce_drawing_views(v)
 
 

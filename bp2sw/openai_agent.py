@@ -55,10 +55,12 @@ from .image_utils import (
     save_oriented_copy,
     save_part_region_crop,
 )
+from .defect_patch import build_script_patch_prompt
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
     QAReport,
+    ScriptPatchResponse,
     TokenUsageStats,
     coerce_non_neg_float,
     coerce_non_neg_int,
@@ -435,6 +437,9 @@ def _build_qa_composite_prompt(
         "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+        "\n对于每条 `critical` 或 `warning` 缺陷，请同时填写 `defect_type`（`missing_feature` / `wrong_dimension` / `missing_annotation` / `layout_overlap`）。"
+        "\n由于当前为多宫格拼接图回退模式（整图坐标不对应单一扶正原图/工程图坐标系），"
+        "请将 `bbox_orig` 与 `bbox_gen` 留空（`null`），切勿填写面板局部坐标（独立多图模式将自动提供精确框选定位）。"
         + qa_ctx_block
     )
     return prompt + _schema_instruction(QAReport)
@@ -483,6 +488,10 @@ def _build_qa_multi_image_prompt(
         "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+        "\n对于每条 `critical` 或 `warning` 缺陷，请同时填写："
+        "`defect_type`（`missing_feature` / `wrong_dimension` / `missing_annotation` / `layout_overlap`），"
+        "`bbox_orig`（严格基于【图片1：扶正后完整原始蓝图】的缺陷区域归一化坐标 `[y1, x1, y2, x2]`，范围 0-1000，切勿使用放大裁剪图坐标），"
+        "以及 `bbox_gen`（如缺陷在 SW 生成工程图中可见，给出其归一化坐标 `[y1, x1, y2, x2]`，范围 0-1000）。"
         + qa_ctx_block
     )
     return prompt + _schema_instruction(QAReport)
@@ -865,6 +874,72 @@ class OpenAICompatibleAgent:
             cancel_event=cancel_event,
         )
         return CustomScriptResponse.model_validate(data)
+
+    def patch_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        base_script: str,
+        defect_instructions: str,
+        *,
+        overview_image_path: str = "",
+        crop_image_paths: Sequence[str] = (),
+        crop_labels: Sequence[str] = (),
+        source_dxf_path: str = "",
+        vector_summary: str = "",
+        previous_patch_error: str = "",
+        progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> ScriptPatchResponse:
+        self._check_cancelled(cancel_event)
+        if progress_cb:
+            progress_cb("生成局部增量补丁脚本中...")
+
+        raw_model = self._model_for_script()
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "openai_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_patch_error or defect_instructions,
+                previous_code=base_script,
+                image_path=overview_image_path or "",
+            )
+            model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            model = raw_model
+
+        image_pairs: List[Tuple[str, str]] = []
+        has_overview = False
+        if overview_image_path and os.path.isfile(overview_image_path):
+            image_pairs.append(image_to_base64_png(overview_image_path, rotation_cw_deg=0, max_side=1600))
+            has_overview = True
+        used_labels: List[str] = []
+        for idx, cp in enumerate(crop_image_paths):
+            if cp and os.path.isfile(cp):
+                image_pairs.append(image_to_base64_png(cp, rotation_cw_deg=0, max_side=1200))
+                used_labels.append(crop_labels[idx] if idx < len(crop_labels) else f"局部图#{idx + 1}")
+
+        user_prompt = build_script_patch_prompt(
+            spec=spec,
+            base_script=base_script,
+            defect_instructions=defect_instructions,
+            has_overview=has_overview,
+            crop_labels=used_labels,
+            source_dxf_path=source_dxf_path,
+            vector_summary=vector_summary,
+            previous_patch_error=previous_patch_error,
+        ) + _schema_instruction(ScriptPatchResponse)
+        data = self._post_chat_json(
+            model=model,
+            system_prompt=CUSTOM_SCRIPT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            image_pairs=image_pairs,
+            cancel_event=cancel_event,
+        )
+        return ScriptPatchResponse.model_validate(data)
 
     def qa_compare_drawing(
         self,
@@ -1697,6 +1772,85 @@ class CodexCLIAgent:
                 timeout_floor_s=timeout_floor_s,
             )
             return CustomScriptResponse.model_validate(data)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def patch_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        base_script: str,
+        defect_instructions: str,
+        *,
+        overview_image_path: str = "",
+        crop_image_paths: Sequence[str] = (),
+        crop_labels: Sequence[str] = (),
+        source_dxf_path: str = "",
+        vector_summary: str = "",
+        previous_patch_error: str = "",
+        progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> ScriptPatchResponse:
+        if self._is_cancelled(cancel_event):
+            raise RuntimeError("任务已被用户取消。")
+        if progress_cb:
+            progress_cb("生成局部增量补丁脚本中...")
+
+        raw_model = self._model_for_script()
+        timeout_floor_s = 0
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "codex_cli",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_patch_error or defect_instructions,
+                previous_code=base_script,
+                image_path=overview_image_path or "",
+            )
+            model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            model = raw_model
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="bp2sw_codex_patch_"))
+        try:
+            imgs: List[str] = []
+            has_overview = False
+            if overview_image_path and os.path.isfile(overview_image_path):
+                imgs.append(overview_image_path)
+                has_overview = True
+            used_labels: List[str] = []
+            for idx, cp in enumerate(crop_image_paths):
+                if cp and os.path.isfile(cp):
+                    imgs.append(cp)
+                    used_labels.append(crop_labels[idx] if idx < len(crop_labels) else f"局部图#{idx + 1}")
+
+            user_prompt = build_script_patch_prompt(
+                spec=spec,
+                base_script=base_script,
+                defect_instructions=defect_instructions,
+                has_overview=has_overview,
+                crop_labels=used_labels,
+                source_dxf_path=source_dxf_path,
+                vector_summary=vector_summary,
+                previous_patch_error=previous_patch_error,
+            ) + _schema_instruction(ScriptPatchResponse)
+            full_prompt = (
+                f"{CUSTOM_SCRIPT_SYSTEM_PROMPT}\n\n"
+                "【只读执行约束】请直接输出严格符合 JSON Schema 的纯 JSON，不要运行任何命令或读写额外文件。\n\n"
+                f"{user_prompt}"
+            )
+            data = self._run_codex(
+                prompt=full_prompt,
+                image_paths=imgs,
+                model_name=model,
+                work_dir=tmp_dir,
+                cancel_event=cancel_event,
+                timeout_floor_s=timeout_floor_s,
+            )
+            return ScriptPatchResponse.model_validate(data)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

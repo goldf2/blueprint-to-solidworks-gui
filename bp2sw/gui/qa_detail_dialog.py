@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import html
+import json
 import math
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import shiboken6
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtGui import QBrush, QColor, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -28,10 +32,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..image_utils import load_oriented_pil_image
 from ..quality_score import QualityScoreResult, compute_task_quality_score, parse_task_qa_issues
 from ..schemas import QAIssue, TaskRecord, is_task_non_part
 from .icons import make_icon
-from .image_viewer import ImageViewerWidget
+from .image_viewer import DefectMarker, ImageViewerWidget, pil_to_qpixmap
 from .styles import ThemePalette, get_theme_palette
 
 _SEVERITY_LABELS: Dict[str, str] = {
@@ -46,6 +51,204 @@ _CATEGORY_LABELS: Dict[str, str] = {
     "title_block": "标题栏",
     "": "综合",
 }
+
+_DEFECT_TYPE_LABELS: Dict[str, str] = {
+    "missing_feature": "漏特征",
+    "wrong_dimension": "尺寸错误",
+    "missing_annotation": "漏标",
+    "layout_overlap": "重叠",
+    "": "",
+}
+
+
+def build_defect_markers(
+    issues: Sequence[QAIssue],
+) -> Tuple[List[DefectMarker], List[DefectMarker]]:
+    """Build (orig_markers, gen_markers) with 1-based defect indices matching issue lists."""
+    orig_markers: List[DefectMarker] = []
+    gen_markers: List[DefectMarker] = []
+    for idx, iss in enumerate(issues, start=1):
+        tag_parts = [_CATEGORY_LABELS.get(iss.category, "综合")]
+        dt = _DEFECT_TYPE_LABELS.get(iss.defect_type, "")
+        if dt:
+            tag_parts.append(dt)
+        if iss.source == "manual":
+            tag_parts.append("手")
+        lbl = f"#{idx} [{'/'.join(tag_parts)}] {(iss.description or '').strip()[:48]}"
+        if iss.bbox_orig is not None and len(iss.bbox_orig) == 4:
+            orig_markers.append(
+                DefectMarker(
+                    index=idx,
+                    bbox=(iss.bbox_orig[0], iss.bbox_orig[1], iss.bbox_orig[2], iss.bbox_orig[3]),
+                    label=lbl,
+                    severity=iss.severity,
+                    source=iss.source,
+                )
+            )
+        if iss.bbox_gen is not None and len(iss.bbox_gen) == 4:
+            gen_markers.append(
+                DefectMarker(
+                    index=idx,
+                    bbox=(iss.bbox_gen[0], iss.bbox_gen[1], iss.bbox_gen[2], iss.bbox_gen[3]),
+                    label=lbl,
+                    severity=iss.severity,
+                    source=iss.source,
+                )
+            )
+    return orig_markers, gen_markers
+
+
+class ManualDefectDialog(QDialog):
+    """Popup dialog to annotate a manually drawn red-box defect region."""
+
+    def __init__(
+        self,
+        image_path: str,
+        rotation_deg: int,
+        bbox_orig: Tuple[int, int, int, int],
+        *,
+        palette: Optional[ThemePalette] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._palette = palette or get_theme_palette("dark_cad")
+        self.bbox_orig: List[int] = [int(c) for c in bbox_orig]
+        self.action: str = ""
+        self.created_issue: Optional[QAIssue] = None
+
+        self.setWindowTitle("标注手动缺陷区域")
+        self.setMinimumWidth(460)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # Cropped preview thumbnail
+        lbl_thumb = QLabel(self)
+        lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_thumb.setFixedHeight(150)
+        lbl_thumb.setStyleSheet(
+            f"background-color: {self._palette.canvas_bg}; border: 1px solid {self._palette.border}; border-radius: 6px;"
+        )
+        pm = self._render_crop_preview(image_path, rotation_deg, self.bbox_orig)
+        if pm is not None and not pm.isNull():
+            lbl_thumb.setPixmap(
+                pm.scaled(
+                    420,
+                    142,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            lbl_thumb.setText(f"区域坐标 [{self.bbox_orig[0]}, {self.bbox_orig[1]}, {self.bbox_orig[2]}, {self.bbox_orig[3]}]")
+        root.addWidget(lbl_thumb)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.cmb_defect_type = QComboBox(self)
+        self.cmb_defect_type.addItem("漏特征（补孔/槽/倒角/凸台）", "missing_feature")
+        self.cmb_defect_type.addItem("尺寸错误（修改数值/位置）", "wrong_dimension")
+        self.cmb_defect_type.addItem("漏标 2D 尺寸", "missing_annotation")
+        form.addRow("缺陷类型：", self.cmb_defect_type)
+
+        self.cmb_category = QComboBox(self)
+        self.cmb_category.addItem("3D 几何", "geometry_3d")
+        self.cmb_category.addItem("2D 工程图", "drawing_2d")
+        form.addRow("所属分类：", self.cmb_category)
+
+        self.cmb_defect_type.currentIndexChanged.connect(self._sync_category_default)
+
+        self.ed_description = QLineEdit(self)
+        self.ed_description.setPlaceholderText("例如：此处漏了 2×Ø6.5 通孔，或将台阶直径改为 Ø24")
+        form.addRow("缺陷说明：", self.ed_description)
+
+        self.ed_suggested_fix = QLineEdit(self)
+        self.ed_suggested_fix.setPlaceholderText("可选：补充具体加工尺寸或修改要求")
+        form.addRow("修复建议：", self.ed_suggested_fix)
+        root.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_save = QPushButton("保存标记", self)
+        self.btn_save.clicked.connect(lambda: self._submit("save"))
+        self.btn_save_and_patch = QPushButton("保存并立即局部补修", self)
+        self.btn_save_and_patch.setObjectName("primaryBtn")
+        self.btn_save_and_patch.clicked.connect(lambda: self._submit("save_and_patch"))
+        self.btn_cancel = QPushButton("取消", self)
+        self.btn_cancel.clicked.connect(self.reject)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_save)
+        btn_row.addWidget(self.btn_save_and_patch)
+        root.addLayout(btn_row)
+
+    def _sync_category_default(self) -> None:
+        dt = str(self.cmb_defect_type.currentData() or "")
+        if dt == "missing_annotation":
+            idx = self.cmb_category.findData("drawing_2d")
+            if idx >= 0:
+                self.cmb_category.setCurrentIndex(idx)
+        else:
+            idx = self.cmb_category.findData("geometry_3d")
+            if idx >= 0:
+                self.cmb_category.setCurrentIndex(idx)
+
+    @staticmethod
+    def _render_crop_preview(
+        image_path: str,
+        rotation_deg: int,
+        bbox_orig: Sequence[int],
+    ) -> Optional[QPixmap]:
+        if not image_path or not os.path.isfile(image_path):
+            return None
+        try:
+            img = load_oriented_pil_image(image_path, rotation_deg, max_side=2400)
+            try:
+                w, h = img.size
+                y1n, x1n, y2n, x2n = bbox_orig
+                px1 = int(round(x1n / 1000.0 * w))
+                py1 = int(round(y1n / 1000.0 * h))
+                px2 = int(round(x2n / 1000.0 * w))
+                py2 = int(round(y2n / 1000.0 * h))
+                pad_x = max(16, int(round((px2 - px1) * 0.12)))
+                pad_y = max(16, int(round((py2 - py1) * 0.12)))
+                cx1 = max(0, px1 - pad_x)
+                cy1 = max(0, py1 - pad_y)
+                cx2 = min(w, px2 + pad_x)
+                cy2 = min(h, py2 + pad_y)
+                if cx2 <= cx1 or cy2 <= cy1:
+                    return None
+                crop = img.crop((cx1, cy1, cx2, cy2))
+                try:
+                    return pil_to_qpixmap(crop)
+                finally:
+                    crop.close()
+            finally:
+                img.close()
+        except Exception:
+            return None
+
+    def _submit(self, action: str) -> None:
+        dtype = str(self.cmb_defect_type.currentData() or "missing_feature")
+        cat = str(self.cmb_category.currentData() or "geometry_3d")
+        desc = self.ed_description.text().strip()
+        if not desc:
+            type_name = _DEFECT_TYPE_LABELS.get(dtype, "缺陷")
+            desc = f"人工框选：{type_name}"
+        fix = self.ed_suggested_fix.text().strip()
+        self.created_issue = QAIssue(
+            severity="critical",
+            description=desc,
+            suggested_fix=fix,
+            category=cat,
+            bbox_orig=list(self.bbox_orig),
+            defect_type=dtype,
+            source="manual",
+        )
+        self.action = action
+        self.accept()
 
 
 def _tier_colors(tier: str, pal: ThemePalette) -> Tuple[str, str, str]:
@@ -112,6 +315,7 @@ class QADetailDialog(QDialog):
         self.task: TaskRecord = task
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self.selected_action: str = ""
+        self.manual_issues_modified: bool = False
         self.score_result: QualityScoreResult = compute_task_quality_score(task)
         self.issues: List[QAIssue] = parse_task_qa_issues(task)
         self.kpi_cards: Dict[str, QFrame] = {}
@@ -183,7 +387,13 @@ class QADetailDialog(QDialog):
         self.kpi_cards[key] = card
         return card
 
-    def _make_viewer_panel(self, title: str, empty_hint: str) -> Tuple[QFrame, ImageViewerWidget]:
+    def _make_viewer_panel(
+        self,
+        title: str,
+        empty_hint: str,
+        *,
+        allow_draw_box: bool = False,
+    ) -> Tuple[QFrame, ImageViewerWidget]:
         pal = self._palette
         frame = QFrame(self)
         frame.setStyleSheet(
@@ -204,6 +414,7 @@ class QADetailDialog(QDialog):
             allow_rotate=False,
             empty_hint=empty_hint,
             palette=pal,
+            allow_draw_box=allow_draw_box,
             parent=frame,
         )
         v.addWidget(viewer, stretch=1)
@@ -338,7 +549,9 @@ class QADetailDialog(QDialog):
 
         # ---- 2. Visual Comparison Splitter (3 side-by-side async ImageViewerWidgets) ----
         self.preview_splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        p_orig, self.viewer_orig = self._make_viewer_panel("原始蓝图", "无原始蓝图图像")
+        p_orig, self.viewer_orig = self._make_viewer_panel(
+            "原始蓝图（可框选缺陷）", "无原始蓝图图像", allow_draw_box=True
+        )
         p_3d, self.viewer_3d = self._make_viewer_panel("SW 3D 模型预览", "尚未生成 3D 预览")
         p_drw, self.viewer_drw = self._make_viewer_panel("SW 2D 工程图预览", "尚未生成工程图预览")
         self.preview_splitter.addWidget(p_orig)
@@ -352,6 +565,9 @@ class QADetailDialog(QDialog):
         self.viewer_orig.set_image_async(t.image_path, t.rotation_deg)
         self.viewer_3d.set_image_async(t.preview_3d_path, 0)
         self.viewer_drw.set_image_async(t.preview_drw_path, 0)
+        self.viewer_orig.box_drawn.connect(self._on_manual_box_drawn)
+        self.viewer_orig.marker_clicked.connect(self._on_viewer_marker_clicked)
+        self.viewer_drw.marker_clicked.connect(self._on_viewer_marker_clicked)
 
         # ---- 3. Bottom QTabWidget ----
         self.detail_tabs = QTabWidget(self)
@@ -383,31 +599,8 @@ class QADetailDialog(QDialog):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
 
-        for r_idx, iss in enumerate(self.issues):
-            sev_txt = _SEVERITY_LABELS.get(iss.severity, iss.severity)
-            it_sev = QTableWidgetItem(sev_txt)
-            it_sev.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if iss.severity == "critical":
-                it_sev.setBackground(QBrush(QColor(pal.badge_err_bg)))
-                it_sev.setForeground(QBrush(QColor(pal.badge_err_fg)))
-            elif iss.severity == "warning":
-                it_sev.setBackground(QBrush(QColor(pal.badge_warn_bg)))
-                it_sev.setForeground(QBrush(QColor(pal.badge_warn_fg)))
-            else:
-                it_sev.setBackground(QBrush(QColor(pal.badge_run_bg)))
-                it_sev.setForeground(QBrush(QColor(pal.badge_run_fg)))
-
-            cat_label = _CATEGORY_LABELS.get(iss.category, "综合")
-            it_cat = QTableWidgetItem(cat_label)
-            it_cat.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-            it_desc = QTableWidgetItem(iss.description or "-")
-            it_fix = QTableWidgetItem(iss.suggested_fix or "-")
-
-            self.tbl_issues.setItem(r_idx, 0, it_sev)
-            self.tbl_issues.setItem(r_idx, 1, it_cat)
-            self.tbl_issues.setItem(r_idx, 2, it_desc)
-            self.tbl_issues.setItem(r_idx, 3, it_fix)
+        self._populate_issues_and_markers()
+        self.tbl_issues.cellClicked.connect(self._on_issue_row_clicked)
 
         v_iss.addWidget(self.tbl_issues, stretch=1)
         self.detail_tabs.addTab(tab_issues, f"缺陷与修改建议 ({len(self.issues)})")
@@ -451,10 +644,21 @@ class QADetailDialog(QDialog):
         self.btn_run_qa.setEnabled(can_run_qa)
         self.btn_run_qa.clicked.connect(lambda: self._choose_action("run_qa"))
 
+        can_patch = (not is_np) and has_spec and (
+            bool((t.custom_script or "").strip())
+            or (bool(t.part_path) and os.path.isfile(t.part_path))
+        )
+        self.btn_patch_3d = QPushButton("局部增量补修", self)
+        self.btn_patch_3d.setObjectName("primaryBtn")
+        self.btn_patch_3d.setIconSize(QSize(14, 14))
+        self.btn_patch_3d.setIcon(make_icon("crosshair", "#ffffff", disabled_color=pal.text_disabled, size=14))
+        self.btn_patch_3d.setEnabled(can_patch)
+        self.btn_patch_3d.setToolTip("冻结正常特征，仅针对缺陷红框生成并应用局部补丁（失败自动回滚）")
+        self.btn_patch_3d.clicked.connect(lambda: self._choose_action("patch_3d"))
+
         self.btn_rework_3d = QPushButton("重建 3D 返工", self)
-        self.btn_rework_3d.setObjectName("primaryBtn")
         self.btn_rework_3d.setIconSize(QSize(14, 14))
-        self.btn_rework_3d.setIcon(make_icon("cube", "#ffffff", disabled_color=pal.text_disabled, size=14))
+        self.btn_rework_3d.setIcon(make_icon("cube", pal.text_secondary, disabled_color=pal.text_disabled, size=14))
         self.btn_rework_3d.setEnabled((not is_np) and has_spec)
         self.btn_rework_3d.clicked.connect(lambda: self._choose_action("rework_3d"))
 
@@ -480,6 +684,7 @@ class QADetailDialog(QDialog):
         self.btn_close.clicked.connect(self.reject)
 
         btn_row.addWidget(self.btn_run_qa)
+        btn_row.addWidget(self.btn_patch_3d)
         btn_row.addWidget(self.btn_rework_3d)
         btn_row.addWidget(self.btn_reannotate_2d)
         btn_row.addWidget(self.btn_mark_pass)
@@ -505,6 +710,88 @@ class QADetailDialog(QDialog):
         if qr.score == 0:
             return "SolidWorks 建模失败，请检查规格参数或脚本错误。"
         return "暂无视觉质检缺陷记录。"
+
+    def _populate_issues_and_markers(self) -> None:
+        pal = self._palette
+        self.tbl_issues.setRowCount(len(self.issues))
+        for r_idx, iss in enumerate(self.issues):
+            sev_txt = _SEVERITY_LABELS.get(iss.severity, iss.severity)
+            if iss.source == "manual":
+                sev_txt = f"{sev_txt}/手"
+            it_sev = QTableWidgetItem(sev_txt)
+            it_sev.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if iss.severity == "critical":
+                it_sev.setBackground(QBrush(QColor(pal.badge_err_bg)))
+                it_sev.setForeground(QBrush(QColor(pal.badge_err_fg)))
+            elif iss.severity == "warning":
+                it_sev.setBackground(QBrush(QColor(pal.badge_warn_bg)))
+                it_sev.setForeground(QBrush(QColor(pal.badge_warn_fg)))
+            else:
+                it_sev.setBackground(QBrush(QColor(pal.badge_run_bg)))
+                it_sev.setForeground(QBrush(QColor(pal.badge_run_fg)))
+
+            cat_label = _CATEGORY_LABELS.get(iss.category, "综合")
+            dt_label = _DEFECT_TYPE_LABELS.get(iss.defect_type, "")
+            if dt_label:
+                cat_label = f"{cat_label}/{dt_label}"
+            it_cat = QTableWidgetItem(cat_label)
+            it_cat.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            it_desc = QTableWidgetItem(iss.description or "-")
+            it_fix = QTableWidgetItem(iss.suggested_fix or "-")
+
+            self.tbl_issues.setItem(r_idx, 0, it_sev)
+            self.tbl_issues.setItem(r_idx, 1, it_cat)
+            self.tbl_issues.setItem(r_idx, 2, it_desc)
+            self.tbl_issues.setItem(r_idx, 3, it_fix)
+
+        orig_markers, gen_markers = build_defect_markers(self.issues)
+        self.viewer_orig.set_markers(orig_markers)
+        self.viewer_drw.set_markers(gen_markers)
+        if hasattr(self, "detail_tabs") and self.detail_tabs.count() > 0:
+            self.detail_tabs.setTabText(0, f"缺陷与修改建议 ({len(self.issues)})")
+
+    def _on_issue_row_clicked(self, row: int, _col: int = 0) -> None:
+        if 0 <= row < len(self.issues):
+            idx = row + 1
+            self.viewer_orig.highlight_marker(idx, zoom_to=True)
+            self.viewer_drw.highlight_marker(idx, zoom_to=True)
+
+    def _on_viewer_marker_clicked(self, index: int) -> None:
+        row = index - 1
+        if 0 <= row < self.tbl_issues.rowCount():
+            self.tbl_issues.selectRow(row)
+            self.tbl_issues.scrollToItem(self.tbl_issues.item(row, 0))
+        self.viewer_orig.highlight_marker(index, zoom_to=False)
+        self.viewer_drw.highlight_marker(index, zoom_to=False)
+
+    def _on_manual_box_drawn(self, y1: int, x1: int, y2: int, x2: int) -> None:
+        self.viewer_orig.set_draw_box_mode(False)
+        dlg = ManualDefectDialog(
+            self.task.image_path,
+            self.task.rotation_deg,
+            (y1, x1, y2, x2),
+            palette=self._palette,
+            parent=self,
+        )
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted or dlg.created_issue is None:
+                return
+            issue = dlg.created_issue
+            action = dlg.action
+        finally:
+            dlg.deleteLater()
+
+        self.issues.append(issue)
+        self.task.qa_issues_json = json.dumps(
+            [iss.model_dump() for iss in self.issues],
+            ensure_ascii=False,
+        )
+        self.manual_issues_modified = True
+        self._populate_issues_and_markers()
+        self._resize_issue_rows_if_needed(force=True)
+        if action == "save_and_patch":
+            self._choose_action("patch_3d")
 
     def _choose_action(self, action: str) -> None:
         self.selected_action = action

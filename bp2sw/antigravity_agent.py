@@ -29,7 +29,7 @@ import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .config import AVAILABLE_AGY_MODELS, DEFAULT_AGY_MODEL, AppConfig, atomic_write_text
 from .model_router import (
@@ -44,10 +44,12 @@ from .image_utils import (
     save_oriented_copy,
     save_part_region_crop,
 )
+from .defect_patch import build_script_patch_prompt
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
     QAReport,
+    ScriptPatchResponse,
     TaskRecord,
     TokenUsageStats,
     coerce_non_neg_float,
@@ -1575,6 +1577,106 @@ class AntigravityCLIAgent:
                 except OSError:
                     pass
 
+    def patch_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        base_script: str,
+        defect_instructions: str,
+        *,
+        overview_image_path: str = "",
+        crop_image_paths: Sequence[str] = (),
+        crop_labels: Sequence[str] = (),
+        source_dxf_path: str = "",
+        vector_summary: str = "",
+        previous_patch_error: str = "",
+        progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> ScriptPatchResponse:
+        if progress_cb:
+            progress_cb("生成局部增量补丁脚本中...")
+        dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
+        patch_schema = dirs["root"] / "script_patch_schema.json"
+        _write_schema_if_changed(
+            patch_schema, inline_json_schema(ScriptPatchResponse.model_json_schema())
+        )
+        add_dirs: List[str] = [str(dirs["tmp"])]
+        seen_dirs: Set[str] = {os.path.normcase(os.path.abspath(str(dirs["tmp"])))}
+        img_paths_for_prompt: List[str] = []
+        used_labels: List[str] = []
+        has_overview = False
+
+        if overview_image_path and os.path.isfile(overview_image_path):
+            img_paths_for_prompt.append(overview_image_path)
+            has_overview = True
+            ov_dir = str(Path(overview_image_path).parent)
+            norm_ov = os.path.normcase(os.path.abspath(ov_dir))
+            if norm_ov not in seen_dirs and os.path.isdir(ov_dir):
+                seen_dirs.add(norm_ov)
+                add_dirs.append(ov_dir)
+
+        for idx, cp in enumerate(crop_image_paths):
+            if cp and os.path.isfile(cp):
+                img_paths_for_prompt.append(cp)
+                used_labels.append(crop_labels[idx] if idx < len(crop_labels) else f"局部图#{idx + 1}")
+                cdir = str(Path(cp).parent)
+                norm_cd = os.path.normcase(os.path.abspath(cdir))
+                if norm_cd not in seen_dirs and os.path.isdir(cdir):
+                    seen_dirs.add(norm_cd)
+                    add_dirs.append(cdir)
+
+        img_read_lines = "\n".join(f"- `{p}`" for p in img_paths_for_prompt)
+        read_instr = (
+            "请在第一轮并行调用 `read_file`（`MediaResolution: high`）同时读取以下所有图片，"
+            "并在第二轮立即调用 `finish` 提交符合 `ScriptPatchResponse` Schema 的补丁 JSON，严禁分多轮串行读取或调用终端命令：\n"
+            f"{img_read_lines}\n\n"
+            if img_paths_for_prompt
+            else "请直接调用 `finish` 提交符合 `ScriptPatchResponse` Schema 的补丁 JSON，严禁调用终端命令：\n\n"
+        )
+        prompt = read_instr + build_script_patch_prompt(
+            spec=spec,
+            base_script=base_script,
+            defect_instructions=defect_instructions,
+            has_overview=has_overview,
+            crop_labels=used_labels,
+            source_dxf_path=source_dxf_path,
+            vector_summary=vector_summary,
+            previous_patch_error=previous_patch_error,
+        )
+
+        raw_script_model = self.cfg.resolve_agy_model(for_script=True)
+        script_model_override: str = raw_script_model
+        script_timeout_floor_s = 0
+        if is_auto_model(raw_script_model):
+            decision = route_model_for_script(
+                "antigravity_cli",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_patch_error or defect_instructions,
+                previous_code=base_script,
+                image_path=overview_image_path or "",
+            )
+            script_model_override = decision.model
+            script_timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+
+        script_run_kwargs: Dict[str, object] = {
+            "progress_cb": progress_cb,
+            "agent_name": self.cfg.agy_script_agent,
+            "cancel_event": cancel_event,
+            "model_override": script_model_override,
+        }
+        if script_timeout_floor_s > 0:
+            script_run_kwargs["timeout_floor_s"] = script_timeout_floor_s
+        data = self._run_agy(
+            prompt,
+            patch_schema,
+            add_dirs,
+            **script_run_kwargs,  # type: ignore[arg-type]
+        )
+        return ScriptPatchResponse.model_validate(data)
+
     def qa_compare_drawing(
         self,
         orig_image_path: str,
@@ -1712,6 +1814,9 @@ class AntigravityCLIAgent:
                     "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
                     "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
                     "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
+                    "对于每条 `critical`/`warning` 缺陷请同时填写 `defect_type`（`missing_feature`/`wrong_dimension`/`missing_annotation`/`layout_overlap`）、"
+                    "`bbox_orig`（严格基于图片1【扶正后完整原始蓝图】的 `[y1, x1, y2, x2]` 0-1000 归一化坐标，切勿使用裁剪放大图坐标）"
+                    "及 `bbox_gen`（SW 生成工程图中可见时的 `[y1, x1, y2, x2]` 0-1000 归一化坐标），"
                     "请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
                     + qa_ctx_block
                 )
@@ -1760,6 +1865,8 @@ class AntigravityCLIAgent:
                     "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
                     "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
                     "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
+                    "对于每条 `critical`/`warning` 缺陷请同时填写 `defect_type`（`missing_feature`/`wrong_dimension`/`missing_annotation`/`layout_overlap`）；"
+                    "由于当前为多宫格拼接图回退模式（整图坐标不对应单一扶正原图/工程图坐标系），请将 `bbox_orig` 与 `bbox_gen` 留空（`null`），切勿填写面板局部坐标，"
                     "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
                     + qa_ctx_block
                 )

@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence
 
 from google import genai
 
@@ -20,10 +20,12 @@ from .model_router import (
     route_model_for_script,
 )
 from .image_utils import compose_dual_3d_preview, image_to_base64_png, save_part_region_crop
+from .defect_patch import build_script_patch_prompt
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
     QAReport,
+    ScriptPatchResponse,
     TokenUsageStats,
     coerce_non_neg_float,
     coerce_non_neg_int,
@@ -487,6 +489,95 @@ class GeminiBlueprintAgent:
         self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
         return CustomScriptResponse.model_validate_json(interaction.output_text)
 
+    def patch_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        base_script: str,
+        defect_instructions: str,
+        *,
+        overview_image_path: str = "",
+        crop_image_paths: Sequence[str] = (),
+        crop_labels: Sequence[str] = (),
+        source_dxf_path: str = "",
+        vector_summary: str = "",
+        previous_patch_error: str = "",
+        progress_cb=None,
+    ) -> ScriptPatchResponse:
+        """Generate a minimal incremental SolidWorks script patch using overview + defect crop images."""
+        if progress_cb:
+            progress_cb("生成局部增量补丁脚本中...")
+        client = self._build_client()
+
+        has_overview = False
+        used_labels: List[str] = []
+        img_blocks = []
+        if overview_image_path and os.path.isfile(overview_image_path):
+            ov_b64, ov_mime = image_to_base64_png(overview_image_path, rotation_cw_deg=0, max_side=1600)
+            img_blocks.append(
+                {
+                    "type": "image",
+                    "data": ov_b64,
+                    "mime_type": ov_mime,
+                    "resolution": self.cfg.media_resolution,
+                }
+            )
+            has_overview = True
+        for idx, cp in enumerate(crop_image_paths):
+            if cp and os.path.isfile(cp):
+                c_b64, c_mime = image_to_base64_png(cp, rotation_cw_deg=0, max_side=1200)
+                img_blocks.append(
+                    {
+                        "type": "image",
+                        "data": c_b64,
+                        "mime_type": c_mime,
+                        "resolution": "high",
+                    }
+                )
+                used_labels.append(crop_labels[idx] if idx < len(crop_labels) else f"局部图#{idx + 1}")
+
+        prompt_text = build_script_patch_prompt(
+            spec=spec,
+            base_script=base_script,
+            defect_instructions=defect_instructions,
+            has_overview=has_overview,
+            crop_labels=used_labels,
+            source_dxf_path=source_dxf_path,
+            vector_summary=vector_summary,
+            previous_patch_error=previous_patch_error,
+        )
+
+        raw_model = self.cfg.gemini_model
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_patch_error or defect_instructions,
+                previous_code=base_script,
+                image_path=overview_image_path or "",
+            )
+            effective_model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+
+        t0 = time.monotonic()
+        interaction = client.interactions.create(
+            model=effective_model,
+            system_instruction=CUSTOM_SCRIPT_SYSTEM_PROMPT,
+            input=[{"type": "text", "text": prompt_text}, *img_blocks],
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": ScriptPatchResponse.model_json_schema(),
+            },
+            generation_config={"thinking_level": self.cfg.thinking_level},
+        )
+        self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
+        return ScriptPatchResponse.model_validate_json(interaction.output_text)
+
     def qa_compare_drawing(
         self,
         orig_image_path: str,
@@ -598,6 +689,10 @@ class GeminiBlueprintAgent:
             "\n请分别填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
             "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（生成工程图已标出总数），"
             "并为每条 `issues` 注明 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+            "\n对于每条 `critical` 或 `warning` 缺陷，请同时填写："
+            "`defect_type`（`missing_feature` / `wrong_dimension` / `missing_annotation` / `layout_overlap`）、"
+            "`bbox_orig`（严格基于【图片1：扶正后完整原始蓝图】的 `[y1, x1, y2, x2]` 0-1000 归一化坐标，切勿使用裁剪放大图坐标），"
+            "以及 `bbox_gen`（SW 生成工程图中可见时的 `[y1, x1, y2, x2]` 0-1000 归一化坐标）。"
             + qa_ctx_block
         )
 

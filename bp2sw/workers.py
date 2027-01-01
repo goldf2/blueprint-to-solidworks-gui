@@ -10,8 +10,10 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -27,6 +29,13 @@ logger = logging.getLogger(__name__)
 from .antigravity_agent import AntigravityCLIAgent
 from .cad_ingest import extract_bom_fallback_from_title_attrs, ingest_source_file
 from .config import AppConfig
+from .defect_patch import (
+    ScriptPatchApplyError,
+    apply_script_patch,
+    crop_defect_regions,
+    is_2d_annotation_only_issues,
+    merge_incremental_drawing_annotations,
+)
 from .excel_tracker import (
     guess_drawing_no_from_filename,
     is_placeholder_drawing_no,
@@ -40,6 +49,7 @@ from .physics_validator import (
     needs_spec_self_check_retry,
     validate_blueprint_spec,
 )
+from .quality_score import parse_task_qa_issues
 from .project_store import (
     EquipmentProjectPackage,
     ProjectStoreError,
@@ -52,10 +62,12 @@ from .schemas import (
     BlueprintSpec,
     DrawingDimensionItem,
     DrawingViewPlan,
+    QAIssue,
     QAReport,
     TaskRecord,
     TokenUsageStats,
     format_non_part_skip_reason,
+    format_qa_issues_for_patch,
     is_non_part_spec,
     is_task_non_part,
 )
@@ -369,6 +381,55 @@ def _call_generate_custom_sw_script(
     if opt:
         kwargs.update(_filter_supported_kwargs(agent.generate_custom_sw_script, opt))
     return agent.generate_custom_sw_script(spec, **kwargs)
+
+
+def _call_patch_custom_sw_script(
+    agent,
+    spec: BlueprintSpec,
+    base_script: str,
+    defect_instructions: str,
+    *,
+    overview_image_path: str = "",
+    crop_image_paths: Sequence[str] = (),
+    crop_labels: Sequence[str] = (),
+    source_dxf_path: str = "",
+    vector_summary: str = "",
+    previous_patch_error: str = "",
+    progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
+):
+    """Call agent.patch_custom_sw_script forwarding only kwargs accepted by the agent implementation."""
+    opt: Dict[str, object] = {
+        "overview_image_path": overview_image_path,
+        "crop_image_paths": crop_image_paths,
+        "crop_labels": crop_labels,
+        "source_dxf_path": source_dxf_path,
+        "vector_summary": vector_summary,
+        "previous_patch_error": previous_patch_error,
+    }
+    if progress_cb is not None:
+        opt["progress_cb"] = progress_cb
+    if cancel_event is not None:
+        opt["cancel_event"] = cancel_event
+    filtered = _filter_supported_kwargs(agent.patch_custom_sw_script, opt)
+    return agent.patch_custom_sw_script(spec, base_script, defect_instructions, **filtered)
+
+
+def _coerce_patch_issues(payload: Optional[Dict[str, Any]], task: TaskRecord) -> List[QAIssue]:
+    raw_issues = payload.get("target_issues") if isinstance(payload, dict) else None
+    if isinstance(raw_issues, list) and raw_issues:
+        parsed: List[QAIssue] = []
+        for item in raw_issues:
+            if isinstance(item, QAIssue):
+                parsed.append(item)
+            elif isinstance(item, dict):
+                try:
+                    parsed.append(QAIssue.model_validate(item))
+                except Exception:
+                    continue
+        if parsed:
+            return parsed
+    return parse_task_qa_issues(task)
 
 
 def _merge_script_drawing_metadata(spec: BlueprintSpec, script_resp: object) -> BlueprintSpec:
@@ -1039,6 +1100,7 @@ class SolidWorksQueueWorker(QThread):
         self._prefetch_meta: Dict[str, Tuple[int, List[DrawingDimensionItem], Optional[DrawingViewPlan]]] = {}
         self._prefetch_failed_timeouts: Dict[str, Tuple[int, str]] = {}
         self._task_repair_modes: Dict[str, str] = {}
+        self._task_patch_payloads: Dict[str, Dict[str, Any]] = {}
         self._watchdog_lock = threading.Lock()
         self._watchdog_entries: Dict[int, _WatchdogEntry] = {}
         self._watchdog_poll_interval: float = 1.0
@@ -1504,6 +1566,7 @@ class SolidWorksQueueWorker(QThread):
         high_priority: bool = False,
         repair_mode: str = "rebuild_3d",
         reannotate_only: bool = False,
+        patch_payload: Optional[Dict[str, Any]] = None,
         project_id: str = "",
         cfg_snapshot: Optional[AppConfig] = None,
     ) -> bool:
@@ -1511,7 +1574,12 @@ class SolidWorksQueueWorker(QThread):
         proj_id = str(project_id or "")
         bkey = _build_key(proj_id, task_copy.task_id)
         prio = self.PRIORITY_SINGLE_BUILD if high_priority else self.PRIORITY_BATCH_BUILD
-        eff_mode = "reannotate_2d" if (reannotate_only or repair_mode == "reannotate_2d") else "rebuild_3d"
+        if reannotate_only or repair_mode == "reannotate_2d":
+            eff_mode = "reannotate_2d"
+        elif repair_mode == "patch_3d":
+            eff_mode = "patch_3d"
+        else:
+            eff_mode = "rebuild_3d"
         snap_copy = dataclasses.replace(cfg_snapshot) if cfg_snapshot is not None else None
         with self._cond:
             if self._stop_flag:
@@ -1526,10 +1594,14 @@ class SolidWorksQueueWorker(QThread):
                 if (proj_id or effective_snap is not None)
                 else (self._build_generation, task_copy)
             )
-            if eff_mode == "reannotate_2d":
+            if eff_mode in ("reannotate_2d", "patch_3d"):
                 self._task_repair_modes[bkey] = eff_mode
             else:
                 self._task_repair_modes.pop(bkey, None)
+            if eff_mode == "patch_3d" and isinstance(patch_payload, dict):
+                self._task_patch_payloads[bkey] = dict(patch_payload)
+            else:
+                self._task_patch_payloads.pop(bkey, None)
             if proj_id:
                 self._build_projects[bkey] = proj_id
             for idx, (old_prio, old_seq, cmd, payload) in enumerate(self._pending):
@@ -1596,6 +1668,7 @@ class SolidWorksQueueWorker(QThread):
                     | set(self._prefetch_failed_timeouts.keys())
                     | set(self._prefetch_inflight.keys())
                     | set(self._task_repair_modes.keys())
+                    | set(self._task_patch_payloads.keys())
                 )
                 if self._build_projects.get(k) == target or k.startswith(prefix)
             }
@@ -1605,6 +1678,7 @@ class SolidWorksQueueWorker(QThread):
                     cancelled_evs.append(inf[1])
                 self._invalidate_prefetch_locked(bkey)
                 self._task_repair_modes.pop(bkey, None)
+                self._task_patch_payloads.pop(bkey, None)
                 if bkey not in self._active_builds:
                     self._build_projects.pop(bkey, None)
 
@@ -1634,6 +1708,7 @@ class SolidWorksQueueWorker(QThread):
             self._prefetch_meta.clear()
             self._prefetch_failed_timeouts.clear()
             self._task_repair_modes.clear()
+            self._task_patch_payloads.clear()
             self._paused_all = False
             self._paused_projects.clear()
             before = len(self._pending)
@@ -1828,6 +1903,7 @@ class SolidWorksQueueWorker(QThread):
             heapq.heapify(self._pending)
             self._invalidate_prefetch_locked(removed_bkey)
             self._task_repair_modes.pop(removed_bkey, None)
+            self._task_patch_payloads.pop(removed_bkey, None)
             if removed_bkey not in self._active_builds:
                 self._build_projects.pop(removed_bkey, None)
             self._cond.notify_all()
@@ -1853,6 +1929,7 @@ class SolidWorksQueueWorker(QThread):
                 for bkey in removed_bkeys:
                     self._invalidate_prefetch_locked(bkey)
                     self._task_repair_modes.pop(bkey, None)
+                    self._task_patch_payloads.pop(bkey, None)
                     if bkey not in self._active_builds:
                         self._build_projects.pop(bkey, None)
                 self._cond.notify_all()
@@ -1973,6 +2050,7 @@ class SolidWorksQueueWorker(QThread):
             self._prefetch_meta.clear()
             self._prefetch_failed_timeouts.clear()
             self._task_repair_modes.clear()
+            self._task_patch_payloads.clear()
             self._pending.clear()
             heapq.heappush(self._pending, (self.PRIORITY_QUIT, self._next_seq(), "quit", None))
             aux_list = list(self._aux_threads.values())
@@ -2239,6 +2317,243 @@ class SolidWorksQueueWorker(QThread):
             script = task.custom_script or ""
             with self._cond:
                 repair_mode = self._task_repair_modes.pop(bkey, "rebuild_3d")
+                patch_payload = self._task_patch_payloads.pop(bkey, None)
+
+            if repair_mode == "patch_3d":
+                target_issues = _coerce_patch_issues(patch_payload, task)
+                defect_instructions = format_qa_issues_for_patch(target_issues) or (
+                    (task.qa_last_issues or "").strip() or "请对照红框区域补修缺陷。"
+                )
+                patch_retries = max(0, int(cmd_cfg.auto_repair_script_retries))
+                max_patch_attempts = max(1, patch_retries + 1)
+                if not _can_use_ai_script(cmd_cfg):
+                    raise RuntimeError("当前 AI 引擎不支持局部增量补丁脚本生成。")
+
+                tmp_patch_dir = tempfile.mkdtemp(prefix="bp2sw_patch_")
+                try:
+                    overview_path = ""
+                    crop_paths: List[str] = []
+                    crop_labels: List[str] = []
+                    if task.image_path and os.path.isfile(task.image_path):
+                        try:
+                            overview_path, crop_infos = crop_defect_regions(
+                                task.image_path,
+                                task.rotation_deg,
+                                target_issues,
+                                tmp_patch_dir,
+                            )
+                            crop_paths = [ci.crop_path for ci in crop_infos]
+                            crop_labels = [ci.label for ci in crop_infos]
+                            self._emit_task_log(
+                                tid,
+                                f"{log_prefix}[局部补修] 已生成缺陷总览图与 {len(crop_infos)} 张局部放大图。",
+                                project_id=project_id,
+                            )
+                        except Exception as crop_exc:
+                            self._emit_task_log(
+                                tid,
+                                f"{log_prefix}[局部补修] 局部放大裁剪失败，继续使用原图信息：{crop_exc}",
+                                project_id=project_id,
+                            )
+
+                    def _run_annotation_only_fast_path(patch_obj) -> None:
+                        merged_anns = merge_incremental_drawing_annotations(
+                            spec.drawing_annotations,
+                            patch_obj.add_drawing_annotations,
+                        )
+                        upd_spec_2d: Dict[str, object] = {"drawing_annotations": merged_anns}
+                        if patch_obj.drawing_views is not None:
+                            upd_spec_2d["drawing_views"] = patch_obj.drawing_views
+                        spec_2d = spec.model_copy(update=upd_spec_2d)
+                        self._emit_task_log(
+                            tid,
+                            f"{log_prefix}[局部补修·仅2D] 新增 {len(patch_obj.add_drawing_annotations)} 项标注，直接重出 2D 工程图。",
+                            project_id=project_id,
+                        )
+                        if use_remote:
+                            remote_client_2d = RemoteSWClient(cmd_cfg)
+                            out_2d = remote_client_2d.build_part_and_drawing(
+                                cmd_cfg,
+                                spec_2d,
+                                custom_script=script,
+                                source_dxf_path=task.dxf_path,
+                                log_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                    _t, f"{_p}{m}", project_id=_pid
+                                ),
+                                output_subdir=task.source_group,
+                                preview_tag=task.task_id,
+                                repair_mode="reannotate_2d",
+                                existing_part_path=task.part_path,
+                                cancel_event=cmd_cancel,
+                                source_path=task.source_path,
+                            )
+                        else:
+                            out_drw, out_pdf, out_dwg, prev_drw = _resolve_reannotate_output_paths(
+                                cmd_cfg, task, spec_2d
+                            )
+                            out_2d = self._run_engine_with_watchdog(
+                                worker_idx=worker_idx,
+                                tid=tid,
+                                drawing_number=task.drawing_number or spec_2d.drawing_number or tid,
+                                cmd_cfg=cmd_cfg,
+                                engine=engine,
+                                project_id=project_id,
+                                fn=lambda: engine.rebuild_drawing_only(
+                                    task.part_path,
+                                    spec_2d,
+                                    out_drw,
+                                    out_pdf,
+                                    out_dwg,
+                                    prev_drw,
+                                    progress_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                        _t, f"{_p}{m}", project_id=_pid
+                                    ),
+                                ),
+                            )
+                        out_2d.updated_spec_json = spec_2d.model_dump_json(indent=2)
+                        out_2d.patched_incremental = True
+                        _emit_build_quality_warnings(self, tid, log_prefix, out_2d, project_id=project_id)
+                        self._emit_task_finished(tid, out_2d, script, project_id=project_id)
+
+                    prev_patch_err = ""
+                    for p_attempt in range(max_patch_attempts):
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+                        agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                        cancel_kw = (
+                            {"cancel_event": cmd_cancel}
+                            if isinstance(agent, _CANCEL_AWARE_AGENTS)
+                            else {}
+                        )
+                        try:
+                            patch_resp = _call_patch_custom_sw_script(
+                                agent,
+                                spec,
+                                script,
+                                defect_instructions,
+                                overview_image_path=overview_path,
+                                crop_image_paths=crop_paths,
+                                crop_labels=crop_labels,
+                                source_dxf_path=task.dxf_path,
+                                vector_summary=task.vector_summary,
+                                previous_patch_error=prev_patch_err,
+                                progress_cb=lambda stage, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                    _t, f"{_p}[局部补修] {stage}", project_id=_pid
+                                ),
+                                **cancel_kw,
+                            )
+                        finally:
+                            u = _drain_usage(agent)
+                            if u.has_usage():
+                                self._emit_task_usage(tid, u, project_id=project_id)
+                        if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                            raise RuntimeError("建模任务已被用户取消。")
+
+                        # Pure 2D annotation-only fast path: reuse existing .SLDPRT
+                        if (
+                            is_2d_annotation_only_issues(target_issues)
+                            and task.part_path
+                            and os.path.isfile(task.part_path)
+                            and patch_resp.add_drawing_annotations
+                        ):
+                            _run_annotation_only_fast_path(patch_resp)
+                            return None
+
+                        try:
+                            merged_script, patch_tag = apply_script_patch(script, patch_resp)
+                        except ScriptPatchApplyError as patch_err:
+                            prev_patch_err = str(patch_err)
+                            self._emit_task_log(
+                                tid,
+                                f"{log_prefix}[局部补修] 补丁应用失败 ({p_attempt + 1}/{max_patch_attempts}): {patch_err}",
+                                project_id=project_id,
+                            )
+                            if p_attempt + 1 >= max_patch_attempts:
+                                raise
+                            continue
+
+                        if (
+                            patch_tag == "annotation_only"
+                            and task.part_path
+                            and os.path.isfile(task.part_path)
+                            and patch_resp.add_drawing_annotations
+                        ):
+                            _run_annotation_only_fast_path(patch_resp)
+                            return None
+
+                        upd_spec = {}
+                        if patch_resp.add_drawing_annotations:
+                            upd_spec["drawing_annotations"] = merge_incremental_drawing_annotations(
+                                spec.drawing_annotations,
+                                patch_resp.add_drawing_annotations,
+                            )
+                        if patch_resp.drawing_views is not None:
+                            upd_spec["drawing_views"] = patch_resp.drawing_views
+                        patched_spec = spec.model_copy(update=upd_spec) if upd_spec else spec
+                        if patched_spec.category != "custom_script":
+                            patched_spec = patched_spec.model_copy(update={"category": "custom_script"})
+
+                        self._emit_task_log(
+                            tid,
+                            f"{log_prefix}[局部补修] 应用补丁成功 ({patch_tag}): {patch_resp.explanation}",
+                            project_id=project_id,
+                        )
+                        try:
+                            if use_remote:
+                                remote_client = RemoteSWClient(cmd_cfg)
+                                out = remote_client.build_part_and_drawing(
+                                    cmd_cfg,
+                                    patched_spec,
+                                    custom_script=merged_script,
+                                    source_dxf_path=task.dxf_path,
+                                    log_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                        _t, f"{_p}{m}", project_id=_pid
+                                    ),
+                                    output_subdir=task.source_group,
+                                    preview_tag=task.task_id,
+                                    cancel_event=cmd_cancel,
+                                    source_path=task.source_path,
+                                )
+                            else:
+                                out = self._run_engine_with_watchdog(
+                                    worker_idx=worker_idx,
+                                    tid=tid,
+                                    drawing_number=task.drawing_number or patched_spec.drawing_number or tid,
+                                    cmd_cfg=cmd_cfg,
+                                    engine=engine,
+                                    project_id=project_id,
+                                    fn=lambda: _call_build_part_and_drawing(
+                                        engine,
+                                        patched_spec,
+                                        custom_script=merged_script,
+                                        source_dxf_path=task.dxf_path,
+                                        log_cb=lambda m, _t=tid, _pid=project_id, _p=log_prefix: self._emit_task_log(
+                                            _t, f"{_p}{m}", project_id=_pid
+                                        ),
+                                        output_subdir=task.source_group,
+                                        preview_tag=task.task_id,
+                                        source_path=task.source_path,
+                                    ),
+                                )
+                        except CustomScriptExecutionError as sw_err:
+                            prev_patch_err = f"SolidWorks 执行补丁脚本报错：{sw_err}"
+                            self._emit_task_log(
+                                tid,
+                                f"{log_prefix}[局部补修] SW 执行失败 ({p_attempt + 1}/{max_patch_attempts}): {sw_err}",
+                                project_id=project_id,
+                            )
+                            if p_attempt + 1 >= max_patch_attempts:
+                                raise
+                            continue
+
+                        out.updated_spec_json = patched_spec.model_dump_json(indent=2)
+                        out.patched_incremental = True
+                        _emit_build_quality_warnings(self, tid, log_prefix, out, project_id=project_id)
+                        self._emit_task_finished(tid, out, merged_script, project_id=project_id)
+                        return None
+                    raise RuntimeError("局部补修未能生成有效模型。")
+                finally:
+                    shutil.rmtree(tmp_patch_dir, ignore_errors=True)
 
             if repair_mode == "reannotate_2d":
                 if task.part_path and os.path.isfile(task.part_path):
@@ -3546,6 +3861,7 @@ class ProjectSWProxy(QObject):
         high_priority: bool = False,
         repair_mode: str = "rebuild_3d",
         reannotate_only: bool = False,
+        patch_payload: Optional[Dict[str, Any]] = None,
         project_id: str = "",
         cfg_snapshot: Optional[AppConfig] = None,
     ) -> bool:
@@ -3556,6 +3872,7 @@ class ProjectSWProxy(QObject):
             high_priority=high_priority,
             repair_mode=repair_mode,
             reannotate_only=reannotate_only,
+            patch_payload=patch_payload,
             project_id=self.project_id,
             cfg_snapshot=snap,
         )

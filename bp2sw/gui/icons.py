@@ -102,6 +102,13 @@ ICONS: Dict[str, str] = {
         '<path d="M3 16v3a2 2 0 0 0 2 2h3"/>'
         '<path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'
     ),
+    "crosshair": (
+        '<circle cx="12" cy="12" r="7"/>'
+        '<path d="M12 2v4"/>'
+        '<path d="M12 18v4"/>'
+        '<path d="M2 12h4"/>'
+        '<path d="M18 12h4"/>'
+    ),
     "external-link": (
         '<path d="M14 4h6v6"/>'
         '<path d="M10 14 20 4"/>'

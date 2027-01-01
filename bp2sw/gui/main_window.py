@@ -53,6 +53,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -103,6 +105,13 @@ from ..dedup import (
     resolve_trash_root,
     reuse_canonical_spec_on_duplicate,
 )
+from ..defect_patch import (
+    TaskPatchBackup,
+    can_use_incremental_patch,
+    cleanup_task_patch_backup,
+    create_task_patch_backup,
+    restore_task_patch_backup,
+)
 from ..excel_tracker import (
     export_progress_excel,
     guess_drawing_no_from_filename,
@@ -125,7 +134,7 @@ from ..physics_validator import (
 )
 from ..platform_utils import open_path_in_os
 from ..presets import get_demo_presets
-from ..quality_score import compute_task_quality_score
+from ..quality_score import compute_task_quality_score, parse_task_qa_issues
 from ..quote_bridge import (
     partition_quote_ready_tasks,
     resolve_quote_workspace_dir,
@@ -147,6 +156,7 @@ from ..project_store import (
 from ..schemas import (
     BlueprintSpec,
     PRESET_DOCUMENT_TAGS,
+    QAIssue,
     QAReport,
     SW_STATUS_SKIPPED,
     TaskRecord,
@@ -199,7 +209,13 @@ from .project_panel import (
     task_is_sw_complete,
     task_matches_panel_filter,
 )
-from .qa_detail_dialog import QADetailDialog
+from .qa_detail_dialog import (
+    ManualDefectDialog,
+    QADetailDialog,
+    _CATEGORY_LABELS as _QA_CAT_LABELS,
+    _DEFECT_TYPE_LABELS as _QA_TYPE_LABELS,
+    build_defect_markers,
+)
 from .settings_dialog import SettingsDialog
 from .sw_server_dialog import SWRemoteServerDialog
 from .task_queue_dialog import TaskQueueDialog
@@ -887,6 +903,9 @@ class MainWindow(QMainWindow):
         self._pending_reanalyze_snapshots: Dict[str, dict] = {}
         self._qa_repair_pending_build: Set[str] = set()
         self._qa_prev_status: Dict[str, str] = {}
+        self._patch_backups: Dict[str, TaskPatchBackup] = {}
+        self._awaiting_patch_qa: Set[str] = set()
+        self._active_patch_builds: Set[str] = set()
         self._queues_cancelled: bool = False
         self._quota_breaker_tripped: bool = False
         self._quota_paused_banner: str = ""
@@ -1765,48 +1784,92 @@ class MainWindow(QMainWindow):
         cmp_split = QSplitter(Qt.Orientation.Horizontal)
         self.viewer_cmp_left = ImageViewerWidget(
             allow_rotate=False,
-            empty_hint="原蓝图",
+            empty_hint="原蓝图（可框选缺陷）",
             palette=self._theme_palette,
+            allow_draw_box=True,
         )
         self.viewer_cmp_right = ImageViewerWidget(
             allow_rotate=False,
             empty_hint="SW 工程图",
             palette=self._theme_palette,
         )
+        self.viewer_cmp_left.box_drawn.connect(self._on_manual_defect_box_drawn)
+        self.viewer_cmp_left.marker_clicked.connect(self._on_cmp_marker_clicked)
+        self.viewer_cmp_right.marker_clicked.connect(self._on_cmp_marker_clicked)
         cmp_split.addWidget(self.viewer_cmp_left)
         cmp_split.addWidget(self.viewer_cmp_right)
         vcmp.addWidget(cmp_split, stretch=3)
         rework_bar = QHBoxLayout()
         rework_bar.setContentsMargins(0, 2, 0, 2)
-        rework_bar.setSpacing(8)
+        rework_bar.setSpacing(6)
         self.lbl_rework_info = QLabel("未选择任务")
         self.lbl_rework_info.setObjectName("mutedLabel")
         rework_bar.addWidget(self.lbl_rework_info, stretch=1)
-        self.btn_rework_one = QPushButton("返工修正并重建")
-        self.btn_rework_one.setObjectName("primaryBtn")
+        self.btn_qa_detail = QPushButton("展开评分详情...")
+        self.btn_qa_detail.setFixedHeight(26)
+        self.btn_qa_detail.setEnabled(False)
+        self.btn_qa_detail.setToolTip("打开视觉质检与 3D/2D 质量评分详情窗口")
+        self.btn_qa_detail.clicked.connect(self._open_current_qa_detail_dialog)
+        self.btn_patch_rework = QPushButton("局部补修")
+        self.btn_patch_rework.setObjectName("primaryBtn")
+        self.btn_patch_rework.setFixedHeight(26)
+        self.btn_patch_rework.setEnabled(False)
+        self.btn_patch_rework.setToolTip("冻结已验证正常特征，仅针对勾选或红框缺陷执行局部增量补丁")
+        self.btn_patch_rework.clicked.connect(self._run_single_patch_rework)
+        self.btn_rollback_patch = QPushButton("回滚补丁")
+        self.btn_rollback_patch.setFixedHeight(26)
+        self.btn_rollback_patch.setVisible(False)
+        self.btn_rollback_patch.setEnabled(False)
+        self.btn_rollback_patch.setToolTip("撤销最近一次局部补丁，恢复补修前的 3D 模型、工程图与脚本")
+        self.btn_rollback_patch.clicked.connect(self._rollback_current_patch)
+        self.btn_rework_one = QPushButton("全量返工")
         self.btn_rework_one.setFixedHeight(26)
         self.btn_rework_one.setEnabled(False)
-        self.btn_rework_one.setToolTip("根据视觉质检缺陷意见自动修正规格/脚本、重新建模出图并复检")
+        self.btn_rework_one.setToolTip("重新 AI 识图并全量重建 3D 模型与 2D 工程图")
         self.btn_rework_one.clicked.connect(self._run_single_rework)
         self.btn_mark_qa_pass = QPushButton("标记质检通过")
         self.btn_mark_qa_pass.setFixedHeight(26)
         self.btn_mark_qa_pass.setEnabled(False)
         self.btn_mark_qa_pass.setToolTip("人工复核确认无误后，手动将该图纸标记为通过")
         self.btn_mark_qa_pass.clicked.connect(self._mark_qa_passed_manually)
-        self.btn_qa_detail = QPushButton("展开评分详情...")
-        self.btn_qa_detail.setFixedHeight(26)
-        self.btn_qa_detail.setEnabled(False)
-        self.btn_qa_detail.setToolTip("打开视觉质检与 3D/2D 质量评分详情窗口")
-        self.btn_qa_detail.clicked.connect(self._open_current_qa_detail_dialog)
         rework_bar.addWidget(self.btn_qa_detail)
+        rework_bar.addWidget(self.btn_patch_rework)
+        rework_bar.addWidget(self.btn_rollback_patch)
         rework_bar.addWidget(self.btn_rework_one)
         rework_bar.addWidget(self.btn_mark_qa_pass)
         vcmp.addLayout(rework_bar)
+
+        self.qa_bottom_tabs = QTabWidget()
+        self.qa_bottom_tabs.setMaximumHeight(145)
+
+        tab_qa_issues = QWidget()
+        v_qai = QVBoxLayout(tab_qa_issues)
+        v_qai.setContentsMargins(2, 2, 2, 2)
+        v_qai.setSpacing(3)
+        self.list_qa_issues = QListWidget()
+        self.list_qa_issues.itemClicked.connect(self._on_qa_issue_list_clicked)
+        v_qai.addWidget(self.list_qa_issues, stretch=1)
+
+        strip_manual = QHBoxLayout()
+        strip_manual.setContentsMargins(0, 0, 0, 0)
+        strip_manual.setSpacing(6)
+        self.btn_del_manual_issue = QPushButton("删除选中手动标记")
+        self.btn_del_manual_issue.setFixedHeight(22)
+        self.btn_del_manual_issue.clicked.connect(self._delete_selected_manual_issue)
+        self.btn_clear_manual_issues = QPushButton("清除全部手动标记")
+        self.btn_clear_manual_issues.setFixedHeight(22)
+        self.btn_clear_manual_issues.clicked.connect(self._clear_all_manual_issues)
+        strip_manual.addWidget(self.btn_del_manual_issue)
+        strip_manual.addWidget(self.btn_clear_manual_issues)
+        strip_manual.addStretch(1)
+        v_qai.addLayout(strip_manual)
+        self.qa_bottom_tabs.addTab(tab_qa_issues, "缺陷标记")
+
         self.txt_qa_report = QPlainTextEdit()
         self.txt_qa_report.setReadOnly(True)
-        self.txt_qa_report.setMaximumHeight(130)
         self.txt_qa_report.setPlaceholderText("视觉质检比对结果将显示在这里...")
-        vcmp.addWidget(self.txt_qa_report, stretch=1)
+        self.qa_bottom_tabs.addTab(self.txt_qa_report, "质检原文")
+        vcmp.addWidget(self.qa_bottom_tabs, stretch=1)
         self.center_tabs.addTab(tab_cmp, "质检对照")
         self.center_tabs.currentChanged.connect(self._on_center_tab_changed)
 
@@ -7619,7 +7682,9 @@ class MainWindow(QMainWindow):
                 "查看视觉质检评分详情...",
                 lambda _c=False, task=t: self._open_qa_detail_dialog(task),
             )
-            act_rework = menu.addAction("返工修正并重建", self._run_single_rework)
+            act_patch = menu.addAction("局部补修", self._run_single_patch_rework)
+            act_patch.setEnabled(self._can_patch_task(t))
+            act_rework = menu.addAction("全量返工", self._run_single_rework)
             act_rework.setEnabled(self._can_rework_task(t))
             act_mark_pass = menu.addAction("标记质检通过", self._mark_qa_passed_manually)
             act_mark_pass.setEnabled((not is_task_non_part(t)) and (bool(t.preview_drw_path) or is_qa_failed(t.qa_status)))
@@ -7633,6 +7698,7 @@ class MainWindow(QMainWindow):
                 and not is_task_non_part(x)
             ]
             rw_elig = [x for x in sel_tasks if self._can_rework_task(x)]
+            patch_elig = [x for x in sel_tasks if self._can_patch_task(x)]
             act_ai = menu.addAction(
                 f"AI 识图选中项 ({len(ai_elig)})",
                 lambda _c=False, ts=list(ai_elig): self._dispatch_analyze(ts),
@@ -7648,8 +7714,13 @@ class MainWindow(QMainWindow):
                 lambda _c=False, ts=list(qa_elig): self._dispatch_qa(ts),
             )
             act_qa.setEnabled(bool(qa_elig))
+            act_patch = menu.addAction(
+                f"局部补修选中项 ({len(patch_elig)})",
+                lambda _c=False, ts=list(patch_elig): self._patch_rework_tasks(ts),
+            )
+            act_patch.setEnabled(bool(patch_elig))
             act_rework = menu.addAction(
-                f"返工修正选中项 ({len(rw_elig)})",
+                f"全量返工选中项 ({len(rw_elig)})",
                 lambda _c=False, ts=list(rw_elig): self._rework_tasks(ts),
             )
             act_rework.setEnabled(bool(rw_elig))
@@ -7782,6 +7853,8 @@ class MainWindow(QMainWindow):
         self.ed_spec_json.clear()
         self.ed_custom_script.clear()
         self.txt_qa_report.clear()
+        if hasattr(self, "list_qa_issues"):
+            self.list_qa_issues.clear()
         self.lbl_summary.setText("未选择任务")
         for chip in self.artifact_chips.values():
             chip.setEnabled(False)
@@ -7797,8 +7870,22 @@ class MainWindow(QMainWindow):
             self.lbl_rework_info.setText("未选择任务")
             if hasattr(self, "btn_qa_detail"):
                 self.btn_qa_detail.setEnabled(False)
+            if hasattr(self, "btn_patch_rework"):
+                self.btn_patch_rework.setEnabled(False)
+            if hasattr(self, "btn_rollback_patch"):
+                self.btn_rollback_patch.setVisible(False)
+                self.btn_rollback_patch.setEnabled(False)
             self.btn_rework_one.setEnabled(False)
             self.btn_mark_qa_pass.setEnabled(False)
+
+    def _can_patch_task(self, t: TaskRecord) -> bool:
+        if t.get_spec() is None or is_task_non_part(t):
+            return False
+        if self._is_task_active(t):
+            return False
+        issues = parse_task_qa_issues(t)
+        ok, _reason = can_use_incremental_patch(t, issues, force_incremental=True)
+        return ok
 
     def _can_rework_task(self, t: TaskRecord) -> bool:
         if t.get_spec() is None or is_task_non_part(t):
@@ -7883,6 +7970,7 @@ class MainWindow(QMainWindow):
         qa_text = t.qa_summary or "尚未执行视觉质检复核。"
         if self.txt_qa_report.toPlainText() != qa_text:
             self.txt_qa_report.setPlainText(qa_text)
+        self._refresh_qa_issues_ui(t)
 
         spec = t.get_spec()
         is_np = is_task_non_part(t)
@@ -7959,6 +8047,12 @@ class MainWindow(QMainWindow):
             )
             if hasattr(self, "btn_qa_detail"):
                 self.btn_qa_detail.setEnabled(True)
+            if hasattr(self, "btn_patch_rework"):
+                self.btn_patch_rework.setEnabled(self._can_patch_task(t))
+            if hasattr(self, "btn_rollback_patch"):
+                has_bk = t.task_id in self._patch_backups
+                self.btn_rollback_patch.setVisible(has_bk)
+                self.btn_rollback_patch.setEnabled(has_bk)
             self.btn_rework_one.setEnabled(self._can_rework_task(t))
             self.btn_mark_qa_pass.setEnabled(
                 (not is_np) and (bool(t.preview_drw_path) or is_qa_failed(t.qa_status))
@@ -8955,6 +9049,280 @@ class MainWindow(QMainWindow):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._rework_tasks([self.task_map[self.current_task_id]])
 
+    def _refresh_qa_issues_ui(self, t: TaskRecord) -> None:
+        issues = parse_task_qa_issues(t)
+        orig_markers, gen_markers = build_defect_markers(issues)
+        self.viewer_cmp_left.set_markers(orig_markers)
+        self.viewer_cmp_right.set_markers(gen_markers)
+        if not hasattr(self, "list_qa_issues"):
+            return
+        self.list_qa_issues.blockSignals(True)
+        try:
+            self.list_qa_issues.clear()
+            for idx, iss in enumerate(issues, start=1):
+                cat_lbl = _QA_CAT_LABELS.get(iss.category, "综合").replace(" ", "")
+                dt_lbl = _QA_TYPE_LABELS.get(iss.defect_type, "")
+                tag = f"{cat_lbl}/{dt_lbl}" if dt_lbl else cat_lbl
+                src_suffix = " [手]" if iss.source == "manual" else ""
+                desc = (iss.description or "").strip() or "（无描述）"
+                it = QListWidgetItem(f"#{idx} [{tag}] {desc}{src_suffix}")
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked)
+                it.setData(Qt.ItemDataRole.UserRole, idx - 1)
+                self.list_qa_issues.addItem(it)
+            if hasattr(self, "qa_bottom_tabs") and self.qa_bottom_tabs.count() > 0:
+                self.qa_bottom_tabs.setTabText(0, f"缺陷标记 ({len(issues)})")
+        finally:
+            self.list_qa_issues.blockSignals(False)
+
+    def _on_qa_issue_list_clicked(self, item: QListWidgetItem) -> None:
+        row_idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(row_idx, int) and row_idx >= 0:
+            mk_idx = row_idx + 1
+            self.viewer_cmp_left.highlight_marker(mk_idx, zoom_to=True)
+            self.viewer_cmp_right.highlight_marker(mk_idx, zoom_to=True)
+
+    def _on_cmp_marker_clicked(self, index: int) -> None:
+        row = index - 1
+        if hasattr(self, "list_qa_issues") and 0 <= row < self.list_qa_issues.count():
+            self.list_qa_issues.setCurrentRow(row)
+        self.viewer_cmp_left.highlight_marker(index, zoom_to=False)
+        self.viewer_cmp_right.highlight_marker(index, zoom_to=False)
+
+    def _on_manual_defect_box_drawn(self, y1: int, x1: int, y2: int, x2: int) -> None:
+        self.viewer_cmp_left.set_draw_box_mode(False)
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        t = self.task_map[self.current_task_id]
+        dlg = ManualDefectDialog(
+            t.image_path,
+            t.rotation_deg,
+            (y1, x1, y2, x2),
+            palette=self._theme_palette,
+            parent=self,
+        )
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted or dlg.created_issue is None:
+                return
+            issue = dlg.created_issue
+            action = dlg.action
+        finally:
+            dlg.deleteLater()
+
+        issues = parse_task_qa_issues(t)
+        issues.append(issue)
+        t.qa_issues_json = json.dumps([i.model_dump() for i in issues], ensure_ascii=False)
+        self._refresh_qa_issues_ui(t)
+        self._refresh_task_row(t.task_id)
+        self._schedule_save_state()
+        self._save_task_sidecar_if_enabled(t)
+        self.log(f"[手动缺陷标记] {t.drawing_number or t.task_id}: 已添加 #{len(issues)} {issue.description}")
+        if action == "save_and_patch":
+            self._patch_rework_tasks([t], selected_issues_by_tid={t.task_id: [issue]}, force_incremental=True)
+
+    def _delete_selected_manual_issue(self) -> None:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        t = self.task_map[self.current_task_id]
+        cur_item = self.list_qa_issues.currentItem()
+        if cur_item is None:
+            return
+        idx = cur_item.data(Qt.ItemDataRole.UserRole)
+        issues = parse_task_qa_issues(t)
+        if not isinstance(idx, int) or idx < 0 or idx >= len(issues):
+            return
+        if issues[idx].source != "manual":
+            self.log("[提示] 仅允许删除人工手动添加的缺陷标记。")
+            return
+        removed = issues.pop(idx)
+        t.qa_issues_json = json.dumps([i.model_dump() for i in issues], ensure_ascii=False)
+        self._refresh_qa_issues_ui(t)
+        self._schedule_save_state()
+        self._save_task_sidecar_if_enabled(t)
+        self.log(f"[手动缺陷标记] 已删除：{removed.description}")
+
+    def _clear_all_manual_issues(self) -> None:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        t = self.task_map[self.current_task_id]
+        issues = parse_task_qa_issues(t)
+        kept = [i for i in issues if i.source != "manual"]
+        if len(kept) == len(issues):
+            return
+        t.qa_issues_json = json.dumps([i.model_dump() for i in kept], ensure_ascii=False)
+        self._refresh_qa_issues_ui(t)
+        self._schedule_save_state()
+        self._save_task_sidecar_if_enabled(t)
+        self.log(f"[手动缺陷标记] 已清除 {len(issues) - len(kept)} 条手动标记。")
+
+    def _collect_checked_qa_issues(self, t: TaskRecord) -> List[QAIssue]:
+        issues = parse_task_qa_issues(t)
+        if (
+            self.current_task_id == t.task_id
+            and hasattr(self, "list_qa_issues")
+            and self.list_qa_issues.count() == len(issues)
+        ):
+            checked = [
+                issues[i]
+                for i in range(len(issues))
+                if self.list_qa_issues.item(i).checkState() == Qt.CheckState.Checked
+            ]
+            if checked:
+                return checked
+        return issues
+
+    def _run_single_patch_rework(self) -> None:
+        if self.current_task_id and self.current_task_id in self.task_map:
+            t = self.task_map[self.current_task_id]
+            selected = self._collect_checked_qa_issues(t)
+            self._patch_rework_tasks(
+                [t],
+                selected_issues_by_tid={t.task_id: selected} if selected else None,
+                force_incremental=True,
+            )
+
+    def _clear_patch_backup(self, tid: str) -> None:
+        bk = self._patch_backups.pop(tid, None)
+        self._awaiting_patch_qa.discard(tid)
+        self._active_patch_builds.discard(tid)
+        cleanup_task_patch_backup(bk)
+        if self.current_task_id == tid and hasattr(self, "btn_rollback_patch"):
+            self.btn_rollback_patch.setVisible(False)
+            self.btn_rollback_patch.setEnabled(False)
+
+    def _rollback_current_patch(self) -> None:
+        if not self.current_task_id or self.current_task_id not in self.task_map:
+            return
+        t = self.task_map[self.current_task_id]
+        backup = self._patch_backups.get(t.task_id)
+        if backup is None:
+            return
+        ok, failed_files = restore_task_patch_backup(t, backup)
+        if not ok:
+            self.log(
+                f"[回滚补丁失败] {t.drawing_number or t.task_id}: 部分文件被占用或无法写入，已保留备份以便重试：{'; '.join(failed_files)}"
+            )
+            return
+        self._clear_patch_backup(t.task_id)
+        self._refresh_task_row(t.task_id, refresh_fs=True)
+        self._show_task_details(t)
+        self._schedule_save_state()
+        self._save_task_sidecar_if_enabled(t)
+        self.log(f"[回滚补丁] {t.drawing_number or t.task_id}: 已恢复补修前的模型、工程图与脚本。")
+
+    def _patch_rework_tasks(
+        self,
+        task_list: List[TaskRecord],
+        *,
+        selected_issues_by_tid: Optional[Dict[str, List[QAIssue]]] = None,
+        force_incremental: bool = True,
+    ) -> None:
+        if self.cfg.ai_engine == "antigravity_bridge":
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前为【Antigravity 桥接协作】模式，请先切换为【Antigravity 自动并发】、【Gemini API】、【OpenAI / GPT 兼容 API】或【Codex CLI】以执行局部增量补修。",
+            )
+            return
+        if not self._check_engine_ready(interactive=True):
+            return
+        if not self._ensure_sw_mode_ready_for_build():
+            return
+
+        active_sw_ids: Set[str] = set()
+        if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
+            active_sw_ids = set(self.sw_worker.active_build_task_ids())
+
+        try:
+            enq_params = inspect.signature(self.sw_worker.enqueue_build).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in enq_params.values())
+            supports_patch_payload = has_var_kw or ("patch_payload" in enq_params)
+            supports_cfg_snap = has_var_kw or ("cfg_snapshot" in enq_params)
+        except (TypeError, ValueError):
+            supports_patch_payload = False
+            supports_cfg_snap = False
+
+        fallback_tasks: List[TaskRecord] = []
+        for t in task_list:
+            if t.get_spec() is None or is_task_non_part(t):
+                continue
+            if self._is_task_active(t) or t.task_id in active_sw_ids:
+                continue
+            target_issues = (
+                list(selected_issues_by_tid.get(t.task_id, []))
+                if selected_issues_by_tid is not None
+                else parse_task_qa_issues(t)
+            )
+            eligible, reason = can_use_incremental_patch(
+                t, target_issues, force_incremental=force_incremental
+            )
+            if not eligible:
+                self.log(f"[局部补修回退全量] {t.drawing_number or t.task_id}: {reason}")
+                fallback_tasks.append(t)
+                continue
+
+            old_bk = self._patch_backups.pop(t.task_id, None)
+            cleanup_task_patch_backup(old_bk)
+            backup = create_task_patch_backup(t, self.cfg.output_dir)
+            self._patch_backups[t.task_id] = backup
+
+            prev_round = t.qa_repair_round
+            prev_qa_status = t.qa_status
+            prev_sw_status = t.sw_status
+            was_pending = t.sw_status == "排队中"
+            had_prior_qa_status = t.task_id in self._qa_prev_status
+            prev_qa_map_val = self._qa_prev_status.get(t.task_id)
+
+            self._queues_cancelled = False
+            self._quota_breaker_tripped = False
+            self._quota_paused_banner = ""
+            self._reset_project_cancel_for_new_run()
+            t.qa_repair_round = int(t.qa_repair_round or 0) + 1
+            self._remember_prior_qa_status(t)
+            t.qa_status = f"局部补修({t.qa_repair_round})"
+            t.sw_status = "排队中"
+
+            enq_kw: Dict[str, object] = {
+                "high_priority": True,
+                "repair_mode": "patch_3d",
+            }
+            if supports_patch_payload:
+                enq_kw["patch_payload"] = {
+                    "target_issues": [iss.model_dump() for iss in target_issues],
+                    "force_incremental": force_incremental,
+                }
+            if supports_cfg_snap:
+                enq_kw["cfg_snapshot"] = dataclasses.replace(self.cfg)
+            queued = self.sw_worker.enqueue_build(t, **enq_kw)
+            if queued is False and not was_pending:
+                t.qa_repair_round = prev_round
+                t.qa_status = prev_qa_status
+                t.sw_status = prev_sw_status
+                if had_prior_qa_status and prev_qa_map_val is not None:
+                    self._qa_prev_status[t.task_id] = prev_qa_map_val
+                else:
+                    self._qa_prev_status.pop(t.task_id, None)
+                self._clear_patch_backup(t.task_id)
+                self._refresh_task_row(t.task_id)
+                if self.current_task_id == t.task_id:
+                    self._show_task_details(t)
+                self.log(
+                    f"[局部补修入队失败] {t.drawing_number or t.task_id}: SolidWorks 队列不可用（可能正在关闭），已恢复原状态并清理备份。"
+                )
+                continue
+
+            self._active_patch_builds.add(t.task_id)
+            self._refresh_task_row(t.task_id)
+            if self.current_task_id == t.task_id and hasattr(self, "btn_rollback_patch"):
+                self.btn_rollback_patch.setVisible(True)
+                self.btn_rollback_patch.setEnabled(True)
+            self.log(
+                f"[局部补修] {t.drawing_number or t.task_id}: 已入队增量补丁（{len(target_issues)} 条缺陷，已自动备份原模型）。"
+            )
+
+        if fallback_tasks:
+            self._rework_tasks(fallback_tasks)
+
     def _rework_tasks(self, task_list: List[TaskRecord]) -> None:
         if self.cfg.ai_engine == "antigravity_bridge":
             QMessageBox.information(
@@ -8983,6 +9351,7 @@ class MainWindow(QMainWindow):
             self._quota_breaker_tripped = False
             self._quota_paused_banner = ""
             self._reset_project_cancel_for_new_run()
+            self._clear_patch_backup(t.task_id)
             self._snapshot_task_if_recoverable(t)
             t.qa_repair_round = int(t.qa_repair_round or 0) + 1
             t.qa_last_issues = feedback
@@ -9007,15 +9376,26 @@ class MainWindow(QMainWindow):
         try:
             accepted = dlg.exec() == QDialog.DialogCode.Accepted
             action = dlg.selected_action
+            manual_modified = bool(getattr(dlg, "manual_issues_modified", False))
+            dlg_issues_json = task.qa_issues_json
         finally:
             dlg.deleteLater()
-        if not accepted:
-            return
         fresh = self.task_map.get(task.task_id)
         if fresh is None:
             return
+        if manual_modified:
+            fresh.qa_issues_json = dlg_issues_json
+            self._refresh_task_row(fresh.task_id)
+            if self.current_task_id == fresh.task_id:
+                self._refresh_qa_issues_ui(fresh)
+            self._schedule_save_state()
+            self._save_task_sidecar_if_enabled(fresh)
+        if not accepted:
+            return
         if action == "run_qa":
             self._dispatch_qa([fresh], interactive=True)
+        elif action == "patch_3d":
+            self._patch_rework_tasks([fresh], force_incremental=True)
         elif action == "rework_3d":
             self._rework_tasks([fresh])
         elif action == "reannotate_2d":
@@ -9153,6 +9533,11 @@ class MainWindow(QMainWindow):
         t = self.task_map.get(tid)
         if not t:
             return
+        prev_qa_3d = t.qa_3d_score
+        prev_qa_score = t.qa_score
+        was_patch_qa = tid in self._awaiting_patch_qa
+        if was_patch_qa:
+            self._awaiting_patch_qa.discard(tid)
         t.qa_score = report.score
         t.qa_3d_score = report.geometry_3d_score
         t.qa_2d_score = report.drawing_2d_score
@@ -9198,6 +9583,39 @@ class MainWindow(QMainWindow):
         self._record_batch_progress("ok")
         self._save_task_sidecar_if_enabled(t)
         self.log(f"[视觉质检] {t.drawing_number}: {t.qa_status} | {report.summary}")
+
+        if was_patch_qa and tid in self._patch_backups:
+            new_3d = report.geometry_3d_score
+            new_score = report.score
+            regressed_3d = (
+                new_3d is not None and prev_qa_3d is not None and int(new_3d) < int(prev_qa_3d) - 2
+            )
+            regressed_overall = (
+                new_3d is None
+                and prev_qa_score is not None
+                and int(new_score) < int(prev_qa_score) - 5
+            )
+            if regressed_3d or regressed_overall:
+                backup = self._patch_backups.get(tid)
+                if backup is not None:
+                    ok, failed_files = restore_task_patch_backup(t, backup)
+                    if not ok:
+                        self.log(
+                            f"[补丁防退化回滚失败] {t.drawing_number or tid}: 文件无法写入，已保留备份以便手动重试：{'; '.join(failed_files)}"
+                        )
+                        return
+                    self._clear_patch_backup(tid)
+                self._refresh_task_row(tid, refresh_fs=True)
+                if self.current_task_id == tid:
+                    self._show_task_details(t)
+                self._schedule_save_state()
+                self._save_task_sidecar_if_enabled(t)
+                self.log(
+                    f"[补丁防退化自动回滚] {t.drawing_number or tid}: "
+                    f"3D 评分 {prev_qa_3d} -> {new_3d}（综合 {prev_qa_score} -> {new_score}），"
+                    "已自动恢复补修前模型与脚本。"
+                )
+                return
 
         is_3d_only_mode = self.cfg.qa_acceptance_mode == "3d_only"
         if (
@@ -9501,6 +9919,8 @@ class MainWindow(QMainWindow):
                 if first_queued is None:
                     first_queued = queued
                     first_was_pending = was_pending
+                if repair_mode != "patch_3d" and (queued is not False or was_pending):
+                    self._clear_patch_backup(t.task_id)
                 if queued is False:
                     if was_pending:
                         refreshed_count += 1
@@ -9902,6 +10322,7 @@ class MainWindow(QMainWindow):
         if self._closing or not shiboken6.isValid(self):
             return
         self._clear_job_running("sw", tid, tick=False)
+        self._active_patch_builds.discard(tid)
         t = self.task_map.get(tid)
         if not t:
             self._tick_running_progress()
@@ -9945,6 +10366,11 @@ class MainWindow(QMainWindow):
             t.notes = f"特征: {', '.join(out.features)}"
         if final_script:
             t.custom_script = final_script
+        upd_spec_json = str(getattr(out, "updated_spec_json", "") or "")
+        if upd_spec_json:
+            t.spec_json = upd_spec_json
+        if bool(getattr(out, "patched_incremental", False)):
+            self._awaiting_patch_qa.add(tid)
         self._refresh_task_row(tid, refresh_fs=True)
         self._save_task_sidecar_if_enabled(t)
         exported_labels = [
@@ -9979,8 +10405,12 @@ class MainWindow(QMainWindow):
             ):
                 self._dispatch_qa([t], interactive=False)
                 qa_dispatched = True
-        if not qa_dispatched and ("自愈纠错" in t.qa_status or "重出2D" in t.qa_status):
-            t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
+        if not qa_dispatched and (
+            "自愈纠错" in t.qa_status or "重出2D" in t.qa_status or "局部补修" in t.qa_status
+        ):
+            t.qa_status = "待复检" if "局部补修" in t.qa_status else (
+                f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
+            )
             self._refresh_task_row(tid)
         self._record_batch_progress("ok")
         self._tick_running_progress()
@@ -9990,6 +10420,8 @@ class MainWindow(QMainWindow):
             return
         self._clear_job_running("sw", tid, tick=False)
         self._qa_repair_pending_build.discard(tid)
+        was_active_patch = tid in self._active_patch_builds
+        self._active_patch_builds.discard(tid)
         t = self.task_map.get(tid)
         if not t:
             self._tick_running_progress()
@@ -9997,11 +10429,33 @@ class MainWindow(QMainWindow):
         if is_quota_exhausted_error(err):
             t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
             t.rework_pending = False
-            if "自愈纠错" in t.qa_status or "重出2D" in t.qa_status:
+            if "自愈纠错" in t.qa_status or "重出2D" in t.qa_status or "局部补修" in t.qa_status:
                 t.qa_status = self._restore_prior_qa_status(t)
             self._refresh_task_row(tid)
             self._schedule_save_state()
             self._handle_quota_exhausted("SW建模脚本", t, err)
+            self._tick_running_progress()
+            return
+        if was_active_patch and tid in self._patch_backups:
+            backup = self._patch_backups.get(tid)
+            if backup is not None:
+                ok, failed_files = restore_task_patch_backup(t, backup)
+                if not ok:
+                    self._awaiting_patch_qa.discard(tid)
+                    self.log(
+                        f"[局部补修失败回滚未完成] {t.drawing_number or tid}: 文件无法写入，已保留备份以便手动重试：{'; '.join(failed_files)}"
+                    )
+                    self._record_batch_progress("fail")
+                    self._tick_running_progress()
+                    return
+                self._clear_patch_backup(tid)
+            self._refresh_task_row(tid, refresh_fs=True)
+            if self.current_task_id == tid:
+                self._show_task_details(t)
+            self._schedule_save_state()
+            self._save_task_sidecar_if_enabled(t)
+            self.log(f"[局部补修失败自动回滚] {t.drawing_number or tid}: {err}")
+            self._record_batch_progress("fail")
             self._tick_running_progress()
             return
         t.sw_status = "失败"
@@ -10723,6 +11177,11 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._package_scope_generation += 1
         self._qa_repair_pending_build.clear()
+        self._awaiting_patch_qa.clear()
+        self._active_patch_builds.clear()
+        for bk in list(self._patch_backups.values()):
+            cleanup_task_patch_backup(bk)
+        self._patch_backups.clear()
         self._run_queue.clear_all()
         self._live_runnable_ids.clear()
         self._runnable_queue_keys.clear()

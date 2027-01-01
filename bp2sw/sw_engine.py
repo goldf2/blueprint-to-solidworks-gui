@@ -1215,6 +1215,8 @@ class BuildOutput:
     failed_feature_details: List[str] = field(default_factory=list)
     unconsumed_sketch_count: int = 0
     drawing_only: bool = False
+    updated_spec_json: str = ""
+    patched_incremental: bool = False
 
 
 class SolidWorksEngine:
