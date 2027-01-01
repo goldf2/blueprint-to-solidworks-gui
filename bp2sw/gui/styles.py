@@ -415,6 +415,8 @@ def get_theme_qss(theme_id: str) -> str:
     global_badge_bg = "rgba(59, 130, 246, 0.12)" if p.is_light else "rgba(59, 130, 246, 0.18)"
     global_badge_fg = "#1d4ed8" if p.is_light else "#93c5fd"
     global_badge_border = "rgba(59, 130, 246, 0.35)"
+    slow_warn_fg = "#b45309" if p.is_light else "#fbbf24"
+    stage_active_border = p.info_text
     return f"""
 QMainWindow, QDialog {{
     background-color: {p.window_bg};
@@ -521,6 +523,11 @@ QToolBar#mainToolBar {{
 
 QToolBar#mainToolBar QToolButton, QToolBar#mainToolBar QPushButton {{
     padding: 3px 4px;
+}}
+
+QToolBar#mainToolBar QPushButton[stageActive="true"] {{
+    border: 2px solid {stage_active_border};
+    padding: 2px 3px;
 }}
 
 QToolBar#mainToolBar QToolButton[popupMode="1"] {{
@@ -1073,6 +1080,11 @@ QLabel#activityLabel {{
 
 QLabel#activityLabel[running="true"] {{
     color: {p.info_text};
+    font-weight: 700;
+}}
+
+QLabel#activityLabel[slow="true"] {{
+    color: {slow_warn_fg};
     font-weight: 700;
 }}
 

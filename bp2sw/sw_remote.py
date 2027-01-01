@@ -230,7 +230,28 @@ def _resolve_output_subdirs(
     *,
     output_subdir: str = "",
     preview_tag: str = "",
+    source_path: str = "",
 ) -> Tuple[Path, Path, Path, Path, str, str]:
+    if (
+        getattr(cfg, "output_layout_mode", "centralized") == "sidecar"
+        and source_path
+        and os.path.isfile(source_path)
+    ):
+        from .sidecar_store import ensure_companion_dirs, resolve_companion_layout
+
+        layout = resolve_companion_layout(source_path)
+        sc_ok, sc_err = ensure_companion_dirs(layout)
+        if sc_ok:
+            return (
+                layout.companion_dir,
+                layout.companion_dir,
+                layout.companion_dir,
+                layout.preview_dir,
+                layout.sldprt_path.stem,
+                "",
+            )
+        logger.warning("无法在原图目录创建伴生输出文件夹，已回退到集中输出目录: %s", sc_err)
+
     out_root = Path(cfg.output_dir)
     parts_dir = cfg.resolve_parts_dir()
     drws_dir = cfg.resolve_drawings_dir()
@@ -1378,9 +1399,14 @@ class RemoteSWClient:
         preview_tag: str,
         repair_mode: str,
         existing_part_path: str,
+        source_path: str = "",
     ) -> Dict[str, str]:
         _out_root, parts_dir, drws_dir, prev_dir, base_name, prev_suffix = _resolve_output_subdirs(
-            cfg, spec, output_subdir=output_subdir, preview_tag=preview_tag
+            cfg,
+            spec,
+            output_subdir=output_subdir,
+            preview_tag=preview_tag,
+            source_path=source_path,
         )
         need_keep_prt = bool(cfg.export_sldprt or cfg.export_slddrw)
         dest_by_role: Dict[str, Path] = {
@@ -1461,6 +1487,7 @@ class RemoteSWClient:
         repair_mode: str = "rebuild_3d",
         existing_part_path: str = "",
         cancel_event: Optional[threading.Event] = None,
+        source_path: str = "",
     ) -> BuildOutput:
         self._require_url()
         eff_timeout = max(30, min(3600, int(cfg.sw_remote_timeout_sec or self.timeout_sec)))
@@ -1576,6 +1603,7 @@ class RemoteSWClient:
                 preview_tag=preview_tag,
                 repair_mode=repair_mode,
                 existing_part_path=existing_part_path,
+                source_path=source_path,
             )
             return BuildOutput(
                 part_path=written.get("part", ""),
