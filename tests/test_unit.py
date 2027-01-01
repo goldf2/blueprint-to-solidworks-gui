@@ -21038,7 +21038,7 @@ class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
             parse_version,
         )
 
-        self.assertEqual(APP_VERSION, "1.3.3-rc.2")
+        self.assertEqual(APP_VERSION, "1.3.3-rc.3")
         self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
 
         # Backward-compatible parse_version ignoring +build and -prerelease

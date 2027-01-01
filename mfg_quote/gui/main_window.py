@@ -12,7 +12,7 @@ import sqlite3
 from typing import Collection, Dict, List, Optional, Tuple
 
 import shiboken6
-from PySide6.QtCore import QPoint, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -325,6 +325,7 @@ class MainWindow(QMainWindow):
 
     shell_section_requested = Signal(str)
     shell_status_text_changed = Signal(str)
+    recalc_sync_requested = Signal()
 
     def __init__(
         self,
@@ -411,7 +412,11 @@ class MainWindow(QMainWindow):
         self._cost_chart_dirty = False
         self._schedule_chart_dirty = False
         self._all_steps_dirty = False
+        self._recalc_synced_this_click: bool = False
         self._export_worker: Optional[ExportWorker] = None
+        self._recalc_feedback_timer = QTimer(self)
+        self._recalc_feedback_timer.setSingleShot(True)
+        self._recalc_feedback_timer.timeout.connect(self._restore_recalc_button_label)
 
         self._build_actions()
         self._build_menu_bar()
@@ -748,7 +753,7 @@ class MainWindow(QMainWindow):
         self.btn_recalc = QPushButton("重新计算", tb)
         self.btn_recalc.setIconSize(QSize(15, 15))
         self.btn_recalc.setFixedHeight(32)
-        self.btn_recalc.setToolTip("重新执行工艺成本核算与交期排程 (F5)")
+        self.btn_recalc.setToolTip("刷新基础参数、同步已识图零件与复审调参，并重新核算工艺工时与成本 (F5)")
         self.btn_recalc.clicked.connect(self.act_recalc.trigger)
         self._act_btn_recalc = tb.addWidget(self.btn_recalc)
 
@@ -3915,10 +3920,60 @@ class MainWindow(QMainWindow):
         else:
             self.append_log("基础参数预置已更新并重新核算总成本。")
 
+    def _restore_recalc_button_label(self) -> None:
+        if hasattr(self, "btn_recalc") and shiboken6.isValid(self.btn_recalc):
+            self.btn_recalc.setText("重新计算")
+
     def _on_recalc_clicked(self) -> None:
-        self.recalculate()
-        if self.result is not None:
-            self.append_log(f"已完成重新计算：最终总报价 ¥{self.result.grand_total_quote:,.2f}")
+        flushed = False
+        if hasattr(self, "review_panel") and shiboken6.isValid(self.review_panel):
+            flushed = bool(self.review_panel.flush_pending_edits())
+
+        prev_rates = self._rates
+        try:
+            self._rates = self.rate_settings.collect_rates()
+            self.review_panel.set_rates(self._rates)
+            self._sync_rate_profile_combo(self._rates.preset_name)
+        except ValueError as exc:
+            QMessageBox.warning(self, "基础参数校验失败", str(exc))
+            return
+
+        rates_changed = self._rates.model_dump() != prev_rates.model_dump()
+        if self._embedded:
+            self._recalc_synced_this_click = False
+            self.recalc_sync_requested.emit()
+
+        if not self._recalc_synced_this_click and (not flushed or rates_changed):
+            self.recalculate()
+        self._recalc_synced_this_click = False
+
+        if self.result is None or (not self._raw_parts and not self.result.parts):
+            empty_msg = "暂无可计算的已识图零件，请先在「蓝图SW」完成识图或导入 BOM"
+            self.statusBar().showMessage(empty_msg)
+            if self._shell_chrome_compact:
+                self.shell_status_text_changed.emit(empty_msg)
+            QMessageBox.information(
+                self,
+                "暂无可计算零件",
+                "当前项目尚未同步到已识图零件，请先在「蓝图SW」完成识图，或点击「导入」加载 BOM Excel 后再重新计算。",
+            )
+            return
+
+        n_parts = self.result.total_part_types
+        hrs = self.result.total_hours
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.append_log(
+            f"已完成重新计算：{n_parts} 种零件 · 总工时 {hrs:.1f} h · 最终总报价 ¥{self.result.grand_total_quote:,.2f}"
+        )
+        self.statusBar().showMessage(f"已于 {ts} 重新计算（{n_parts} 种零件 · {hrs:.1f} h）", 4000)
+        if self._shell_chrome_compact:
+            self.shell_status_text_changed.emit(
+                f"已重算 ({ts}) · 方案: {self.result.active_scheme_name} "
+                f"({self.result.included_part_types}/{n_parts}) | "
+                f"复审: {self.result.reviewed_part_count}/{n_parts}"
+            )
+        self.btn_recalc.setText(f"已重算 ({n_parts}件)")
+        self._recalc_feedback_timer.start(1800)
 
     def _on_export_bundle_triggered(self) -> None:
         self.rate_settings._on_export_bundle_clicked()
@@ -5154,6 +5209,9 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+
+        if hasattr(self, "_recalc_feedback_timer") and shiboken6.isValid(self._recalc_feedback_timer):
+            self._recalc_feedback_timer.stop()
 
         if hasattr(self, "review_panel") and shiboken6.isValid(self.review_panel):
             try:

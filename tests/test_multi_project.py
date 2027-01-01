@@ -99,7 +99,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped_to_rc7(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.3-rc.2")
+        self.assertEqual(APP_VERSION, "1.3.3-rc.3")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -1202,6 +1202,65 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertGreater(wb.rate_settings.treat_table.rowCount(), 0)
                 self.assertGreater(wb.rate_settings.op_table.rowCount(), 0)
                 self.assertGreater(wb.rate_settings.wc_table.rowCount(), 0)
+            finally:
+                shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_recalc_button_syncs_unanalyzed_quote_workbench_once_with_feedback(self) -> None:
+        from mfg_quote.engine import analyze_project as real_analyze_project
+
+        pkg = _make_package(
+            self.root / "RecalcSync.bp2sw",
+            "RecalcSync",
+            [
+                TaskRecord(
+                    task_id="rs1",
+                    drawing_number="RS-01",
+                    part_name="底板",
+                    material="Q235-A",
+                    bom_qty="2",
+                    calculated_mass_kg=3.5,
+                    image_path="",
+                ),
+                TaskRecord(
+                    task_id="rs2",
+                    drawing_number="RS-02",
+                    part_name="支架",
+                    material="45",
+                    bom_qty="1",
+                    calculated_mass_kg=1.8,
+                    image_path="",
+                ),
+            ],
+        )
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                win = shell.open_project_tab(str(pkg))
+                shell.set_active_section("process")
+                wb = win.quote_workbench
+                self.assertIsNotNone(wb)
+                assert wb is not None
+                self.assertIsNone(wb.result)
+                self.assertEqual(wb.parts_table.rowCount(), 0)
+
+                with patch(
+                    "mfg_quote.gui.main_window.analyze_project",
+                    side_effect=real_analyze_project,
+                ) as mock_analyze:
+                    wb.btn_recalc.click()
+                    QCoreApplication.processEvents()
+
+                self.assertEqual(mock_analyze.call_count, 1)
+                self.assertIsNotNone(wb.result)
+                assert wb.result is not None
+                self.assertEqual(wb.result.total_part_types, 2)
+                self.assertEqual(wb.parts_table.rowCount(), 2)
+                self.assertTrue(wb.btn_recalc.text().startswith("已重算"))
+
+                wb._restore_recalc_button_label()
+                self.assertEqual(wb.btn_recalc.text(), "重新计算")
             finally:
                 shell.close()
                 shell.deleteLater()

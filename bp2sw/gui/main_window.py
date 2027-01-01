@@ -2759,6 +2759,7 @@ class MainWindow(QMainWindow):
             ):
                 wb.set_shell_section(initial_section)
             self.quote_workbench_layout.addWidget(wb)
+            wb.recalc_sync_requested.connect(self._on_quote_recalc_sync_requested)
             if self.embedded_in_shell:
                 wb.rate_settings.rates_changed.connect(self._on_child_rates_changed)
                 wb.shell_section_requested.connect(self.set_shell_section)
@@ -2829,6 +2830,18 @@ class MainWindow(QMainWindow):
             self.shell_section_changed.emit(self._shell_section)
         finally:
             self._syncing_shell_section = False
+
+    def _on_quote_recalc_sync_requested(self) -> None:
+        wb = self.quote_workbench
+        if wb is None:
+            return
+        if (not wb._external_mode) and (wb.result is not None):
+            return
+        ready_tasks, _skipped = partition_quote_ready_tasks(self.tasks, bom_data=self.bom_data)
+        cur_sig = self._compute_quote_sync_signature()
+        if len(ready_tasks) > 0 and (not wb._raw_parts or cur_sig != self._last_quote_sync_sig):
+            self.sync_tasks_to_quote_workspace()
+            wb._recalc_synced_this_click = True
 
     def sync_tasks_to_quote_workspace(self) -> Optional[ProjectAnalysisResult]:
         """Convert analyzed bp2sw part tasks and push them live into the embedded mfg_quote workbench."""

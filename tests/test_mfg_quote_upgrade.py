@@ -3024,6 +3024,77 @@ class TestV133Rc1QuoteAuxPanel(unittest.TestCase):
                 wb.deleteLater()
                 self.app.processEvents()
 
+    def test_recalc_button_flushes_pending_review_edit_and_warns_when_empty(self) -> None:
+        from unittest.mock import patch
+
+        from mfg_quote.engine import analyze_project as real_analyze_project
+        from mfg_quote.gui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parts = [
+                PartItem(
+                    safe_id="RC-01",
+                    drawing_no="RC-01",
+                    name="调节座",
+                    module="进料组件",
+                    category="钢件",
+                    material="Q235-A",
+                    qty=1,
+                    nominal_weight_kg=2.5,
+                    part_type="plate",
+                    geometry_dims={"length": 150.0, "width": 90.0, "thickness": 12.0},
+                ),
+            ]
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("process")
+                wb.load_external_parts(parts, project_name="RecalcFlush", export_dir=root / "exp")
+                wb.parts_table.selectRow(0)
+                self.app.processEvents()
+                self.assertIsNotNone(wb.result)
+                assert wb.result is not None
+                initial_quote = wb.result.grand_total_quote
+
+                # Simulate uncommitted spinbox text edit without pressing Enter or clicking save
+                wb.review_panel.extra_cost_spin.lineEdit().setText("250.00")
+                with patch(
+                    "mfg_quote.gui.main_window.analyze_project",
+                    side_effect=real_analyze_project,
+                ) as mock_analyze:
+                    wb.btn_recalc.click()
+                    self.app.processEvents()
+
+                self.assertEqual(mock_analyze.call_count, 1)
+                self.assertGreater(wb.result.grand_total_quote, initial_quote)
+                self.assertTrue(wb.btn_recalc.text().startswith("已重算"))
+                wb._restore_recalc_button_label()
+                self.assertEqual(wb.btn_recalc.text(), "重新计算")
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
+            empty_wb = MainWindow(
+                config_dir=root / "cfg_empty",
+                auto_load_default=False,
+                embedded=False,
+            )
+            try:
+                with patch("mfg_quote.gui.main_window.QMessageBox.information") as mock_info:
+                    empty_wb.btn_recalc.click()
+                    self.app.processEvents()
+                mock_info.assert_called_once()
+                self.assertEqual(mock_info.call_args[0][1], "暂无可计算零件")
+                self.assertEqual(empty_wb.btn_recalc.text(), "重新计算")
+            finally:
+                empty_wb.shutdown_workers()
+                empty_wb.close()
+                empty_wb.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
