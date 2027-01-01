@@ -779,7 +779,16 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._act_spacer_left = tb.addWidget(spacer)
 
-        # Group 3 (Right): Costing Scheme Switcher + Rate Profile Combo + Presets + Theme Quick Menu
+        # Group 3 (Right): Compact Quote Summary Label + Costing Scheme Switcher + Rate Profile Combo + Presets + Theme Quick Menu
+        self.lbl_quote_toolbar_summary = QLabel("", tb)
+        self.lbl_quote_toolbar_summary.setObjectName("mutedLabel")
+        self.lbl_quote_toolbar_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_quote_toolbar_summary.setMinimumWidth(0)
+        self.lbl_quote_toolbar_summary.setMaximumWidth(520)
+        self.lbl_quote_toolbar_summary.setContentsMargins(2, 0, 8, 0)
+        self._act_lbl_quote_toolbar_summary = tb.addWidget(self.lbl_quote_toolbar_summary)
+        self._act_lbl_quote_toolbar_summary.setVisible(False)
+
         self.lbl_cost_scheme = QLabel("报价方案:", tb)
         self.lbl_cost_scheme.setObjectName("mutedLabel")
         self.lbl_cost_scheme.setContentsMargins(0, 0, 4, 0)
@@ -797,6 +806,7 @@ class MainWindow(QMainWindow):
         self._act_cb_cost_scheme = tb.addWidget(self.cb_cost_scheme)
 
         scheme_menu = QMenu(tb)
+        self._scheme_menu = scheme_menu
         self._act_scheme_new = scheme_menu.addAction("新建全套方案...")
         self._act_scheme_new.triggered.connect(self._on_scheme_new_full)
         self._act_scheme_dup = scheme_menu.addAction("复制当前方案...")
@@ -1304,6 +1314,10 @@ class MainWindow(QMainWindow):
             blueprint_resolver=self._resolve_part_blueprint_path,
             palette=self._theme_palette,
         )
+        self.bom_quote_panel.set_scheme_menu(self._scheme_menu)
+        self.bom_quote_panel.cost_scheme_selected.connect(
+            self._on_scheme_selected_by_id
+        )
         self.bom_quote_panel.component_inclusion_toggled.connect(
             self._on_component_inclusion_toggled
         )
@@ -1616,6 +1630,7 @@ class MainWindow(QMainWindow):
             self._act_btn_recalc.setVisible(True)
             self._act_btn_export_menu.setVisible(True)
             self._act_spacer_left.setVisible(True)
+            self._act_lbl_quote_toolbar_summary.setVisible(False)
             self._act_lbl_cost_scheme.setVisible(True)
             self._act_cb_cost_scheme.setVisible(True)
             self._act_btn_cost_schemes.setVisible(True)
@@ -1655,6 +1670,7 @@ class MainWindow(QMainWindow):
             self._act_cb_rate_profile.setVisible(show_standalone)
             self._act_btn_presets.setVisible(show_standalone)
             self._act_btn_theme_menu.setVisible(show_standalone)
+            self._act_lbl_quote_toolbar_summary.setVisible(False)
             self._act_lbl_cost_scheme.setVisible(show_standalone)
             self._act_cb_cost_scheme.setVisible(show_standalone)
             self._act_btn_cost_schemes.setVisible(show_standalone)
@@ -1712,9 +1728,11 @@ class MainWindow(QMainWindow):
                     self.tabs.setTabVisible(i, False)
             self.compact_summary_bar.setVisible(False)
             self.tabs.tabBar().setVisible(True)
+            self._sync_quote_scheme_toolbar_placement()
         else:
             self._shell_section = "master"
             self.main_toolbar.setVisible(False)
+            self._act_lbl_quote_toolbar_summary.setVisible(False)
             self._act_lbl_cost_scheme.setVisible(False)
             self._act_cb_cost_scheme.setVisible(False)
             self._act_btn_cost_schemes.setVisible(False)
@@ -2639,6 +2657,51 @@ class MainWindow(QMainWindow):
             logger.warning("Failed saving costing schemes for %r: %s", self.project_key, exc)
             self.append_log(f"[警告] 保存核算方案失败：{exc}")
 
+    def _update_quote_toolbar_summary(self) -> None:
+        if not hasattr(self, "lbl_quote_toolbar_summary"):
+            return
+        fm = self.lbl_quote_toolbar_summary.fontMetrics()
+        res = self.result
+        if res is None:
+            active = self._active_costing_scheme()
+            elided_name = fm.elidedText(active.name, Qt.TextElideMode.ElideRight, 220)
+            full_text = f"报价方案：{active.name}"
+            self.lbl_quote_toolbar_summary.setText(f"报价方案：{elided_name}")
+            self.lbl_quote_toolbar_summary.setToolTip(full_text)
+            return
+        mod_map: Dict[str, List[PartItem]] = {}
+        for part in res.parts:
+            mod = (part.module or "未分组零件").strip() or "未分组零件"
+            mod_map.setdefault(mod, []).append(part)
+        tot_mod = len(mod_map)
+        inc_mod = sum(
+            1 for ps in mod_map.values() if any(p.included_in_cost for p in ps)
+        )
+        suffix = f"计入 {inc_mod}/{tot_mod} 组件 ({res.included_part_types}/{res.total_part_types} 种零件)"
+        elided_name = fm.elidedText(res.active_scheme_name, Qt.TextElideMode.ElideRight, 220)
+        full_text = f"报价方案：{res.active_scheme_name} · {suffix}"
+        self.lbl_quote_toolbar_summary.setText(f"报价方案：{elided_name} · {suffix}")
+        self.lbl_quote_toolbar_summary.setToolTip(full_text)
+
+    def _sync_quote_scheme_toolbar_placement(self) -> None:
+        if not hasattr(self, "_act_lbl_quote_toolbar_summary"):
+            return
+        if self._shell_chrome_compact and self._shell_section == "cost":
+            scheme_in_aux = (
+                self.tabs.currentIndex() == 3
+                and hasattr(self, "bom_quote_panel")
+                and self.bom_quote_panel.is_aux_panel_visible()
+            )
+            self._act_lbl_cost_scheme.setVisible(not scheme_in_aux)
+            self._act_cb_cost_scheme.setVisible(not scheme_in_aux)
+            self._act_btn_cost_schemes.setVisible(not scheme_in_aux)
+            self._act_btn_include_all_quote.setVisible(not scheme_in_aux)
+            self._act_lbl_quote_toolbar_summary.setVisible(scheme_in_aux)
+            if scheme_in_aux:
+                self._update_quote_toolbar_summary()
+        else:
+            self._act_lbl_quote_toolbar_summary.setVisible(False)
+
     def _sync_cost_scheme_combo(self) -> None:
         if not hasattr(self, "cb_cost_scheme"):
             return
@@ -2663,11 +2726,17 @@ class MainWindow(QMainWindow):
             self._act_scheme_delete.setEnabled(len(self._costing_schemes) > 1)
         finally:
             self._syncing_cost_scheme = False
+        if hasattr(self, "bom_quote_panel"):
+            self.bom_quote_panel.set_costing_schemes(
+                self._costing_schemes,
+                self._active_scheme_id,
+                total_parts,
+                valid_dnos,
+            )
+        self._update_quote_toolbar_summary()
 
-    def _on_cost_scheme_combo_changed(self, idx: int) -> None:
-        if self._syncing_cost_scheme or idx < 0:
-            return
-        sid = str(self.cb_cost_scheme.itemData(idx) or "").strip()
+    def _on_scheme_selected_by_id(self, scheme_id: str) -> None:
+        sid = str(scheme_id or "").strip()
         if not sid or sid == self._active_scheme_id:
             return
         if not any(s.scheme_id == sid for s in self._costing_schemes):
@@ -2677,6 +2746,12 @@ class MainWindow(QMainWindow):
         self.recalculate()
         active = self._active_costing_scheme()
         self.append_log(f"已切换核算方案：{active.name}")
+
+    def _on_cost_scheme_combo_changed(self, idx: int) -> None:
+        if self._syncing_cost_scheme or idx < 0:
+            return
+        sid = str(self.cb_cost_scheme.itemData(idx) or "").strip()
+        self._on_scheme_selected_by_id(sid)
 
     def _set_part_cost_inclusion(self, drawing_no: str, included: bool) -> None:
         dno = str(drawing_no or "").strip()
@@ -3529,6 +3604,7 @@ class MainWindow(QMainWindow):
 
     def _on_toggle_quote_aux(self, checked: bool) -> None:
         self.bom_quote_panel.set_aux_panel_visible(bool(checked))
+        self._sync_quote_scheme_toolbar_placement()
 
     def _on_quote_aux_visibility_changed(self, visible: bool) -> None:
         self.btn_toggle_quote_aux.blockSignals(True)
@@ -3536,6 +3612,7 @@ class MainWindow(QMainWindow):
             self.btn_toggle_quote_aux.setChecked(bool(visible))
         finally:
             self.btn_toggle_quote_aux.blockSignals(False)
+        self._sync_quote_scheme_toolbar_placement()
 
     def _on_quick_quote_rates_changed(self, payload: dict) -> None:
         if not isinstance(payload, dict):
@@ -3607,6 +3684,7 @@ class MainWindow(QMainWindow):
                 self.compact_summary_bar.setVisible(True)
             else:
                 self.compact_summary_bar.setVisible(False)
+            self._sync_quote_scheme_toolbar_placement()
         if tab_index == 2:
             self.rate_settings.ensure_tables_populated()
         if self.result is None:

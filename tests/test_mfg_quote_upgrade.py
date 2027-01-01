@@ -2033,8 +2033,17 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertFalse(wb._act_btn_cost_schemes.isVisible())
                 wb.set_shell_section("cost")
                 self.app.processEvents()
+                # Aux panel open on Tab 3 -> scheme controls live in right aux panel
+                self.assertTrue(wb.bom_quote_panel.is_aux_panel_visible())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                wb.bom_quote_panel.set_aux_panel_visible(False)
+                self.app.processEvents()
+                self.assertFalse(wb._act_lbl_quote_toolbar_summary.isVisible())
                 self.assertTrue(wb._act_cb_cost_scheme.isVisible())
                 self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                wb.bom_quote_panel.set_aux_panel_visible(True)
                 wb.set_shell_section("process")
                 self.app.processEvents()
                 self.assertEqual(wb.parts_table.columnCount(), 18)
@@ -2320,10 +2329,13 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertFalse(wb._act_cb_rate_profile.isVisible())
                 self.assertFalse(wb._act_btn_presets.isVisible())
                 self.assertFalse(wb._act_btn_theme_menu.isVisible())
-                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
-                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
-                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertFalse(wb._act_lbl_cost_scheme.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                self.assertFalse(wb._act_btn_include_all_quote.isVisible())
                 self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
+                self.assertEqual(wb.bom_quote_panel.btn_aux_scheme_menu.text(), "管理")
                 self.assertTrue(wb.compact_summary_bar.isHidden())
 
                 panel = wb.bom_quote_panel
@@ -2428,11 +2440,14 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertIn("cost", emitted_sections)
                 self.assertEqual(wb.tabs.currentIndex(), 3)
 
-                # Include all components via quote toolbar button restores full quote
+                # Include all components via aux scheme card button restores full quote
+                self.assertIn("排除", panel.lbl_aux_scheme_meta.text())
+                self.assertTrue(panel.btn_aux_include_all.isEnabled())
                 self.assertIn("已排除", wb.btn_include_all_quote.text())
-                self.assertTrue(wb.btn_include_all_quote.isEnabled())
-                wb.btn_include_all_quote.click()
+                panel.btn_aux_include_all.click()
                 self.app.processEvents()
+                self.assertEqual(panel.btn_aux_include_all.text(), "全部计入")
+                self.assertFalse(panel.btn_aux_include_all.isEnabled())
                 self.assertEqual(wb.btn_include_all_quote.text(), "全部计入")
                 self.assertTrue(wb.btn_include_all_quote.isEnabled())
                 self.assertAlmostEqual(wb.result.grand_total_quote, full_quote, places=2)
@@ -2841,6 +2856,168 @@ class TestV133Rc1QuoteAuxPanel(unittest.TestCase):
                 self.assertEqual(wb._rates.batch_sets, 3)
                 self.assertEqual(wb.rate_settings.collect_rates().batch_sets, 3)
                 self.assertGreater(wb.result.grand_total_quote, after_profit_quote)
+
+                # v1.3.3-rc.2: Aux scheme card visible & toolbar scheme controls hidden on Tab 3 with aux open
+                self.assertTrue(panel.aux_scheme_card.isVisible())
+                self.assertTrue(panel.cb_aux_cost_scheme.isVisible())
+                self.assertTrue(panel.btn_aux_scheme_menu.isVisible())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+
+                # Verify aux_scheme_card + waterfall_table + quick_rates_box fit cleanly at 1280x760
+                panel.aux_tabs.setCurrentIndex(0)
+                self.app.processEvents()
+                aux_h = panel.aux_panel.height()
+                card_h = panel.aux_scheme_card.height()
+                qr_h = panel.quick_rates_box.height()
+                wf_h = panel.waterfall_table.height()
+                self.assertGreaterEqual(card_h, 52)
+                self.assertGreaterEqual(qr_h, panel.quick_rates_box.minimumSizeHint().height())
+                self.assertGreaterEqual(wf_h, 160)
+                self.assertLessEqual(card_h + qr_h + wf_h, aux_h + 10)
+
+                # Verify switching scheme via cb_aux_cost_scheme updates result & syncs wb.cb_cost_scheme
+                sch_only_a = wb._create_scheme("辅栏仅A方案", ["AUX-B"])
+                self.app.processEvents()
+                self.assertEqual(wb.result.active_scheme_id, sch_only_a.scheme_id)
+                self.assertEqual(panel.cb_aux_cost_scheme.currentData(), sch_only_a.scheme_id)
+                self.assertIn("排除 1 种", panel.lbl_aux_scheme_meta.text())
+                idx_def_aux = panel.cb_aux_cost_scheme.findData("default")
+                self.assertGreaterEqual(idx_def_aux, 0)
+                panel.cb_aux_cost_scheme.setCurrentIndex(idx_def_aux)
+                self.app.processEvents()
+                self.assertEqual(wb.result.active_scheme_id, "default")
+                self.assertEqual(wb.cb_cost_scheme.currentData(), "default")
+                self.assertIn("全套计入", panel.lbl_aux_scheme_meta.text())
+
+                # Verify aux_steps_table & Tab 1 title reflect selected part's process_steps
+                panel.aux_tabs.setCurrentIndex(1)
+                panel.bom_parts_table.selectRow(0)
+                self.app.processEvents()
+                part_a = next(p for p in wb.result.parts if p.drawing_no == "AUX-A")
+                self.assertEqual(panel.aux_steps_table.columnCount(), 5)
+                self.assertEqual(panel.aux_steps_table.rowCount(), len(part_a.process_steps))
+                self.assertEqual(
+                    panel.aux_tabs.tabText(1),
+                    f"工艺明细 ({len(part_a.process_steps)}道)",
+                )
+                for r, st in enumerate(part_a.process_steps):
+                    self.assertEqual(panel.aux_steps_table.item(r, 0).text(), str(st.step_no))
+                    self.assertEqual(panel.aux_steps_table.item(r, 1).text(), st.name)
+                    self.assertEqual(
+                        panel.aux_steps_table.item(r, 4).text(),
+                        f"¥{st.cost_rmb:,.2f}",
+                    )
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
+    def test_quote_aux_module_switch_auto_selects_row0_steps(self) -> None:
+        from mfg_quote.gui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parts = [
+                PartItem(
+                    safe_id="M1-A",
+                    drawing_no="M1-A",
+                    name="机架板",
+                    module="A机架",
+                    category="钢件",
+                    material="Q235-A",
+                    qty=1,
+                    nominal_weight_kg=4.0,
+                    part_type="plate",
+                    geometry_dims={"length": 200.0, "width": 100.0, "thickness": 10.0},
+                ),
+                PartItem(
+                    safe_id="M2-A",
+                    drawing_no="M2-A",
+                    name="传动轴",
+                    module="B传动",
+                    category="钢件",
+                    material="45",
+                    qty=1,
+                    nominal_weight_kg=2.0,
+                    part_type="shaft",
+                    geometry_dims={"diameter": 40.0, "length": 180.0},
+                ),
+            ]
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("cost")
+                wb.load_external_parts(parts, project_name="ModAutoSel", export_dir=root / "exp")
+                wb.resize(1280, 760)
+                wb.show()
+                self.app.processEvents()
+
+                panel = wb.bom_quote_panel
+                self.assertEqual(panel.bom_bundle_table.rowCount(), 2)
+                panel.bom_bundle_table.selectRow(1)
+                self.app.processEvents()
+                part_b = next(p for p in wb.result.parts if p.drawing_no == "M2-A")
+                self.assertIn("M2-A", panel.lbl_aux_part_title.text())
+                self.assertEqual(panel.aux_steps_table.rowCount(), len(part_b.process_steps))
+                self.assertTrue(panel.aux_tabs.tabText(1).startswith("工艺明细 ("))
+                # Empty selection fallback resets Tab 1 text
+                panel._selected_part_dno = None
+                panel._update_aux_part_preview()
+                self.assertEqual(panel.aux_tabs.tabText(1), "工艺明细与蓝图")
+                self.assertEqual(panel.aux_steps_table.rowCount(), 0)
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
+    def test_quote_toolbar_summary_elides_long_scheme_name_without_overflow(self) -> None:
+        from mfg_quote.gui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parts = [
+                PartItem(
+                    safe_id="LONG-A",
+                    drawing_no="LONG-A",
+                    name="测试主支架",
+                    module="机架组件",
+                    category="钢件",
+                    material="Q235-A",
+                    qty=1,
+                    nominal_weight_kg=3.0,
+                    part_type="plate",
+                    geometry_dims={"length": 180.0, "width": 100.0, "thickness": 10.0},
+                ),
+            ]
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                wb.set_shell_chrome_compact(True)
+                wb.set_shell_section("cost")
+                wb.load_external_parts(parts, project_name="LongSchemeTest", export_dir=root / "exp")
+                long_name = "超长客户定制报价方案名称用于验证工具栏按钮不被挤入溢出菜单二〇二七版甲乙丙丁戊己庚辛壬癸子丑寅卯"
+                self.assertGreaterEqual(len(long_name), 45)
+                wb._create_scheme(long_name, [])
+                wb.resize(1060, 760)
+                wb.show()
+                self.app.processEvents()
+
+                self.assertTrue(wb.bom_quote_panel.is_aux_panel_visible())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertTrue(wb.btn_toggle_quote_aux.isVisible())
+                self.assertTrue(wb.btn_save_quote.isVisible())
+                self.assertTrue(wb.btn_quote_export.isVisible())
+                self.assertIn(long_name, wb.lbl_quote_toolbar_summary.toolTip())
+                self.assertIn("计入 1/1 组件 (1/1 种零件)", wb.lbl_quote_toolbar_summary.text())
+                self.assertLessEqual(wb.lbl_quote_toolbar_summary.width(), 520)
+                self.assertLessEqual(
+                    wb.lbl_quote_toolbar_summary.geometry().right(),
+                    wb.btn_toggle_quote_aux.geometry().left(),
+                )
             finally:
                 wb.shutdown_workers()
                 wb.close()

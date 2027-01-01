@@ -99,7 +99,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped_to_rc7(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.3-rc.1")
+        self.assertEqual(APP_VERSION, "1.3.3-rc.2")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -904,7 +904,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertTrue(win_a.lbl_stats.isHidden())
                 self.assertFalse(win_a.lbl_quote_status_unified.isHidden())
 
-                # Compact "cost" toolbar shows ONLY quote controls; process & standalone controls are hidden
+                # Compact "cost" Tab 3 with aux panel open: scheme controls live in right aux panel, summary on left toolbar
                 self.assertFalse(wb._act_btn_import_menu.isVisible())
                 self.assertFalse(wb._act_btn_save_reviews.isVisible())
                 self.assertFalse(wb._act_btn_recalc.isVisible())
@@ -913,26 +913,35 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertFalse(wb._act_cb_rate_profile.isVisible())
                 self.assertFalse(wb._act_btn_presets.isVisible())
                 self.assertFalse(wb._act_btn_theme_menu.isVisible())
-                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
-                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
-                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
-                self.assertTrue(wb._act_btn_include_all_quote.isVisible())
+                self.assertTrue(wb.bom_quote_panel.is_aux_panel_visible())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertIn("报价方案：", wb.lbl_quote_toolbar_summary.text())
+                self.assertFalse(wb._act_lbl_cost_scheme.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                self.assertFalse(wb._act_btn_include_all_quote.isVisible())
                 self.assertTrue(wb._act_btn_save_quote.isVisible())
                 self.assertTrue(wb._act_btn_quote_export.isVisible())
                 self.assertEqual(wb.btn_save_quote.text(), "保存方案")
                 self.assertNotEqual(wb.btn_save_quote.objectName(), "primaryBtn")
                 self.assertEqual(wb.btn_quote_export.objectName(), "primaryBtn")
                 self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
+                self.assertEqual(wb.bom_quote_panel.btn_aux_scheme_menu.text(), "管理")
 
-                # Verify 1280x760 compact quote toolbar fits both right-aligned buttons without overlap
+                # Verify 1280x760 compact quote toolbar fits summary + right-aligned buttons without overlap
                 shell.resize(1280, 760)
                 shell.show()
                 QCoreApplication.processEvents()
+                self.assertTrue(wb.bom_quote_panel.aux_scheme_card.isVisible())
+                self.assertTrue(wb.bom_quote_panel.cb_aux_cost_scheme.isVisible())
+                self.assertTrue(wb.bom_quote_panel.btn_aux_scheme_menu.isVisible())
                 tb_rect = wb.main_toolbar.rect()
+                sum_geo = wb.lbl_quote_toolbar_summary.geometry()
                 save_geo = wb.btn_save_quote.geometry()
                 exp_geo = wb.btn_quote_export.geometry()
                 self.assertGreater(save_geo.width(), 0)
                 self.assertGreater(exp_geo.width(), 0)
+                self.assertFalse(sum_geo.intersects(wb.btn_toggle_quote_aux.geometry()))
                 self.assertLessEqual(save_geo.right(), exp_geo.left())
                 self.assertFalse(save_geo.intersects(exp_geo))
                 self.assertGreaterEqual(save_geo.left(), tb_rect.left())
@@ -941,6 +950,21 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertLessEqual(save_geo.bottom(), tb_rect.bottom())
                 self.assertGreaterEqual(exp_geo.top(), tb_rect.top())
                 self.assertLessEqual(exp_geo.bottom(), tb_rect.bottom())
+
+                # Collapsing aux panel restores top toolbar scheme controls and hides summary label
+                wb.btn_toggle_quote_aux.click()
+                QCoreApplication.processEvents()
+                self.assertFalse(wb.bom_quote_panel.is_aux_panel_visible())
+                self.assertFalse(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
+                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                self.assertTrue(wb._act_btn_include_all_quote.isVisible())
+                wb.btn_toggle_quote_aux.click()
+                QCoreApplication.processEvents()
+                self.assertTrue(wb.bom_quote_panel.is_aux_panel_visible())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
 
                 # Verify clicking btn_save_quote triggers act_save_reviews / save_all_reviews_and_rates
                 with patch.object(wb, "save_all_reviews_and_rates", return_value=(self.root / "r.json", self.root / "s.json")) as mock_save, \
@@ -951,15 +975,24 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                     mock_info.assert_called_once()
                     self.assertIn("报价方案、人工复审、基础参数预置库与本地数据库已保存：", mock_info.call_args[0][2])
 
-                # Switching to Tab 5 inside "cost" keeps "cost" active and keeps compact_summary_bar hidden
+                # Switching to Tab 5 inside "cost" restores top toolbar scheme controls and keeps compact_summary_bar hidden
                 wb.tabs.setCurrentIndex(5)
+                QCoreApplication.processEvents()
                 self.assertEqual(shell._current_section, "cost")
                 self.assertTrue(wb.compact_summary_bar.isHidden())
-                # Returning to Tab 3 keeps compact_summary_bar hidden
+                self.assertFalse(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                self.assertTrue(wb._act_cb_cost_scheme.isVisible())
+                self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                self.assertTrue(wb._act_btn_include_all_quote.isVisible())
+                # Returning to Tab 3 moves scheme controls back into aux panel
                 wb.tabs.setCurrentIndex(3)
+                QCoreApplication.processEvents()
                 self.assertEqual(shell._current_section, "cost")
                 self.assertEqual(wb.tabs.currentIndex(), 3)
                 self.assertTrue(wb.compact_summary_bar.isHidden())
+                self.assertTrue(wb._act_lbl_quote_toolbar_summary.isVisible())
+                self.assertFalse(wb._act_cb_cost_scheme.isVisible())
 
                 # Switching back to "blueprint" restores SW-only status bar counters
                 shell.set_active_section("blueprint")

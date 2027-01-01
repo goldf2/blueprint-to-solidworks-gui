@@ -257,7 +257,8 @@ class CostAnalysisChartsWidget(QWidget):
                 fontweight="bold",
             )
 
-        self.figure.tight_layout(pad=1.0, w_pad=1.5)
+        self.figure.tight_layout(pad=1.1, w_pad=1.5)
+        self.figure.subplots_adjust(bottom=0.22)
         self.canvas.draw()
 
 
