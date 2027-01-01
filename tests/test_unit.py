@@ -28118,6 +28118,248 @@ class TestAntiFreezeUXAndSidecarLayout(unittest.TestCase):
                 self._close_window(win)
 
 
+class TestGhostRunnableCleanup(unittest.TestCase):
+    """Regressions for ghost running jobs after _stop_queues(), cancel-only settled, and same-tid restarts."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="gemini_api",
+                gemini_api_key="test-key",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def _make_tasks_and_spec(self, root: Path):
+        img_ai = root / "GA-01.png"
+        img_qa = root / "GQ-01.png"
+        drw_qa = root / "GQ-01_drw.png"
+        img_ai.write_bytes(b"img-ai")
+        img_qa.write_bytes(b"img-qa")
+        drw_qa.write_bytes(b"drw-qa")
+        spec_plate = BlueprintSpec(
+            drawing_number="GA-01",
+            part_name="底板",
+            material="Q235-A",
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=10),
+        )
+        t_ai = TaskRecord(
+            task_id="g_ai",
+            drawing_number="GA-01",
+            part_name="底板",
+            image_path=str(img_ai),
+            source_path=str(img_ai),
+        )
+        t_qa = TaskRecord(
+            task_id="g_qa",
+            drawing_number="GQ-01",
+            part_name="端盖",
+            image_path=str(img_qa),
+            source_path=str(img_qa),
+            preview_drw_path=str(drw_qa),
+        )
+        return t_ai, t_qa, spec_plate, validate_blueprint_spec(spec_plate)
+
+    def test_late_signals_after_stop_do_not_resurrect_running_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, spec_plate, val = self._make_tasks_and_spec(root)
+                spec_json = spec_plate.model_dump_json(indent=2)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started = []
+                with patch.object(win.thread_pool, "start", side_effect=started.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                self.assertEqual(len(started), 2)
+                r_ai, r_qa = started
+                r_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+
+                # Stop while both runnables remain in-flight (tryTake returns False)
+                with patch.object(win.thread_pool, "tryTake", return_value=False), \
+                     patch.object(win.thread_pool, "clear"):
+                    win._stop_queues()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [r_ai, r_qa])
+
+                # Late queued signals from cancelled runnables must NOT resurrect _running_jobs
+                r_ai.signals.started.emit(t_ai.task_id)
+                r_ai.signals.progress.emit(t_ai.task_id, "晚到的AI进度")
+                r_ai.signals.spec_ready.emit(t_ai.task_id, spec_json, 0, val)
+                r_qa.signals.progress.emit(t_qa.task_id, "晚到的QA进度")
+                win._app_ref.processEvents()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(t_ai.analyze_status, "待识图")
+                self.assertEqual(t_qa.qa_status, "未质检")
+
+                # Settled releases Python references cleanly
+                r_ai.signals.settled.emit()
+                r_qa.signals.settled.emit()
+                win._app_ref.processEvents()
+                self.assertEqual(win._active_runnables, [])
+            finally:
+                self._close_window(win)
+
+    def test_cancelled_runnables_emitting_only_settled_clear_running_jobs_and_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, _spec_plate, _val = self._make_tasks_and_spec(root)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started = []
+                with patch.object(win.thread_pool, "start", side_effect=started.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                self.assertEqual(len(started), 2)
+                r_ai, r_qa = started
+                r_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertEqual(len(win._running_jobs), 2)
+                self.assertTrue(win.btn_stop.isEnabled())
+
+                # Simulate cancelled worker threads returning early with ONLY settled emitted
+                r_ai._cancel_event.set()
+                r_qa._cancel_event.set()
+                r_ai.signals.settled.emit()
+                r_qa.signals.settled.emit()
+                win._app_ref.processEvents()
+
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [])
+                self.assertEqual(win._live_runnable_ids, set())
+                self.assertEqual(win.progress_bar.maximum(), 100)
+                self.assertEqual(win.progress_bar.value(), 0)
+            finally:
+                self._close_window(win)
+
+    def test_restarted_same_tid_is_isolated_from_old_cancelled_runnable_signals(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, spec_plate, val = self._make_tasks_and_spec(root)
+                spec_json = spec_plate.model_dump_json(indent=2)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started_old = []
+                with patch.object(win.thread_pool, "start", side_effect=started_old.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                old_ai, old_qa = started_old
+
+                # Stop while old runnables are still in-flight
+                with patch.object(win.thread_pool, "tryTake", return_value=False), \
+                     patch.object(win.thread_pool, "clear"):
+                    win._stop_queues()
+
+                # Immediately restart the SAME task_ids
+                started_new = []
+                with patch.object(win.thread_pool, "start", side_effect=started_new.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                new_ai, new_qa = started_new
+                new_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+                self.assertTrue(win._run_queue.is_active("ai", t_ai.task_id))
+                self.assertTrue(win._run_queue.is_active("qa", t_qa.task_id))
+
+                new_ai_stage = win._running_jobs[("ai", t_ai.task_id)][0]
+                new_qa_stage = win._running_jobs[("qa", t_qa.task_id)][0]
+
+                with patch.object(win, "_on_ai_finished") as mock_ai_fin, \
+                     patch.object(win, "_on_qa_finished") as mock_qa_fin:
+                    old_ai.signals.started.emit(t_ai.task_id)
+                    old_ai.signals.progress.emit(t_ai.task_id, "旧AI进度")
+                    old_ai.signals.spec_ready.emit(t_ai.task_id, spec_json, 0, val)
+                    old_ai.signals.finished.emit(t_ai.task_id, spec_json, 0, val, "")
+                    old_ai.signals.settled.emit()
+
+                    old_qa.signals.progress.emit(t_qa.task_id, "旧QA进度")
+                    old_qa.signals.finished.emit(t_qa.task_id, QAReport(passed=True, score=99, summary="old", issues=[]))
+                    old_qa.signals.settled.emit()
+                    win._app_ref.processEvents()
+
+                    mock_ai_fin.assert_not_called()
+                    mock_qa_fin.assert_not_called()
+                    self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                    self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+                    self.assertEqual(win._running_jobs[("ai", t_ai.task_id)][0], new_ai_stage)
+                    self.assertEqual(win._running_jobs[("qa", t_qa.task_id)][0], new_qa_stage)
+                    self.assertTrue(win._run_queue.is_active("ai", t_ai.task_id))
+                    self.assertTrue(win._run_queue.is_active("qa", t_qa.task_id))
+                    self.assertEqual(win._active_runnables, [new_ai, new_qa])
+
+                    # Now the NEW live runnables complete normally
+                    new_ai.signals.finished.emit(t_ai.task_id, spec_json, 0, val, "")
+                    new_ai.signals.settled.emit()
+                    new_qa.signals.finished.emit(t_qa.task_id, QAReport(passed=True, score=95, summary="new", issues=[]))
+                    new_qa.signals.settled.emit()
+                    win._app_ref.processEvents()
+
+                    mock_ai_fin.assert_called_once()
+                    mock_qa_fin.assert_called_once()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [])
+                self.assertEqual(win._run_queue.counts(), (0, 0))
+            finally:
+                self._close_window(win)
+
+
 def tearDownModule() -> None:
     """Deterministically destroy leftover Qt objects before Python/shiboken finalization."""
     if "PySide6.QtWidgets" not in sys.modules:

@@ -831,6 +831,7 @@ class MainWindow(QMainWindow):
         self.bom_data: Dict[str, Dict] = {}
         self.current_task_id: Optional[str] = None
         self._active_runnables = []
+        self._live_runnable_ids: Set[int] = set()
         self._batch_cancel_events: List[threading.Event] = []
         self._pending_reanalyze_snapshots: Dict[str, dict] = {}
         self._qa_repair_pending_build: Set[str] = set()
@@ -2546,7 +2547,7 @@ class MainWindow(QMainWindow):
                 if total_proc >= 2 and not cancelled:
                     self._notify_batch_completed(last_stage, ok_c, fail_c, skip_c, elapsed_s)
 
-            if self.progress_bar.maximum() == 0:
+            if self.progress_bar.maximum() != 100:
                 self.progress_bar.setRange(0, 100)
             total = len(self.tasks)
             sw_done = sum(1 for t in self.tasks if "完成" in t.sw_status)
@@ -7809,7 +7810,7 @@ class MainWindow(QMainWindow):
         self._refresh_selection_and_pipeline_counts()
         buildable = max(total - sw_skip, 0)
         if not self._running_jobs:
-            if self.progress_bar.maximum() == 0:
+            if self.progress_bar.maximum() != 100:
                 self.progress_bar.setRange(0, 100)
             self.progress_bar.setFormat(f"SW 总体完成进度: {sw_done}/{buildable} (%p%)")
             self.progress_bar.setValue(int(sw_done / buildable * 100) if buildable else 0)
@@ -8095,14 +8096,46 @@ class MainWindow(QMainWindow):
         if self.current_task_id and self.current_task_id in self.task_map:
             self._dispatch_analyze([self.task_map[self.current_task_id]])
 
-    def _release_runnable(self, runnable):
+    def _is_runnable_live(self, runnable: Any) -> bool:
+        if self._closing or not shiboken6.isValid(self):
+            return False
+        if id(runnable) not in self._live_runnable_ids:
+            return False
+        is_cancelled = getattr(runnable, "_is_cancelled", None)
+        if callable(is_cancelled) and is_cancelled():
+            return False
+        return True
+
+    def _release_runnable(
+        self,
+        runnable,
+        fallback_key: Optional[Tuple[str, str]] = None,
+        *,
+        tick: bool = True,
+    ):
+        self._live_runnable_ids.discard(id(runnable))
         if runnable in self._active_runnables:
             self._active_runnables.remove(runnable)
-        q_key = self._runnable_queue_keys.pop(id(runnable), None)
+        owned_q_key = self._runnable_queue_keys.pop(id(runnable), None)
+        q_key = owned_q_key or fallback_key
+        if q_key is None:
+            try:
+                q_key = getattr(runnable, "_bp2sw_queue_key", None)
+            except RuntimeError:
+                q_key = None
+        if owned_q_key is not None:
+            self._run_queue.mark_finished(owned_q_key[0], owned_q_key[1])
         if q_key is not None:
-            self._run_queue.mark_finished(q_key[0], q_key[1])
-            self._drain_run_queue()
-            self._refresh_queue_ui()
+            still_owned = any(
+                id(r) in self._live_runnable_ids and self._runnable_queue_keys.get(id(r)) == q_key
+                for r in self._active_runnables
+            )
+            if not still_owned and q_key in self._running_jobs:
+                self._clear_job_running(q_key[0], q_key[1], tick=False)
+                if tick:
+                    self._tick_running_progress()
+        self._drain_run_queue()
+        self._refresh_queue_ui()
 
     def _drain_run_queue(self) -> int:
         if self._closing or not shiboken6.isValid(self):
@@ -8135,16 +8168,26 @@ class MainWindow(QMainWindow):
                     force_auto_build=bool(p_dict.get("force_auto_build", False)),
                     ignore_global_cancel=True,
                 )
-                runnable.signals.started.connect(self._on_ai_started)
-                runnable.signals.progress.connect(self._on_ai_progress)
-                runnable.signals.spec_ready.connect(self._on_ai_spec_ready)
+                runnable._bp2sw_queue_key = (kind, tid)
+                self._live_runnable_ids.add(id(runnable))
+                runnable.signals.started.connect(
+                    lambda _tid, _r=runnable: self._on_ai_started(_tid) if self._is_runnable_live(_r) else None
+                )
+                runnable.signals.progress.connect(
+                    lambda _tid, msg, _r=runnable: self._on_ai_progress(_tid, msg) if self._is_runnable_live(_r) else None
+                )
+                runnable.signals.spec_ready.connect(
+                    lambda _tid, sj, rot, val, _r=runnable: self._on_ai_spec_ready(_tid, sj, rot, val) if self._is_runnable_live(_r) else None
+                )
                 runnable.signals.finished.connect(
                     lambda _tid, sj, rot, val, scr, _r=runnable: self._handle_ai_finished(_r, _tid, sj, rot, val, scr)
                 )
                 runnable.signals.failed.connect(
                     lambda _tid, err, _r=runnable: self._handle_ai_failed(_r, _tid, err)
                 )
-                runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+                runnable.signals.settled.connect(
+                    lambda _r=runnable, _k=(kind, tid): self._release_runnable(_r, fallback_key=_k)
+                )
             else:
                 self._remember_prior_qa_status(t)
                 t.qa_status = "质检中..."
@@ -8158,10 +8201,16 @@ class MainWindow(QMainWindow):
                     cancel_event=cancel_ev,
                     ignore_global_cancel=True,
                 )
-                runnable.signals.progress.connect(lambda _tid, msg: self._set_job_running("qa", _tid, msg))
+                runnable._bp2sw_queue_key = (kind, tid)
+                self._live_runnable_ids.add(id(runnable))
+                runnable.signals.progress.connect(
+                    lambda _tid, msg, _r=runnable: self._set_job_running("qa", _tid, msg) if self._is_runnable_live(_r) else None
+                )
                 runnable.signals.finished.connect(lambda _tid, rep, _r=runnable: self._handle_qa_finished(_r, _tid, rep))
                 runnable.signals.failed.connect(lambda _tid, err, _r=runnable: self._handle_qa_failed(_r, _tid, err))
-                runnable.signals.settled.connect(lambda _r=runnable: self._release_runnable(_r))
+                runnable.signals.settled.connect(
+                    lambda _r=runnable, _k=(kind, tid): self._release_runnable(_r, fallback_key=_k)
+                )
 
             runnable.setAutoDelete(False)
             self._active_runnables.append(runnable)
@@ -8181,12 +8230,12 @@ class MainWindow(QMainWindow):
         self._refresh_token_stats()
 
     def _handle_ai_finished(self, runnable, tid: str, spec_json: str, applied_rot: int, val: ValidationResult, custom_script: str):
-        self._release_runnable(runnable)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
         if self._closing or not shiboken6.isValid(self):
             return
-        self._clear_job_running("ai", tid, tick=False)
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
             self._tick_running_progress()
             return
         self._on_ai_finished(
@@ -8200,10 +8249,12 @@ class MainWindow(QMainWindow):
         self._tick_running_progress()
 
     def _handle_ai_failed(self, runnable, tid: str, err: str):
-        self._release_runnable(runnable)
-        self._clear_job_running("ai", tid, tick=False)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
             self._schedule_save_state()
             self._tick_running_progress()
             return
@@ -8520,20 +8571,24 @@ class MainWindow(QMainWindow):
             self.log(f"已派发 {len(ready)} 项并发视觉质检任务。")
 
     def _handle_qa_finished(self, runnable, tid: str, report: QAReport):
-        self._release_runnable(runnable)
-        self._clear_job_running("qa", tid, tick=False)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
             self._tick_running_progress()
             return
         self._on_qa_finished(tid, report)
         self._tick_running_progress()
 
     def _handle_qa_failed(self, runnable, tid: str, err: str):
-        self._release_runnable(runnable)
-        self._clear_job_running("qa", tid, tick=False)
+        was_live = self._is_runnable_live(runnable)
+        self._release_runnable(runnable, tick=False)
+        if self._closing or not shiboken6.isValid(self):
+            return
         self._record_runnable_usage(runnable, tid)
-        if callable(getattr(runnable, "_is_cancelled", None)) and runnable._is_cancelled():
+        if not was_live:
             self._schedule_save_state()
             self._tick_running_progress()
             return
@@ -9901,6 +9956,7 @@ class MainWindow(QMainWindow):
         self._batch_cancelled_by_user = True
         self._qa_repair_pending_build.clear()
         self._run_queue.clear_all()
+        self._live_runnable_ids.clear()
         self._runnable_queue_keys.clear()
         self._pending_import_batches.clear()
         self._pending_import_scanned_dirs.clear()
@@ -9917,13 +9973,13 @@ class MainWindow(QMainWindow):
         self._batch_cancel_events.clear()
         for r in list(self._active_runnables):
             if not shiboken6.isValid(r):
-                self._release_runnable(r)
+                self._release_runnable(r, tick=False)
                 continue
             try:
                 if self.thread_pool.tryTake(r):
-                    self._release_runnable(r)
+                    self._release_runnable(r, tick=False)
             except RuntimeError:
-                self._release_runnable(r)
+                self._release_runnable(r, tick=False)
         self.thread_pool.clear()
         AntigravityCLIAgent.cancel_for_event(self._project_cancel_event, blocking=False)
         CodexCLIAgent.cancel_for_event(self._project_cancel_event, blocking=False)
@@ -10201,6 +10257,7 @@ class MainWindow(QMainWindow):
         self._package_scope_generation += 1
         self._qa_repair_pending_build.clear()
         self._run_queue.clear_all()
+        self._live_runnable_ids.clear()
         self._runnable_queue_keys.clear()
         if self._queue_dialog is not None and shiboken6.isValid(self._queue_dialog):
             self._queue_dialog.close()
