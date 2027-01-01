@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import os
@@ -980,6 +981,71 @@ class TokenUsageStats(BaseModel):
         )
 
 
+def _coerce_bool(val: object) -> bool:
+    """Defensively coerce booleans, rejecting string 'false'/'0'/'no' as False."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes")
+    return bool(val)
+
+
+REWORK_FAIL_HISTORY_MAX: int = 20
+_VALID_REWORK_LAST_KINDS = frozenset({"", "full_rework", "patch_3d", "reannotate_2d"})
+_VALID_REWORK_FAIL_KINDS = frozenset(
+    {"full_rework", "patch_3d", "reannotate_2d", "sw_fail", "patch_rollback"}
+)
+
+
+def sanitize_rework_last_kind(val: object) -> str:
+    """Sanitize rework_last_kind to allowed values or empty string."""
+    if not isinstance(val, str):
+        return ""
+    cleaned = val.strip()
+    return cleaned if cleaned in _VALID_REWORK_LAST_KINDS else ""
+
+
+def coerce_rework_fail_history(
+    raw: object,
+    max_items: int = REWORK_FAIL_HISTORY_MAX,
+) -> List[Dict[str, Any]]:
+    """Defensively keep only dict entries, clamped to the latest max_items entries."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    items = [dict(elem) for elem in raw if isinstance(elem, dict)]
+    limit = max(1, int(max_items))
+    return items[-limit:]
+
+
+class ReworkFailureRecord(BaseModel):
+    """Compact record of a post-rework failure event for lifetime lesson extraction."""
+
+    at: str = ""
+    kind: str = "full_rework"
+    qa_score: Optional[int] = None
+    qa_3d_score: Optional[int] = None
+    qa_2d_score: Optional[int] = None
+    model: str = ""
+    defect_types: List[str] = Field(default_factory=list)
+    summary: str = ""
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _validate_kind(cls, v: object) -> str:
+        cleaned = str(v or "").strip() if isinstance(v, str) else ""
+        return cleaned if cleaned in _VALID_REWORK_FAIL_KINDS else "full_rework"
+
+    @field_validator("qa_score", "qa_3d_score", "qa_2d_score", mode="before")
+    @classmethod
+    def _validate_scores(cls, v: object) -> Optional[int]:
+        return _coerce_optional_score(v)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _validate_summary(cls, v: object) -> str:
+        return (str(v).strip() if v is not None else "")[:240]
+
+
 class TaskRecord(BaseModel):
     """Runtime & persisted status record for one blueprint item in the GUI queue."""
 
@@ -1032,6 +1098,10 @@ class TaskRecord(BaseModel):
     qa_reannotate_round: int = 0
     qa_last_issues: str = ""
     rework_pending: bool = False
+    rework_fail_count: int = 0
+    rework_fail_history: List[Dict[str, Any]] = Field(default_factory=list)
+    rework_awaiting_qa: bool = False
+    rework_last_kind: str = ""
     notes: str = ""
 
     ai_input_tokens: int = 0
@@ -1054,6 +1124,7 @@ class TaskRecord(BaseModel):
     @field_validator(
         "qa_repair_round",
         "qa_reannotate_round",
+        "rework_fail_count",
         "failed_boss_count",
         "failed_cut_count",
         "unconsumed_sketch_count",
@@ -1103,6 +1174,21 @@ class TaskRecord(BaseModel):
     @classmethod
     def _validate_manual_non_part(cls, v: object) -> bool:
         return bool(v)
+
+    @field_validator("rework_fail_history", mode="before")
+    @classmethod
+    def _validate_rework_fail_history(cls, v: object) -> List[Dict[str, Any]]:
+        return coerce_rework_fail_history(v, max_items=REWORK_FAIL_HISTORY_MAX)
+
+    @field_validator("rework_awaiting_qa", mode="before")
+    @classmethod
+    def _validate_rework_awaiting_qa(cls, v: object) -> bool:
+        return _coerce_bool(v)
+
+    @field_validator("rework_last_kind", mode="before")
+    @classmethod
+    def _validate_rework_last_kind(cls, v: object) -> str:
+        return sanitize_rework_last_kind(v)
 
     def effective_group(self) -> str:
         """Return custom_group if set, otherwise fallback to source_group."""
@@ -1166,3 +1252,41 @@ def task_has_completed_sw_artifacts(task: TaskRecord) -> bool:
 def task_is_sw_complete(task: TaskRecord) -> bool:
     """Return True when a task finished SolidWorks modeling and still has artifacts on disk."""
     return task.sw_status == "完成" and task_has_completed_sw_artifacts(task)
+
+
+def record_task_rework_failure(
+    task: TaskRecord,
+    *,
+    kind: str,
+    qa_score: Optional[int] = None,
+    qa_3d_score: Optional[int] = None,
+    qa_2d_score: Optional[int] = None,
+    model: str = "",
+    issues: Sequence[QAIssue] = (),
+    summary: str = "",
+) -> int:
+    """Monotonically record a post-rework failure event and clear awaiting-QA flags."""
+    task.rework_fail_count = coerce_non_neg_int(task.rework_fail_count) + 1
+    defect_types: List[str] = []
+    seen_types: set[str] = set()
+    for iss in issues:
+        dt = (getattr(iss, "defect_type", "") or "").strip()
+        if dt and dt not in seen_types:
+            seen_types.add(dt)
+            defect_types.append(dt)
+    entry = ReworkFailureRecord(
+        at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        kind=kind,
+        qa_score=qa_score,
+        qa_3d_score=qa_3d_score,
+        qa_2d_score=qa_2d_score,
+        model=str(model or "").strip(),
+        defect_types=defect_types,
+        summary=str(summary or "").strip()[:240],
+    ).model_dump()
+    history = coerce_rework_fail_history(task.rework_fail_history, max_items=REWORK_FAIL_HISTORY_MAX)
+    history.append(entry)
+    task.rework_fail_history = history[-REWORK_FAIL_HISTORY_MAX:]
+    task.rework_awaiting_qa = False
+    task.rework_last_kind = ""
+    return task.rework_fail_count

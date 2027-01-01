@@ -30,7 +30,16 @@ from pydantic import ValidationError
 from .cad_ingest import ingest_source_file
 from .config import atomic_write_text
 from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
-from .schemas import BlueprintSpec, TaskRecord, is_task_non_part, normalize_task_tags
+from .schemas import (
+    BlueprintSpec,
+    TaskRecord,
+    _coerce_bool,
+    coerce_non_neg_int,
+    coerce_rework_fail_history,
+    is_task_non_part,
+    normalize_task_tags,
+    sanitize_rework_last_kind,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4064,6 +4073,10 @@ def _task_to_manifest_entry(task: TaskRecord, updated_at: str) -> Dict[str, Any]
         "qa_gen_dim_count": task.qa_gen_dim_count,
         "qa_issues_json": task.qa_issues_json,
         "qa_summary": task.qa_summary,
+        "rework_fail_count": coerce_non_neg_int(task.rework_fail_count),
+        "rework_fail_history": coerce_rework_fail_history(task.rework_fail_history),
+        "rework_awaiting_qa": bool(task.rework_awaiting_qa),
+        "rework_last_kind": sanitize_rework_last_kind(task.rework_last_kind),
         "notes": task.notes,
         "custom_group": task.custom_group,
         "tags": list(task.tags),
@@ -4270,6 +4283,10 @@ def _entry_from_task(task: TaskRecord, original_filename: str = "") -> Dict[str,
         "custom_script": task.custom_script,
         "calculated_mass_kg": task.calculated_mass_kg,
         "mass_diff_pct": task.mass_diff_pct,
+        "rework_fail_count": coerce_non_neg_int(task.rework_fail_count),
+        "rework_fail_history": coerce_rework_fail_history(task.rework_fail_history),
+        "rework_awaiting_qa": bool(task.rework_awaiting_qa),
+        "rework_last_kind": sanitize_rework_last_kind(task.rework_last_kind),
         "notes": task.notes,
         "custom_group": task.custom_group,
         "tags": list(task.tags),
@@ -4306,6 +4323,17 @@ def _hydrate_task_metadata_from_entry(task: TaskRecord, entry: Dict[str, Any]) -
         task.tags = normalize_task_tags(entry["tags"])
     if not task.manual_non_part and bool(entry.get("manual_non_part")):
         task.manual_non_part = True
+    if "rework_fail_count" in entry:
+        task.rework_fail_count = max(
+            coerce_non_neg_int(task.rework_fail_count),
+            coerce_non_neg_int(entry.get("rework_fail_count")),
+        )
+    if not task.rework_fail_history and entry.get("rework_fail_history"):
+        task.rework_fail_history = coerce_rework_fail_history(entry.get("rework_fail_history"))
+    if not task.rework_awaiting_qa and _coerce_bool(entry.get("rework_awaiting_qa")):
+        task.rework_awaiting_qa = True
+    if not task.rework_last_kind and entry.get("rework_last_kind"):
+        task.rework_last_kind = sanitize_rework_last_kind(entry.get("rework_last_kind"))
 
 
 def accept_modified_task_spec(task: TaskRecord) -> bool:

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import ast
+import datetime
+import json
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -21,6 +23,8 @@ from .schemas import (
     QAIssue,
     ScriptPatchResponse,
     TaskRecord,
+    coerce_non_neg_int,
+    coerce_rework_fail_history,
     is_task_non_part,
 )
 from .sw_engine import _validate_custom_script_ast
@@ -596,6 +600,8 @@ def restore_task_patch_backup(task: TaskRecord, backup: TaskPatchBackup) -> Tupl
     task.mass_diff_pct = backup.mass_diff_pct
     task.sw_status = backup.sw_status
     task.rework_pending = False
+    task.rework_awaiting_qa = False
+    task.rework_last_kind = ""
     return True, []
 
 
@@ -607,3 +613,193 @@ def cleanup_task_patch_backup(backup: Optional[TaskPatchBackup]) -> None:
         shutil.rmtree(backup.backup_dir, ignore_errors=True)
     except OSError as exc:
         logger.debug("cleanup_task_patch_backup ignored error: %s", exc)
+
+
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|;,]+")
+_POSIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9:/])/(?:Users|home|tmp|var|opt|root|mnt|Volumes|private|etc)/[^\s\"'<>|;,]+"
+)
+
+
+def _basename_only(raw_path: str) -> str:
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return ""
+    return os.path.basename(raw.replace("\\", "/"))
+
+
+def _redact_local_paths(text: str) -> str:
+    """Replace embedded Windows/POSIX absolute local paths with '<path>/<basename>'."""
+    if not text:
+        return ""
+
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0).rstrip(").:]")
+        suffix = match.group(0)[len(raw):]
+        base = _basename_only(raw)
+        return (f"<path>/{base}" if base else "<path>") + suffix
+
+    redacted = _WIN_ABS_PATH_RE.sub(_repl, str(text))
+    redacted = _POSIX_ABS_PATH_RE.sub(_repl, redacted)
+    return redacted
+
+
+def _sorted_count_dict(counts: Dict[str, int]) -> Dict[str, int]:
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _atomic_write_utf8(path: str, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".bp2sw_report_", suffix=target.suffix, dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, str(target))
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def build_rework_lessons_summary(tasks: Sequence[TaskRecord]) -> Dict[str, Any]:
+    """Build an anonymized, descending-ranked summary of stubborn post-rework failures."""
+    stubborn = [t for t in tasks if coerce_non_neg_int(t.rework_fail_count) > 0]
+    stubborn.sort(
+        key=lambda t: (
+            -coerce_non_neg_int(t.rework_fail_count),
+            int(t.qa_3d_score) if t.qa_3d_score is not None else 10**9,
+            int(t.qa_score) if t.qa_score is not None else 10**9,
+        )
+    )
+
+    by_defect_type: Dict[str, int] = {}
+    by_category: Dict[str, int] = {}
+    by_rework_kind: Dict[str, int] = {}
+    by_model: Dict[str, int] = {}
+    total_rework_failures = 0
+    high_freq_task_count = 0
+    entries: List[Dict[str, Any]] = []
+
+    for t in stubborn:
+        cnt = coerce_non_neg_int(t.rework_fail_count)
+        total_rework_failures += cnt
+        if cnt >= 2:
+            high_freq_task_count += 1
+
+        spec = t.get_spec()
+        cat = spec.category if spec is not None else "unknown"
+        by_category[cat] = by_category.get(cat, 0) + cnt
+
+        history = coerce_rework_fail_history(t.rework_fail_history)
+        sanitized_history: List[Dict[str, Any]] = []
+        if history:
+            for h in history:
+                h_kind = str(h.get("kind") or "full_rework").strip() or "full_rework"
+                by_rework_kind[h_kind] = by_rework_kind.get(h_kind, 0) + 1
+                h_model = str(h.get("model") or t.ai_model_used or "unknown").strip() or "unknown"
+                by_model[h_model] = by_model.get(h_model, 0) + 1
+                raw_dts = h.get("defect_types")
+                if isinstance(raw_dts, list):
+                    for dt in raw_dts:
+                        dt_s = str(dt or "").strip()
+                        if dt_s:
+                            by_defect_type[dt_s] = by_defect_type.get(dt_s, 0) + 1
+                h_copy = dict(h)
+                if isinstance(h_copy.get("summary"), str):
+                    h_copy["summary"] = _redact_local_paths(h_copy["summary"])
+                sanitized_history.append(h_copy)
+        else:
+            m_name = str(t.ai_model_used or "unknown").strip() or "unknown"
+            by_model[m_name] = by_model.get(m_name, 0) + cnt
+
+        entries.append(
+            {
+                "drawing_number": t.drawing_number,
+                "part_name": t.part_name,
+                "source_file": _basename_only(t.source_path or t.image_path),
+                "category": cat,
+                "rework_fail_count": cnt,
+                "qa_status": t.qa_status,
+                "qa_score": t.qa_score,
+                "qa_3d_score": t.qa_3d_score,
+                "qa_2d_score": t.qa_2d_score,
+                "ai_model_used": t.ai_model_used,
+                "history": sanitized_history,
+            }
+        )
+
+    return {
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "total_tasks": len(tasks),
+        "stubborn_task_count": len(stubborn),
+        "high_freq_task_count": high_freq_task_count,
+        "total_rework_failures": total_rework_failures,
+        "by_defect_type": _sorted_count_dict(by_defect_type),
+        "by_category": _sorted_count_dict(by_category),
+        "by_rework_kind": _sorted_count_dict(by_rework_kind),
+        "by_model": _sorted_count_dict(by_model),
+        "tasks": entries,
+    }
+
+
+def _format_rework_lessons_markdown(report: Dict[str, Any]) -> str:
+    lines: List[str] = [
+        "# Rework Failure Lessons Report",
+        "",
+        f"- Generated at: {report.get('generated_at', '')}",
+        f"- Total tasks: {report.get('total_tasks', 0)}",
+        f"- Stubborn tasks (>= 1 fail): {report.get('stubborn_task_count', 0)}",
+        f"- High-frequency tasks (>= 2 fails): {report.get('high_freq_task_count', 0)}",
+        f"- Total accumulated rework failures: {report.get('total_rework_failures', 0)}",
+        "",
+    ]
+
+    for title, key in (
+        ("By Defect Type", "by_defect_type"),
+        ("By Category", "by_category"),
+        ("By Rework Kind", "by_rework_kind"),
+        ("By Model", "by_model"),
+    ):
+        bucket = report.get(key) or {}
+        if bucket:
+            lines.append(f"## {title}")
+            for k, v in bucket.items():
+                lines.append(f"- `{k}`: {v}")
+            lines.append("")
+
+    entries = report.get("tasks") or []
+    lines.append("## Ranked Stubborn Tasks")
+    if not entries:
+        lines.append("No tasks with post-rework failures recorded.")
+    else:
+        lines.append("| Rank | Drawing | Part | Source File | Category | Fail Count | 3D | Overall | Status |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for idx, item in enumerate(entries, start=1):
+            s3 = "-" if item.get("qa_3d_score") is None else str(item["qa_3d_score"])
+            so = "-" if item.get("qa_score") is None else str(item["qa_score"])
+            lines.append(
+                f"| {idx} | {item.get('drawing_number', '')} | {item.get('part_name', '')} "
+                f"| {item.get('source_file', '')} | {item.get('category', '')} "
+                f"| {item.get('rework_fail_count', 0)} | {s3} | {so} | {item.get('qa_status', '')} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def export_rework_lessons_report(
+    tasks: Sequence[TaskRecord],
+    json_path: str,
+    md_path: str = "",
+) -> Dict[str, Any]:
+    """Export anonymized post-rework failure lessons report as atomic JSON (and optional Markdown)."""
+    report = build_rework_lessons_summary(tasks)
+    _atomic_write_utf8(json_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    if (md_path or "").strip():
+        _atomic_write_utf8(md_path, _format_rework_lessons_markdown(report))
+    return report

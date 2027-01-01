@@ -110,6 +110,7 @@ from ..defect_patch import (
     can_use_incremental_patch,
     cleanup_task_patch_backup,
     create_task_patch_backup,
+    export_rework_lessons_report,
     restore_task_patch_backup,
 )
 from ..excel_tracker import (
@@ -170,6 +171,7 @@ from ..schemas import (
     is_qa_passed,
     is_task_non_part,
     normalize_task_tags,
+    record_task_rework_failure,
 )
 from ..sw_engine import BuildOutput
 from ..sidecar_store import (
@@ -906,6 +908,7 @@ class MainWindow(QMainWindow):
         self._patch_backups: Dict[str, TaskPatchBackup] = {}
         self._awaiting_patch_qa: Set[str] = set()
         self._active_patch_builds: Set[str] = set()
+        self._active_rework_kinds: Dict[str, str] = {}
         self._queues_cancelled: bool = False
         self._quota_breaker_tripped: bool = False
         self._quota_paused_banner: str = ""
@@ -1109,6 +1112,9 @@ class MainWindow(QMainWindow):
         m_qa.addAction("3D 得分 < 70（高优先重做 3D）", lambda: self._batch_check("qa_3d_severe"))
         m_qa.addAction("3D 未达标（< 及格线，需修 3D）", lambda: self._batch_check("qa_3d_below_pass"))
         m_qa.addAction("3D 已达标（>= 及格线）", lambda: self._batch_check("qa_3d_passed"))
+        m_qa.addSeparator()
+        m_qa.addAction("返工后仍未通过（>= 1 次）", lambda: self._batch_check("qa_rework_failed"))
+        m_qa.addAction("高频顽固缺陷（返工未过 >= 2 次，优先提炼教训）", lambda: self._batch_check("qa_rework_stubborn"))
         m_qa.addSeparator()
         if not hasattr(self, "act_sel_qa_3d_only_mode"):
             self.act_sel_qa_3d_only_mode = QAction("验收口径：仅验 3D 模型（0 Token 立即重算）", self)
@@ -1333,6 +1339,10 @@ class MainWindow(QMainWindow):
         act_open_bridge = QAction("打开 Antigravity 桥接目录", self)
         act_open_bridge.triggered.connect(self._open_bridge_folder)
         m_tools.addAction(act_open_bridge)
+
+        act_export_rework_lessons = QAction("导出返工失败教训分析报告...", self)
+        act_export_rework_lessons.triggered.connect(self._export_rework_lessons_dialog)
+        m_tools.addAction(act_export_rework_lessons)
 
         self.act_task_queue_mgr = QAction("任务队列管理器...", self)
         self.act_task_queue_mgr.setShortcut(QKeySequence("Ctrl+Shift+Q"))
@@ -2645,6 +2655,31 @@ class MainWindow(QMainWindow):
         except OSError as e:
             self.log(f"[打开失败] {label} ({path}): {e}")
             QMessageBox.warning(self, "无法打开文件", f"无法打开 {label}：\n{path}\n\n{e}")
+
+    def _export_rework_lessons_dialog(self) -> None:
+        out_dir = Path(self.cfg.output_dir)
+        json_path = str(out_dir / "rework_lessons_report.json")
+        md_path = str(out_dir / "rework_lessons_report.md")
+        try:
+            report = export_rework_lessons_report(self.tasks, json_path, md_path)
+        except OSError as exc:
+            self.log(f"[导出返工教训报告失败] {exc}")
+            QMessageBox.warning(self, "导出失败", f"无法导出返工失败教训分析报告：{exc}")
+            return
+        stubborn_cnt = int(report.get("stubborn_task_count") or 0)
+        high_freq_cnt = int(report.get("high_freq_task_count") or 0)
+        total_fails = int(report.get("total_rework_failures") or 0)
+        self.log(
+            f"[返工教训报告] 已导出 {stubborn_cnt} 张顽固图纸（高频 >=2 次：{high_freq_cnt} 张，累计 {total_fails} 次）-> {json_path}"
+        )
+        QMessageBox.information(
+            self,
+            "返工失败教训报告已导出",
+            f"顽固图纸（>= 1 次）：{stubborn_cnt} 张\n"
+            f"高频缺陷（>= 2 次）：{high_freq_cnt} 张\n"
+            f"累计返工未通过次数：{total_fails} 次\n\n"
+            f"JSON：{json_path}\nMarkdown：{md_path}",
+        )
 
     def _open_bridge_folder(self):
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
@@ -6196,12 +6231,16 @@ class MainWindow(QMainWindow):
                 tip_lines.append("存储: 外部原目录（临时模式）")
             row_tip = "\n".join(tip_lines)
             qres = compute_task_quality_score(t)
+            qa_disp = str(t.qa_status or "")
+            rw_fail_cnt = int(t.rework_fail_count or 0)
+            if rw_fail_cnt > 0 and is_qa_failed(t.qa_status):
+                qa_disp = f"{qa_disp} ×{rw_fail_cnt}"
             vals = [
                 t.drawing_number,
                 t.part_name or (Path(t.image_path).stem if t.image_path else "-"),
                 t.analyze_status,
                 t.sw_status,
-                t.qa_status,
+                qa_disp,
                 qres.short_label,
                 diff_str,
                 grp_tag_str,
@@ -6212,6 +6251,8 @@ class MainWindow(QMainWindow):
                     it.setToolTip(row_tip)
                 if c_off in (3, 4, 5):
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if c_off == 5 and rw_fail_cnt > 0:
+                        it.setToolTip(f"累计返工仍未通过：{rw_fail_cnt} 次")
                     style = self._style_for_status(str(val))
                     if style is not None:
                         bg, fg = style
@@ -6523,6 +6564,10 @@ class MainWindow(QMainWindow):
                         and t.qa_3d_score >= self.cfg.qa_pass_score_threshold
                         and (not is_task_non_part(t))
                     )
+                elif norm_mode == "qa_rework_failed":
+                    should_check = int(t.rework_fail_count or 0) >= 1
+                elif norm_mode == "qa_rework_stubborn":
+                    should_check = int(t.rework_fail_count or 0) >= 2
                 else:
                     continue
                 it.setCheckState(Qt.CheckState.Checked if should_check else Qt.CheckState.Unchecked)
@@ -8042,9 +8087,15 @@ class MainWindow(QMainWindow):
         self.btn_one_qa.setEnabled(not is_np)
         if hasattr(self, "lbl_rework_info"):
             rw_cnt = int(t.qa_repair_round or 0)
-            self.lbl_rework_info.setText(
-                f"质检状态：{t.qa_status or '未质检'} | 已返工 {rw_cnt} 轮"
-            )
+            rw_fail_cnt = int(t.rework_fail_count or 0)
+            if rw_fail_cnt > 0:
+                self.lbl_rework_info.setText(
+                    f"质检状态：{t.qa_status or '未质检'} | 本轮返工 {rw_cnt} | 累计返工未过 {rw_fail_cnt} 次"
+                )
+            else:
+                self.lbl_rework_info.setText(
+                    f"质检状态：{t.qa_status or '未质检'} | 已返工 {rw_cnt} 轮"
+                )
             if hasattr(self, "btn_qa_detail"):
                 self.btn_qa_detail.setEnabled(True)
             if hasattr(self, "btn_patch_rework"):
@@ -8349,6 +8400,9 @@ class MainWindow(QMainWindow):
                     self._snapshot_task_if_recoverable(t)
                     t.qa_repair_round = 0
                     self._qa_repair_pending_build.discard(t.task_id)
+                    self._active_rework_kinds.pop(t.task_id, None)
+                    t.rework_awaiting_qa = False
+                    t.rework_last_kind = ""
                     t.analyze_status = "等待AGY并发..."
                     r = row_by_id.get(t.task_id)
                     if r is not None:
@@ -8413,6 +8467,9 @@ class MainWindow(QMainWindow):
                 self._snapshot_task_if_recoverable(t)
                 t.qa_repair_round = 0
                 self._qa_repair_pending_build.discard(t.task_id)
+                self._active_rework_kinds.pop(t.task_id, None)
+                t.rework_awaiting_qa = False
+                t.rework_last_kind = ""
                 t.analyze_status = "排队中"
                 r = row_by_id.get(t.task_id)
                 if r is not None:
@@ -8800,13 +8857,22 @@ class MainWindow(QMainWindow):
         else:
             self.log(f"[识图完成] {t.drawing_number} {t.part_name} | 类别={spec.category} | 理论重={val.estimated_mass_kg}kg")
 
+        if not is_qa_repair:
+            self._active_rework_kinds.pop(tid, None)
+            t.rework_awaiting_qa = False
+            t.rework_last_kind = ""
         if (
             (is_qa_repair or self.cfg.auto_build_sw_after_analyze)
             and not is_np
             and not self._queues_cancelled
             and not self._quota_breaker_tripped
         ):
-            self._dispatch_sw([t])
+            if is_qa_repair:
+                self._dispatch_sw([t], preserve_rework_kind=True)
+            else:
+                self._dispatch_sw([t])
+        elif is_qa_repair:
+            self._active_rework_kinds.pop(tid, None)
 
     def _on_ai_failed(self, tid: str, err: str, *, is_qa_repair: Optional[bool] = None):
         if self._closing or not shiboken6.isValid(self):
@@ -8826,6 +8892,7 @@ class MainWindow(QMainWindow):
             t.rework_pending = False
             t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
         if is_quota_exhausted_error(err):
+            self._active_rework_kinds.pop(tid, None)
             rolled_back = self._rollback_reanalyze_snapshot(t)
             if rolled_back or _restore_prior_complete_status_if_valid(t):
                 self._refresh_task_row(tid)
@@ -8838,13 +8905,25 @@ class MainWindow(QMainWindow):
             self._handle_quota_exhausted("蓝图识图", t, err)
             return
         if was_qa_repair:
+            self._active_rework_kinds.pop(tid, None)
             t.rework_pending = False
             rolled_back = self._rollback_reanalyze_snapshot(t)
             if not rolled_back and not _restore_prior_complete_status_if_valid(t):
                 t.analyze_status = "失败"
                 t.notes = err.splitlines()[0][:160]
+            rw_fail_cnt = record_task_rework_failure(
+                t,
+                kind="full_rework",
+                qa_score=t.qa_score,
+                qa_3d_score=t.qa_3d_score,
+                qa_2d_score=t.qa_2d_score,
+                model=t.ai_model_used,
+                summary=f"返工识图失败: {err[:140]}",
+            )
             self._refresh_task_row(tid)
+            self._save_task_sidecar_if_enabled(t)
             self._record_batch_progress("fail")
+            self.log(f"[返工仍未通过 #{rw_fail_cnt}] {t.drawing_number}: 返工识图失败")
             self.log(f"[视觉质检自动纠错失败] {t.drawing_number}: {err}（已保留纠错前的有效规格与脚本）")
             return
         if tid not in self._qa_repair_pending_build:
@@ -9312,6 +9391,7 @@ class MainWindow(QMainWindow):
                 continue
 
             self._active_patch_builds.add(t.task_id)
+            self._active_rework_kinds[t.task_id] = "patch_3d"
             self._refresh_task_row(t.task_id)
             if self.current_task_id == t.task_id and hasattr(self, "btn_rollback_patch"):
                 self.btn_rollback_patch.setVisible(True)
@@ -9360,6 +9440,7 @@ class MainWindow(QMainWindow):
             t.qa_status = f"自愈纠错({t.qa_repair_round})"
             t.analyze_status = "排队中"
             self._qa_repair_pending_build.add(t.task_id)
+            self._active_rework_kinds[t.task_id] = "full_rework"
             self._refresh_task_row(t.task_id)
             self.log(f"[手动返工] {t.drawing_number}: 第 {t.qa_repair_round} 轮缺陷引导重读修正并重建...")
             self._dispatch_qa_repair_analyze(t, feedback)
@@ -9405,6 +9486,7 @@ class MainWindow(QMainWindow):
             fresh.qa_reannotate_round = 0
             fresh.rework_pending = False
             self._qa_repair_pending_build.discard(fresh.task_id)
+            self._active_rework_kinds[fresh.task_id] = "reannotate_2d"
             self._dispatch_sw([fresh], high_priority=True, repair_mode="reannotate_2d")
         elif action == "mark_pass":
             self._mark_task_qa_passed_manually(fresh)
@@ -9538,6 +9620,12 @@ class MainWindow(QMainWindow):
         was_patch_qa = tid in self._awaiting_patch_qa
         if was_patch_qa:
             self._awaiting_patch_qa.discard(tid)
+        was_post_rework = bool(t.rework_awaiting_qa)
+        rw_kind = (t.rework_last_kind or "").strip() or (
+            "patch_3d" if was_patch_qa else "full_rework"
+        )
+        t.rework_awaiting_qa = False
+        t.rework_last_kind = ""
         t.qa_score = report.score
         t.qa_3d_score = report.geometry_3d_score
         t.qa_2d_score = report.drawing_2d_score
@@ -9605,17 +9693,45 @@ class MainWindow(QMainWindow):
                         )
                         return
                     self._clear_patch_backup(tid)
+                rw_fail_cnt = record_task_rework_failure(
+                    t,
+                    kind="patch_rollback",
+                    qa_score=report.score,
+                    qa_3d_score=report.geometry_3d_score,
+                    qa_2d_score=report.drawing_2d_score,
+                    model=t.ai_model_used,
+                    issues=report.issues,
+                    summary=f"补修后评分退化: {report.summary[:140]}",
+                )
                 self._refresh_task_row(tid, refresh_fs=True)
                 if self.current_task_id == tid:
                     self._show_task_details(t)
                 self._schedule_save_state()
                 self._save_task_sidecar_if_enabled(t)
+                self.log(f"[返工仍未通过 #{rw_fail_cnt}] {t.drawing_number or tid}: 补修后评分退化已回滚")
                 self.log(
                     f"[补丁防退化自动回滚] {t.drawing_number or tid}: "
                     f"3D 评分 {prev_qa_3d} -> {new_3d}（综合 {prev_qa_score} -> {new_score}），"
                     "已自动恢复补修前模型与脚本。"
                 )
                 return
+
+        if was_post_rework and not effective_passed:
+            rw_fail_cnt = record_task_rework_failure(
+                t,
+                kind=rw_kind,
+                qa_score=report.score,
+                qa_3d_score=report.geometry_3d_score,
+                qa_2d_score=report.drawing_2d_score,
+                model=t.ai_model_used,
+                issues=report.issues,
+                summary=report.summary,
+            )
+            self._refresh_task_row(tid)
+            if self.current_task_id == tid:
+                self._show_task_details(t)
+            self._save_task_sidecar_if_enabled(t)
+            self.log(f"[返工仍未通过 #{rw_fail_cnt}] {t.drawing_number or tid}: 质检仍未通过 ({report.score}分)")
 
         is_3d_only_mode = self.cfg.qa_acceptance_mode == "3d_only"
         if (
@@ -9662,6 +9778,7 @@ class MainWindow(QMainWindow):
                 self.log(
                     f"[{t.drawing_number}] 3D 几何已达标 ({s3_txt}分)，仅对 2D 工程图执行第 {t.qa_reannotate_round} 轮重标注/重出图（跳过 3D 重建）。"
                 )
+                self._active_rework_kinds[tid] = "reannotate_2d"
                 self._dispatch_sw([t], high_priority=True, repair_mode="reannotate_2d")
             elif repair_action == "rebuild_3d":
                 need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
@@ -9684,6 +9801,7 @@ class MainWindow(QMainWindow):
                     t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
                     t.analyze_status = "排队中"
                     self._qa_repair_pending_build.add(tid)
+                    self._active_rework_kinds[tid] = "full_rework"
                     self._refresh_task_row(tid)
                     self.log(
                         f"[{t.drawing_number}] 视觉质检第 {t.qa_repair_round} 轮未达标 ({report.score}分)，自动回灌缺陷重新识图并重建..."
@@ -9856,18 +9974,25 @@ class MainWindow(QMainWindow):
         *,
         high_priority: bool = False,
         repair_mode: str = "rebuild_3d",
+        preserve_rework_kind: bool = False,
     ):
+        keep_rw = bool(preserve_rework_kind) or repair_mode in ("patch_3d", "reannotate_2d")
         if not self._ensure_sw_mode_ready_for_build():
+            for t in task_list:
+                self._active_rework_kinds.pop(t.task_id, None)
             return
         non_parts = [t for t in task_list if is_task_non_part(t)]
         if non_parts:
             for np_t in non_parts:
+                self._active_rework_kinds.pop(np_t.task_id, None)
                 spec = np_t.get_spec()
                 if spec is not None:
                     _sync_task_non_part_status(np_t, spec)
                 self.log(f"[SW跳过] {np_t.drawing_number or np_t.task_id}: 非零件图，已跳过 3D 建模。")
         ready = [t for t in task_list if t.get_spec() is not None and not is_task_non_part(t)]
         if not ready:
+            for t in task_list:
+                self._active_rework_kinds.pop(t.task_id, None)
             if non_parts:
                 return
             QMessageBox.information(self, "提示", "选中项尚无结构化参数 JSON。请先执行【1. 识图】或点击【示例样板】。")
@@ -9925,9 +10050,15 @@ class MainWindow(QMainWindow):
                     if was_pending:
                         refreshed_count += 1
                     else:
+                        if t.sw_status != "建模中...":
+                            self._active_rework_kinds.pop(t.task_id, None)
                         rejected_count += 1
                     continue
                 added_count += 1
+                if not keep_rw:
+                    self._active_rework_kinds.pop(t.task_id, None)
+                    t.rework_awaiting_qa = False
+                    t.rework_last_kind = ""
                 if t.sw_status != "建模中...":
                     t.sw_status = "排队中"
                     r = row_by_id.get(t.task_id)
@@ -10068,6 +10199,9 @@ class MainWindow(QMainWindow):
             t.qa_reannotate_round = 0
             t.rework_pending = False
             self._qa_repair_pending_build.discard(t.task_id)
+            self._active_rework_kinds.pop(t.task_id, None)
+            t.rework_awaiting_qa = False
+            t.rework_last_kind = ""
         self._dispatch_sw(targets, high_priority=high_priority, repair_mode="reannotate_2d")
 
     def _run_batch_redraw_only(self):
@@ -10260,6 +10394,7 @@ class MainWindow(QMainWindow):
             return
         self._clear_job_running("sw", tid, tick=False)
         self._qa_repair_pending_build.discard(tid)
+        self._active_rework_kinds.pop(tid, None)
         t = self.task_map.get(tid)
         if not t:
             self._tick_running_progress()
@@ -10371,6 +10506,12 @@ class MainWindow(QMainWindow):
             t.spec_json = upd_spec_json
         if bool(getattr(out, "patched_incremental", False)):
             self._awaiting_patch_qa.add(tid)
+        rw_kind = self._active_rework_kinds.pop(tid, "")
+        if not rw_kind and bool(getattr(out, "patched_incremental", False)):
+            rw_kind = "patch_3d"
+        if rw_kind:
+            t.rework_awaiting_qa = True
+            t.rework_last_kind = rw_kind
         self._refresh_task_row(tid, refresh_fs=True)
         self._save_task_sidecar_if_enabled(t)
         exported_labels = [
@@ -10422,6 +10563,7 @@ class MainWindow(QMainWindow):
         self._qa_repair_pending_build.discard(tid)
         was_active_patch = tid in self._active_patch_builds
         self._active_patch_builds.discard(tid)
+        rw_kind = self._active_rework_kinds.pop(tid, "")
         t = self.task_map.get(tid)
         if not t:
             self._tick_running_progress()
@@ -10449,11 +10591,21 @@ class MainWindow(QMainWindow):
                     self._tick_running_progress()
                     return
                 self._clear_patch_backup(tid)
+            rw_fail_cnt = record_task_rework_failure(
+                t,
+                kind="patch_rollback",
+                qa_score=t.qa_score,
+                qa_3d_score=t.qa_3d_score,
+                qa_2d_score=t.qa_2d_score,
+                model=t.ai_model_used,
+                summary=f"返工建模失败: {err[:140]}",
+            )
             self._refresh_task_row(tid, refresh_fs=True)
             if self.current_task_id == tid:
                 self._show_task_details(t)
             self._schedule_save_state()
             self._save_task_sidecar_if_enabled(t)
+            self.log(f"[返工仍未通过 #{rw_fail_cnt}] {t.drawing_number or tid}: 局部补修失败已回滚")
             self.log(f"[局部补修失败自动回滚] {t.drawing_number or tid}: {err}")
             self._record_batch_progress("fail")
             self._tick_running_progress()
@@ -10463,7 +10615,19 @@ class MainWindow(QMainWindow):
         if "自愈纠错" in t.qa_status or "重出2D" in t.qa_status:
             t.qa_status = f"未通过({t.qa_score})" if t.qa_score is not None else "未质检"
         t.notes = err[:180]
+        if was_active_patch or rw_kind:
+            rw_fail_cnt = record_task_rework_failure(
+                t,
+                kind="patch_rollback" if was_active_patch else "sw_fail",
+                qa_score=t.qa_score,
+                qa_3d_score=t.qa_3d_score,
+                qa_2d_score=t.qa_2d_score,
+                model=t.ai_model_used,
+                summary=f"返工建模失败: {err[:140]}",
+            )
+            self.log(f"[返工仍未通过 #{rw_fail_cnt}] {t.drawing_number or tid}: 返工建模失败")
         self._refresh_task_row(tid)
+        self._save_task_sidecar_if_enabled(t)
         self.log(f"[SW失败] {t.drawing_number}: {err}")
         self._record_batch_progress("fail")
         self._tick_running_progress()
@@ -10843,6 +11007,9 @@ class MainWindow(QMainWindow):
                     continue
                 if added:
                     self._snapshot_task_if_recoverable(t)
+                    self._active_rework_kinds.pop(t.task_id, None)
+                    t.rework_awaiting_qa = False
+                    t.rework_last_kind = ""
                     t.analyze_status = "排队中"
                     self._refresh_task_row(t.task_id, persist=False)
             self._drain_run_queue()
@@ -10890,6 +11057,10 @@ class MainWindow(QMainWindow):
             if callable(getattr(self.sw_worker, "active_build_task_id", None))
             else None
         )
+        if active_sw_tid and active_sw_tid in self._active_rework_kinds:
+            self._active_rework_kinds = {active_sw_tid: self._active_rework_kinds[active_sw_tid]}
+        else:
+            self._active_rework_kinds.clear()
         self._running_jobs = {
             k: v
             for k, v in self._running_jobs.items()
@@ -11179,6 +11350,7 @@ class MainWindow(QMainWindow):
         self._qa_repair_pending_build.clear()
         self._awaiting_patch_qa.clear()
         self._active_patch_builds.clear()
+        self._active_rework_kinds.clear()
         for bk in list(self._patch_backups.values()):
             cleanup_task_patch_backup(bk)
         self._patch_backups.clear()

@@ -453,6 +453,7 @@ class QADetailDialog(QDialog):
             f"<b>材料：</b>{html.escape(t.material or '-')} &nbsp;|&nbsp; "
             f"<b>类别：</b>{html.escape(cat_txt)} &nbsp;|&nbsp; "
             f"<b>返工轮次：</b>第 {rw_cnt} 轮 &nbsp;|&nbsp; "
+            f"<b>累计返工未过：</b>{int(t.rework_fail_count or 0)} 次 &nbsp;|&nbsp; "
             f"<b>质检状态：</b>{html.escape(t.qa_status or '未质检')}",
             header_frame,
         )
@@ -617,6 +618,34 @@ class QADetailDialog(QDialog):
             raw_parts.extend(["", "[视觉质检完整报告]", qa_sum])
         else:
             raw_parts.extend(["", "[视觉质检完整报告]", "尚未执行视觉质检，暂无报告原文。"])
+        rw_fail_cnt = int(t.rework_fail_count or 0)
+        rw_hist = list(t.rework_fail_history or [])
+        if rw_fail_cnt > 0 or rw_hist:
+            raw_parts.extend(["", f"[历次返工未通过记录 (共 {rw_fail_cnt} 次)]"])
+            if not rw_hist:
+                raw_parts.append("- 暂无明细记录。")
+            for idx, entry in enumerate(rw_hist, start=1):
+                if not isinstance(entry, dict):
+                    continue
+                at_s = str(entry.get("at") or "-")
+                kind_s = str(entry.get("kind") or "-")
+                sc_o = entry.get("qa_score")
+                sc_3 = entry.get("qa_3d_score")
+                sc_2 = entry.get("qa_2d_score")
+                model_s = str(entry.get("model") or "-")
+                dts = entry.get("defect_types") or []
+                dt_s = ", ".join(str(x) for x in dts if x) if isinstance(dts, list) else ""
+                sum_s = str(entry.get("summary") or "").strip()
+                parts_line = [
+                    f"#{idx} [{at_s}] 类型={kind_s}",
+                    f"评分={sc_o if sc_o is not None else '-'} (3D:{sc_3 if sc_3 is not None else '-'} / 2D:{sc_2 if sc_2 is not None else '-'})",
+                    f"模型={model_s}",
+                ]
+                if dt_s:
+                    parts_line.append(f"缺陷={dt_s}")
+                if sum_s:
+                    parts_line.append(f"摘要={sum_s}")
+                raw_parts.append("- " + " | ".join(parts_line))
         self.txt_raw_report.setPlainText("\n".join(raw_parts))
         v_raw.addWidget(self.txt_raw_report, stretch=1)
         self.detail_tabs.addTab(tab_raw, "完整质检报告原文")

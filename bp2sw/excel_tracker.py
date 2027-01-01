@@ -173,7 +173,7 @@ def export_progress_excel(tasks: List[TaskRecord], xlsx_path: str) -> str:
         "识图状态", "SolidWorks状态", "视觉质检状态", "质检评分",
         "蓝图重量(kg)", "3D计算重量(kg)", "重量偏差(%)",
         "原蓝图路径", "3D零件路径(.SLDPRT)", "工程图路径(.SLDDRW)", "PDF路径(.pdf)", "备注 / 质检摘要",
-        "总Token", "Token明细(入/出/思)", "AI耗时(s)", "AI模型",
+        "总Token", "Token明细(入/出/思)", "AI耗时(s)", "AI模型", "返工仍未通过次数",
     ]
 
     header_fill = PatternFill("solid", fgColor="1F4E78")
@@ -241,13 +241,14 @@ def export_progress_excel(tasks: List[TaskRecord], xlsx_path: str) -> str:
             f"{t.ai_input_tokens}/{t.ai_output_tokens}/{t.ai_thinking_tokens}" if has_ai else "",
             round(t.ai_elapsed_sec, 1) if has_ai else "",
             t.ai_model_used if has_ai else "",
+            int(t.rework_fail_count) if (t.rework_fail_count or 0) > 0 else "",
         ]
         for c_idx, val in enumerate(row_data, start=1):
             cell = ws.cell(r, c_idx, val)
             cell.font = body_font
             cell.border = border
             cell.alignment = Alignment(
-                horizontal="center" if c_idx <= 12 or c_idx in (18, 19, 20) else "left",
+                horizontal="center" if c_idx <= 12 or c_idx in (18, 19, 20, 22) else "left",
                 vertical="center",
                 wrap_text=(c_idx == 17),
             )
@@ -257,8 +258,10 @@ def export_progress_excel(tasks: List[TaskRecord], xlsx_path: str) -> str:
                     cell.fill = fl
             elif c_idx == 12 and t.mass_diff_pct is not None and abs(t.mass_diff_pct) > 25:
                 cell.fill = fill_warn
+            elif c_idx == 22 and (t.rework_fail_count or 0) >= 2:
+                cell.fill = fill_err if int(t.rework_fail_count) >= 3 else fill_warn
 
-    widths = [6, 14, 14, 14, 9, 12, 14, 12, 9, 13, 14, 12, 34, 34, 34, 34, 42, 12, 20, 11, 22]
+    widths = [6, 14, 14, 14, 9, 12, 14, 12, 9, 13, 14, 12, 34, 34, 34, 34, 42, 12, 20, 11, 22, 16]
     for idx, w in enumerate(widths, start=1):
         col_letter = openpyxl.utils.get_column_letter(idx)
         ws.column_dimensions[col_letter].width = w
@@ -274,6 +277,8 @@ def export_progress_excel(tasks: List[TaskRecord], xlsx_path: str) -> str:
     sw_skip = sum(1 for t in tasks if "跳过" in t.sw_status)
     qa_pass = sum(1 for t in tasks if is_qa_passed(t.qa_status))
     qa_fail = sum(1 for t in tasks if is_qa_failed(t.qa_status))
+    stubborn_cnt = sum(1 for t in tasks if (t.rework_fail_count or 0) > 0)
+    total_fails = sum(max(0, int(t.rework_fail_count or 0)) for t in tasks)
     counted = [t for t in tasks if t.ai_total_tokens > 0 or t.ai_call_count > 0]
     total_tok = sum(
         t.ai_total_tokens if t.ai_total_tokens > 0 else (t.ai_input_tokens + t.ai_output_tokens + t.ai_thinking_tokens)
@@ -295,6 +300,8 @@ def export_progress_excel(tasks: List[TaskRecord], xlsx_path: str) -> str:
     ]
     if qa_fail > 0:
         summary_rows.append(("视觉质检未通过", qa_fail))
+    if total_fails > 0:
+        summary_rows.append(("累计返工仍未通过", f"{stubborn_cnt} 张 / 累计 {total_fails} 次"))
     if sw_skip > 0:
         summary_rows.append(("已跳过非零件图", sw_skip))
     summary_rows.extend([

@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import atomic_write_text
-from .schemas import TaskRecord, normalize_task_tags
+from .schemas import (
+    TaskRecord,
+    _coerce_bool,
+    coerce_non_neg_int,
+    coerce_rework_fail_history,
+    normalize_task_tags,
+    sanitize_rework_last_kind,
+)
 
 SIDECAR_SCHEMA_VERSION: int = 1
 SIDECAR_SUFFIX: str = ".bp2sw.json"
@@ -406,6 +413,10 @@ def save_sidecar_json(
             "summary": task.qa_summary,
             "issues": _parse_json_list(task.qa_issues_json),
             "last_issues": task.qa_last_issues,
+            "rework_fail_count": coerce_non_neg_int(task.rework_fail_count),
+            "rework_fail_history": coerce_rework_fail_history(task.rework_fail_history),
+            "rework_awaiting_qa": bool(task.rework_awaiting_qa),
+            "rework_last_kind": sanitize_rework_last_kind(task.rework_last_kind),
         },
         "artifacts": artifacts,
         "ai_usage": {
@@ -548,6 +559,28 @@ def hydrate_task_from_sidecar(task: TaskRecord) -> bool:
             task.qa_issues_json = json.dumps(qa_obj["issues"], ensure_ascii=False)
         if isinstance(qa_obj.get("last_issues"), str):
             task.qa_last_issues = qa_obj["last_issues"]
+        cur_rw_count = coerce_non_neg_int(task.rework_fail_count)
+        inc_rw_count = (
+            coerce_non_neg_int(qa_obj.get("rework_fail_count"))
+            if "rework_fail_count" in qa_obj
+            else cur_rw_count
+        )
+        if "rework_fail_count" in qa_obj:
+            task.rework_fail_count = max(cur_rw_count, inc_rw_count)
+        if "rework_fail_history" in qa_obj:
+            cur_hist = coerce_rework_fail_history(task.rework_fail_history)
+            inc_hist = coerce_rework_fail_history(qa_obj.get("rework_fail_history"))
+            if inc_hist and (not cur_hist or len(inc_hist) > len(cur_hist)):
+                task.rework_fail_history = inc_hist
+        if inc_rw_count >= cur_rw_count:
+            if "rework_awaiting_qa" in qa_obj:
+                inc_aw = _coerce_bool(qa_obj.get("rework_awaiting_qa"))
+                if inc_aw or not task.rework_awaiting_qa:
+                    task.rework_awaiting_qa = inc_aw
+            if "rework_last_kind" in qa_obj:
+                inc_kind = sanitize_rework_last_kind(qa_obj.get("rework_last_kind"))
+                if inc_kind or not task.rework_last_kind:
+                    task.rework_last_kind = inc_kind
 
     ai_obj = data.get("ai_usage")
     if isinstance(ai_obj, dict):
