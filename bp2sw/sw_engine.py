@@ -1209,6 +1209,7 @@ class BuildOutput:
     log_lines: List[str]
     step_path: str = ""
     dwg_path: str = ""
+    stl_preview_path: str = ""
     preview_3d_back_path: str = ""
     failed_boss_count: int = 0
     failed_cut_count: int = 0
@@ -5678,6 +5679,7 @@ class SolidWorksEngine:
         drw_path = str(drws_dir / f"{base_name}.SLDDRW") if self.cfg.export_slddrw else ""
         pdf_path = str(drws_dir / f"{base_name}.pdf") if self.cfg.export_pdf else ""
         dwg_path = str(drws_dir / f"{base_name}.dwg") if self.cfg.export_dwg else ""
+        stl_preview_path = ""
         prev_3d = str(prev_dir / f"{base_name}{prev_suffix}_3d.png")
         prev_3d_back = str(prev_dir / f"{base_name}{prev_suffix}_3d_back.png")
         actual_prev_3d_back = ""
@@ -5854,6 +5856,20 @@ class SolidWorksEngine:
                     if step_path:
                         self._save_doc_silent(doc, step_path, logs)
                         emit(f"已导出 3D STEP: {Path(step_path).name}")
+                    if self.cfg.export_stl_preview:
+                        cand_stl = str(prev_dir / f"{base_name}{prev_suffix}_preview.stl")
+                        try:
+                            self._save_doc_silent(doc, cand_stl, logs)
+                            if os.path.isfile(cand_stl) and os.path.getsize(cand_stl) > 0:
+                                stl_preview_path = cand_stl
+                                emit(f"已导出 3D STL 预览: {Path(cand_stl).name}")
+                            else:
+                                stl_preview_path = ""
+                                logs.append(f"[警告] STL 预览文件缺失或为空，已忽略: {Path(cand_stl).name}")
+                        except Exception as exc:
+                            stl_preview_path = ""
+                            logger.debug("STL preview export skipped: %s", exc)
+                            logs.append(f"[警告] 导出 3D STL 预览失败（已忽略，不影响 CAD 输出）: {exc}")
                     if need_keep_prt:
                         emit(f"已保存 3D 零件: {Path(actual_part_path).name} (计算质量 {mass_kg:.3f} kg)")
                     else:
@@ -5893,6 +5909,7 @@ class SolidWorksEngine:
             drawing_path=drw_path,
             pdf_path=pdf_path,
             dwg_path=dwg_path,
+            stl_preview_path=stl_preview_path,
             preview_3d_path=prev_3d,
             preview_3d_back_path=actual_prev_3d_back,
             preview_drw_path=prev_drw,

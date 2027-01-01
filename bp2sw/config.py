@@ -349,6 +349,7 @@ class AppConfig:
     export_slddrw: bool = True
     export_pdf: bool = True
     export_dwg: bool = False
+    export_stl_preview: bool = False
     export_progress_xlsx: bool = True
 
     sw_execution_mode: str = ""

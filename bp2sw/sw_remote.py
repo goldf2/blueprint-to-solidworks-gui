@@ -44,6 +44,8 @@ MAX_ZIP_EXTRACT_BYTES: int = 250 * 1024 * 1024  # 250 MB
 MAX_ZIP_RESPONSE_BYTES: int = MAX_ZIP_EXTRACT_BYTES + 2 * 1024 * 1024
 DEFAULT_JOB_TTL_SEC: float = 1800.0
 DEFAULT_SERVER_PORT: int = 8765
+SERVER_PROTOCOL_VERSION: str = "1.1"
+PARALLEL_MAX: int = 4
 
 JOB_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 ARTIFACT_ROLES: Tuple[str, ...] = (
@@ -52,6 +54,7 @@ ARTIFACT_ROLES: Tuple[str, ...] = (
     "drawing",
     "pdf",
     "dwg",
+    "stl_preview",
     "preview_3d",
     "preview_3d_back",
     "preview_drw",
@@ -62,6 +65,7 @@ _BOOL_EXPORT_OPTIONS: Tuple[str, ...] = (
     "export_slddrw",
     "export_pdf",
     "export_dwg",
+    "export_stl_preview",
     "sw_headless_mode",
     "sw_hide_documents",
     "sw_export_previews_in_headless",
@@ -490,6 +494,10 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, self._owner.health_payload())
                 return
 
+            if path == "/api/v1/jobs":
+                self._send_json(200, {"jobs": self._owner.list_jobs()})
+                return
+
             m_zip = re.fullmatch(r"/api/v1/jobs/([^/]+)/artifacts\.zip", path)
             if m_zip:
                 job_id = m_zip.group(1)
@@ -536,6 +544,14 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
             if not self._check_auth():
                 return
             self._owner._cleanup_expired_jobs()
+
+            if path == "/api/v1/ingest/dwg":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                code, resp_payload = self._owner.ingest_dwg(body)
+                self._send_json(code, resp_payload)
+                return
 
             if path == "/api/v1/jobs":
                 body = self._read_json_body()
@@ -600,13 +616,15 @@ class RemoteSWModelingServer:
         allow_unauthenticated: bool = False,
         job_ttl_sec: float = DEFAULT_JOB_TTL_SEC,
         engine_factory: Optional[Callable[[AppConfig], Any]] = None,
+        dwg_ingester: Optional[Callable[[Path, Path], Any]] = None,
     ) -> None:
         self.host = (host or "127.0.0.1").strip()
         self.requested_port = int(port)
         self.bound_port: int = 0
         self.headless = bool(headless)
-        requested_parallel = max(1, min(4, int(parallel)))
+        requested_parallel = max(1, min(PARALLEL_MAX, int(parallel)))
         self._engine_factory = engine_factory
+        self._dwg_ingester = dwg_ingester
         if requested_parallel > 1 and not self.headless and engine_factory is None:
             logger.warning(
                 "RemoteSWModelingServer: parallel=%d requires headless=True for isolated real "
@@ -738,13 +756,29 @@ class RemoteSWModelingServer:
         for tdir in temp_dirs:
             shutil.rmtree(tdir, ignore_errors=True)
 
+    def _has_dwg_converter(self) -> bool:
+        if self._dwg_ingester is not None:
+            return True
+        from . import cad_ingest
+
+        return cad_ingest.find_accoreconsole() is not None
+
     def health_payload(self) -> Dict[str, Any]:
+        dwg_ingest_ok = self._has_dwg_converter()
         with self._lock:
             queued = sum(1 for j in self._jobs.values() if j.status == "queued")
             running_cnt = len(self._running_job_ids)
             return {
                 "ok": True,
                 "app_version": APP_VERSION,
+                "protocol_version": SERVER_PROTOCOL_VERSION,
+                "server_mode": "standalone",
+                "capabilities": {
+                    "stl_preview": True,
+                    "dwg_ingest": dwg_ingest_ok,
+                    "parallel_max": PARALLEL_MAX,
+                    "relay_ready": True,
+                },
                 "sw_connected": self._sw_connected,
                 "sw_message": self._sw_message,
                 "busy": running_cnt > 0,
@@ -760,6 +794,102 @@ class RemoteSWModelingServer:
                 "failed_count": self._failed_count,
                 "hostname": self._hostname,
             }
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        """Return safe job summaries without raw tokens or server filesystem paths."""
+        with self._lock:
+            items: List[Dict[str, Any]] = []
+            for job in self._jobs.values():
+                items.append(
+                    {
+                        "job_id": job.job_id,
+                        "status": job.status,
+                        "drawing_number": str(job.spec.drawing_number or ""),
+                        "part_name": str(job.spec.part_name or ""),
+                        "error": job.error,
+                        "error_type": job.error_type,
+                        "log_count": len(job.logs),
+                    }
+                )
+            return items
+
+    def ingest_dwg(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Validate and transcode a base64-encoded .dwg file via AutoCAD accoreconsole or injected ingester."""
+        raw_filename = body.get("filename")
+        raw_b64 = body.get("content_b64")
+        if not isinstance(raw_filename, str) or not isinstance(raw_b64, str):
+            return 400, {"error": "必须提供字符串字段 filename 和 content_b64"}
+        try:
+            safe_name = validate_safe_basename(raw_filename)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        if not safe_name.lower().endswith(".dwg"):
+            return 400, {"error": "仅支持 .dwg 文件转码"}
+        try:
+            dwg_bytes = _decode_strict_b64(raw_b64, "content_b64")
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+
+        if self._dwg_ingester is None:
+            from . import cad_ingest
+
+            if cad_ingest.find_accoreconsole() is None:
+                return 501, {
+                    "error": "当前远程节点未检测到 AutoCAD (accoreconsole.exe)，无法转码二进制 .dwg。",
+                    "code": "DWG_CONVERTER_UNAVAILABLE",
+                }
+            ingester: Callable[[Path, Path], Any] = lambda src, out_dir: cad_ingest.ingest_source_file(
+                str(src), str(out_dir)
+            )
+        else:
+            ingester = self._dwg_ingester
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="bp2sw_dwg_"))
+        try:
+            dwg_path = temp_dir / safe_name
+            _atomic_write_bytes(dwg_path, dwg_bytes)
+            result = ingester(dwg_path, temp_dir)
+
+            dxf_name = ""
+            dxf_b64 = ""
+            raw_dxf_path = str(getattr(result, "dxf_path", "") or "").strip()
+            if raw_dxf_path:
+                dxf_fp = Path(raw_dxf_path)
+                if dxf_fp.is_file():
+                    dxf_name = validate_safe_basename(sanitize_filename(dxf_fp.name))
+                    if not dxf_name.lower().endswith(".dxf"):
+                        raise ValueError(f"DWG 转码输出文件名必须为 .dxf: {dxf_name!r}")
+                    dxf_b64 = base64.b64encode(dxf_fp.read_bytes()).decode("ascii")
+
+            render_png_b64 = ""
+            raw_png_path = str(getattr(result, "render_png_path", "") or "").strip()
+            if raw_png_path:
+                png_fp = Path(raw_png_path)
+                if png_fp.is_file():
+                    render_png_b64 = base64.b64encode(png_fp.read_bytes()).decode("ascii")
+
+            raw_attrs = getattr(result, "title_block_attrs", None)
+            title_attrs: Dict[str, str] = (
+                {str(k): str(v) for k, v in raw_attrs.items()}
+                if isinstance(raw_attrs, dict)
+                else {}
+            )
+            return 200, {
+                "ok": True,
+                "dxf_name": dxf_name,
+                "dxf_b64": dxf_b64,
+                "render_png_b64": render_png_b64,
+                "has_splines": bool(getattr(result, "has_splines", False)),
+                "spline_count": int(getattr(result, "spline_count", 0) or 0),
+                "vector_summary": str(getattr(result, "vector_summary", "") or ""),
+                "title_block_attrs": title_attrs,
+            }
+        except ValueError as exc:
+            return 400, {"error": f"DWG 转码输出校验失败: {exc}"}
+        except Exception as exc:
+            return 500, {"error": f"DWG 转码失败: {exc}"}
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def status_snapshot(self) -> Dict[str, Any]:
         """Return safe UI/monitoring snapshot WITHOUT exposing any raw token value."""
@@ -1168,6 +1298,7 @@ class RemoteSWModelingServer:
                 "drawing": out.drawing_path,
                 "pdf": out.pdf_path,
                 "dwg": out.dwg_path,
+                "stl_preview": getattr(out, "stl_preview_path", ""),
                 "preview_3d": out.preview_3d_path,
                 "preview_3d_back": out.preview_3d_back_path,
                 "preview_drw": out.preview_drw_path,
@@ -1303,6 +1434,7 @@ class RemoteSWClient:
         *,
         payload: Optional[Dict[str, Any]] = None,
         timeout: float = 15.0,
+        max_bytes: int = 16 * 1024 * 1024,
     ) -> Tuple[int, Dict[str, Any]]:
         body = (
             json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1311,7 +1443,7 @@ class RemoteSWClient:
         )
         ctype = "application/json; charset=utf-8" if payload is not None else None
         status, raw = self._request_bytes(
-            method, path, body=body, content_type=ctype, timeout=timeout, max_bytes=16 * 1024 * 1024
+            method, path, body=body, content_type=ctype, timeout=timeout, max_bytes=max_bytes
         )
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -1368,6 +1500,104 @@ class RemoteSWClient:
         ok, msg, _telemetry = self.check_health_detailed(timeout=timeout)
         return ok, msg
 
+    def list_jobs(self, timeout: float = 10.0) -> List[Dict[str, Any]]:
+        """Fetch safe job summary metadata from GET /api/v1/jobs."""
+        _status, data = self._request_json("GET", "/api/v1/jobs", timeout=timeout)
+        raw_jobs = data.get("jobs")
+        if not isinstance(raw_jobs, list):
+            raise RuntimeError("远程 SW 建模机返回的 jobs 字段格式无效")
+        return [dict(item) for item in raw_jobs if isinstance(item, dict)]
+
+    def ingest_dwg(
+        self,
+        dwg_path: str | Path,
+        cache_dir: str | Path,
+        *,
+        timeout: float = 120.0,
+    ) -> Any:
+        """Send a local .dwg to POST /api/v1/ingest/dwg and atomically cache returned .dxf/.png."""
+        from .cad_ingest import IngestResult
+
+        src = Path(dwg_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"DWG 文件不存在: {src}")
+        safe_filename = validate_safe_basename(src.name)
+        if not safe_filename.lower().endswith(".dwg"):
+            raise ValueError(f"仅支持 .dwg 文件转码: {safe_filename}")
+        file_size = src.stat().st_size
+        estimated_req_bytes = ((file_size + 2) // 3) * 4 + len(safe_filename) + 128
+        if estimated_req_bytes > MAX_REQUEST_BYTES:
+            raise ValueError(f"DWG 请求体超过上限 ({MAX_REQUEST_BYTES // (1024 * 1024)} MB)")
+        raw_bytes = src.read_bytes()
+        b64_content = base64.b64encode(raw_bytes).decode("ascii")
+        req_payload = {"filename": safe_filename, "content_b64": b64_content}
+
+        _status, data = self._request_json(
+            "POST",
+            "/api/v1/ingest/dwg",
+            payload=req_payload,
+            timeout=timeout,
+            max_bytes=MAX_REQUEST_BYTES,
+        )
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "远程 DWG 转码失败"))
+
+        cache_root = Path(cache_dir)
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cache_resolved = cache_root.resolve()
+
+        dxf_out_str = ""
+        dxf_name_raw = str(data.get("dxf_name") or "").strip()
+        dxf_b64_raw = str(data.get("dxf_b64") or "").strip()
+        if dxf_name_raw and dxf_b64_raw:
+            safe_dxf_name = validate_safe_basename(dxf_name_raw)
+            if not safe_dxf_name.lower().endswith(".dxf"):
+                raise ValueError(f"远程返回的 DXF 文件名必须为 .dxf: {safe_dxf_name!r}")
+            dxf_bytes = _decode_strict_b64(dxf_b64_raw, "dxf_b64")
+            if len(dxf_bytes) > MAX_REQUEST_BYTES:
+                raise ValueError("远程返回的 DXF 数据超过安全上限")
+            raw_dest_dxf = cache_root / safe_dxf_name
+            if raw_dest_dxf.is_symlink():
+                raise ValueError(f"拒绝写入符号链接目标: {safe_dxf_name!r}")
+            dest_dxf = raw_dest_dxf.resolve()
+            if not dest_dxf.is_relative_to(cache_resolved):
+                raise ValueError("远程返回的 DXF 路径越界")
+            _atomic_write_bytes(dest_dxf, dxf_bytes)
+            dxf_out_str = str(dest_dxf)
+
+        png_out_str = ""
+        png_b64_raw = str(data.get("render_png_b64") or "").strip()
+        if png_b64_raw:
+            png_bytes = _decode_strict_b64(png_b64_raw, "render_png_b64")
+            if len(png_bytes) > MAX_REQUEST_BYTES:
+                raise ValueError("远程返回的渲染 PNG 数据超过安全上限")
+            png_name = validate_safe_basename(sanitize_filename(f"{src.stem}_render.png"))
+            raw_dest_png = cache_root / png_name
+            if raw_dest_png.is_symlink():
+                raise ValueError(f"拒绝写入符号链接目标: {png_name!r}")
+            dest_png = raw_dest_png.resolve()
+            if not dest_png.is_relative_to(cache_resolved):
+                raise ValueError("渲染 PNG 缓存路径越界")
+            _atomic_write_bytes(dest_png, png_bytes)
+            png_out_str = str(dest_png)
+
+        raw_attrs = data.get("title_block_attrs")
+        title_attrs: Dict[str, str] = (
+            {str(k): str(v) for k, v in raw_attrs.items()}
+            if isinstance(raw_attrs, dict)
+            else {}
+        )
+        return IngestResult(
+            source_path=str(src.resolve()),
+            render_png_path=png_out_str,
+            source_kind="dwg",
+            dxf_path=dxf_out_str,
+            has_splines=bool(data.get("has_splines", False)),
+            spline_count=int(data.get("spline_count", 0) or 0),
+            vector_summary=str(data.get("vector_summary") or ""),
+            title_block_attrs=title_attrs,
+        )
+
     def _extract_artifacts_zip(
         self,
         zip_bytes: bytes,
@@ -1391,6 +1621,7 @@ class RemoteSWClient:
             "drawing": drws_dir / f"{base_name}.SLDDRW",
             "pdf": drws_dir / f"{base_name}.pdf",
             "dwg": drws_dir / f"{base_name}.dwg",
+            "stl_preview": prev_dir / f"{base_name}{prev_suffix}_preview.stl",
             "preview_3d": prev_dir / f"{base_name}{prev_suffix}_3d.png",
             "preview_3d_back": prev_dir / f"{base_name}{prev_suffix}_3d_back.png",
             "preview_drw": prev_dir / f"{base_name}{prev_suffix}_drw.png",
@@ -1477,6 +1708,7 @@ class RemoteSWClient:
                 "export_slddrw": bool(cfg.export_slddrw),
                 "export_pdf": bool(cfg.export_pdf),
                 "export_dwg": bool(cfg.export_dwg),
+                "export_stl_preview": bool(cfg.export_stl_preview),
                 "machine_model_default": str(cfg.machine_model_default or ""),
                 "sw_headless_mode": bool(cfg.sw_headless_mode),
                 "sw_hide_documents": bool(cfg.sw_hide_documents),
@@ -1583,6 +1815,7 @@ class RemoteSWClient:
                 drawing_path=written.get("drawing", ""),
                 pdf_path=written.get("pdf", ""),
                 dwg_path=written.get("dwg", ""),
+                stl_preview_path=written.get("stl_preview", ""),
                 preview_3d_path=written.get("preview_3d", ""),
                 preview_3d_back_path=written.get("preview_3d_back", ""),
                 preview_drw_path=written.get("preview_drw", ""),
