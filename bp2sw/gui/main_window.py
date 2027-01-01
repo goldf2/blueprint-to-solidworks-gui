@@ -170,6 +170,8 @@ from ..schemas import (
     is_qa_failed,
     is_qa_passed,
     is_task_non_part,
+    is_task_rework_awaiting_qa,
+    is_task_reworked_unpassed,
     normalize_task_tags,
     record_task_rework_failure,
 )
@@ -1115,6 +1117,7 @@ class MainWindow(QMainWindow):
         m_qa.addSeparator()
         m_qa.addAction("返工后仍未通过（>= 1 次）", lambda: self._batch_check("qa_rework_failed"))
         m_qa.addAction("高频顽固缺陷（返工未过 >= 2 次，优先提炼教训）", lambda: self._batch_check("qa_rework_stubborn"))
+        m_qa.addAction("返工待复检零件", lambda: self._batch_check("qa_rework_awaiting"))
         m_qa.addSeparator()
         if not hasattr(self, "act_sel_qa_3d_only_mode"):
             self.act_sel_qa_3d_only_mode = QAction("验收口径：仅验 3D 模型（0 Token 立即重算）", self)
@@ -1254,6 +1257,10 @@ class MainWindow(QMainWindow):
         act_redraw_batch = QAction("仅重出工程图（复用3D·0 Token）", self)
         act_redraw_batch.triggered.connect(self._run_batch_redraw_only)
         m_task.addAction(act_redraw_batch)
+
+        self.act_task_qa_rework_only = QAction("视觉质检：仅复检返工零件", self)
+        self.act_task_qa_rework_only.triggered.connect(lambda _c=False: self._run_rework_only_qa(mode="auto"))
+        m_task.addAction(self.act_task_qa_rework_only)
 
         self.act_qa_3d_only_mode = QAction("质检验收口径：仅验 3D 模型（忽略 2D 漏标）", self)
         self.act_qa_3d_only_mode.setCheckable(True)
@@ -1493,10 +1500,32 @@ class MainWindow(QMainWindow):
         self.btn_redrw_batch.clicked.connect(self._run_batch_redraw_only)
         tb.addWidget(self.btn_redrw_batch)
 
-        self.btn_qa_batch = QPushButton("3. 视觉质检 (0)", tb)
+        self.qa_batch_menu = QMenu(tb)
+        self.qa_batch_menu.aboutToShow.connect(self._refresh_qa_batch_menu_counts)
+        self.act_qa_rework_awaiting = self.qa_batch_menu.addAction(
+            "仅复检返工待复检零件 (0)",
+            lambda _c=False: self._run_rework_only_qa(mode="awaiting"),
+        )
+        self.act_qa_rework_all = self.qa_batch_menu.addAction(
+            "复检全部未通过的返工零件 (0)",
+            lambda _c=False: self._run_rework_only_qa(mode="all_reworked_unpassed"),
+        )
+        self.qa_batch_menu.addSeparator()
+        self.act_qa_batch_checked = self.qa_batch_menu.addAction(
+            "质检已勾选任务",
+            self._run_batch_qa,
+        )
+        self.qa_batch_menu.addSeparator()
+        self.qa_batch_menu.addAction(self.act_qa_3d_only_mode)
+
+        self.btn_qa_batch = QToolButton(tb)
+        self.btn_qa_batch.setText("3. 视觉质检 (0)")
+        self.btn_qa_batch.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_qa_batch.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_qa_batch.setIconSize(QSize(14, 14))
         self.btn_qa_batch.setFixedHeight(32)
-        self.btn_qa_batch.setToolTip("对已勾选且已生成工程图预览的任务执行原图 vs 工程图视觉质检")
+        self.btn_qa_batch.setMenu(self.qa_batch_menu)
+        self.btn_qa_batch.setToolTip("对已勾选且已生成工程图预览的任务执行原图 vs 工程图视觉质检；下拉可仅复检返工零件")
         self.btn_qa_batch.clicked.connect(self._run_batch_qa)
         tb.addWidget(self.btn_qa_batch)
 
@@ -1517,7 +1546,7 @@ class MainWindow(QMainWindow):
         self.cb_engine_bar.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_engine_bar.setMinimumContentsLength(0)
         self.cb_engine_bar.setFixedHeight(32)
-        self.cb_engine_bar.setFixedWidth(136)
+        self.cb_engine_bar.setFixedWidth(120)
         self._engine_keys = list(AI_ENGINES.keys())
         for idx, k in enumerate(self._engine_keys):
             self.cb_engine_bar.addItem(ENGINE_SHORT_LABELS.get(k, k), k)
@@ -6568,6 +6597,8 @@ class MainWindow(QMainWindow):
                     should_check = int(t.rework_fail_count or 0) >= 1
                 elif norm_mode == "qa_rework_stubborn":
                     should_check = int(t.rework_fail_count or 0) >= 2
+                elif norm_mode == "qa_rework_awaiting":
+                    should_check = is_task_rework_awaiting_qa(t)
                 else:
                     continue
                 it.setCheckState(Qt.CheckState.Checked if should_check else Qt.CheckState.Unchecked)
@@ -8935,6 +8966,127 @@ class MainWindow(QMainWindow):
         self.log(f"[识图失败] {t.drawing_number}: {err}")
 
     # ---- Visual QA ----
+    @staticmethod
+    def _is_task_qa_ready(t: TaskRecord) -> bool:
+        """Return True when a part task has both source blueprint and generated drawing preview."""
+        return (
+            (not is_task_non_part(t))
+            and bool(t.preview_drw_path and os.path.exists(t.preview_drw_path))
+            and bool(t.image_path and os.path.exists(t.image_path))
+        )
+
+    def _active_sw_task_ids(self) -> Set[str]:
+        if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
+            return set(self.sw_worker.active_build_task_ids())
+        return set()
+
+    def _is_task_busy_for_qa(self, t: TaskRecord, active_sw_ids: Optional[Set[str]] = None) -> bool:
+        """Return True when a task is actively running, queued, or mid-rework so its preview may be stale."""
+        sw_ids = self._active_sw_task_ids() if active_sw_ids is None else active_sw_ids
+        return (
+            self._is_task_active(t)
+            or (t.task_id in self._active_rework_kinds)
+            or (t.task_id in sw_ids)
+            or self._run_queue.is_active("qa", t.task_id)
+            or self._run_queue.is_pending("qa", t.task_id)
+        )
+
+    def _partition_qa_buckets(
+        self,
+        tasks: Sequence[TaskRecord],
+        active_sw_ids: Set[str],
+    ) -> Tuple[List[TaskRecord], List[TaskRecord], List[TaskRecord]]:
+        ready: List[TaskRecord] = []
+        missing: List[TaskRecord] = []
+        busy: List[TaskRecord] = []
+        for t in tasks:
+            if self._is_task_busy_for_qa(t, active_sw_ids):
+                busy.append(t)
+            elif self._is_task_qa_ready(t):
+                ready.append(t)
+            else:
+                missing.append(t)
+        return ready, missing, busy
+
+    def _collect_rework_qa_buckets(
+        self, mode: str = "auto"
+    ) -> Tuple[List[TaskRecord], List[TaskRecord], List[TaskRecord]]:
+        """Collect rework-only QA tasks from self.tasks as (ready, missing_preview, busy)."""
+        active_sw_ids = self._active_sw_task_ids()
+        awaiting = [t for t in self.tasks if is_task_rework_awaiting_qa(t)]
+        awaiting_ready, awaiting_missing, awaiting_busy = self._partition_qa_buckets(awaiting, active_sw_ids)
+        if mode == "awaiting":
+            return awaiting_ready, awaiting_missing, awaiting_busy
+
+        reworked = [t for t in self.tasks if is_task_reworked_unpassed(t)]
+        reworked_ready, reworked_missing, reworked_busy = self._partition_qa_buckets(reworked, active_sw_ids)
+        if mode == "all_reworked_unpassed":
+            return reworked_ready, reworked_missing, reworked_busy
+
+        if awaiting_ready:
+            return awaiting_ready, awaiting_missing, awaiting_busy
+        if reworked_ready:
+            return reworked_ready, reworked_missing, reworked_busy
+        missing_seen = {t.task_id for t in awaiting_missing}
+        busy_seen = {t.task_id for t in awaiting_busy}
+        return (
+            [],
+            awaiting_missing + [t for t in reworked_missing if t.task_id not in missing_seen],
+            awaiting_busy + [t for t in reworked_busy if t.task_id not in busy_seen],
+        )
+
+    def _collect_rework_qa_candidates(self, mode: str = "auto") -> Tuple[List[TaskRecord], List[TaskRecord]]:
+        """Collect rework-only QA candidate tasks from self.tasks as (ready, missing_preview)."""
+        ready, missing_preview, _busy = self._collect_rework_qa_buckets(mode)
+        return ready, missing_preview
+
+    def _refresh_qa_batch_menu_counts(self) -> None:
+        awaiting_ready, _missing, _busy = self._collect_rework_qa_buckets("awaiting")
+        reworked_ready, _missing2, _busy2 = self._collect_rework_qa_buckets("all_reworked_unpassed")
+        if hasattr(self, "act_qa_rework_awaiting"):
+            self.act_qa_rework_awaiting.setText(f"仅复检返工待复检零件 ({len(awaiting_ready)})")
+        if hasattr(self, "act_qa_rework_all"):
+            self.act_qa_rework_all.setText(f"复检全部未通过的返工零件 ({len(reworked_ready)})")
+
+    def _run_rework_only_qa(self, mode: str = "auto") -> None:
+        ready, missing_preview, busy = self._collect_rework_qa_buckets(mode)
+        if ready:
+            skip_parts: List[str] = []
+            if busy:
+                skip_parts.append(f"{len(busy)} 项正在执行或排队中")
+            if missing_preview:
+                skip_parts.append(f"{len(missing_preview)} 项尚未生成工程图预览")
+            skip_note = f"（另跳过{'、'.join(skip_parts)}）" if skip_parts else ""
+            self.log(f"[返工专项复检] 正在仅对 {len(ready)} 项返工零件执行视觉质检...{skip_note}")
+            self._dispatch_qa(ready, interactive=True)
+            return
+        if busy and missing_preview:
+            QMessageBox.information(
+                self,
+                "提示",
+                f"{len(busy)} 项返工零件正在执行或排队中，另有 {len(missing_preview)} 项尚未生成工程图预览，请先等待完成。",
+            )
+            return
+        if busy:
+            QMessageBox.information(
+                self,
+                "提示",
+                f"{len(busy)} 项返工零件正在执行或排队中，请等待完成。",
+            )
+            return
+        if missing_preview:
+            QMessageBox.information(
+                self,
+                "提示",
+                f"{len(missing_preview)} 项返工零件尚未生成工程图预览，请先完成 SolidWorks 建模出图。",
+            )
+            return
+        QMessageBox.information(
+            self,
+            "提示",
+            "当前没有待复检的返工零件。",
+        )
+
     def _dispatch_qa(self, task_list: List[TaskRecord], *, interactive: bool = True):
         if interactive:
             self._queues_cancelled = False
@@ -8946,13 +9098,7 @@ class MainWindow(QMainWindow):
         if non_parts:
             for np_t in non_parts:
                 self.log(f"[质检跳过] {np_t.drawing_number or np_t.task_id}: 非零件图，已跳过视觉质检。")
-        ready = [
-            t
-            for t in task_list
-            if (not is_task_non_part(t))
-            and t.preview_drw_path and os.path.exists(t.preview_drw_path)
-            and t.image_path and os.path.exists(t.image_path)
-        ]
+        ready = [t for t in task_list if self._is_task_qa_ready(t)]
         if not ready:
             if non_parts:
                 return
@@ -9076,24 +9222,30 @@ class MainWindow(QMainWindow):
 
     def _run_batch_qa(self):
         checked = self._get_checked_tasks()
-        ready = [
-            t
-            for t in checked
-            if (not is_task_non_part(t))
-            and t.preview_drw_path and os.path.exists(t.preview_drw_path)
-            and t.image_path and os.path.exists(t.image_path)
-        ]
+        ready = [t for t in checked if self._is_task_qa_ready(t)]
         if not ready:
             self._dispatch_qa(checked)
             return
         passed = [t for t in ready if is_qa_passed(t.qa_status)]
         todo = [t for t in ready if not is_qa_passed(t.qa_status)]
         if passed and todo:
+            active_sw_ids = self._active_sw_task_ids()
+            reworked_in_todo = [
+                t
+                for t in todo
+                if is_task_reworked_unpassed(t) and not self._is_task_busy_for_qa(t, active_sw_ids)
+            ]
+            has_rework_split = 0 < len(reworked_in_todo) < len(todo)
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
             box.setWindowTitle("发现已质检通过项")
             box.setText(
                 f"已勾选 {len(ready)} 项可质检任务，其中 {len(passed)} 项已通过质检、{len(todo)} 项未过或未检。"
+            )
+            btn_rework = (
+                box.addButton(f"仅复检返工零件 ({len(reworked_in_todo)})", QMessageBox.ButtonRole.AcceptRole)
+                if has_rework_split
+                else None
             )
             btn_todo = box.addButton(f"仅质检未过/未检 ({len(todo)})", QMessageBox.ButtonRole.AcceptRole)
             btn_all = box.addButton(f"全部重新质检 ({len(ready)})", QMessageBox.ButtonRole.DestructiveRole)
@@ -9102,7 +9254,9 @@ class MainWindow(QMainWindow):
             box.setEscapeButton(btn_cancel)
             box.exec()
             clicked = box.clickedButton()
-            if clicked == btn_todo:
+            if btn_rework is not None and clicked == btn_rework:
+                self._dispatch_qa(reworked_in_todo)
+            elif clicked == btn_todo:
                 self._dispatch_qa(todo)
             elif clicked == btn_all:
                 self._dispatch_qa(ready)

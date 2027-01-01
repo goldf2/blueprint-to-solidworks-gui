@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import openpyxl
 from PIL import Image
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolButton
 
 from bp2sw.config import AppConfig
 from bp2sw.defect_patch import (
@@ -27,6 +27,7 @@ from bp2sw.defect_patch import (
 from bp2sw.excel_tracker import export_progress_excel
 from bp2sw.gui.main_window import MainWindow, _normalize_loaded_task_statuses
 from bp2sw.gui.qa_detail_dialog import QADetailDialog
+from bp2sw.gui.styles import THEME_ORDER
 from bp2sw.physics_validator import validate_blueprint_spec
 from bp2sw.project_store import (
     load_folder_manifest,
@@ -40,6 +41,8 @@ from bp2sw.schemas import (
     QAReport,
     REWORK_FAIL_HISTORY_MAX,
     TaskRecord,
+    is_task_rework_awaiting_qa,
+    is_task_reworked_unpassed,
     record_task_rework_failure,
 )
 from bp2sw.sidecar_store import hydrate_task_from_sidecar, save_sidecar_json
@@ -810,6 +813,358 @@ class TestReworkFailTrackingMainWindow(unittest.TestCase):
             self.assertIn("<path>/secret_drawing.pdf", exported_sum)
             # In-memory history remains untouched
             self.assertEqual(t_leak.rework_fail_history[0]["summary"], orig_mem_summary)
+        finally:
+            win.save_and_prepare_close()
+            win.deleteLater()
+
+    def test_10_rework_qa_predicates(self) -> None:
+        # Non-part excluded even with awaiting/round/fail flags
+        t_np = self._make_task("np-p", "NP-P")
+        t_np.manual_non_part = True
+        t_np.rework_awaiting_qa = True
+        t_np.qa_status = "待复检"
+        t_np.qa_repair_round = 2
+        t_np.rework_fail_count = 3
+        self.assertFalse(is_task_rework_awaiting_qa(t_np))
+        self.assertFalse(is_task_reworked_unpassed(t_np))
+
+        # Flag rework_awaiting_qa
+        t_flag = self._make_task("flag-p", "FL-1")
+        t_flag.qa_status = "未通过(60)"
+        t_flag.rework_awaiting_qa = True
+        self.assertTrue(is_task_rework_awaiting_qa(t_flag))
+        self.assertTrue(is_task_reworked_unpassed(t_flag))
+
+        # Status "待复检" (with whitespace)
+        t_status = self._make_task("stat-p", "ST-1")
+        t_status.qa_status = " 待复检 "
+        t_status.rework_awaiting_qa = False
+        self.assertTrue(is_task_rework_awaiting_qa(t_status))
+        self.assertTrue(is_task_reworked_unpassed(t_status))
+
+        # Passed task is excluded from is_task_reworked_unpassed even with history
+        t_passed = self._make_task("pass-p", "PS-1")
+        t_passed.qa_status = "通过(92)"
+        t_passed.qa_repair_round = 1
+        t_passed.qa_reannotate_round = 1
+        t_passed.rework_fail_count = 2
+        self.assertFalse(is_task_rework_awaiting_qa(t_passed))
+        self.assertFalse(is_task_reworked_unpassed(t_passed))
+
+        # qa_repair_round / qa_reannotate_round / rework_fail_count
+        for field_name in ("qa_repair_round", "qa_reannotate_round", "rework_fail_count"):
+            t_r = self._make_task(f"r-{field_name}", "RR-1")
+            t_r.qa_status = "未通过(62)"
+            t_r.rework_awaiting_qa = False
+            t_r.qa_repair_round = 0
+            t_r.qa_reannotate_round = 0
+            t_r.rework_fail_count = 0
+            setattr(t_r, field_name, 1)
+            self.assertFalse(is_task_rework_awaiting_qa(t_r))
+            self.assertTrue(is_task_reworked_unpassed(t_r), field_name)
+
+        # Plain unpassed task without any rework signal
+        t_plain = self._make_task("plain-p", "PL-1")
+        t_plain.qa_status = "未通过(60)"
+        self.assertFalse(is_task_rework_awaiting_qa(t_plain))
+        self.assertFalse(is_task_reworked_unpassed(t_plain))
+
+    def test_11_qa_toolbar_menu_and_rework_only_dispatch(self) -> None:
+        win = self._make_window()
+        try:
+            # Verify btn_qa_batch is QToolButton with MenuButtonPopup and menu actions
+            self.assertIsInstance(win.btn_qa_batch, QToolButton)
+            self.assertEqual(
+                win.btn_qa_batch.popupMode(),
+                QToolButton.ToolButtonPopupMode.MenuButtonPopup,
+            )
+            self.assertIs(win.btn_qa_batch.menu(), win.qa_batch_menu)
+            self.assertIn(win.act_qa_3d_only_mode, win.qa_batch_menu.actions())
+            self.assertIsNotNone(getattr(win, "act_task_qa_rework_only", None))
+
+            t_await = self._make_task("rw-await", "D-AW")
+            t_await.qa_status = "待复检"
+            t_await.rework_awaiting_qa = True
+
+            t_prev_rw = self._make_task("rw-prev", "D-PR")
+            t_prev_rw.qa_status = "未通过(55)"
+            t_prev_rw.qa_repair_round = 1
+
+            t_plain = self._make_task("plain", "D-PL")
+            t_plain.qa_status = "未通过(50)"
+
+            t_await_noprev = self._make_task("rw-noprev", "D-NP")
+            t_await_noprev.qa_status = "待复检"
+            t_await_noprev.rework_awaiting_qa = True
+            t_await_noprev.preview_drw_path = ""
+
+            t_passed = self._make_task("passed", "D-OK")
+            t_passed.qa_status = "通过(95)"
+            t_passed.qa_repair_round = 1
+
+            win.tasks = [t_await, t_prev_rw, t_plain, t_await_noprev, t_passed]
+            win.task_map = {t.task_id: t for t in win.tasks}
+            win._rebuild_table()
+
+            # Button text updates with checked ready count
+            win._batch_check("all")
+            self.assertEqual(win.btn_qa_batch.text(), "3. 视觉质检 (4)")
+
+            # Live menu counts reflect ready candidates across workspace
+            win._refresh_qa_batch_menu_counts()
+            self.assertEqual(win.act_qa_rework_awaiting.text(), "仅复检返工待复检零件 (1)")
+            self.assertEqual(win.act_qa_rework_all.text(), "复检全部未通过的返工零件 (2)")
+
+            # Quick filter qa_rework_awaiting selects both awaiting rows
+            win._batch_check("qa_rework_awaiting")
+            checked_ids = [
+                win.tasks[r].task_id
+                for r in range(len(win.tasks))
+                if win.tbl.item(r, 0).checkState() == Qt.CheckState.Checked
+            ]
+            self.assertEqual(checked_ids, ["rw-await", "rw-noprev"])
+
+            # Dispatch tests: awaiting, all_reworked_unpassed, auto
+            win._dispatch_qa = MagicMock()
+            win._run_rework_only_qa(mode="awaiting")
+            self.assertEqual([t.task_id for t in win._dispatch_qa.call_args.args[0]], ["rw-await"])
+
+            win._dispatch_qa.reset_mock()
+            win._run_rework_only_qa(mode="all_reworked_unpassed")
+            self.assertEqual(
+                [t.task_id for t in win._dispatch_qa.call_args.args[0]],
+                ["rw-await", "rw-prev"],
+            )
+
+            win._dispatch_qa.reset_mock()
+            win._run_rework_only_qa(mode="auto")
+            self.assertEqual([t.task_id for t in win._dispatch_qa.call_args.args[0]], ["rw-await"])
+
+            # Auto falls back to all_reworked_unpassed when awaiting has only missing preview
+            win.tasks = [t_await_noprev, t_prev_rw, t_plain]
+            win._dispatch_qa.reset_mock()
+            win._run_rework_only_qa(mode="auto")
+            self.assertEqual([t.task_id for t in win._dispatch_qa.call_args.args[0]], ["rw-prev"])
+
+            # Missing preview only -> info dialog, no dispatch
+            win.tasks = [t_await_noprev]
+            win._dispatch_qa.reset_mock()
+            with patch("bp2sw.gui.main_window.QMessageBox.information") as mock_info:
+                win._run_rework_only_qa(mode="awaiting")
+                mock_info.assert_called_once()
+                self.assertIn("尚未生成工程图预览", mock_info.call_args.args[2])
+            win._dispatch_qa.assert_not_called()
+
+            # Empty -> info dialog, no dispatch
+            win.tasks = [t_plain, t_passed]
+            win._dispatch_qa.reset_mock()
+            with patch("bp2sw.gui.main_window.QMessageBox.information") as mock_info:
+                win._run_rework_only_qa(mode="auto")
+                mock_info.assert_called_once()
+                self.assertEqual(mock_info.call_args.args[2], "当前没有待复检的返工零件。")
+            win._dispatch_qa.assert_not_called()
+        finally:
+            win.save_and_prepare_close()
+            win.deleteLater()
+
+    def test_12_batch_qa_smart_split_rework_button(self) -> None:
+        win = self._make_window()
+        try:
+            t_pass = self._make_task("sp-pass", "D-P")
+            t_pass.qa_status = "通过(92)"
+
+            t_rw = self._make_task("sp-rw", "D-RW")
+            t_rw.qa_status = "待复检"
+            t_rw.rework_awaiting_qa = True
+
+            t_new = self._make_task("sp-new", "D-NEW")
+            t_new.qa_status = "未质检"
+
+            win.tasks = [t_pass, t_rw, t_new]
+            win.task_map = {t.task_id: t for t in win.tasks}
+            win._rebuild_table()
+            win._batch_check("all")
+            win._dispatch_qa = MagicMock()
+
+            created_boxes: list[object] = []
+
+            def _click_rework(box_self: object) -> int:
+                created_boxes.append(box_self)
+                btn_labels = [b.text() for b in box_self.buttons()]
+                self.assertIn("仅复检返工零件 (1)", btn_labels)
+                self.assertIn("仅质检未过/未检 (2)", btn_labels)
+                self.assertIn("全部重新质检 (3)", btn_labels)
+                for b in box_self.buttons():
+                    if b.text() == "仅复检返工零件 (1)":
+                        box_self._fake_clicked = b
+                        break
+                return 0
+
+            with patch("bp2sw.gui.main_window.QMessageBox.exec", _click_rework), patch(
+                "bp2sw.gui.main_window.QMessageBox.clickedButton",
+                lambda self: getattr(self, "_fake_clicked", None),
+            ):
+                win._run_batch_qa()
+
+            self.assertEqual(len(created_boxes), 1)
+            win._dispatch_qa.assert_called_once()
+            self.assertEqual([t.task_id for t in win._dispatch_qa.call_args.args[0]], ["sp-rw"])
+
+            # When all todo items are reworked (len(reworked) == len(todo)), button is omitted
+            t_new.qa_repair_round = 1
+            win._dispatch_qa.reset_mock()
+
+            def _check_no_rework_btn(box_self: object) -> int:
+                btn_labels = [b.text() for b in box_self.buttons()]
+                self.assertFalse(any("仅复检返工零件" in lbl for lbl in btn_labels))
+                self.assertIn("仅质检未过/未检 (2)", btn_labels)
+                box_self._fake_clicked = None
+                return 0
+
+            with patch("bp2sw.gui.main_window.QMessageBox.exec", _check_no_rework_btn), patch(
+                "bp2sw.gui.main_window.QMessageBox.clickedButton",
+                lambda self: getattr(self, "_fake_clicked", None),
+            ):
+                win._run_batch_qa()
+            win._dispatch_qa.assert_not_called()
+        finally:
+            win.save_and_prepare_close()
+            win.deleteLater()
+
+    def test_13_toolbar_fits_1280_across_all_four_themes(self) -> None:
+        app = _ensure_qapp()
+        with patch.object(AppConfig, "save") as mock_save:
+            win = self._make_window()
+            try:
+                win.resize(1280, 720)
+                win.show()
+                app.processEvents()
+                for tid in THEME_ORDER:
+                    win._apply_theme(tid, save=False, emit_signal=False)
+                    app.processEvents()
+                    self.assertLessEqual(
+                        win.main_toolbar.sizeHint().width(),
+                        1280,
+                        f"Toolbar exceeds 1280px in theme {tid} (idle)",
+                    )
+                    win._refresh_toolbar_stage_indicators({"qa": True})
+                    app.processEvents()
+                    self.assertLessEqual(
+                        win.main_toolbar.sizeHint().width(),
+                        1280,
+                        f"Toolbar exceeds 1280px in theme {tid} (qa active)",
+                    )
+                    win._refresh_toolbar_stage_indicators({"qa": False})
+                mock_save.assert_not_called()
+            finally:
+                win.save_and_prepare_close()
+                win.deleteLater()
+
+    def test_14_rework_only_qa_excludes_busy_and_queued_tasks(self) -> None:
+        win = self._make_window()
+        try:
+            # 1. Active full rework with stale preview on disk (analyze_status="排队中")
+            t_mid_rework = self._make_task("mid-rw", "D-MID")
+            t_mid_rework.qa_repair_round = 1
+            t_mid_rework.analyze_status = "排队中"
+            t_mid_rework.qa_status = "未通过(55)"
+
+            # 2. Ready reworked task (unpassed, idle)
+            t_ready_rw = self._make_task("ready-rw", "D-RDY")
+            t_ready_rw.qa_repair_round = 1
+            t_ready_rw.analyze_status = "完成"
+            t_ready_rw.qa_status = "未通过(60)"
+
+            # 3. Passed task and plain todo task for smart split verification
+            t_pass = self._make_task("sp-pass2", "D-PASS")
+            t_pass.qa_status = "通过(93)"
+            t_plain = self._make_task("sp-plain2", "D-PLN")
+            t_plain.qa_status = "未质检"
+
+            # 4. Awaiting task already queued in QA run_queue
+            t_qa_pending = self._make_task("qa-pend", "D-QP")
+            t_qa_pending.rework_awaiting_qa = True
+            t_qa_pending.qa_status = "待复检"
+
+            # 5. Awaiting task tracked in _active_rework_kinds and active_build_task_ids
+            t_sw_active = self._make_task("sw-act", "D-SW")
+            t_sw_active.rework_awaiting_qa = True
+            t_sw_active.qa_status = "待复检"
+            win._active_rework_kinds[t_sw_active.task_id] = "patch_3d"
+            win.sw_worker.active_build_task_ids.return_value = {t_sw_active.task_id}
+
+            # Mock _run_queue.is_active / is_pending so t_qa_pending is pending in QA
+            orig_is_pending = win._run_queue.is_pending
+            win._run_queue.is_pending = lambda kind, tid: (kind == "qa" and tid == "qa-pend") or orig_is_pending(kind, tid)
+
+            win.tasks = [t_mid_rework, t_ready_rw, t_pass, t_plain, t_qa_pending, t_sw_active]
+            win.task_map = {t.task_id: t for t in win.tasks}
+            win._rebuild_table()
+
+            # Live menu counts exclude busy tasks
+            win._refresh_qa_batch_menu_counts()
+            self.assertEqual(win.act_qa_rework_awaiting.text(), "仅复检返工待复检零件 (0)")
+            self.assertEqual(win.act_qa_rework_all.text(), "复检全部未通过的返工零件 (1)")
+
+            # _collect_rework_qa_buckets vs backward-compat _collect_rework_qa_candidates
+            ready, missing, busy = win._collect_rework_qa_buckets("all_reworked_unpassed")
+            self.assertEqual([t.task_id for t in ready], ["ready-rw"])
+            self.assertEqual(missing, [])
+            self.assertEqual({t.task_id for t in busy}, {"mid-rw", "qa-pend", "sw-act"})
+            c_ready, c_missing = win._collect_rework_qa_candidates("all_reworked_unpassed")
+            self.assertEqual([t.task_id for t in c_ready], ["ready-rw"])
+            self.assertEqual(c_missing, [])
+
+            # mode="auto" excludes t_mid_rework, t_qa_pending, t_sw_active and dispatches only ready-rw
+            win._dispatch_qa = MagicMock()
+            win._run_rework_only_qa(mode="auto")
+            win._dispatch_qa.assert_called_once()
+            self.assertEqual([t.task_id for t in win._dispatch_qa.call_args.args[0]], ["ready-rw"])
+
+            # Smart split in _run_batch_qa excludes t_mid_rework / busy tasks from reworked_in_todo
+            win._batch_check("all")
+            win._dispatch_qa.reset_mock()
+
+            def _check_split_excludes_busy(box_self: object) -> int:
+                btn_labels = [b.text() for b in box_self.buttons()]
+                self.assertIn("仅复检返工零件 (1)", btn_labels)
+                for b in box_self.buttons():
+                    if b.text() == "仅复检返工零件 (1)":
+                        box_self._fake_clicked = b
+                        break
+                return 0
+
+            with patch("bp2sw.gui.main_window.QMessageBox.exec", _check_split_excludes_busy), patch(
+                "bp2sw.gui.main_window.QMessageBox.clickedButton",
+                lambda self: getattr(self, "_fake_clicked", None),
+            ):
+                win._run_batch_qa()
+            win._dispatch_qa.assert_called_once()
+            self.assertEqual([t.task_id for t in win._dispatch_qa.call_args.args[0]], ["ready-rw"])
+
+            # Busy-only case shows busy-specific info dialog without dispatching
+            win.tasks = [t_mid_rework, t_qa_pending]
+            win._dispatch_qa.reset_mock()
+            with patch("bp2sw.gui.main_window.QMessageBox.information") as mock_info:
+                win._run_rework_only_qa(mode="auto")
+                mock_info.assert_called_once()
+                self.assertIn("正在执行或排队中", mock_info.call_args.args[2])
+                self.assertIn("2 项", mock_info.call_args.args[2])
+            win._dispatch_qa.assert_not_called()
+
+            # Both busy and missing_preview reports both counts without dispatching
+            t_missing = self._make_task("miss-rw", "D-MISS")
+            t_missing.qa_repair_round = 1
+            t_missing.preview_drw_path = ""
+            win.tasks = [t_mid_rework, t_missing]
+            win._dispatch_qa.reset_mock()
+            with patch("bp2sw.gui.main_window.QMessageBox.information") as mock_info:
+                win._run_rework_only_qa(mode="all_reworked_unpassed")
+                mock_info.assert_called_once()
+                msg = mock_info.call_args.args[2]
+                self.assertIn("1 项返工零件正在执行或排队中", msg)
+                self.assertIn("1 项尚未生成工程图预览", msg)
+            win._dispatch_qa.assert_not_called()
         finally:
             win.save_and_prepare_close()
             win.deleteLater()

@@ -728,6 +728,25 @@ def is_qa_failed(qa_status: str) -> bool:
     return any(k in s for k in _QA_FAILED_KEYWORDS)
 
 
+def is_task_rework_awaiting_qa(task: TaskRecord) -> bool:
+    """Return True when a part task finished rework and is awaiting visual QA re-inspection."""
+    if is_task_non_part(task):
+        return False
+    return bool(task.rework_awaiting_qa) or (task.qa_status or "").strip() == "待复检"
+
+
+def is_task_reworked_unpassed(task: TaskRecord) -> bool:
+    """Return True when a part task has rework activity or pending re-check and has not passed QA."""
+    if is_task_non_part(task) or is_qa_passed(task.qa_status):
+        return False
+    return (
+        is_task_rework_awaiting_qa(task)
+        or int(task.qa_repair_round or 0) > 0
+        or int(task.qa_reannotate_round or 0) > 0
+        or int(task.rework_fail_count or 0) > 0
+    )
+
+
 def format_qa_rework_feedback(report: QAReport) -> str:
     """Format concise actionable feedback from a failed QAReport for defect-guided script repair."""
     lines: List[str] = []
