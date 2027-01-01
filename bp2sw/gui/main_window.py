@@ -3615,6 +3615,7 @@ class MainWindow(QMainWindow):
 
     def _save_state(self):
         self._wait_for_async_save_state(timeout_s=5.0)
+        was_dirty = bool(self._state_dirty)
         self._state_dirty = False
         if self._saving_state:
             return
@@ -3627,8 +3628,16 @@ class MainWindow(QMainWindow):
                     if allow_empty and len(self.tasks) == 0:
                         self._user_cleared_all_tasks = False
                 else:
+                    state_file = self._state_file()
+                    if not self.tasks and not allow_empty and not was_dirty:
+                        try:
+                            existing_sz = state_file.stat().st_size if state_file.is_file() else 0
+                        except OSError:
+                            existing_sz = 0
+                        if existing_sz <= 16:
+                            return
                     wrote_ok, protect_msg = _write_folder_state_safely(
-                        self._state_file(),
+                        state_file,
                         self.tasks,
                         allow_empty_overwrite=allow_empty,
                     )
@@ -10418,13 +10427,7 @@ class MainWindow(QMainWindow):
             CodexCLIAgent.cancel_all_running()
         if self.thread_pool.waitForDone(3000):
             self._active_runnables.clear()
-        if (
-            self._active_package is not None
-            or self._state_dirty
-            or self._user_cleared_all_tasks
-            or (bool(self.tasks) and not self._skip_startup_restore)
-        ):
-            self._save_state()
+        self._save_state()
         if self._active_package is not None:
             try:
                 self._active_package.close()
