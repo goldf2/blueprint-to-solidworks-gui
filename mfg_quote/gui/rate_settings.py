@@ -86,6 +86,7 @@ class RateSettingsWidget(QWidget):
         config_dir: Optional[Path] = None,
         parent: QWidget | None = None,
         palette: Optional[ThemePalette] = None,
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)
         self.config_dir = config_dir or CONFIG_DIR
@@ -95,10 +96,23 @@ class RateSettingsWidget(QWidget):
         self._syncing_op_row = False
         self._syncing_mat_card = False
         self._mat_card_loaded_row = -1
+        self._tables_populated: bool = False
+        self._pending_rates: Optional[ShopRatesConfig] = None
 
         self._build_ui()
         self.apply_theme(self._palette)
-        self.load_rates(ShopRatesConfig.workshop_standard_rates())
+        if not defer_initial_load:
+            self.load_rates(ShopRatesConfig.workshop_standard_rates())
+
+    def ensure_tables_populated(self) -> None:
+        """Populate the 5 foundation tables lazily if initial load was deferred."""
+        if not self._tables_populated:
+            cfg = self._pending_rates if self._pending_rates is not None else ShopRatesConfig.workshop_standard_rates()
+            self.load_rates(cfg, defer_tables=False)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        self.ensure_tables_populated()
+        super().showEvent(event)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -1133,6 +1147,7 @@ class RateSettingsWidget(QWidget):
     def _populate_equip_table(self, catalog: List[EquipmentPreset]) -> None:
         prev = self._loading
         self._loading = True
+        self.equip_table.setUpdatesEnabled(False)
         try:
             self.equip_table.setRowCount(0)
             for eq in catalog:
@@ -1140,11 +1155,13 @@ class RateSettingsWidget(QWidget):
             if self.equip_table.rowCount() > 0:
                 self.equip_table.selectRow(0)
         finally:
+            self.equip_table.setUpdatesEnabled(True)
             self._loading = prev
         self._sync_operation_equipment_combos()
         self._refresh_equip_preview_card()
 
     def add_equipment_row(self) -> int:
+        self.ensure_tables_populated()
         existing_codes = {
             (self.equip_table.item(r, 1).text().strip() if self.equip_table.item(r, 1) else "")
             for r in range(self.equip_table.rowCount())
@@ -1167,6 +1184,7 @@ class RateSettingsWidget(QWidget):
         return row
 
     def delete_selected_equipment_row(self) -> bool:
+        self.ensure_tables_populated()
         if self.equip_table.rowCount() <= 1:
             QMessageBox.warning(self, "无法删除", "预置设备库至少需要保留 1 台设备。")
             return False
@@ -1180,6 +1198,7 @@ class RateSettingsWidget(QWidget):
         return True
 
     def reset_default_equipment_catalog(self) -> None:
+        self.ensure_tables_populated()
         defaults = ShopRatesConfig.workshop_standard_rates().equipment_catalog
         self._populate_equip_table(defaults)
         self.emit_current_rates()
@@ -1470,6 +1489,7 @@ class RateSettingsWidget(QWidget):
     def _populate_material_table(self, catalog: List[MaterialPreset]) -> None:
         prev = self._loading
         self._loading = True
+        self.mat_table.setUpdatesEnabled(False)
         try:
             self._mat_card_loaded_row = -1
             self.mat_table.setRowCount(0)
@@ -1478,11 +1498,13 @@ class RateSettingsWidget(QWidget):
             if self.mat_table.rowCount() > 0:
                 self.mat_table.selectRow(0)
         finally:
+            self.mat_table.setUpdatesEnabled(True)
             self._loading = prev
         self._refresh_mat_treatment_combos()
         self._refresh_mat_machining_card()
 
     def add_material_row(self) -> int:
+        self.ensure_tables_populated()
         existing_codes = {
             (self.mat_table.item(r, 0).text().strip() if self.mat_table.item(r, 0) else "")
             for r in range(self.mat_table.rowCount())
@@ -1510,6 +1532,7 @@ class RateSettingsWidget(QWidget):
         return row
 
     def delete_selected_material_row(self) -> bool:
+        self.ensure_tables_populated()
         if self.mat_table.rowCount() <= 1:
             QMessageBox.warning(self, "无法删除", "材料与基础加工库至少需要保留 1 种材料。")
             return False
@@ -1525,6 +1548,7 @@ class RateSettingsWidget(QWidget):
         return True
 
     def reset_default_material_catalog(self) -> None:
+        self.ensure_tables_populated()
         defaults = ShopRatesConfig.workshop_standard_rates().material_catalog
         self._populate_material_table(defaults)
         self.emit_current_rates()
@@ -1589,15 +1613,18 @@ class RateSettingsWidget(QWidget):
     def _populate_treatment_table(self, catalog: List[TreatmentPreset]) -> None:
         prev = self._loading
         self._loading = True
+        self.treat_table.setUpdatesEnabled(False)
         try:
             self.treat_table.setRowCount(0)
             for tr in catalog:
                 self._append_treatment_table_row(tr)
         finally:
+            self.treat_table.setUpdatesEnabled(True)
             self._loading = prev
         self._refresh_mat_treatment_combos()
 
     def add_treatment_row(self) -> int:
+        self.ensure_tables_populated()
         existing_codes = {
             (self.treat_table.item(r, 0).text().strip() if self.treat_table.item(r, 0) else "")
             for r in range(self.treat_table.rowCount())
@@ -1626,6 +1653,7 @@ class RateSettingsWidget(QWidget):
         return row
 
     def delete_selected_treatment_row(self) -> bool:
+        self.ensure_tables_populated()
         if self.treat_table.rowCount() <= 1:
             QMessageBox.warning(self, "无法删除", "热处理与表面处理库至少需要保留 1 项工艺。")
             return False
@@ -1638,6 +1666,7 @@ class RateSettingsWidget(QWidget):
         return True
 
     def reset_default_treatment_catalog(self) -> None:
+        self.ensure_tables_populated()
         defaults = ShopRatesConfig.workshop_standard_rates().treatment_catalog
         self._populate_treatment_table(defaults)
         self.emit_current_rates()
@@ -1805,11 +1834,16 @@ class RateSettingsWidget(QWidget):
         return row
 
     def _populate_operation_table(self, presets: List[OperationPreset]) -> None:
-        self.op_table.setRowCount(0)
-        for op in presets:
-            self._append_operation_table_row(op)
+        self.op_table.setUpdatesEnabled(False)
+        try:
+            self.op_table.setRowCount(0)
+            for op in presets:
+                self._append_operation_table_row(op)
+        finally:
+            self.op_table.setUpdatesEnabled(True)
 
     def add_operation_row(self) -> int:
+        self.ensure_tables_populated()
         existing_codes = {
             (self.op_table.item(r, 0).text().strip() if self.op_table.item(r, 0) else "")
             for r in range(self.op_table.rowCount())
@@ -1835,6 +1869,7 @@ class RateSettingsWidget(QWidget):
         return row
 
     def delete_selected_operation_row(self) -> bool:
+        self.ensure_tables_populated()
         if self.op_table.rowCount() <= 1:
             QMessageBox.warning(self, "无法删除", "标准工序模板库至少需要保留 1 项模板。")
             return False
@@ -1846,6 +1881,7 @@ class RateSettingsWidget(QWidget):
         return True
 
     def reset_default_operation_presets(self) -> None:
+        self.ensure_tables_populated()
         defaults = ShopRatesConfig.workshop_standard_rates().operation_presets
         self._populate_operation_table(defaults)
         self.emit_current_rates()
@@ -1853,7 +1889,16 @@ class RateSettingsWidget(QWidget):
     # ------------------------------------------------------------------
     # Load & Collect All 5 Preset Domains
     # ------------------------------------------------------------------
-    def load_rates(self, cfg: ShopRatesConfig) -> None:
+    def load_rates(self, cfg: ShopRatesConfig, *, defer_tables: bool = False) -> None:
+        if defer_tables and not self._tables_populated:
+            cfg_copy = cfg.model_copy(deep=True)
+            cfg_copy.sync_catalogs()
+            self._pending_rates = cfg_copy
+            self._current_preset_name = cfg_copy.preset_name
+            self.preset_label.setText(f"当前方案：{cfg_copy.preset_name}")
+            self._highlight_active_preset_btn(self._preset_key_for_name(cfg_copy.preset_name))
+            return
+
         self._loading = True
         try:
             cfg.sync_catalogs()
@@ -1879,45 +1924,51 @@ class RateSettingsWidget(QWidget):
             self.include_vat_chk.setChecked(cfg.include_vat)
             self.final_asm_spin.setValue(cfg.final_assembly_hours_per_set)
 
-            for row, wc_name in enumerate(WORKCENTER_ORDER):
-                wc = cfg.get_workcenter(wc_name)
-                name_item = QTableWidgetItem(wc_name)
-                name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.wc_table.setItem(row, 0, name_item)
+            self.wc_table.setUpdatesEnabled(False)
+            try:
+                for row, wc_name in enumerate(WORKCENTER_ORDER):
+                    wc = cfg.get_workcenter(wc_name)
+                    name_item = QTableWidgetItem(wc_name)
+                    name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.wc_table.setItem(row, 0, name_item)
 
-                rate_sp = QDoubleSpinBox()
-                rate_sp.setRange(0.0, 2000.0)
-                rate_sp.setDecimals(1)
-                rate_sp.setKeyboardTracking(False)
-                _configure_table_spinbox(rate_sp)
-                rate_sp.setValue(wc.hourly_rate)
-                self.wc_table.setCellWidget(row, 1, rate_sp)
+                    rate_sp = QDoubleSpinBox()
+                    rate_sp.setRange(0.0, 2000.0)
+                    rate_sp.setDecimals(1)
+                    rate_sp.setKeyboardTracking(False)
+                    _configure_table_spinbox(rate_sp)
+                    rate_sp.setValue(wc.hourly_rate)
+                    self.wc_table.setCellWidget(row, 1, rate_sp)
 
-                cnt_sp = QSpinBox()
-                cnt_sp.setRange(1, 50)
-                cnt_sp.setKeyboardTracking(False)
-                _configure_table_spinbox(cnt_sp)
-                cnt_sp.setValue(wc.machine_count)
-                self.wc_table.setCellWidget(row, 2, cnt_sp)
+                    cnt_sp = QSpinBox()
+                    cnt_sp.setRange(1, 50)
+                    cnt_sp.setKeyboardTracking(False)
+                    _configure_table_spinbox(cnt_sp)
+                    cnt_sp.setValue(wc.machine_count)
+                    self.wc_table.setCellWidget(row, 2, cnt_sp)
 
-                hrs_sp = QDoubleSpinBox()
-                hrs_sp.setRange(1.0, 24.0)
-                hrs_sp.setDecimals(1)
-                hrs_sp.setKeyboardTracking(False)
-                _configure_table_spinbox(hrs_sp)
-                hrs_sp.setValue(wc.daily_hours)
-                self.wc_table.setCellWidget(row, 3, hrs_sp)
+                    hrs_sp = QDoubleSpinBox()
+                    hrs_sp.setRange(1.0, 24.0)
+                    hrs_sp.setDecimals(1)
+                    hrs_sp.setKeyboardTracking(False)
+                    _configure_table_spinbox(hrs_sp)
+                    hrs_sp.setValue(wc.daily_hours)
+                    self.wc_table.setCellWidget(row, 3, hrs_sp)
 
-                eff_sp = QDoubleSpinBox()
-                eff_sp.setRange(0.1, 1.0)
-                eff_sp.setSingleStep(0.05)
-                eff_sp.setDecimals(2)
-                eff_sp.setKeyboardTracking(False)
-                _configure_table_spinbox(eff_sp)
-                eff_sp.setValue(wc.efficiency)
-                self.wc_table.setCellWidget(row, 4, eff_sp)
+                    eff_sp = QDoubleSpinBox()
+                    eff_sp.setRange(0.1, 1.0)
+                    eff_sp.setSingleStep(0.05)
+                    eff_sp.setDecimals(2)
+                    eff_sp.setKeyboardTracking(False)
+                    _configure_table_spinbox(eff_sp)
+                    eff_sp.setValue(wc.efficiency)
+                    self.wc_table.setCellWidget(row, 4, eff_sp)
 
-                self.wc_table.setItem(row, 5, QTableWidgetItem(wc.equipment_label))
+                    self.wc_table.setItem(row, 5, QTableWidgetItem(wc.equipment_label))
+            finally:
+                self.wc_table.setUpdatesEnabled(True)
+            self._tables_populated = True
+            self._pending_rates = None
         finally:
             self._loading = False
 
@@ -2150,6 +2201,8 @@ class RateSettingsWidget(QWidget):
         return ops
 
     def collect_rates(self) -> ShopRatesConfig:
+        if not self._tables_populated and self._pending_rates is not None:
+            return self._pending_rates.model_copy(deep=True)
         equips = self.collect_equipment_catalog()
         materials = self.collect_material_catalog()
         treatments = self.collect_treatment_catalog()
@@ -2261,6 +2314,7 @@ class RateSettingsWidget(QWidget):
         return self.save_equipment_catalog(path)
 
     def load_equipment_catalog(self, path: Optional[Path] = None) -> List[EquipmentPreset]:
+        self.ensure_tables_populated()
         target = path or (self.config_dir / "equipment_catalog.json")
         catalog = ShopRatesConfig.load_equipment_catalog(target)
         self._populate_equip_table(catalog)
@@ -2276,6 +2330,7 @@ class RateSettingsWidget(QWidget):
         return saved
 
     def load_material_catalog(self, path: Optional[Path] = None) -> List[MaterialPreset]:
+        self.ensure_tables_populated()
         target = path or (self.config_dir / "material_catalog.json")
         catalog = ShopRatesConfig.load_material_catalog(target)
         self._populate_material_table(catalog)
@@ -2291,6 +2346,7 @@ class RateSettingsWidget(QWidget):
         return saved
 
     def load_treatment_catalog(self, path: Optional[Path] = None) -> List[TreatmentPreset]:
+        self.ensure_tables_populated()
         target = path or (self.config_dir / "treatment_catalog.json")
         catalog = ShopRatesConfig.load_treatment_catalog(target)
         self._populate_treatment_table(catalog)
@@ -2306,6 +2362,7 @@ class RateSettingsWidget(QWidget):
         return saved
 
     def load_operation_presets(self, path: Optional[Path] = None) -> List[OperationPreset]:
+        self.ensure_tables_populated()
         target = path or (self.config_dir / "operation_presets.json")
         presets = ShopRatesConfig.load_operation_presets(target)
         self._populate_operation_table(presets)

@@ -98,8 +98,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self._tmp.cleanup()
 
-    def test_version_bumped_to_rc5(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.2-rc.6")
+    def test_version_bumped_to_rc7(self) -> None:
+        self.assertEqual(APP_VERSION, "1.3.2-rc.7")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -866,6 +866,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertFalse(wb._act_btn_cost_schemes.isVisible())
                 self.assertFalse(wb._act_btn_include_all_quote.isVisible())
                 self.assertFalse(wb._act_spacer_cost.isVisible())
+                self.assertFalse(wb._act_btn_save_quote.isVisible())
                 self.assertFalse(wb._act_btn_quote_export.isVisible())
                 self.assertTrue(wb._act_btn_import_menu.isVisible())
                 self.assertTrue(wb._act_btn_save_reviews.isVisible())
@@ -915,8 +916,39 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertTrue(wb._act_cb_cost_scheme.isVisible())
                 self.assertTrue(wb._act_btn_cost_schemes.isVisible())
                 self.assertTrue(wb._act_btn_include_all_quote.isVisible())
+                self.assertTrue(wb._act_btn_save_quote.isVisible())
                 self.assertTrue(wb._act_btn_quote_export.isVisible())
+                self.assertEqual(wb.btn_save_quote.text(), "保存方案")
+                self.assertNotEqual(wb.btn_save_quote.objectName(), "primaryBtn")
+                self.assertEqual(wb.btn_quote_export.objectName(), "primaryBtn")
                 self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
+
+                # Verify 1280x760 compact quote toolbar fits both right-aligned buttons without overlap
+                shell.resize(1280, 760)
+                shell.show()
+                QCoreApplication.processEvents()
+                tb_rect = wb.main_toolbar.rect()
+                save_geo = wb.btn_save_quote.geometry()
+                exp_geo = wb.btn_quote_export.geometry()
+                self.assertGreater(save_geo.width(), 0)
+                self.assertGreater(exp_geo.width(), 0)
+                self.assertLessEqual(save_geo.right(), exp_geo.left())
+                self.assertFalse(save_geo.intersects(exp_geo))
+                self.assertGreaterEqual(save_geo.left(), tb_rect.left())
+                self.assertLessEqual(exp_geo.right(), tb_rect.right())
+                self.assertGreaterEqual(save_geo.top(), tb_rect.top())
+                self.assertLessEqual(save_geo.bottom(), tb_rect.bottom())
+                self.assertGreaterEqual(exp_geo.top(), tb_rect.top())
+                self.assertLessEqual(exp_geo.bottom(), tb_rect.bottom())
+
+                # Verify clicking btn_save_quote triggers act_save_reviews / save_all_reviews_and_rates
+                with patch.object(wb, "save_all_reviews_and_rates", return_value=(self.root / "r.json", self.root / "s.json")) as mock_save, \
+                     patch("mfg_quote.gui.main_window.QMessageBox.information") as mock_info:
+                    wb.btn_save_quote.click()
+                    QCoreApplication.processEvents()
+                    mock_save.assert_called_once()
+                    mock_info.assert_called_once()
+                    self.assertIn("报价方案、人工复审、基础参数预置库与本地数据库已保存：", mock_info.call_args[0][2])
 
                 # Switching to Tab 5 inside "cost" keeps "cost" active and keeps compact_summary_bar hidden
                 wb.tabs.setCurrentIndex(5)
@@ -947,6 +979,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertFalse(wb._act_cb_cost_scheme.isVisible())
                 self.assertFalse(wb._act_btn_cost_schemes.isVisible())
                 self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+                self.assertFalse(wb._act_btn_save_quote.isVisible())
                 self.assertFalse(wb._act_btn_quote_export.isVisible())
                 self.assertTrue(wb.tabs.tabBar().isHidden())
                 self.assertTrue(wb.statusBar().isHidden())
@@ -1062,6 +1095,82 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
             text = (repo_root / rel).read_text(encoding="utf-8")
             m = _EMOJI_RE.search(text)
             self.assertIsNone(m, f"Forbidden emoji {m.group(0) if m else None!r} in {rel}")
+
+    def test_embedded_lazy_first_click_rate_settings_and_charts(self) -> None:
+        from mfg_quote.models import PartItem
+
+        pkg = _make_package(
+            self.root / "LazyPerf.bp2sw",
+            "LazyPerf",
+            [TaskRecord(task_id="lp1", drawing_number="LP-01", image_path="")],
+        )
+        with patch.object(SolidWorksQueueWorker, "start", return_value=None):
+            shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
+            try:
+                win = shell.open_project_tab(str(pkg))
+                shell.set_active_section("process")
+                wb = win.quote_workbench
+                self.assertIsNotNone(wb)
+                assert wb is not None
+
+                # Load sample part so cost chart has data when eventually opened
+                wb.load_external_parts(
+                    [
+                        PartItem(
+                            safe_id="LP-01",
+                            drawing_no="LP-01",
+                            name="连接板",
+                            module="机架",
+                            category="钢件",
+                            material="Q235-A",
+                            qty=2,
+                            nominal_weight_kg=4.5,
+                            part_type="plate",
+                            geometry_dims={"length": 200.0, "width": 120.0, "thickness": 16.0},
+                        )
+                    ],
+                    project_name="LazyPerf",
+                    export_dir=self.root / "lazy_exp",
+                )
+
+                # First click on process leaves heavy tables & matplotlib canvases unbuilt
+                self.assertFalse(wb.rate_settings._tables_populated)
+                self.assertEqual(wb.rate_settings.equip_table.rowCount(), 0)
+                self.assertIsNone(wb.cost_charts._canvas)
+                self.assertIsNone(wb.schedule_charts._canvas)
+
+                # collect_rates() still returns accurate rates while deferred
+                collected = wb.rate_settings.collect_rates()
+                self.assertGreater(len(collected.equipment_catalog), 0)
+                self.assertGreater(len(collected.material_catalog), 0)
+                self.assertEqual(collected.preset_name, wb._rates.preset_name)
+
+                # Switching to cost (sub-tab 0) still keeps charts & rate tables deferred
+                shell.set_active_section("cost")
+                self.assertEqual(wb.bom_quote_panel.detail_tabs.currentIndex(), 0)
+                self.assertFalse(wb.rate_settings._tables_populated)
+                self.assertIsNone(wb.cost_charts._canvas)
+                self.assertIsNone(wb.schedule_charts._canvas)
+                self.assertTrue(wb._cost_chart_dirty)
+
+                # Switching to sub-tab 2 lazily creates cost_charts canvas and draws cleanly
+                wb.bom_quote_panel.detail_tabs.setCurrentIndex(2)
+                self.assertIsNotNone(wb.cost_charts._canvas)
+                self.assertFalse(wb._cost_chart_dirty)
+                self.assertIsNone(wb.schedule_charts._canvas)
+
+                # Switching to master populates all 5 rate_settings tables cleanly
+                shell.set_active_section("master")
+                self.assertTrue(wb.rate_settings._tables_populated)
+                self.assertGreater(wb.rate_settings.equip_table.rowCount(), 0)
+                self.assertGreater(wb.rate_settings.mat_table.rowCount(), 0)
+                self.assertGreater(wb.rate_settings.treat_table.rowCount(), 0)
+                self.assertGreater(wb.rate_settings.op_table.rowCount(), 0)
+                self.assertGreater(wb.rate_settings.wc_table.rowCount(), 0)
+            finally:
+                shell.close()
+                shell.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

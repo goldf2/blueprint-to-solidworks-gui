@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Type, TypeVar
+from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 import mfg_quote
@@ -63,10 +64,22 @@ def _normalize_keywords(value: object) -> str:
     return ",".join(dict.fromkeys(tokens))
 
 
-def _split_keywords(keywords: str) -> List[str]:
+@functools.lru_cache(maxsize=256)
+def _split_keywords_cached(keywords: str) -> tuple[str, ...]:
     if not keywords:
-        return []
-    return [tok.strip() for tok in _KEYWORD_SPLIT_RE.split(keywords) if tok.strip()]
+        return ()
+    return tuple(tok.strip() for tok in _KEYWORD_SPLIT_RE.split(keywords) if tok.strip())
+
+
+def _split_keywords(keywords: str) -> List[str]:
+    return list(_split_keywords_cached(keywords))
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_token_regex(tok: str) -> re.Pattern[str]:
+    prefix = r"(?<![A-Za-z0-9])" if (tok[0].isascii() and tok[0].isalnum()) else ""
+    suffix = r"(?![A-Za-z0-9])" if (tok[-1].isascii() and tok[-1].isalnum()) else ""
+    return re.compile(f"{prefix}{re.escape(tok)}{suffix}", flags=re.IGNORECASE)
 
 
 def _token_matches(token: str, text: str) -> bool:
@@ -74,9 +87,7 @@ def _token_matches(token: str, text: str) -> bool:
     tok = token.strip()
     if not tok or not text:
         return False
-    prefix = r"(?<![A-Za-z0-9])" if (tok[0].isascii() and tok[0].isalnum()) else ""
-    suffix = r"(?![A-Za-z0-9])" if (tok[-1].isascii() and tok[-1].isalnum()) else ""
-    return re.search(f"{prefix}{re.escape(tok)}{suffix}", text, flags=re.IGNORECASE) is not None
+    return _compile_token_regex(tok).search(text) is not None
 
 
 class EquipmentPreset(BaseModel):
@@ -521,6 +532,19 @@ class ShopRatesConfig(BaseModel):
     _last_material_prices: Dict[str, float] = PrivateAttr(default_factory=dict)
     _last_ht_rates: Dict[str, float] = PrivateAttr(default_factory=dict)
     _last_sf_rates: Dict[str, float] = PrivateAttr(default_factory=dict)
+    _mat_catalog_sig: Optional[tuple] = PrivateAttr(default=None)
+    _mat_resolve_cache: Dict[tuple[str, str, str], MaterialPreset] = PrivateAttr(default_factory=dict)
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> ShopRatesConfig:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._mat_catalog_sig = None
+        copied._mat_resolve_cache = {}
+        return copied
 
     @model_validator(mode="before")
     @classmethod
@@ -2167,6 +2191,15 @@ class ShopRatesConfig(BaseModel):
             cfg.equipment_catalog = cls.load_equipment_catalog(epath)
         return cfg
 
+    def _material_catalog_signature(self) -> tuple:
+        return (
+            tuple(
+                (m.code, m.name, m.category, m.keywords, m.price_per_kg, m.blank_ratio)
+                for m in self.material_catalog
+            ),
+            tuple(sorted(self.material_prices.items())),
+        )
+
     def resolve_material_preset(
         self,
         material: str,
@@ -2174,11 +2207,30 @@ class ShopRatesConfig(BaseModel):
         part_type: str = "",
     ) -> MaterialPreset:
         """Resolve a part's material string/category/part_type to its matching MaterialPreset without false collisions."""
-        self.sync_catalogs()
+        sig = self._material_catalog_signature()
+        if sig != self._mat_catalog_sig:
+            self.sync_catalogs()
+            self._mat_catalog_sig = self._material_catalog_signature()
+            self._mat_resolve_cache.clear()
+
         mat = (material or "").strip()
         cat = (category or "").strip()
         ptype = (part_type or "").strip()
+        cache_key = (mat, cat, ptype)
+        cached = self._mat_resolve_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
+        resolved = self._resolve_material_preset_uncached(mat, cat, ptype)
+        self._mat_resolve_cache[cache_key] = resolved
+        return resolved
+
+    def _resolve_material_preset_uncached(
+        self,
+        mat: str,
+        cat: str,
+        ptype: str,
+    ) -> MaterialPreset:
         if mat.lower() == "welding_consumable" or cat == "焊接辅料":
             wc_mat = self.get_material("welding_consumable") or next(
                 (m for m in self.material_catalog if m.category == "焊接辅料"), None
@@ -2195,13 +2247,15 @@ class ShopRatesConfig(BaseModel):
         )
         if tube_preset is not None:
             matches_tube_kw = _token_matches(tube_preset.code, mat) or any(
-                _token_matches(kw, mat) for kw in tube_preset.keyword_list()
+                _token_matches(kw, mat) for kw in _split_keywords_cached(tube_preset.keywords)
             )
             if matches_tube_kw or ptype == "tube" or cat == "型材件":
                 specialty_hit: Optional[MaterialPreset] = None
                 for m in candidates:
                     if m.category == "有色金属" or "不锈钢" in m.name or m.code == "304":
-                        if _token_matches(m.code, mat) or any(_token_matches(kw, mat) for kw in m.keyword_list()):
+                        if _token_matches(m.code, mat) or any(
+                            _token_matches(kw, mat) for kw in _split_keywords_cached(m.keywords)
+                        ):
                             specialty_hit = m
                             break
                 if specialty_hit is not None:
@@ -2219,7 +2273,7 @@ class ShopRatesConfig(BaseModel):
             elif mat and _token_matches(m.code, mat):
                 score = 500 + len(m.code)
             else:
-                for kw in m.keyword_list():
+                for kw in _split_keywords_cached(m.keywords):
                     if _token_matches(kw, mat):
                         score = max(score, 200 + len(kw))
             if score > best_score:

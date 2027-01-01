@@ -2714,6 +2714,7 @@ class MainWindow(QMainWindow):
         self,
         *,
         config_dir: Optional[Path] = None,
+        initial_section: Optional[str] = None,
     ) -> MfgQuoteMainWindow:
         """Lazily instantiate the embedded mfg_quote workbench on first Tab 1 access or sync."""
         if self.quote_workbench is None:
@@ -2723,12 +2724,17 @@ class MainWindow(QMainWindow):
                 config_dir=config_dir,
                 auto_load_default=False,
                 embedded=True,
+                initial_theme_id=self._theme_palette.id,
             )
-            self.quote_workbench_layout.addWidget(wb)
-            wb.apply_embedded_theme(self._theme_palette.id)
             wb.set_process_only_mode(True)
             if self.embedded_in_shell:
                 wb.set_shell_chrome_compact(True)
+            if initial_section in ("process", "cost", "master") and (
+                not self.embedded_in_shell or wb._shell_section != initial_section
+            ):
+                wb.set_shell_section(initial_section)
+            self.quote_workbench_layout.addWidget(wb)
+            if self.embedded_in_shell:
                 wb.rate_settings.rates_changed.connect(self._on_child_rates_changed)
                 wb.shell_section_requested.connect(self.set_shell_section)
                 wb.shell_status_text_changed.connect(self._set_unified_quote_status_text)
@@ -2780,8 +2786,10 @@ class MainWindow(QMainWindow):
                 self._shell_section = section
                 if section in ("process", "cost"):
                     self._last_quote_section = section
-                wb = self.ensure_quote_workbench()
-                wb.set_shell_section(section)
+                was_created = self.quote_workbench is None
+                wb = self.ensure_quote_workbench(initial_section=section)
+                if not was_created or wb._shell_section != section:
+                    wb.set_shell_section(section)
                 if hasattr(self, "quote_sync_bar"):
                     self.quote_sync_bar.setVisible(section == "process")
                 if self.embedded_in_shell:

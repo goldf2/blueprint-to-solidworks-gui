@@ -270,7 +270,12 @@ class AllStepsTableWidget(QWidget):
             refs.sort(key=lambda r: (-r.step.cost_rmb, r.drawing_no, r.step.step_no))
 
         prev_row = self.table.currentRow()
+        muted_fg = QColor(p.text_muted)
+        disabled_fg = QColor(p.text_disabled)
+        ht_bg = QColor(p.subcontract_ht_bg)
+        sf_bg = QColor(p.subcontract_sf_bg)
         self._loading = True
+        self.table.setUpdatesEnabled(False)
         try:
             self._row_refs = refs
             self.table.setRowCount(len(refs))
@@ -335,17 +340,17 @@ class AllStepsTableWidget(QWidget):
                     if not editable:
                         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                         if c not in (0, 1, 2):
-                            item.setForeground(QColor(p.text_muted))
+                            item.setForeground(muted_fg)
 
                     if not ref.included_in_cost:
-                        item.setForeground(QColor(p.text_disabled))
+                        item.setForeground(disabled_fg)
                         item.setToolTip("当前方案不计入总成本（仍保留独立工艺与参考成本）")
 
                     if c != 0 or ref.review_status == "待复审":
                         if st.step_type == "subcontract_ht":
-                            item.setBackground(QColor(p.subcontract_ht_bg))
+                            item.setBackground(ht_bg)
                         elif st.step_type == "subcontract_sf":
-                            item.setBackground(QColor(p.subcontract_sf_bg))
+                            item.setBackground(sf_bg)
 
                     self.table.setItem(r, c, item)
 
@@ -357,6 +362,7 @@ class AllStepsTableWidget(QWidget):
             if 0 <= prev_row < len(refs):
                 self.table.selectRow(prev_row)
         finally:
+            self.table.setUpdatesEnabled(True)
             self._loading = False
 
     def _on_cell_changed(self, item: QTableWidgetItem) -> None:

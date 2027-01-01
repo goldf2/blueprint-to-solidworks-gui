@@ -7,9 +7,10 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import openpyxl
+if TYPE_CHECKING:
+    import openpyxl
 
 from mfg_quote import ALL_STEP_WORKCENTERS, REVIEW_STATUS_OPTIONS, SUBCONTRACT_WORKCENTERS, WORKCENTER_ORDER
 from mfg_quote.models import (
@@ -406,6 +407,8 @@ def load_z25_bom_excel(xlsx_path: str | Path) -> List[PartItem]:
     path = Path(xlsx_path)
     if not path.exists():
         raise FileNotFoundError(f"BOM Excel 文件不存在: {path}")
+
+    import openpyxl
 
     wb_val = openpyxl.load_workbook(path, data_only=True)
     wb_frm = openpyxl.load_workbook(path, data_only=False)
@@ -1805,6 +1808,8 @@ def audit_bom(
 
     # Workbook-level formula & error-cell inspection (circular ref I96=0, #N/A, #REF!)
     if xlsx_path is not None and Path(xlsx_path).exists():
+        import openpyxl
+
         wb_v = openpyxl.load_workbook(xlsx_path, data_only=True)
         wb_f = openpyxl.load_workbook(xlsx_path, data_only=False)
         try:
@@ -2106,6 +2111,8 @@ def import_reviewed_workbook_with_catalog(
     path = Path(xlsx_path)
     if not path.exists():
         raise FileNotFoundError(f"已复审 Excel 文件不存在: {path}")
+
+    import openpyxl
 
     wb_val = openpyxl.load_workbook(path, data_only=True)
     wb_frm = openpyxl.load_workbook(path, data_only=False)

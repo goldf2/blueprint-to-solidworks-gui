@@ -10,7 +10,6 @@ from pathlib import Path
 import sqlite3
 from typing import Collection, Dict, List, Optional, Tuple
 
-import openpyxl
 import shiboken6
 from PySide6.QtCore import QPoint, QSize, Qt, QThread, Signal
 from PySide6.QtGui import (
@@ -67,19 +66,6 @@ from mfg_quote.database import (
     parse_iso_timestamp,
 )
 from mfg_quote.engine import analyze_project
-from mfg_quote.exporters import (
-    export_batch_part_process_details,
-    export_customer_quote,
-    export_master_workbook,
-    export_per_part_process_excel,
-    export_per_part_process_json,
-    export_printable_process_cards_html,
-    export_printable_process_cards_pdf,
-    export_process_cards,
-    import_batch_process_details,
-    import_per_part_process_file,
-    parsed_record_to_override,
-)
 from mfg_quote.gui.all_steps_table import AllStepsTableWidget
 from mfg_quote.gui.bom_quote_panel import BomComponentQuotePanel
 from mfg_quote.gui.charts import CostAnalysisChartsWidget, ScheduleChartsWidget
@@ -333,6 +319,12 @@ class ExportWorker(QThread):
 
     def run(self) -> None:
         try:
+            from mfg_quote.exporters import (
+                export_customer_quote,
+                export_master_workbook,
+                export_process_cards,
+            )
+
             self._out_dir.mkdir(parents=True, exist_ok=True)
             self.progress.emit(15, "正在导出 8 工作表工艺与成本总表 Excel...")
             master_xlsx = export_master_workbook(
@@ -374,6 +366,7 @@ class MainWindow(QMainWindow):
         config_dir: Optional[Path] = None,
         auto_load_default: bool = True,
         embedded: bool = False,
+        initial_theme_id: Optional[str] = None,
     ) -> None:
         super().__init__()
         self._embedded: bool = bool(embedded)
@@ -396,7 +389,12 @@ class MainWindow(QMainWindow):
         self.config_dir = config_dir if config_dir is not None else mfg_quote.CONFIG_DIR
         ensure_writable_config_dir(self.config_dir)
         self._ui_prefs: UiPrefs = load_ui_prefs(self.config_dir)
-        self._theme_palette: ThemePalette = get_theme_palette(self._ui_prefs.theme)
+        if initial_theme_id is not None:
+            mapped_init = _EMBEDDED_THEME_MAP.get(str(initial_theme_id).strip(), self._ui_prefs.theme)
+            self._theme_palette: ThemePalette = get_theme_palette(mapped_init)
+        else:
+            self._theme_palette: ThemePalette = get_theme_palette(self._ui_prefs.theme)
+        self._applied_theme_id: Optional[str] = None
         self._theme_actions: Dict[str, QAction] = {}
         self._last_log_height: int = 150
 
@@ -446,6 +444,7 @@ class MainWindow(QMainWindow):
         self._syncing_rate_profile = False
         self._cost_chart_dirty = False
         self._schedule_chart_dirty = False
+        self._all_steps_dirty = False
         self._export_worker: Optional[ExportWorker] = None
 
         self._build_actions()
@@ -461,6 +460,7 @@ class MainWindow(QMainWindow):
 
         self._ensure_app_stylesheet(self._theme_palette.id)
         self._refresh_theme_icons()
+        self._applied_theme_id = self._theme_palette.id
         self.set_kpi_strip_visible(self._ui_prefs.show_kpi_strip, save=False)
         self.set_log_drawer_visible(self._ui_prefs.show_log_drawer, save=False)
         self._refresh_status_pills()
@@ -875,6 +875,14 @@ class MainWindow(QMainWindow):
         self._act_spacer_cost = tb.addWidget(spacer_cost)
         self._act_spacer_cost.setVisible(False)
 
+        self.btn_save_quote = QPushButton("保存方案", tb)
+        self.btn_save_quote.setIconSize(QSize(15, 15))
+        self.btn_save_quote.setFixedHeight(32)
+        self.btn_save_quote.setToolTip("保存当前报价方案、复审调参及本地项目数据库快照 (Ctrl+S)")
+        self.btn_save_quote.clicked.connect(self.act_save_reviews.trigger)
+        self._act_btn_save_quote = tb.addWidget(self.btn_save_quote)
+        self._act_btn_save_quote.setVisible(False)
+
         quote_export_menu = QMenu(tb)
         quote_export_menu.addAction(self.act_exp_quote)
         quote_export_menu.addAction(self.act_exp_master)
@@ -1024,7 +1032,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.all_steps_widget, "2. 全工序明细表")
 
         self.rate_settings = RateSettingsWidget(
-            config_dir=self.config_dir, palette=self._theme_palette
+            config_dir=self.config_dir,
+            palette=self._theme_palette,
+            defer_initial_load=True,
         )
         self.rate_settings.rates_changed.connect(self._on_rates_changed)
         self.tabs.addTab(self.rate_settings, "3. 基础参数预置中心")
@@ -1326,6 +1336,9 @@ class MainWindow(QMainWindow):
         self.bom_quote_panel.export_customer_quote_requested.connect(
             self.act_exp_quote.trigger
         )
+        self.bom_quote_panel.detail_tabs.currentChanged.connect(
+            self._on_bom_detail_tab_changed
+        )
         return self.bom_quote_panel
 
     def _build_tab_schedule(self) -> QWidget:
@@ -1613,6 +1626,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(True)
             self._act_btn_include_all_quote.setVisible(False)
             self._act_spacer_cost.setVisible(False)
+            self._act_btn_save_quote.setVisible(False)
             self._act_btn_quote_export.setVisible(False)
             self._act_cb_rate_profile.setVisible(True)
             self.bom_quote_panel.set_compact_header_mode(False)
@@ -1650,6 +1664,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(show_standalone)
             self._act_btn_include_all_quote.setVisible(False)
             self._act_spacer_cost.setVisible(False)
+            self._act_btn_save_quote.setVisible(False)
             self._act_btn_quote_export.setVisible(False)
             self.bom_quote_panel.set_compact_header_mode(False)
             self._apply_quote_tab_labels(compact_cost=False)
@@ -1684,6 +1699,7 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(True)
             self._act_btn_include_all_quote.setVisible(self._shell_chrome_compact)
             self._act_spacer_cost.setVisible(self._shell_chrome_compact)
+            self._act_btn_save_quote.setVisible(self._shell_chrome_compact)
             self._act_btn_quote_export.setVisible(self._shell_chrome_compact)
             self.bom_quote_panel.set_compact_header_mode(self._shell_chrome_compact)
             self._apply_quote_tab_labels(compact_cost=self._shell_chrome_compact)
@@ -1706,9 +1722,11 @@ class MainWindow(QMainWindow):
             self._act_btn_cost_schemes.setVisible(False)
             self._act_btn_include_all_quote.setVisible(False)
             self._act_spacer_cost.setVisible(False)
+            self._act_btn_save_quote.setVisible(False)
             self._act_btn_quote_export.setVisible(False)
             self.kpi_strip.setVisible(False)
             self.compact_summary_bar.setVisible(False)
+            self.rate_settings.ensure_tables_populated()
             if 2 < self.tabs.count():
                 self.tabs.setTabVisible(2, True)
                 self.tabs.setCurrentIndex(2)
@@ -1720,7 +1738,10 @@ class MainWindow(QMainWindow):
     def apply_shared_rates(self, cfg: ShopRatesConfig) -> None:
         """Apply rates broadcast from another shell tab without re-emitting rates_changed."""
         self._rates = cfg.model_copy(deep=True)
-        self.rate_settings.load_rates(self._rates)
+        self.rate_settings.load_rates(
+            self._rates,
+            defer_tables=(self._embedded and self._shell_section != "master"),
+        )
         self.review_panel.set_rates(self._rates)
         self._sync_rate_profile_combo(self._rates.preset_name)
         self.recalculate()
@@ -1765,6 +1786,7 @@ class MainWindow(QMainWindow):
         export_icon_fg = fg if self._shell_chrome_compact else white
         self.btn_export_menu.setIcon(make_icon("export", export_icon_fg, disabled_color=dis, size=15))
         self.btn_cost_schemes.setIcon(make_icon("layers", fg, disabled_color=dis, size=15))
+        self.btn_save_quote.setIcon(make_icon("save", fg, disabled_color=dis, size=15))
         self.btn_quote_export.setIcon(make_icon("export", white, disabled_color=dis, size=15))
         self.btn_presets.setIcon(make_icon("sliders", fg, disabled_color=dis, size=15))
         self.btn_theme_menu.setIcon(make_icon("palette", fg, disabled_color=dis, size=15))
@@ -1808,6 +1830,8 @@ class MainWindow(QMainWindow):
     def apply_embedded_theme(self, theme_id: str) -> None:
         """Apply a host bp2sw theme ID onto this embedded workbench without touching QApplication QSS."""
         mapped_id = _EMBEDDED_THEME_MAP.get(str(theme_id or "").strip(), "dark_cad")
+        if self._applied_theme_id == mapped_id:
+            return
         self.apply_theme(mapped_id, save=False)
 
     def apply_theme(self, theme_id: str, *, save: bool = True) -> None:
@@ -1833,6 +1857,7 @@ class MainWindow(QMainWindow):
             self._project_library_dialog.apply_theme(palette)
 
         self._refresh_theme_icons()
+        self._applied_theme_id = palette.id
         self._refresh_status_pills()
         if self._shell_chrome_compact:
             self.statusBar().setVisible(False)
@@ -1942,6 +1967,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _is_reviewed_workbook(xlsx_path: Path) -> bool:
+        import openpyxl
+
         wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
         try:
             return bool(_REVIEWED_WORKBOOK_SHEETS.intersection(wb.sheetnames))
@@ -2065,7 +2092,7 @@ class MainWindow(QMainWindow):
                 f"本地基础参数预置库存在损坏或格式错误，已回退默认车间实务基准:\n{self.config_dir}\n{exc}",
             )
 
-        self.rate_settings.load_rates(self._rates)
+        self.rate_settings.load_rates(self._rates, defer_tables=self._embedded)
         self.review_panel.set_rates(self._rates)
         self._sync_rate_profile_combo(self._rates.preset_name)
 
@@ -3007,7 +3034,11 @@ class MainWindow(QMainWindow):
         self._refresh_status_pills()
         self._refresh_empty_banner(res)
         self._populate_parts_table()
-        self.all_steps_widget.set_result(res)
+        if len(res.parts) > 30 and self.tabs.currentIndex() != 1:
+            self._all_steps_dirty = True
+        else:
+            self.all_steps_widget.set_result(res)
+            self._all_steps_dirty = False
         self.rate_settings.update_cost_summary(res)
         self.bom_quote_panel.set_result(res)
         if hasattr(self, "btn_include_all_quote"):
@@ -3496,6 +3527,18 @@ class MainWindow(QMainWindow):
                 target_part=part,
             )
 
+    def _is_cost_chart_visible(self) -> bool:
+        return (
+            self.tabs.currentIndex() == 3
+            and hasattr(self, "bom_quote_panel")
+            and self.bom_quote_panel.detail_tabs.currentIndex() == 2
+        )
+
+    def _on_bom_detail_tab_changed(self, idx: int) -> None:
+        if idx == 2 and self._is_cost_chart_visible() and self._cost_chart_dirty and self.result is not None:
+            self.cost_charts.update_chart(self.result)
+            self._cost_chart_dirty = False
+
     def _on_tab_changed(self, tab_index: int) -> None:
         if self._shell_chrome_compact and not self.tabs.isTabVisible(tab_index):
             target_sec = self._section_for_tab_index(tab_index)
@@ -3506,19 +3549,24 @@ class MainWindow(QMainWindow):
                 self.compact_summary_bar.setVisible(True)
             else:
                 self.compact_summary_bar.setVisible(False)
+        if tab_index == 2:
+            self.rate_settings.ensure_tables_populated()
         if self.result is None:
             return
         if tab_index != 0:
             self.review_panel.flush_pending_edits()
-        if tab_index == 3 and self._cost_chart_dirty:
+        if tab_index == 1 and self._all_steps_dirty:
+            self.all_steps_widget.set_result(self.result)
+            self._all_steps_dirty = False
+        elif tab_index == 3 and self._cost_chart_dirty and self._is_cost_chart_visible():
             self.cost_charts.update_chart(self.result)
             self._cost_chart_dirty = False
-        elif tab_index == 4 and self._schedule_chart_dirty:
+        elif tab_index == 4 and self.tabs.isTabVisible(4) and self._schedule_chart_dirty:
             self.schedule_charts.update_chart(self.result)
             self._schedule_chart_dirty = False
 
     def _populate_audit_tab(self, res: ProjectAnalysisResult) -> None:
-        if self.tabs.currentIndex() == 3:
+        if self._is_cost_chart_visible():
             self.cost_charts.update_chart(res)
             self._cost_chart_dirty = False
         else:
@@ -3552,7 +3600,7 @@ class MainWindow(QMainWindow):
         )
 
     def _populate_schedule_tab(self, res: ProjectAnalysisResult) -> None:
-        if self.tabs.currentIndex() == 4:
+        if self.tabs.currentIndex() == 4 and self.tabs.isTabVisible(4):
             self.schedule_charts.update_chart(res)
             self._schedule_chart_dirty = False
         else:
@@ -4438,7 +4486,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "保存成功",
-                f"人工复审、基础参数预置库与本地数据库已保存：\n"
+                f"报价方案、人工复审、基础参数预置库与本地数据库已保存：\n"
                 f"- 主数据库：{self.db.db_path}\n"
                 f"- 配置目录：{cdir}（{rev_path.name} / {rates_path.name} 及 4 套独立预置库）"
                 f"{docs_line}",
@@ -4494,6 +4542,8 @@ class MainWindow(QMainWindow):
         if not out_str:
             return
         try:
+            from mfg_quote.exporters import export_master_workbook
+
             saved = export_master_workbook(res, Path(out_str))
             self.export_dir = saved.parent
             self._refresh_status_pills()
@@ -4512,6 +4562,8 @@ class MainWindow(QMainWindow):
         if not dir_str:
             return
         try:
+            from mfg_quote.exporters import export_process_cards
+
             md_files, html_book = export_process_cards(res, Path(dir_str))
             self.export_dir = Path(dir_str)
             self._refresh_status_pills()
@@ -4555,6 +4607,11 @@ class MainWindow(QMainWindow):
         if not out_p.suffix:
             out_p = out_p.with_suffix(".json" if "json" in sel_filter.lower() else ".xlsx")
         try:
+            from mfg_quote.exporters import (
+                export_per_part_process_excel,
+                export_per_part_process_json,
+            )
+
             if out_p.suffix.lower() == ".json":
                 saved = export_per_part_process_json(part, res.rates, res.rates.batch_sets, out_p)
             else:
@@ -4580,6 +4637,11 @@ class MainWindow(QMainWindow):
         if not file_str:
             return
         try:
+            from mfg_quote.exporters import (
+                import_per_part_process_file,
+                parsed_record_to_override,
+            )
+
             parsed = import_per_part_process_file(file_str)
             target_part = self._find_part_by_dno(drawing_no) or self._find_part_by_dno(parsed["drawing_no"])
             if target_part is None:
@@ -4632,6 +4694,11 @@ class MainWindow(QMainWindow):
         if not out_p.suffix:
             out_p = out_p.with_suffix(".html" if "html" in sel_filter.lower() else ".pdf")
         try:
+            from mfg_quote.exporters import (
+                export_printable_process_cards_html,
+                export_printable_process_cards_pdf,
+            )
+
             if out_p.suffix.lower() == ".html":
                 saved = export_printable_process_cards_html(
                     res, out_p, selected_drawing_nos=[drawing_no], include_costs=include_costs
@@ -4661,6 +4728,8 @@ class MainWindow(QMainWindow):
             raise RuntimeError("项目尚未载入，无法批量导出。")
         chosen = selected_drawing_nos if selected_drawing_nos is not None else self.selected_or_filtered_drawing_nos()
         inc_cost = (not self._process_only_mode) if include_costs is None else bool(include_costs)
+        from mfg_quote.exporters import export_batch_part_process_details
+
         return export_batch_part_process_details(
             self.result,
             target_path,
@@ -4676,6 +4745,8 @@ class MainWindow(QMainWindow):
         """Headless-friendly batch import wrapper updating reviews and recalculating."""
         if self.result is None:
             raise RuntimeError("项目尚未载入，无法批量导入。")
+        from mfg_quote.exporters import import_batch_process_details
+
         ov_map, stats = import_batch_process_details(source, self.result.parts, self._rates)
         if ov_map:
             self._part_reviews.update(ov_map)
@@ -4761,6 +4832,11 @@ class MainWindow(QMainWindow):
         if not out_p.suffix:
             out_p = out_p.with_suffix(".html" if "html" in sel_filter.lower() else ".pdf")
         try:
+            from mfg_quote.exporters import (
+                export_printable_process_cards_html,
+                export_printable_process_cards_pdf,
+            )
+
             if out_p.suffix.lower() == ".html":
                 saved = export_printable_process_cards_html(
                     res, out_p, selected_drawing_nos=chosen, include_costs=include_costs
@@ -4830,6 +4906,8 @@ class MainWindow(QMainWindow):
         if not dir_str:
             return
         try:
+            from mfg_quote.exporters import export_customer_quote
+
             out_dir = Path(dir_str)
             q_html, q_xlsx = export_customer_quote(
                 res,
@@ -4854,6 +4932,12 @@ class MainWindow(QMainWindow):
         if res is None:
             raise RuntimeError("项目尚未载入，无法导出。")
         out_dir.mkdir(parents=True, exist_ok=True)
+        from mfg_quote.exporters import (
+            export_customer_quote,
+            export_master_workbook,
+            export_process_cards,
+        )
+
         master_xlsx = export_master_workbook(res, out_dir / "Z25-20_工艺成本与排程总表.xlsx")
         md_files, process_html = export_process_cards(res, out_dir)
         quote_html, quote_xlsx = export_customer_quote(

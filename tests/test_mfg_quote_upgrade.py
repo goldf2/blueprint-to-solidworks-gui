@@ -2441,6 +2441,7 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertTrue(wb._act_cb_rate_profile.isVisible())
                 self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
                 self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+                self.assertFalse(wb._act_btn_save_quote.isVisible())
                 self.assertFalse(wb._act_btn_quote_export.isVisible())
                 self.assertFalse(panel.action_bar.isHidden())
                 wb.set_shell_chrome_compact(True)
@@ -2538,6 +2539,106 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                     self.assertGreater(d_up, 0, f"{theme_id}: Unchecked vs PartiallyChecked identical")
                     self.assertGreater(d_cp, 0, f"{theme_id}: Checked vs PartiallyChecked identical")
                     self.assertGreater(d_uc, 0, f"{theme_id}: Unchecked vs Checked identical")
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                self.app.processEvents()
+
+
+class TestV132Rc7LazyStartupAndCache(unittest.TestCase):
+    """v1.3.2-rc.7 regressions: lazy imports, material preset cache invalidation, and deferred large all-steps table."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import os
+        from PySide6.QtWidgets import QApplication
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_main_window_import_does_not_load_matplotlib_or_openpyxl(self) -> None:
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; "
+            "import mfg_quote.gui.main_window; "
+            "loaded = [m for m in ('matplotlib', 'openpyxl') if m in sys.modules]; "
+            "assert not loaded, f'Unexpectedly imported heavy modules: {loaded}'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Subprocess failed (rc={proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+
+    def test_resolve_material_preset_cache_invalidation_and_copy_isolation(self) -> None:
+        rates = ShopRatesConfig.workshop_standard_rates()
+        p1 = rates.resolve_material_preset("45")
+        orig_price = p1.price_per_kg
+
+        # Mutate material_prices dict in place -> cache must invalidate immediately
+        new_price_1 = orig_price + 3.5
+        rates.material_prices["45"] = new_price_1
+        p2 = rates.resolve_material_preset("45")
+        self.assertAlmostEqual(p2.price_per_kg, new_price_1, places=6)
+
+        # Mutate material_catalog entry in place -> cache must invalidate immediately
+        mat_45 = next(m for m in rates.material_catalog if m.code == "45")
+        new_price_2 = new_price_1 + 4.25
+        mat_45.price_per_kg = new_price_2
+        p3 = rates.resolve_material_preset("45")
+        self.assertAlmostEqual(p3.price_per_kg, new_price_2, places=6)
+
+        # Deep copy must have isolated cache and return its own catalog instance
+        cloned_deep = rates.model_copy(deep=True)
+        cloned_p = cloned_deep.resolve_material_preset("45")
+        self.assertIs(cloned_p, cloned_deep.get_material("45"))
+        self.assertIsNot(cloned_p, p3)
+        self.assertAlmostEqual(cloned_p.price_per_kg, new_price_2, places=6)
+
+        cloned_deep.material_prices["45"] = new_price_2 + 10.0
+        self.assertAlmostEqual(cloned_deep.resolve_material_preset("45").price_per_kg, new_price_2 + 10.0, places=6)
+        self.assertAlmostEqual(rates.resolve_material_preset("45").price_per_kg, new_price_2, places=6)
+
+    def test_large_project_defers_all_steps_widget_until_tab1(self) -> None:
+        from mfg_quote.gui.main_window import MainWindow
+
+        parts = [
+            PartItem(
+                safe_id=f"BIG-{i:02d}",
+                drawing_no=f"BIG-{i:02d}",
+                name=f"支架{i:02d}",
+                module="主架",
+                category="钢件",
+                material="Q235-A",
+                qty=1,
+                nominal_weight_kg=2.0,
+                part_type="plate",
+                geometry_dims={"length": 100.0, "width": 60.0, "thickness": 10.0},
+            )
+            for i in range(1, 36)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wb = MainWindow(config_dir=root / "cfg", auto_load_default=False, embedded=True)
+            try:
+                self.assertEqual(wb.tabs.currentIndex(), 0)
+                wb.load_external_parts(parts, project_name="Large35", export_dir=root / "exp")
+                self.assertTrue(wb._all_steps_dirty)
+                self.assertEqual(wb.all_steps_widget.table.rowCount(), 0)
+
+                wb.tabs.setCurrentIndex(1)
+                self.assertFalse(wb._all_steps_dirty)
+                self.assertGreater(wb.all_steps_widget.table.rowCount(), 0)
             finally:
                 wb.shutdown_workers()
                 wb.close()

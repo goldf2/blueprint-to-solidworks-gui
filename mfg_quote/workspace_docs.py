@@ -11,11 +11,6 @@ from typing import Any, Dict, Optional, Tuple
 
 from pydantic import ValidationError
 
-from mfg_quote.exporters import (
-    _sanitize_filename,
-    render_part_markdown,
-    render_process_cards_html,
-)
 from mfg_quote.ingestor import load_part_reviews, save_part_reviews
 from mfg_quote.models import PartReviewOverride, ProjectAnalysisResult
 
@@ -197,6 +192,12 @@ def sync_companion_docs(
     manifest_path = _atomic_write_text(
         docs_dir / MANIFEST_FILENAME,
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+    )
+
+    from mfg_quote.exporters import (
+        _sanitize_filename,
+        render_part_markdown,
+        render_process_cards_html,
     )
 
     batch_sets = result.rates.batch_sets

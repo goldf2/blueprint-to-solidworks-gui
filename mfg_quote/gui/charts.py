@@ -6,16 +6,14 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-import matplotlib
-from matplotlib import font_manager as fm
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from mfg_quote.gui.styles import ThemePalette, get_theme_palette
 from mfg_quote.models import ProjectAnalysisResult
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_CHART_FONT: Optional[str] = None
 
 _CJK_FONT_CANDIDATES: tuple[str, ...] = (
     "Microsoft YaHei",
@@ -42,8 +40,15 @@ _CJK_FONT_FILE_CANDIDATES: tuple[str, ...] = (
 )
 
 
-def _configure_matplotlib_cjk_font() -> str:
-    """Resolve and register an available CJK sans-serif font with DejaVu Sans fallback."""
+def _configure_matplotlib_cjk_font(force: bool = False) -> str:
+    """Lazily resolve and register an available CJK sans-serif font (plus bold YaHei) with DejaVu Sans fallback."""
+    global _ACTIVE_CHART_FONT
+    if _ACTIVE_CHART_FONT is not None and not force:
+        return _ACTIVE_CHART_FONT
+
+    import matplotlib
+    from matplotlib import font_manager as fm
+
     chosen: Optional[str] = None
 
     indexed_by_name: dict[str, list[str]] = {}
@@ -69,7 +74,18 @@ def _configure_matplotlib_cjk_font() -> str:
                 continue
             if font_name:
                 chosen = font_name
+                indexed_by_name.setdefault(font_name, []).append(str(fp))
                 break
+
+    if chosen == "Microsoft YaHei":
+        bold_fp = Path(r"C:\Windows\Fonts\msyhbd.ttc")
+        if bold_fp.is_file():
+            existing_lower = {str(Path(fn)).lower() for fn in indexed_by_name.get(chosen, [])}
+            if str(bold_fp).lower() not in existing_lower:
+                try:
+                    fm.fontManager.addfont(str(bold_fp))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.warning("Failed to register CJK bold font file %s: %s", bold_fp, exc)
 
     if chosen is None:
         logger.warning("No CJK font found for Matplotlib charts; falling back to DejaVu Sans.")
@@ -81,10 +97,8 @@ def _configure_matplotlib_cjk_font() -> str:
 
     matplotlib.rcParams["font.sans-serif"] = sans_serif
     matplotlib.rcParams["axes.unicode_minus"] = False
-    return sans_serif[0]
-
-
-_ACTIVE_CHART_FONT = _configure_matplotlib_cjk_font()
+    _ACTIVE_CHART_FONT = sans_serif[0]
+    return _ACTIVE_CHART_FONT
 
 
 def _style_axes(ax, palette: ThemePalette) -> None:
@@ -109,22 +123,45 @@ class CostAnalysisChartsWidget(QWidget):
         super().__init__(parent)
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self._last_result: Optional[ProjectAnalysisResult] = None
-        self.figure = Figure(figsize=(11, 3.6), dpi=100, facecolor=self._palette.chart_fig_bg)
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.canvas)
+        self._figure = None
+        self._canvas = None
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+
+    def _ensure_canvas(self) -> None:
+        if self._canvas is not None:
+            return
+        _configure_matplotlib_cjk_font()
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+
+        self._figure = Figure(figsize=(11, 3.6), dpi=100, facecolor=self._palette.chart_fig_bg)
+        self._canvas = FigureCanvasQTAgg(self._figure)
+        self._layout.addWidget(self._canvas)
+
+    @property
+    def figure(self):
+        self._ensure_canvas()
+        return self._figure
+
+    @property
+    def canvas(self):
+        self._ensure_canvas()
+        return self._canvas
 
     def apply_theme(self, palette: ThemePalette) -> None:
         """Update figure/axes colors and redraw with active theme palette."""
         self._palette = palette
-        self.figure.set_facecolor(palette.chart_fig_bg)
+        if self._canvas is None:
+            return
+        self._figure.set_facecolor(palette.chart_fig_bg)
         if self._last_result is not None:
             self.update_chart(self._last_result)
         else:
-            self.canvas.draw_idle()
+            self._canvas.draw_idle()
 
     def update_chart(self, result: ProjectAnalysisResult) -> None:
+        self._ensure_canvas()
         self._last_result = result
         p = self._palette
         self.figure.set_facecolor(p.chart_fig_bg)
@@ -235,22 +272,45 @@ class ScheduleChartsWidget(QWidget):
         super().__init__(parent)
         self._palette: ThemePalette = palette or get_theme_palette("dark_cad")
         self._last_result: Optional[ProjectAnalysisResult] = None
-        self.figure = Figure(figsize=(11, 3.8), dpi=100, facecolor=self._palette.chart_fig_bg)
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.canvas)
+        self._figure = None
+        self._canvas = None
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+
+    def _ensure_canvas(self) -> None:
+        if self._canvas is not None:
+            return
+        _configure_matplotlib_cjk_font()
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+
+        self._figure = Figure(figsize=(11, 3.8), dpi=100, facecolor=self._palette.chart_fig_bg)
+        self._canvas = FigureCanvasQTAgg(self._figure)
+        self._layout.addWidget(self._canvas)
+
+    @property
+    def figure(self):
+        self._ensure_canvas()
+        return self._figure
+
+    @property
+    def canvas(self):
+        self._ensure_canvas()
+        return self._canvas
 
     def apply_theme(self, palette: ThemePalette) -> None:
         """Update figure/axes colors and redraw with active theme palette."""
         self._palette = palette
-        self.figure.set_facecolor(palette.chart_fig_bg)
+        if self._canvas is None:
+            return
+        self._figure.set_facecolor(palette.chart_fig_bg)
         if self._last_result is not None:
             self.update_chart(self._last_result)
         else:
-            self.canvas.draw_idle()
+            self._canvas.draw_idle()
 
     def update_chart(self, result: ProjectAnalysisResult) -> None:
+        self._ensure_canvas()
         self._last_result = result
         p = self._palette
         self.figure.set_facecolor(p.chart_fig_bg)
