@@ -2,6 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   BridgeConfig,
   BridgeStatus,
+  CloudLoginPollResponse,
+  CloudLoginStartResponse,
+  CloudLogoutResponse,
+  CloudNodesResponse,
+  CloudSelectNodeResponse,
+  CloudShareToggleResponse,
+  CloudStatusResponse,
   JobCancelResponse,
   JobEnqueueResponse,
   JobStatus,
@@ -126,6 +133,10 @@ export async function revealInExplorer(filePath: string): Promise<void> {
   await invoke("reveal_in_explorer", { path: filePath });
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  await invoke("open_external_url", { url });
+}
+
 export const bridgeApi = {
   health: () => bridgeRequest<LocalHealth>("GET", "/local/health"),
   getConfig: () => bridgeRequest<BridgeConfig>("GET", "/local/config"),
@@ -139,6 +150,29 @@ export const bridgeApi = {
       url: url ?? undefined,
       token: token ?? undefined,
     }),
+  cloudStatus: () => bridgeRequest<CloudStatusResponse>("GET", "/local/cloud/status"),
+  startCloudLogin: (relay_url?: string) =>
+    bridgeRequest<CloudLoginStartResponse>(
+      "POST",
+      "/local/cloud/login/start",
+      relay_url ? { relay_url } : {}
+    ),
+  pollCloudLogin: (login_id: string, poll_secret: string, relay_url?: string) =>
+    bridgeRequest<CloudLoginPollResponse>("POST", "/local/cloud/login/poll", {
+      login_id,
+      poll_secret,
+      ...(relay_url ? { relay_url } : {}),
+    }),
+  logoutCloud: () => bridgeRequest<CloudLogoutResponse>("POST", "/local/cloud/logout", {}),
+  listCloudNodes: () => bridgeRequest<CloudNodesResponse>("GET", "/local/cloud/nodes"),
+  selectCloudNode: (node_id: string) =>
+    bridgeRequest<CloudSelectNodeResponse>("POST", "/local/cloud/nodes/select", { node_id }),
+  setCloudShare: (enabled: boolean, display_name?: string) =>
+    bridgeRequest<CloudShareToggleResponse>(
+      "POST",
+      "/local/cloud/share",
+      display_name !== undefined ? { enabled, display_name } : { enabled }
+    ),
   scanWorkspace: (paths: string[], recursive = true) =>
     bridgeRequest<WorkspaceScanResponse>("POST", "/local/workspace/scan", { paths, recursive }),
   rotateTask: (source_path: string, delta_deg = 90) =>

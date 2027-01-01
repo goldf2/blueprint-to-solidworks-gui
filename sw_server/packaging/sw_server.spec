@@ -16,6 +16,7 @@ hiddenimports = [
     "sw_server",
     "sw_server.server",
     "sw_server.relay_interface",
+    "sw_server.relay_worker",
     "bp2sw.sw_remote",
     "bp2sw.sw_engine",
     "bp2sw.cad_ingest",

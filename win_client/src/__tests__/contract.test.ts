@@ -2,10 +2,16 @@ import { describe, expect, it } from "vitest";
 import { inferMimeFromPath, parseBridgeError, parseFramedBinary } from "../api";
 import {
   AI_ENGINE_OPTIONS,
+  cloudNodeDisplayName,
   DEFAULT_BRIDGE_CONFIG,
+  formatCloudShareStatus,
   isTerminalJobStatus,
   resolveTaskStatusMeta,
+  resolveTopNodePill,
+  sanitizeBridgeConfig,
   TASK_ITEM_KEYS,
+  type CloudNode,
+  type CloudStatusResponse,
 } from "../types";
 
 describe("studio bridge contract", () => {
@@ -113,6 +119,181 @@ describe("studio bridge contract", () => {
     expect(resolveTaskStatusMeta({ status: "待识图", qa_status: "", is_non_part: true })).toEqual({
       label: "非零件图",
       className: "badge-nonpart",
+    });
+  });
+
+  it("includes cloud config defaults and omits cloud_access_token", () => {
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_relay_url).toBe("https://sw.oaktechz.com");
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_user_id).toBe("");
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_user_name).toBe("");
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_user_email).toBe("");
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_node_id).toBe("");
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_share_local_sw).toBe(false);
+    expect(DEFAULT_BRIDGE_CONFIG.cloud_local_node_id).toBe("");
+    expect("cloud_access_token" in DEFAULT_BRIDGE_CONFIG).toBe(false);
+
+    const sanitized = sanitizeBridgeConfig({
+      cloud_relay_url: "https://sw.example.com",
+      cloud_access_token: "secret-should-not-persist",
+    } as Record<string, unknown>);
+    expect("cloud_access_token" in sanitized).toBe(false);
+    expect(sanitized.cloud_relay_url).toBe("https://sw.example.com");
+  });
+
+  it("formats cloud node names, share status, and top node pill", () => {
+    const sampleNode: CloudNode = {
+      node_id: "win-node-01",
+      user_id: "u1",
+      hostname: "OFFICE-PC",
+      display_name: "办公室建模机",
+      platform: "win32",
+      app_version: "1.3.3",
+      protocol_version: "1.0",
+      sw_connected: true,
+      sw_message: "ready",
+      parallel: 1,
+      capabilities: {},
+      running_jobs: 0,
+      queued_jobs: 0,
+      last_seen_at: 0,
+      online_flag: true,
+      online: true,
+      updated_at: 0,
+    };
+
+    expect(cloudNodeDisplayName(sampleNode)).toBe("办公室建模机");
+    expect(cloudNodeDisplayName({ display_name: "", hostname: "OFFICE-PC", node_id: "n1" })).toBe(
+      "OFFICE-PC"
+    );
+    expect(cloudNodeDisplayName({ display_name: "", hostname: "", node_id: "n1" })).toBe("n1");
+
+    expect(formatCloudShareStatus(false, null)).toEqual({
+      state: "off",
+      label: "未开启共享",
+      detail: "",
+    });
+    expect(
+      formatCloudShareStatus(true, {
+        running: true,
+        connected: false,
+        node_id: "win-node-01",
+        display_name: "",
+        last_error: "",
+        running_jobs: 0,
+        completed_jobs: 0,
+        failed_jobs: 0,
+      })
+    ).toEqual({
+      state: "connecting",
+      label: "连接中...",
+      detail: "",
+    });
+    expect(
+      formatCloudShareStatus(true, {
+        running: true,
+        connected: true,
+        node_id: "win-node-01",
+        display_name: "",
+        last_error: "",
+        running_jobs: 0,
+        completed_jobs: 0,
+        failed_jobs: 0,
+      })
+    ).toEqual({
+      state: "online",
+      label: "已在线共享: win-node-01",
+      detail: "",
+    });
+    expect(
+      formatCloudShareStatus(true, {
+        running: true,
+        connected: false,
+        node_id: "win-node-01",
+        display_name: "",
+        last_error: "relay timeout",
+        running_jobs: 0,
+        completed_jobs: 0,
+        failed_jobs: 0,
+      })
+    ).toEqual({
+      state: "error",
+      label: "连接异常，重试中...",
+      detail: "relay timeout",
+    });
+
+    const loggedInStatus: CloudStatusResponse = {
+      logged_in: true,
+      relay_url: "https://sw.oaktechz.com",
+      user: { user_id: "u1", display_name: "Tester", email: "t@example.com" },
+      selected_node_id: "win-node-01",
+      share_local_sw: true,
+      share_supported: true,
+      share_status: {
+        running: true,
+        connected: true,
+        node_id: "win-node-01",
+        display_name: "办公室建模机",
+        last_error: "",
+        running_jobs: 0,
+        completed_jobs: 0,
+        failed_jobs: 0,
+      },
+    };
+
+    expect(
+      resolveTopNodePill({
+        config: { sw_execution_mode: "cloud", sw_remote_url: "", cloud_node_id: "win-node-01" },
+        localTest: null,
+        remoteProbe: null,
+        cloudStatus: loggedInStatus,
+        cloudNodes: [sampleNode],
+      })
+    ).toEqual({
+      connected: true,
+      label: "云端: 办公室建模机",
+      sharing: true,
+    });
+
+    expect(
+      resolveTopNodePill({
+        config: { sw_execution_mode: "cloud", sw_remote_url: "", cloud_node_id: "" },
+        localTest: null,
+        remoteProbe: null,
+        cloudStatus: null,
+        cloudNodes: [],
+      })
+    ).toEqual({
+      connected: false,
+      label: "云端: 未登录",
+      sharing: false,
+    });
+
+    expect(
+      resolveTopNodePill({
+        config: { sw_execution_mode: "local", sw_remote_url: "", cloud_node_id: "" },
+        localTest: { ok: true, supported: true, version: "2024", message: "ok" },
+        remoteProbe: null,
+        cloudStatus: loggedInStatus,
+        cloudNodes: [],
+      })
+    ).toEqual({
+      connected: true,
+      label: "本机 SW 2024",
+      sharing: true,
+    });
+
+    expect(
+      resolveTopNodePill({
+        config: { sw_execution_mode: "remote", sw_remote_url: "http://192.168.1.20:8765", cloud_node_id: "" },
+        localTest: null,
+        remoteProbe: null,
+        cloudStatus: null,
+        cloudNodes: [],
+      })
+    ).toEqual({
+      connected: false,
+      label: "远程 SW 未连通",
+      sharing: false,
     });
   });
 });

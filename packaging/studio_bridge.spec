@@ -24,6 +24,8 @@ hiddenimports = [
     "bp2sw.config",
     "bp2sw.schemas",
     "bp2sw.version",
+    "sw_server.relay_worker",
+    "sw_server.relay_interface",
     "pymupdf",
     "ezdxf.recover",
     "PIL.WmfImagePlugin",

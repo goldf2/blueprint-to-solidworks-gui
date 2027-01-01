@@ -35,6 +35,9 @@ from bp2sw.studio_bridge import (
 )
 from bp2sw.sw_engine import BuildOutput
 from bp2sw.sw_remote import RemoteSWModelingServer
+from sw_relay.casdoor_client import RelayUser
+from sw_relay.config import RelayServerConfig
+from sw_relay.server import RelayHTTPServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1653,6 +1656,443 @@ class TestStudioBridge(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
         self.assertNotIn("READY ", proc.stdout)
+
+    def _start_relay_server(
+        self,
+        *,
+        user: Optional[RelayUser] = None,
+    ) -> Tuple[RelayHTTPServer, str]:
+        relay_user = user or RelayUser(
+            user_id="oak/alice",
+            owner="oak",
+            name="alice",
+            display_name="Alice Engineer",
+            email="alice@example.com",
+        )
+        relay_cfg = RelayServerConfig(
+            host="127.0.0.1",
+            port=0,
+            public_origin="http://127.0.0.1",
+            data_dir=self.root / f"relay_data_{time.monotonic_ns()}",
+            casdoor_endpoint="https://casdoor.example.com",
+            casdoor_client_id="cid-test",
+            casdoor_client_secret="csec-test",
+            casdoor_org="oak",
+            casdoor_app="sw-studio",
+            node_offline_sec=30.0,
+            poll_timeout_sec=2.0,
+            allow_dev_login=False,
+        )
+        relay = RelayHTTPServer(
+            relay_cfg,
+            casdoor_exchange_fn=lambda _cfg, _code: relay_user,
+        )
+        host, port = relay.start_in_background()
+        return relay, f"http://{host}:{port}"
+
+    def _complete_cloud_login(
+        self,
+        base_url: str,
+        token: str,
+        relay_url: str,
+        *,
+        device_name: str = "test-device",
+        platform_name: str = "darwin",
+        role: str = "client",
+    ) -> Dict[str, Any]:
+        code, start_data = _http_json(
+            base_url,
+            "/local/cloud/login/start",
+            method="POST",
+            token=token,
+            payload={
+                "relay_url": relay_url,
+                "device_name": device_name,
+                "platform": platform_name,
+                "role": role,
+            },
+        )
+        self.assertEqual(code, 200, msg=start_data)
+        self.assertEqual(start_data["relay_url"], relay_url)
+        auth_url = str(start_data["auth_url"])
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query)
+        state = str((qs.get("state") or [""])[0])
+        self.assertTrue(state, msg=f"Missing state in auth_url: {auth_url}")
+
+        cb_url = f"{relay_url}/auth/casdoor/callback?code=fake-code&state={urllib.parse.quote(state, safe='')}"
+        with urllib.request.urlopen(cb_url, timeout=10.0) as cb_resp:
+            self.assertEqual(int(cb_resp.status), 200)
+
+        code, poll_data = _http_json(
+            base_url,
+            "/local/cloud/login/poll",
+            method="POST",
+            token=token,
+            payload={
+                "login_id": start_data["login_id"],
+                "poll_secret": start_data["poll_secret"],
+                "relay_url": relay_url,
+            },
+        )
+        self.assertEqual(code, 200, msg=poll_data)
+        return poll_data
+
+    def test_cloud_auth_login_poll_auto_mode_and_logout(self) -> None:
+        relay, relay_url = self._start_relay_server()
+        try:
+            with mock.patch.object(sys, "platform", "darwin"):
+                poll_data = self._complete_cloud_login(
+                    self.base_url,
+                    self.token,
+                    relay_url,
+                    device_name="MacBook-Pro",
+                    platform_name="darwin",
+                )
+            self.assertEqual(poll_data["status"], "completed")
+            self.assertEqual(poll_data["user"]["user_id"], "oak/alice")
+            self.assertEqual(poll_data["user"]["display_name"], "Alice Engineer")
+            self.assertEqual(poll_data["user"]["email"], "alice@example.com")
+            self.assertEqual(poll_data["config"]["sw_execution_mode"], "cloud")
+            saved_token = str(poll_data["config"]["cloud_access_token"])
+            self.assertTrue(saved_token.startswith("swr_"))
+
+            # GET /local/cloud/status must NEVER leak cloud_access_token.
+            code, status_data = _http_json(
+                self.base_url, "/local/cloud/status", token=self.token
+            )
+            self.assertEqual(code, 200, msg=status_data)
+            self.assertTrue(status_data["logged_in"])
+            self.assertEqual(status_data["relay_url"], relay_url)
+            self.assertEqual(status_data["user"]["user_id"], "oak/alice")
+            raw_status = json.dumps(status_data, ensure_ascii=False)
+            self.assertNotIn("cloud_access_token", raw_status)
+            self.assertNotIn(saved_token, raw_status)
+
+            # Logout clears cloud credentials and selected node.
+            code, out_data = _http_json(
+                self.base_url,
+                "/local/cloud/logout",
+                method="POST",
+                token=self.token,
+                payload={},
+            )
+            self.assertEqual(code, 200, msg=out_data)
+            self.assertTrue(out_data["ok"])
+            self.assertFalse(out_data["status"]["logged_in"])
+            self.assertIsNone(out_data["status"]["user"])
+            self.assertEqual(out_data["config"]["cloud_access_token"], "")
+            self.assertEqual(out_data["config"]["cloud_user_id"], "")
+            self.assertEqual(out_data["config"]["cloud_node_id"], "")
+            self.assertFalse(out_data["config"]["cloud_share_local_sw"])
+
+            code, nodes_data = _http_json(
+                self.base_url, "/local/cloud/nodes", token=self.token
+            )
+            self.assertEqual(code, 200, msg=nodes_data)
+            self.assertFalse(nodes_data["ok"])
+            self.assertEqual(nodes_data["nodes"], [])
+            self.assertEqual(nodes_data["selected_node_id"], "")
+            self.assertIn("尚未登录", nodes_data["error"])
+        finally:
+            relay.stop()
+
+    def test_cloud_config_validation_and_secret_hygiene(self) -> None:
+        # Valid empty defaults allowed
+        code, cfg = _http_json(
+            self.base_url,
+            "/local/config",
+            method="POST",
+            token=self.token,
+            payload={
+                "cloud_relay_url": "",
+                "cloud_node_id": "",
+                "cloud_local_node_id": "",
+            },
+        )
+        self.assertEqual(code, 200, msg=cfg)
+        self.assertEqual(cfg["cloud_relay_url"], "")
+        self.assertEqual(cfg["cloud_node_id"], "")
+        self.assertEqual(cfg["cloud_local_node_id"], "")
+
+        # Invalid cloud_node_id / cloud_local_node_id rejected
+        for field_name in ("cloud_node_id", "cloud_local_node_id"):
+            for bad_val in ("ab", "bad/node", "bad node", "x" * 65, "../etc"):
+                code, err = _http_json(
+                    self.base_url,
+                    "/local/config",
+                    method="POST",
+                    token=self.token,
+                    payload={field_name: bad_val},
+                )
+                self.assertEqual(code, 400, msg=f"{field_name}={bad_val!r}: {err}")
+                self.assertIn(field_name, err["error"])
+
+        # Invalid cloud_relay_url rejected
+        for bad_url in ("ftp://relay.example.com", "http://bad host", "not-a-url"):
+            code, err = _http_json(
+                self.base_url,
+                "/local/config",
+                method="POST",
+                token=self.token,
+                payload={"cloud_relay_url": bad_url},
+            )
+            self.assertEqual(code, 400, msg=f"cloud_relay_url={bad_url!r}: {err}")
+
+        # Secret token must never appear in /local/cloud/status
+        secret_tok = "swr_super_secret_token_value_123456"
+        _http_json(
+            self.base_url,
+            "/local/config",
+            method="POST",
+            token=self.token,
+            payload={"cloud_access_token": secret_tok, "cloud_user_id": "oak/bob"},
+        )
+        code, st = _http_json(self.base_url, "/local/cloud/status", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertTrue(st["logged_in"])
+        self.assertNotIn(secret_tok, json.dumps(st))
+
+    def test_cloud_cross_os_e2e_share_discover_select_and_build(self) -> None:
+        relay, relay_url = self._start_relay_server()
+        win_bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "win_studio_config.json",
+            agent_factory=lambda _cfg: self.fake_agent,
+            local_sw_engine_factory=lambda cfg: _FakeSWEngine(cfg),
+        )
+        mac_bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "mac_studio_config.json",
+            agent_factory=lambda _cfg: self.fake_agent,
+        )
+        w_host, w_port, w_tok = win_bridge.start_in_background()
+        m_host, m_port, m_tok = mac_bridge.start_in_background()
+        win_url = f"http://{w_host}:{w_port}"
+        mac_url = f"http://{m_host}:{m_port}"
+        try:
+            # 1. Both Windows & Mac authenticate as the same Casdoor user.
+            w_poll = self._complete_cloud_login(
+                win_url, w_tok, relay_url, device_name="WIN-SW", platform_name="win32", role="node"
+            )
+            self.assertEqual(w_poll["status"], "completed")
+            with mock.patch.object(sys, "platform", "darwin"):
+                m_poll = self._complete_cloud_login(
+                    mac_url, m_tok, relay_url, device_name="MAC-STUDIO", platform_name="darwin", role="client"
+                )
+            self.assertEqual(m_poll["status"], "completed")
+            self.assertEqual(m_poll["config"]["sw_execution_mode"], "cloud")
+
+            # 2. Windows enables local SW sharing.
+            code, share_resp = _http_json(
+                win_url,
+                "/local/cloud/share",
+                method="POST",
+                token=w_tok,
+                payload={"enabled": True, "display_name": "WIN-CAD-01"},
+            )
+            self.assertEqual(code, 200, msg=share_resp)
+            self.assertTrue(share_resp["ok"])
+            self.assertTrue(share_resp["status"]["share_local_sw"])
+            win_node_id = str(share_resp["config"]["cloud_local_node_id"])
+            self.assertRegex(win_node_id, r"^[A-Za-z0-9._-]{4,64}$")
+
+            # Wait for OutboundRelayWorker to register and become connected.
+            deadline = time.monotonic() + 10.0
+            connected = False
+            while time.monotonic() < deadline:
+                _, w_st = _http_json(win_url, "/local/cloud/status", token=w_tok)
+                if w_st["share_status"]["connected"]:
+                    connected = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(connected, msg="Windows share worker did not connect to relay")
+
+            # 3. Mac discovers Windows node via /local/cloud/nodes.
+            code, nodes_resp = _http_json(mac_url, "/local/cloud/nodes", token=m_tok)
+            self.assertEqual(code, 200, msg=nodes_resp)
+            self.assertTrue(nodes_resp["ok"])
+            self.assertEqual(len(nodes_resp["nodes"]), 1)
+            self.assertEqual(nodes_resp["nodes"][0]["node_id"], win_node_id)
+            self.assertEqual(nodes_resp["nodes"][0]["display_name"], "WIN-CAD-01")
+            self.assertTrue(nodes_resp["nodes"][0]["online"])
+            self.assertEqual(nodes_resp["selected_node_id"], win_node_id)
+
+            # 4. Mac explicitly selects the node and verifies relay health probe.
+            code, sel_resp = _http_json(
+                mac_url,
+                "/local/cloud/nodes/select",
+                method="POST",
+                token=m_tok,
+                payload={"node_id": win_node_id},
+            )
+            self.assertEqual(code, 200, msg=sel_resp)
+            self.assertTrue(sel_resp["ok"], msg=sel_resp)
+            self.assertTrue(sel_resp["probe"]["ok"])
+            self.assertEqual(sel_resp["probe"]["health"]["server_mode"], "relay")
+            self.assertEqual(sel_resp["config"]["sw_execution_mode"], "cloud")
+            self.assertEqual(sel_resp["config"]["cloud_node_id"], win_node_id)
+
+            # /local/remote/test with empty body resolves cloud target automatically.
+            code, test_resp = _http_json(
+                mac_url,
+                "/local/remote/test",
+                method="POST",
+                token=m_tok,
+                payload={},
+            )
+            self.assertEqual(code, 200, msg=test_resp)
+            self.assertTrue(test_resp["ok"], msg=test_resp)
+
+            # 5. Mac submits build job -> Relay -> Windows mock SW -> zip back -> Mac sidecar.
+            src_png = _make_rect_png(self.root / "mac_ws" / "cloud_plate.png")
+            code, spec_resp = _http_json(
+                mac_url,
+                "/local/tasks/spec",
+                method="POST",
+                token=m_tok,
+                payload={
+                    "source_path": str(src_png),
+                    "spec_json": _make_plate_spec("CLD-01", "云端底板").model_dump_json(),
+                },
+            )
+            self.assertEqual(code, 200, msg=spec_resp)
+
+            code, bsub = _http_json(
+                mac_url,
+                "/local/tasks/build",
+                method="POST",
+                token=m_tok,
+                payload={"source_path": str(src_png), "repair_mode": "rebuild_3d"},
+            )
+            self.assertEqual(code, 202, msg=bsub)
+
+            deadline = time.monotonic() + 15.0
+            b_res: Dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                _, snap = _http_json(mac_url, f"/local/jobs/{bsub['job_id']}", token=m_tok)
+                if snap["status"] in ("completed", "failed", "cancelled"):
+                    b_res = snap
+                    break
+                time.sleep(0.05)
+            self.assertEqual(b_res.get("status"), "completed", msg=b_res)
+            btask = b_res["task"]
+            for key in ("part_path", "step_path", "drawing_path", "pdf_path", "stl_preview_path"):
+                self.assertTrue(Path(btask[key]).is_file(), msg=f"Missing {key}: {btask[key]}")
+            sc = load_sidecar_json(src_png)
+            assert sc is not None
+            self.assertEqual(sc["schema_version"], SIDECAR_SCHEMA_VERSION)
+            self.assertEqual(sc["sw_status"], "已完成")
+            self.assertEqual(sc["calculated_mass_kg"], 0.39)
+
+            # Verify Windows worker recorded completed job.
+            code, w_st_after = _http_json(win_url, "/local/cloud/status", token=w_tok)
+            self.assertEqual(code, 200)
+            self.assertGreaterEqual(w_st_after["share_status"]["completed_jobs"], 1)
+
+            # 6. Windows logout stops share worker and marks node offline.
+            code, w_logout = _http_json(
+                win_url, "/local/cloud/logout", method="POST", token=w_tok, payload={}
+            )
+            self.assertEqual(code, 200, msg=w_logout)
+            self.assertFalse(w_logout["status"]["share_status"]["running"])
+            self.assertFalse(w_logout["status"]["share_status"]["connected"])
+
+            code, mac_nodes_after = _http_json(mac_url, "/local/cloud/nodes", token=m_tok)
+            self.assertEqual(code, 200, msg=mac_nodes_after)
+            self.assertTrue(mac_nodes_after["ok"])
+            self.assertFalse(mac_nodes_after["nodes"][0]["online"])
+        finally:
+            mac_bridge.stop()
+            win_bridge.stop()
+            relay.stop()
+
+    def test_cloud_share_worker_autostart_and_non_windows_rejection(self) -> None:
+        # Non-Windows without local_sw_engine_factory rejects enabling share.
+        relay, relay_url = self._start_relay_server()
+        try:
+            with mock.patch.object(sys, "platform", "darwin"):
+                self._complete_cloud_login(
+                    self.base_url, self.token, relay_url, device_name="Mac", platform_name="darwin"
+                )
+                code, err = _http_json(
+                    self.base_url,
+                    "/local/cloud/share",
+                    method="POST",
+                    token=self.token,
+                    payload={"enabled": True},
+                )
+                self.assertEqual(code, 400, msg=err)
+                self.assertIn("非 Windows", err["error"])
+
+            # Pre-populated config with share enabled auto-starts worker on boot.
+            auto_cfg_path = self.root / "autostart_cfg.json"
+            win_login = self._complete_cloud_login(
+                self.base_url, self.token, relay_url, device_name="WinAuto", platform_name="win32", role="node"
+            )
+            auto_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "cloud_relay_url": relay_url,
+                        "cloud_access_token": win_login["config"]["cloud_access_token"],
+                        "cloud_user_id": win_login["user"]["user_id"],
+                        "cloud_share_local_sw": True,
+                        "cloud_local_node_id": "win-auto-node1",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            auto_bridge = StudioBridgeServer(
+                host="127.0.0.1",
+                port=0,
+                config_path=auto_cfg_path,
+                local_sw_engine_factory=lambda cfg: _FakeSWEngine(cfg),
+            )
+            a_host, a_port, a_tok = auto_bridge.start_in_background()
+            try:
+                deadline = time.monotonic() + 10.0
+                connected = False
+                while time.monotonic() < deadline:
+                    _, st = _http_json(f"http://{a_host}:{a_port}", "/local/cloud/status", token=a_tok)
+                    if st["share_status"]["connected"]:
+                        connected = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(connected, msg="Share worker failed to auto-start on boot")
+            finally:
+                auto_bridge.stop()
+        finally:
+            relay.stop()
+
+    def test_cloud_packaging_specs_include_relay_worker(self) -> None:
+        for rel_spec, must_have_name in (
+            ("packaging/studio_bridge.spec", 'name="bp2sw-studio-bridge"'),
+            ("sw_server/packaging/sw_server.spec", 'name="SWModelingServer"'),
+        ):
+            spec_path = REPO_ROOT / rel_spec
+            source = spec_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(spec_path))
+            hidden: List[str] = []
+            excludes: List[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and isinstance(node.value, (ast.List, ast.Tuple)):
+                            vals = [
+                                elt.value
+                                for elt in node.value.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            ]
+                            if tgt.id == "hiddenimports":
+                                hidden.extend(vals)
+                            elif tgt.id == "excludes":
+                                excludes.extend(vals)
+            self.assertIn("sw_server.relay_worker", hidden, msg=rel_spec)
+            self.assertIn("sw_server.relay_interface", hidden, msg=rel_spec)
+            self.assertIn("mfg_quote", excludes, msg=rel_spec)
+            self.assertIn(must_have_name, source)
+            self.assertIn('exe_kwargs["icon"]', source)
 
 
 if __name__ == "__main__":

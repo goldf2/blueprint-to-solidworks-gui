@@ -1,5 +1,5 @@
 export type OutputLayout = "sidecar" | "centralized";
-export type SWExecutionMode = "local" | "remote";
+export type SWExecutionMode = "local" | "cloud" | "remote";
 export type AIEngine = "antigravity_cli" | "codex_cli" | "gemini_api" | "openai_api";
 export type RepairMode = "rebuild_3d" | "reannotate_2d";
 export type ViewportTab = "blueprint" | "3d" | "2d" | "split";
@@ -45,6 +45,13 @@ export interface BridgeConfig {
   sw_remote_url: string;
   sw_remote_token: string;
   sw_remote_timeout_sec: number;
+  cloud_relay_url: string;
+  cloud_user_id: string;
+  cloud_user_name: string;
+  cloud_user_email: string;
+  cloud_node_id: string;
+  cloud_share_local_sw: boolean;
+  cloud_local_node_id: string;
   output_layout: OutputLayout;
   export_sldprt: boolean;
   export_step: boolean;
@@ -68,6 +75,13 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   sw_remote_url: "",
   sw_remote_token: "",
   sw_remote_timeout_sec: 600,
+  cloud_relay_url: "https://sw.oaktechz.com",
+  cloud_user_id: "",
+  cloud_user_name: "",
+  cloud_user_email: "",
+  cloud_node_id: "",
+  cloud_share_local_sw: false,
+  cloud_local_node_id: "",
   output_layout: "sidecar",
   export_sldprt: true,
   export_step: true,
@@ -83,6 +97,103 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   codex_cli_path: "",
   auto_qa_after_sw: true,
 };
+
+export function sanitizeBridgeConfig(raw: Partial<BridgeConfig> | null | undefined): BridgeConfig {
+  const safe: Record<string, unknown> = { ...(raw ?? {}) };
+  delete safe.cloud_access_token;
+  return {
+    ...DEFAULT_BRIDGE_CONFIG,
+    ...(safe as Partial<BridgeConfig>),
+  };
+}
+
+export interface CloudUser {
+  user_id: string;
+  display_name: string;
+  email: string;
+}
+
+export interface CloudNode {
+  node_id: string;
+  user_id: string;
+  hostname: string;
+  display_name: string;
+  platform: string;
+  app_version: string;
+  protocol_version: string;
+  sw_connected: boolean;
+  sw_message: string;
+  parallel: number;
+  capabilities: Record<string, unknown>;
+  running_jobs: number;
+  queued_jobs: number;
+  last_seen_at: number;
+  online_flag: boolean;
+  online: boolean;
+  updated_at: number;
+}
+
+export interface CloudShareStatus {
+  running: boolean;
+  connected: boolean;
+  node_id: string;
+  display_name: string;
+  last_error: string;
+  running_jobs: number;
+  completed_jobs: number;
+  failed_jobs: number;
+}
+
+export interface CloudStatusResponse {
+  logged_in: boolean;
+  relay_url: string;
+  user: CloudUser | null;
+  selected_node_id: string;
+  share_local_sw: boolean;
+  share_supported: boolean;
+  share_status: CloudShareStatus;
+}
+
+export interface CloudLoginStartResponse {
+  login_id: string;
+  poll_secret: string;
+  auth_url: string;
+  expires_in: number;
+  relay_url: string;
+}
+
+export interface CloudLoginPollResponse {
+  status: string;
+  user: CloudUser | null;
+  nodes: CloudNode[];
+  selected_node_id: string;
+  config: BridgeConfig;
+}
+
+export interface CloudNodesResponse {
+  ok: boolean;
+  nodes: CloudNode[];
+  selected_node_id: string;
+  error: string;
+}
+
+export interface CloudSelectNodeResponse {
+  ok: boolean;
+  config: BridgeConfig;
+  probe: RemoteProbeResponse;
+}
+
+export interface CloudLogoutResponse {
+  ok: boolean;
+  status: CloudStatusResponse;
+  config: BridgeConfig;
+}
+
+export interface CloudShareToggleResponse {
+  ok: boolean;
+  status: CloudStatusResponse;
+  config: BridgeConfig;
+}
 
 export interface LocalSWTestResponse {
   ok: boolean;
@@ -335,4 +446,103 @@ export function resolveTaskStatusMeta(task: Pick<TaskItem, "status" | "qa_status
     default:
       return { label: rawStatus, className: "badge-pending" };
   }
+}
+
+export function cloudNodeDisplayName(node: Pick<CloudNode, "display_name" | "hostname" | "node_id">): string {
+  return node.display_name || node.hostname || node.node_id;
+}
+
+export interface CloudShareStatusDisplay {
+  state: "online" | "connecting" | "error" | "off";
+  label: string;
+  detail: string;
+}
+
+export function formatCloudShareStatus(
+  shareLocalSw: boolean,
+  shareStatus: CloudShareStatus | null | undefined
+): CloudShareStatusDisplay {
+  const lastError = (shareStatus?.last_error || "").trim();
+  if (!shareLocalSw && !shareStatus?.running) {
+    return {
+      state: lastError ? "error" : "off",
+      label: "未开启共享",
+      detail: lastError,
+    };
+  }
+  if (shareStatus?.connected) {
+    const nid = shareStatus.node_id || "未知节点";
+    return {
+      state: "online",
+      label: `已在线共享: ${nid}`,
+      detail: lastError,
+    };
+  }
+  if (lastError) {
+    return {
+      state: "error",
+      label: "连接异常，重试中...",
+      detail: lastError,
+    };
+  }
+  return {
+    state: "connecting",
+    label: "连接中...",
+    detail: "",
+  };
+}
+
+export interface TopNodePillState {
+  connected: boolean;
+  label: string;
+  sharing: boolean;
+}
+
+export function resolveTopNodePill(params: {
+  config: Pick<BridgeConfig, "sw_execution_mode" | "sw_remote_url" | "cloud_node_id">;
+  localTest: LocalSWTestResponse | null;
+  remoteProbe: RemoteProbeResponse | null;
+  cloudStatus: CloudStatusResponse | null;
+  cloudNodes: CloudNode[];
+}): TopNodePillState {
+  const { config, localTest, remoteProbe, cloudStatus, cloudNodes } = params;
+  const sharing = Boolean(cloudStatus?.share_status?.connected);
+
+  if (config.sw_execution_mode === "local") {
+    return {
+      connected: Boolean(localTest?.ok),
+      label: localTest?.ok ? `本机 SW ${localTest.version}` : "本机 SolidWorks",
+      sharing,
+    };
+  }
+
+  if (config.sw_execution_mode === "cloud") {
+    if (!cloudStatus?.logged_in) {
+      return { connected: false, label: "云端: 未登录", sharing };
+    }
+    const targetId = cloudStatus.selected_node_id || config.cloud_node_id;
+    if (!targetId) {
+      return { connected: false, label: "云端: 未选择节点", sharing };
+    }
+    const match = cloudNodes.find((n) => n.node_id === targetId);
+    const nodeName = match ? cloudNodeDisplayName(match) : targetId;
+    const online = match ? Boolean(match.online) : Boolean(remoteProbe?.ok);
+    return {
+      connected: online,
+      label: `云端: ${nodeName}`,
+      sharing,
+    };
+  }
+
+  return {
+    connected: Boolean(remoteProbe?.ok),
+    label: remoteProbe?.ok
+      ? `远程 ${remoteProbe.health?.hostname || "SW"}${
+          remoteProbe.latency_ms !== null ? ` (${Math.round(remoteProbe.latency_ms)}ms)` : ""
+        }`
+      : config.sw_remote_url
+        ? "远程 SW 未连通"
+        : "未配置 SW 节点",
+    sharing,
+  };
 }

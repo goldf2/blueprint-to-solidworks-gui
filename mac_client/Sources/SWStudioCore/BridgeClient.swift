@@ -102,6 +102,65 @@ public final class BridgeClient: Sendable {
         )
     }
 
+    public func cloudStatus() async throws -> CloudStatusResponse {
+        try await send(
+            path: "/local/cloud/status",
+            method: "GET",
+            timeoutOverride: 15
+        )
+    }
+
+    public func startCloudLogin(relayUrl: String? = nil) async throws -> CloudLoginStartResponse {
+        try await send(
+            path: "/local/cloud/login/start",
+            method: "POST",
+            body: CloudLoginStartRequest(relayUrl: relayUrl),
+            timeoutOverride: 25
+        )
+    }
+
+    public func pollCloudLogin(
+        loginId: String,
+        pollSecret: String,
+        relayUrl: String? = nil
+    ) async throws -> CloudLoginPollResponse {
+        try await send(
+            path: "/local/cloud/login/poll",
+            method: "POST",
+            body: CloudLoginPollRequest(
+                loginId: loginId,
+                pollSecret: pollSecret,
+                relayUrl: relayUrl
+            ),
+            timeoutOverride: 25
+        )
+    }
+
+    public func logoutCloud() async throws -> CloudLogoutResponse {
+        try await send(
+            path: "/local/cloud/logout",
+            method: "POST",
+            timeoutOverride: 20
+        )
+    }
+
+    public func listCloudNodes() async throws -> CloudNodesResponse {
+        try await send(
+            path: "/local/cloud/nodes",
+            method: "GET",
+            timeoutOverride: 25
+        )
+    }
+
+    public func selectCloudNode(nodeId: String) async throws -> CloudSelectNodeResponse {
+        try await send(
+            path: "/local/cloud/nodes/select",
+            method: "POST",
+            body: CloudSelectNodeRequest(nodeId: nodeId),
+            timeoutOverride: 25
+        )
+    }
+
     public func scanWorkspace(paths: [String], recursive: Bool = true) async throws -> [TaskItem] {
         let resp: WorkspaceScanResponse = try await send(
             path: "/local/workspace/scan",

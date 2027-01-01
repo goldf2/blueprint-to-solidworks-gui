@@ -108,9 +108,15 @@ public struct LocalHealthDTO: Codable, Equatable, Sendable {
 // MARK: - Bridge Config
 
 public struct BridgeConfigDTO: Codable, Equatable, Sendable {
+    public var swExecutionMode: String
     public var swRemoteUrl: String
     public var swRemoteToken: String
     public var swRemoteTimeoutSec: Int
+    public var cloudRelayUrl: String
+    public var cloudUserId: String
+    public var cloudUserName: String
+    public var cloudUserEmail: String
+    public var cloudNodeId: String
     public var outputLayout: String
     public var exportSldprt: Bool
     public var exportStep: Bool
@@ -126,10 +132,18 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
     public var codexCliPath: String
     public var autoQaAfterSw: Bool
 
+    // Intentionally omit cloud_access_token so saving unrelated settings
+    // never overwrites or clears the token stored inside the local bridge.
     enum CodingKeys: String, CodingKey {
+        case swExecutionMode = "sw_execution_mode"
         case swRemoteUrl = "sw_remote_url"
         case swRemoteToken = "sw_remote_token"
         case swRemoteTimeoutSec = "sw_remote_timeout_sec"
+        case cloudRelayUrl = "cloud_relay_url"
+        case cloudUserId = "cloud_user_id"
+        case cloudUserName = "cloud_user_name"
+        case cloudUserEmail = "cloud_user_email"
+        case cloudNodeId = "cloud_node_id"
         case outputLayout = "output_layout"
         case exportSldprt = "export_sldprt"
         case exportStep = "export_step"
@@ -147,9 +161,15 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
     }
 
     public init(
+        swExecutionMode: String = "remote",
         swRemoteUrl: String = "",
         swRemoteToken: String = "",
         swRemoteTimeoutSec: Int = 600,
+        cloudRelayUrl: String = "https://sw.oaktechz.com",
+        cloudUserId: String = "",
+        cloudUserName: String = "",
+        cloudUserEmail: String = "",
+        cloudNodeId: String = "",
         outputLayout: String = OutputLayout.sidecar.rawValue,
         exportSldprt: Bool = true,
         exportStep: Bool = true,
@@ -165,9 +185,15 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         codexCliPath: String = "",
         autoQaAfterSw: Bool = true
     ) {
+        self.swExecutionMode = swExecutionMode
         self.swRemoteUrl = swRemoteUrl
         self.swRemoteToken = swRemoteToken
         self.swRemoteTimeoutSec = swRemoteTimeoutSec
+        self.cloudRelayUrl = cloudRelayUrl
+        self.cloudUserId = cloudUserId
+        self.cloudUserName = cloudUserName
+        self.cloudUserEmail = cloudUserEmail
+        self.cloudNodeId = cloudNodeId
         self.outputLayout = outputLayout
         self.exportSldprt = exportSldprt
         self.exportStep = exportStep
@@ -186,9 +212,15 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        swExecutionMode = try c.decodeIfPresent(String.self, forKey: .swExecutionMode) ?? "remote"
         swRemoteUrl = try c.decodeIfPresent(String.self, forKey: .swRemoteUrl) ?? ""
         swRemoteToken = try c.decodeIfPresent(String.self, forKey: .swRemoteToken) ?? ""
         swRemoteTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .swRemoteTimeoutSec) ?? 600
+        cloudRelayUrl = try c.decodeIfPresent(String.self, forKey: .cloudRelayUrl) ?? "https://sw.oaktechz.com"
+        cloudUserId = try c.decodeIfPresent(String.self, forKey: .cloudUserId) ?? ""
+        cloudUserName = try c.decodeIfPresent(String.self, forKey: .cloudUserName) ?? ""
+        cloudUserEmail = try c.decodeIfPresent(String.self, forKey: .cloudUserEmail) ?? ""
+        cloudNodeId = try c.decodeIfPresent(String.self, forKey: .cloudNodeId) ?? ""
         outputLayout = try c.decodeIfPresent(String.self, forKey: .outputLayout) ?? OutputLayout.sidecar.rawValue
         exportSldprt = try c.decodeIfPresent(Bool.self, forKey: .exportSldprt) ?? true
         exportStep = try c.decodeIfPresent(Bool.self, forKey: .exportStep) ?? true
@@ -203,6 +235,345 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         agyCliPath = try c.decodeIfPresent(String.self, forKey: .agyCliPath) ?? ""
         codexCliPath = try c.decodeIfPresent(String.self, forKey: .codexCliPath) ?? ""
         autoQaAfterSw = try c.decodeIfPresent(Bool.self, forKey: .autoQaAfterSw) ?? true
+    }
+}
+
+// MARK: - Cloud Account & Relay Nodes
+
+public struct CloudUserDTO: Codable, Equatable, Sendable {
+    public let userId: String
+    public let displayName: String
+    public let email: String
+    public let owner: String?
+    public let name: String?
+    public let avatar: String?
+
+    enum CodingKeys: String, CodingKey {
+        case userId = "user_id"
+        case displayName = "display_name"
+        case email
+        case owner
+        case name
+        case avatar
+    }
+
+    public init(
+        userId: String = "",
+        displayName: String = "",
+        email: String = "",
+        owner: String? = nil,
+        name: String? = nil,
+        avatar: String? = nil
+    ) {
+        self.userId = userId
+        self.displayName = displayName
+        self.email = email
+        self.owner = owner
+        self.name = name
+        self.avatar = avatar
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userId = try c.decodeIfPresent(String.self, forKey: .userId) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
+        owner = try c.decodeIfPresent(String.self, forKey: .owner)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        avatar = try c.decodeIfPresent(String.self, forKey: .avatar)
+    }
+}
+
+public struct CloudNodeDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { nodeId }
+    public let nodeId: String
+    public let hostname: String
+    public let displayName: String
+    public let platform: String
+    public let appVersion: String
+    public let protocolVersion: String
+    public let swConnected: Bool
+    public let swMessage: String
+    public let parallel: Int
+    public let runningJobs: Int
+    public let queuedJobs: Int
+    public let online: Bool
+    public let lastSeenAt: Double
+    public let capabilities: RemoteCapabilitiesDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId = "node_id"
+        case hostname
+        case displayName = "display_name"
+        case platform
+        case appVersion = "app_version"
+        case protocolVersion = "protocol_version"
+        case swConnected = "sw_connected"
+        case swMessage = "sw_message"
+        case parallel
+        case runningJobs = "running_jobs"
+        case queuedJobs = "queued_jobs"
+        case online
+        case lastSeenAt = "last_seen_at"
+        case capabilities
+    }
+
+    public init(
+        nodeId: String = "",
+        hostname: String = "",
+        displayName: String = "",
+        platform: String = "",
+        appVersion: String = "",
+        protocolVersion: String = "",
+        swConnected: Bool = false,
+        swMessage: String = "",
+        parallel: Int = 1,
+        runningJobs: Int = 0,
+        queuedJobs: Int = 0,
+        online: Bool = false,
+        lastSeenAt: Double = 0,
+        capabilities: RemoteCapabilitiesDTO? = nil
+    ) {
+        self.nodeId = nodeId
+        self.hostname = hostname
+        self.displayName = displayName
+        self.platform = platform
+        self.appVersion = appVersion
+        self.protocolVersion = protocolVersion
+        self.swConnected = swConnected
+        self.swMessage = swMessage
+        self.parallel = parallel
+        self.runningJobs = runningJobs
+        self.queuedJobs = queuedJobs
+        self.online = online
+        self.lastSeenAt = lastSeenAt
+        self.capabilities = capabilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? ""
+        protocolVersion = try c.decodeIfPresent(String.self, forKey: .protocolVersion) ?? ""
+        swConnected = try c.decodeIfPresent(Bool.self, forKey: .swConnected) ?? false
+        swMessage = try c.decodeIfPresent(String.self, forKey: .swMessage) ?? ""
+        parallel = try c.decodeIfPresent(Int.self, forKey: .parallel) ?? 1
+        runningJobs = try c.decodeIfPresent(Int.self, forKey: .runningJobs) ?? 0
+        queuedJobs = try c.decodeIfPresent(Int.self, forKey: .queuedJobs) ?? 0
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+        lastSeenAt = try c.decodeIfPresent(Double.self, forKey: .lastSeenAt) ?? 0
+        capabilities = try c.decodeIfPresent(RemoteCapabilitiesDTO.self, forKey: .capabilities)
+    }
+
+    public var label: String {
+        let trimmedDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDisplay.isEmpty {
+            return trimmedDisplay
+        }
+        let trimmedHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHost.isEmpty {
+            return trimmedHost
+        }
+        return nodeId
+    }
+}
+
+public struct CloudShareStatusDTO: Codable, Equatable, Sendable {
+    public let running: Bool
+    public let connected: Bool
+    public let nodeId: String
+    public let displayName: String
+    public let lastError: String
+    public let runningJobs: Int
+    public let completedJobs: Int
+    public let failedJobs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case running
+        case connected
+        case nodeId = "node_id"
+        case displayName = "display_name"
+        case lastError = "last_error"
+        case runningJobs = "running_jobs"
+        case completedJobs = "completed_jobs"
+        case failedJobs = "failed_jobs"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
+        nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+        runningJobs = try c.decodeIfPresent(Int.self, forKey: .runningJobs) ?? 0
+        completedJobs = try c.decodeIfPresent(Int.self, forKey: .completedJobs) ?? 0
+        failedJobs = try c.decodeIfPresent(Int.self, forKey: .failedJobs) ?? 0
+    }
+}
+
+public struct CloudStatusResponse: Codable, Equatable, Sendable {
+    public let loggedIn: Bool
+    public let relayUrl: String
+    public let user: CloudUserDTO?
+    public let selectedNodeId: String
+    public let shareLocalSw: Bool
+    public let shareSupported: Bool
+    public let shareStatus: CloudShareStatusDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case loggedIn = "logged_in"
+        case relayUrl = "relay_url"
+        case user
+        case selectedNodeId = "selected_node_id"
+        case shareLocalSw = "share_local_sw"
+        case shareSupported = "share_supported"
+        case shareStatus = "share_status"
+    }
+
+    public init(
+        loggedIn: Bool = false,
+        relayUrl: String = "https://sw.oaktechz.com",
+        user: CloudUserDTO? = nil,
+        selectedNodeId: String = "",
+        shareLocalSw: Bool = false,
+        shareSupported: Bool = false,
+        shareStatus: CloudShareStatusDTO? = nil
+    ) {
+        self.loggedIn = loggedIn
+        self.relayUrl = relayUrl
+        self.user = user
+        self.selectedNodeId = selectedNodeId
+        self.shareLocalSw = shareLocalSw
+        self.shareSupported = shareSupported
+        self.shareStatus = shareStatus
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        loggedIn = try c.decodeIfPresent(Bool.self, forKey: .loggedIn) ?? false
+        relayUrl = try c.decodeIfPresent(String.self, forKey: .relayUrl) ?? "https://sw.oaktechz.com"
+        user = try c.decodeIfPresent(CloudUserDTO.self, forKey: .user)
+        selectedNodeId = try c.decodeIfPresent(String.self, forKey: .selectedNodeId) ?? ""
+        shareLocalSw = try c.decodeIfPresent(Bool.self, forKey: .shareLocalSw) ?? false
+        shareSupported = try c.decodeIfPresent(Bool.self, forKey: .shareSupported) ?? false
+        shareStatus = try c.decodeIfPresent(CloudShareStatusDTO.self, forKey: .shareStatus)
+    }
+}
+
+public struct CloudLoginStartResponse: Codable, Equatable, Sendable {
+    public let loginId: String
+    public let pollSecret: String
+    public let authUrl: String
+    public let expiresIn: Int
+    public let relayUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case loginId = "login_id"
+        case pollSecret = "poll_secret"
+        case authUrl = "auth_url"
+        case expiresIn = "expires_in"
+        case relayUrl = "relay_url"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        loginId = try c.decodeIfPresent(String.self, forKey: .loginId) ?? ""
+        pollSecret = try c.decodeIfPresent(String.self, forKey: .pollSecret) ?? ""
+        authUrl = try c.decodeIfPresent(String.self, forKey: .authUrl) ?? ""
+        expiresIn = try c.decodeIfPresent(Int.self, forKey: .expiresIn) ?? 300
+        relayUrl = try c.decodeIfPresent(String.self, forKey: .relayUrl) ?? "https://sw.oaktechz.com"
+    }
+}
+
+public struct CloudLoginPollResponse: Codable, Equatable, Sendable {
+    public let status: String
+    public let user: CloudUserDTO?
+    public let nodes: [CloudNodeDTO]
+    public let selectedNodeId: String
+    public let config: BridgeConfigDTO?
+    public let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case user
+        case nodes
+        case selectedNodeId = "selected_node_id"
+        case config
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+        user = try c.decodeIfPresent(CloudUserDTO.self, forKey: .user)
+        nodes = try c.decodeIfPresent([CloudNodeDTO].self, forKey: .nodes) ?? []
+        selectedNodeId = try c.decodeIfPresent(String.self, forKey: .selectedNodeId) ?? ""
+        config = try c.decodeIfPresent(BridgeConfigDTO.self, forKey: .config)
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
+public struct CloudNodesResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let nodes: [CloudNodeDTO]
+    public let selectedNodeId: String
+    public let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case nodes
+        case selectedNodeId = "selected_node_id"
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        nodes = try c.decodeIfPresent([CloudNodeDTO].self, forKey: .nodes) ?? []
+        selectedNodeId = try c.decodeIfPresent(String.self, forKey: .selectedNodeId) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
+public struct CloudSelectNodeResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let config: BridgeConfigDTO?
+    public let probe: RemoteProbeResponse?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case config
+        case probe
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        config = try c.decodeIfPresent(BridgeConfigDTO.self, forKey: .config)
+        probe = try c.decodeIfPresent(RemoteProbeResponse.self, forKey: .probe)
+    }
+}
+
+public struct CloudLogoutResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let status: CloudStatusResponse?
+    public let config: BridgeConfigDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case status
+        case config
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        status = try c.decodeIfPresent(CloudStatusResponse.self, forKey: .status)
+        config = try c.decodeIfPresent(BridgeConfigDTO.self, forKey: .config)
     }
 }
 
@@ -623,6 +994,34 @@ struct RemotePairRequest: Codable {
 struct RemoteTestRequest: Codable {
     let url: String?
     let token: String?
+}
+
+struct CloudLoginStartRequest: Codable {
+    let relayUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case relayUrl = "relay_url"
+    }
+}
+
+struct CloudLoginPollRequest: Codable {
+    let loginId: String
+    let pollSecret: String
+    let relayUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case loginId = "login_id"
+        case pollSecret = "poll_secret"
+        case relayUrl = "relay_url"
+    }
+}
+
+struct CloudSelectNodeRequest: Codable {
+    let nodeId: String
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId = "node_id"
+    }
 }
 
 struct WorkspaceScanRequest: Codable {

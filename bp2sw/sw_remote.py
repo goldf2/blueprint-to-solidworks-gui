@@ -1863,11 +1863,59 @@ class RemoteSWClient:
                 pass
 
 
+def _interactive_relay_login(
+    relay_url: str,
+    *,
+    display_name: str,
+    timeout_sec: float = 300.0,
+) -> Tuple[str, Dict[str, Any]]:
+    """Open Casdoor browser login via sw_relay and poll until token is issued."""
+    import webbrowser
+
+    from sw_server.relay_worker import CloudRelayClient
+
+    client = CloudRelayClient(relay_url)
+    start_data = client.start_login(
+        device_name=display_name or socket.gethostname(),
+        platform=sys.platform,
+        role="node",
+    )
+    login_id = str(start_data.get("login_id") or "").strip()
+    poll_secret = str(start_data.get("poll_secret") or "").strip()
+    auth_url = str(start_data.get("auth_url") or "").strip()
+    expires_in = float(start_data.get("expires_in") or timeout_sec)
+    if not login_id or not poll_secret or not auth_url:
+        raise RuntimeError("云端中继服务返回的登录启动参数不完整")
+
+    sys.stdout.write(f"Opening browser for Casdoor login:\n  {auth_url}\n")
+    sys.stdout.write("If the browser does not open automatically, copy the URL above.\n")
+    sys.stdout.flush()
+    try:
+        webbrowser.open(auth_url)
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + min(timeout_sec, max(30.0, expires_in))
+    while time.monotonic() < deadline:
+        res = client.poll_login(login_id, poll_secret)
+        status = str(res.get("status") or "")
+        if status == "completed":
+            access_token = str(res.get("access_token") or "").strip()
+            if not access_token:
+                raise RuntimeError("登录已完成但未收到 access_token")
+            user_info = res.get("user") if isinstance(res.get("user"), dict) else {}
+            return access_token, user_info
+        if status in ("expired", "consumed"):
+            raise RuntimeError(f"登录会话状态异常: {status}")
+        time.sleep(1.5)
+    raise RuntimeError("Casdoor 登录超时，请重试。")
+
+
 def run_sw_server_cli(argv: List[str]) -> int:
     """CLI entrypoint for `--sw-server` headless remote SolidWorks modeling machine."""
     parser = argparse.ArgumentParser(
         prog="bp2sw --sw-server",
-        description="启动局域网远程 SolidWorks 建模机 HTTP 服务",
+        description="启动局域网远程 SolidWorks 建模机 HTTP 服务及可选云端中继节点",
     )
     parser.add_argument("--host", default="0.0.0.0", help="绑定地址（默认 0.0.0.0）")
     parser.add_argument("--port", type=int, default=DEFAULT_SERVER_PORT, help="监听端口（默认 8765）")
@@ -1879,32 +1927,95 @@ def run_sw_server_cli(argv: List[str]) -> int:
         action="store_true",
         help="显式允许非回环地址免密访问（仅限可信隔离内网）",
     )
+    parser.add_argument("--relay-url", default="", help="云端中继服务地址（如 https://sw.oaktechz.com）")
+    parser.add_argument("--relay-token", default="", help="云端中继 Bearer 令牌（留空则读缓存或环境变量）")
+    parser.add_argument("--relay-login", action="store_true", help="通过浏览器执行 Casdoor 登录并缓存令牌")
+    parser.add_argument("--node-name", default="", help="注册到云端中继的节点显示名称")
+    parser.add_argument("--relay-only", action="store_true", help="仅运行出站云端中继工作线程，不监听局域网端口")
     args = parser.parse_args(argv)
 
-    server = RemoteSWModelingServer(
-        host=args.host,
-        port=args.port,
-        token=args.token,
-        headless=bool(args.headless),
-        parallel=int(args.parallel),
-        allow_unauthenticated=bool(args.allow_unauthenticated),
-    )
-    bound_host, bound_port, eff_token = server.start_in_background()
-    if int(args.parallel) > 1 and not bool(args.headless):
-        sys.stdout.write(
-            f"WARNING: --parallel {int(args.parallel)} requires --headless for isolated SolidWorks "
-            f"instances; running with parallel={server.parallel}.\n"
+    use_relay = bool(args.relay_url or args.relay_login or args.relay_only)
+    server: Optional[RemoteSWModelingServer] = None
+    relay_worker: Any = None
+
+    if use_relay:
+        from sw_server.relay_worker import (
+            DEFAULT_RELAY_URL,
+            OutboundRelayWorker,
+            generate_default_node_id,
+            load_relay_session,
+            save_relay_session_atomic,
         )
-    display_host = get_local_lan_ip() if bound_host in ("0.0.0.0", "::") else bound_host
-    sys.stdout.write(
-        f"Remote SW Modeling Server listening on http://{display_host}:{bound_port} (bind={bound_host}:{bound_port})\n"
-    )
-    if eff_token and not args.token:
-        sys.stdout.write(f"Auto-generated Bearer Token: {eff_token}\n")
-    elif eff_token:
-        sys.stdout.write("Bearer Token authentication enabled.\n")
-    else:
-        sys.stdout.write("WARNING: Authentication disabled.\n")
+
+        relay_url = validate_remote_url(args.relay_url or DEFAULT_RELAY_URL, require_non_empty=True)
+        cached = load_relay_session()
+        same_origin = str(cached.get("relay_url") or "").rstrip("/") == relay_url
+        cached_token = str(cached.get("access_token") or "").strip() if same_origin else ""
+        relay_token = str(args.relay_token or os.environ.get("SW_RELAY_TOKEN") or cached_token).strip()
+        node_id = str(cached.get("node_id") or "").strip() if same_origin else ""
+        if not node_id:
+            node_id = generate_default_node_id()
+        display_name = str(args.node_name or cached.get("display_name") or socket.gethostname()).strip()
+
+        if args.relay_login or not relay_token:
+            relay_token, user_info = _interactive_relay_login(
+                relay_url,
+                display_name=display_name,
+            )
+            save_relay_session_atomic(
+                {
+                    "relay_url": relay_url,
+                    "access_token": relay_token,
+                    "node_id": node_id,
+                    "display_name": display_name,
+                    "user": user_info,
+                }
+            )
+            user_label = str(user_info.get("display_name") or user_info.get("user_id") or "")
+            sys.stdout.write(f"Casdoor login succeeded ({user_label}). Session cached (0600).\n")
+            sys.stdout.flush()
+
+    if not args.relay_only:
+        server = RemoteSWModelingServer(
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            headless=bool(args.headless),
+            parallel=int(args.parallel),
+            allow_unauthenticated=bool(args.allow_unauthenticated),
+        )
+        bound_host, bound_port, eff_token = server.start_in_background()
+        if int(args.parallel) > 1 and not bool(args.headless):
+            sys.stdout.write(
+                f"WARNING: --parallel {int(args.parallel)} requires --headless for isolated SolidWorks "
+                f"instances; running with parallel={server.parallel}.\n"
+            )
+        display_host = get_local_lan_ip() if bound_host in ("0.0.0.0", "::") else bound_host
+        sys.stdout.write(
+            f"Remote SW Modeling Server listening on http://{display_host}:{bound_port} (bind={bound_host}:{bound_port})\n"
+        )
+        if eff_token and not args.token:
+            sys.stdout.write(f"Auto-generated Bearer Token: {eff_token}\n")
+        elif eff_token:
+            sys.stdout.write("Bearer Token authentication enabled.\n")
+        else:
+            sys.stdout.write("WARNING: Authentication disabled.\n")
+
+    if use_relay:
+        relay_worker = OutboundRelayWorker(
+            relay_url=relay_url,
+            access_token=relay_token,
+            node_id=node_id,
+            display_name=display_name,
+            headless=bool(args.headless),
+            parallel=int(args.parallel),
+            status_provider=server.status_snapshot if server is not None else None,
+        )
+        relay_worker.start()
+        sys.stdout.write(
+            f"Outbound Relay Worker started -> {relay_url} (node_id={node_id}, display_name={display_name})\n"
+        )
+
     sys.stdout.write("Press Ctrl+C to stop.\n")
     sys.stdout.flush()
 
@@ -1915,5 +2026,8 @@ def run_sw_server_cli(argv: List[str]) -> int:
         sys.stdout.write("\nStopping Remote SW Modeling Server...\n")
         sys.stdout.flush()
     finally:
-        server.stop()
+        if relay_worker is not None:
+            relay_worker.stop()
+        if server is not None:
+            server.stop()
     return 0

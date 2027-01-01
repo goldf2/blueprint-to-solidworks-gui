@@ -788,6 +788,127 @@ fn terminate_child(pid: u32, child: &mut Child, stdin: Option<ChildStdin>) {
     let _ = pid;
 }
 
+pub fn validate_external_auth_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("登录地址不能为空".to_string());
+    }
+    for ch in trimmed.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f || ch.is_control() || ch.is_whitespace() {
+            return Err("登录地址包含非法控制字符或空白".to_string());
+        }
+        if matches!(ch, '"' | '\'' | '`' | '<' | '>') {
+            return Err("登录地址包含非法字符".to_string());
+        }
+    }
+
+    let Some(scheme_sep) = trimmed.find("://") else {
+        return Err("登录地址必须以 https:// 或本机 http:// 开头".to_string());
+    };
+    let scheme = trimmed[..scheme_sep].to_ascii_lowercase();
+    let rest = &trimmed[scheme_sep + 3..];
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        return Err("登录地址缺少有效主机名".to_string());
+    }
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err("登录地址主机部分无效".to_string());
+    }
+
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err("登录地址 IPv6 主机格式无效".to_string());
+        };
+        let ipv6_host = &authority[..=close_idx + 1];
+        let trailing = &after_open[close_idx + 1..];
+        let port = if trailing.is_empty() {
+            None
+        } else if let Some(p) = trailing.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("登录地址端口格式无效".to_string());
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty() || host.starts_with('/') || host.starts_with('?') {
+        return Err("登录地址缺少有效主机名".to_string());
+    }
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("登录地址端口无效".to_string());
+        }
+        let parsed_port: u16 = port_str
+            .parse()
+            .map_err(|_| "登录地址端口超出范围".to_string())?;
+        if parsed_port == 0 {
+            return Err("登录地址端口无效".to_string());
+        }
+    }
+
+    match scheme.as_str() {
+        "https" => Ok(trimmed.to_string()),
+        "http" => {
+            let lower_host = host.to_ascii_lowercase();
+            if lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "[::1]" {
+                Ok(trimmed.to_string())
+            } else {
+                Err("仅允许 https:// 或本机回环 http:// 登录地址".to_string())
+            }
+        }
+        _ => Err("仅允许 https:// 或本机回环 http:// 登录地址".to_string()),
+    }
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let clean = validate_external_auth_url(url)?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("SW_AUTH_URL", &clean)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process $env:SW_AUTH_URL",
+            ])
+            .spawn()
+            .map_err(|e| format!("无法打开外部浏览器: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("无法打开外部浏览器: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("无法打开外部浏览器: {e}"))?;
+        Ok(())
+    }
+}
+
 pub fn reveal_in_explorer(raw_path: &str) -> Result<(), String> {
     if raw_path.is_empty() {
         return Err("路径不能为空".to_string());
@@ -964,5 +1085,72 @@ mod tests {
         assert!(reveal_in_explorer("").is_err());
         assert!(reveal_in_explorer("C:\\bad\0path").is_err());
         assert!(reveal_in_explorer("/definitely/nonexistent/bp2sw/file.pdf").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_auth_url_valid() {
+        assert_eq!(
+            validate_external_auth_url(
+                "https://casdoor.xiangshu.me/login/oauth/authorize?client_id=abc&state=xyz"
+            )
+            .unwrap(),
+            "https://casdoor.xiangshu.me/login/oauth/authorize?client_id=abc&state=xyz"
+        );
+        assert_eq!(
+            validate_external_auth_url("  https://sw.oaktechz.com/auth/start  ").unwrap(),
+            "https://sw.oaktechz.com/auth/start"
+        );
+        assert_eq!(
+            validate_external_auth_url("http://localhost:8788/callback?code=1").unwrap(),
+            "http://localhost:8788/callback?code=1"
+        );
+        assert_eq!(
+            validate_external_auth_url("http://127.0.0.1:8788/cb").unwrap(),
+            "http://127.0.0.1:8788/cb"
+        );
+        assert_eq!(
+            validate_external_auth_url("http://[::1]:8788/cb").unwrap(),
+            "http://[::1]:8788/cb"
+        );
+        assert_eq!(
+            validate_external_auth_url("http://localhost/cb").unwrap(),
+            "http://localhost/cb"
+        );
+    }
+
+    #[test]
+    fn test_validate_external_auth_url_rejects_unsafe() {
+        let bad_urls = [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "http://example.com/login",
+            "http://192.168.1.20:8788/login",
+            "http://localhost.evil.com/login",
+            "http://127.0.0.1.evil.com/login",
+            "https:///no-host",
+            "https://?query=1",
+            "https://",
+            "https://user@casdoor.xiangshu.me/login",
+            "https://casdoor.xiangshu.me:99999/login",
+            "https://casdoor.xiangshu.me:0/login",
+            "https://casdoor.xiangshu.me/a b",
+            "https://casdoor.xiangshu.me/a\"b",
+            "https://casdoor.xiangshu.me/a'b",
+            "https://casdoor.xiangshu.me/a`b",
+            "https://casdoor.xiangshu.me/a<b>c",
+            "https://casdoor.xiangshu.me/a\nb",
+            "https://casdoor.xiangshu.me/a\x7fb",
+            "https://casdoor.xiangshu.me/a\0b",
+            "ftp://casdoor.xiangshu.me/file",
+        ];
+        for url in bad_urls {
+            assert!(
+                validate_external_auth_url(url).is_err(),
+                "expected reject for url: {url:?}"
+            );
+        }
     }
 }

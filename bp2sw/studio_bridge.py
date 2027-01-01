@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -51,13 +52,23 @@ from bp2sw.sw_remote import (
     validate_remote_url,
 )
 from bp2sw.version import APP_VERSION
+from sw_server.relay_worker import (
+    CloudRelayClient,
+    DEFAULT_RELAY_URL,
+    OutboundRelayWorker,
+    RelayHTTPError,
+    _execute_local_ingest_dwg,
+    execute_build_with_engine,
+    validate_node_id,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_STUDIO_CONFIG_PATH: Path = Path.home() / ".bp2sw_studio_config.json"
 MAX_REQUEST_BYTES: int = 16 * 1024 * 1024  # 16 MB
 MAX_MEDIA_FILE_BYTES: int = 100 * 1024 * 1024  # 100 MB
-VALID_SW_EXECUTION_MODES: Tuple[str, ...] = ("local", "remote")
+VALID_SW_EXECUTION_MODES: Tuple[str, ...] = ("local", "cloud", "remote")
+_CLOUD_NODE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
 _ALLOWED_MEDIA_EXTS = frozenset(
     {
         ".png",
@@ -97,7 +108,9 @@ OUTPUT_LAYOUTS: Tuple[str, ...] = ("sidecar", "centralized")
 _LEGACY_LAYOUT_ALIASES: Dict[str, str] = {"per_file_folder": "sidecar"}
 _DELIVERABLE_ART_KEYS = frozenset({"sldprt", "step", "slddrw", "pdf", "dwg"})
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
-_SECRET_CONFIG_FIELDS = frozenset({"sw_remote_token", "gemini_api_key", "openai_api_key"})
+_SECRET_CONFIG_FIELDS = frozenset(
+    {"sw_remote_token", "cloud_access_token", "gemini_api_key", "openai_api_key"}
+)
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _MAX_JOB_RECORDS = 512
 
@@ -144,12 +157,20 @@ _BOOL_CONFIG_FIELDS: Tuple[str, ...] = (
     "auto_qa_after_sw",
     "sw_headless_mode",
     "sw_close_on_exit",
+    "cloud_share_local_sw",
 )
 
 _STR_CONFIG_FIELDS: Tuple[str, ...] = (
     "sw_execution_mode",
     "sw_remote_url",
     "sw_remote_token",
+    "cloud_relay_url",
+    "cloud_access_token",
+    "cloud_user_id",
+    "cloud_user_name",
+    "cloud_user_email",
+    "cloud_node_id",
+    "cloud_local_node_id",
     "output_layout",
     "ai_engine",
     "model",
@@ -159,6 +180,20 @@ _STR_CONFIG_FIELDS: Tuple[str, ...] = (
     "agy_cli_path",
     "codex_cli_path",
 )
+
+
+def _safe_share_node_id(existing: str) -> str:
+    cleaned = str(existing or "").strip()
+    if _CLOUD_NODE_ID_RE.fullmatch(cleaned):
+        return cleaned
+    return f"win-{uuid.uuid4().hex[:12]}"
+
+
+def _sanitize_secret(text: str, secret: str) -> str:
+    cleaned = str(text or "")
+    if secret and len(secret) >= 6:
+        cleaned = cleaned.replace(secret, "***")
+    return cleaned
 
 
 def _reject_control_chars(value: str, field_name: str) -> str:
@@ -447,6 +482,14 @@ class StudioConfig:
     sw_remote_url: str = ""
     sw_remote_token: str = ""
     sw_remote_timeout_sec: int = 600
+    cloud_relay_url: str = DEFAULT_RELAY_URL
+    cloud_access_token: str = ""
+    cloud_user_id: str = ""
+    cloud_user_name: str = ""
+    cloud_user_email: str = ""
+    cloud_node_id: str = ""
+    cloud_share_local_sw: bool = False
+    cloud_local_node_id: str = ""
     output_layout: str = "sidecar"
     export_sldprt: bool = True
     export_step: bool = True
@@ -505,6 +548,17 @@ class StudioConfig:
         data["sw_remote_url"] = validate_remote_url(
             data["sw_remote_url"], require_non_empty=False
         )
+
+        data["cloud_relay_url"] = validate_remote_url(
+            data["cloud_relay_url"], require_non_empty=False
+        )
+
+        for node_field in ("cloud_node_id", "cloud_local_node_id"):
+            raw_nid = data[node_field]
+            if raw_nid and not _CLOUD_NODE_ID_RE.fullmatch(raw_nid):
+                raise ValueError(
+                    f"无效的 {node_field}: 需为 4-64 位字母、数字、点、下划线或连字符"
+                )
 
         if data["openai_base_url"]:
             data["openai_base_url"] = validate_remote_url(
@@ -802,6 +856,14 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, self._owner.get_config_dict())
                 return
 
+            if path == "/local/cloud/status":
+                self._send_json(200, self._owner.cloud_status())
+                return
+
+            if path == "/local/cloud/nodes":
+                self._send_json(200, self._owner.cloud_list_nodes())
+                return
+
             if path == "/local/file":
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 raw_paths = qs.get("path")
@@ -902,6 +964,41 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, self._owner.test_local_sw())
                     return
 
+                if path == "/local/cloud/login/start":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.cloud_login_start(body))
+                    return
+
+                if path == "/local/cloud/login/poll":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.cloud_login_poll(body))
+                    return
+
+                if path == "/local/cloud/logout":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.cloud_logout())
+                    return
+
+                if path == "/local/cloud/nodes/select":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.cloud_select_node(body))
+                    return
+
+                if path == "/local/cloud/share":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.cloud_set_share(body))
+                    return
+
                 if path == "/local/workspace/scan":
                     body = self._read_json_body()
                     if body is None:
@@ -962,6 +1059,9 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                 self._send_error_json(404, str(exc))
             except ValueError as exc:
                 self._send_error_json(400, str(exc))
+            except RelayHTTPError as exc:
+                status = exc.status_code if 400 <= exc.status_code <= 599 else 502
+                self._send_error_json(status, str(exc))
             except Exception as exc:
                 logger.exception("Studio bridge request failed for %s", path)
                 self._send_error_json(500, f"内部错误: {type(exc).__name__}: {exc}")
@@ -1005,6 +1105,7 @@ class StudioBridgeServer:
         self._jobs: Dict[str, _StudioJob] = {}
         self._httpd: Optional[_StudioHTTPServer] = None
         self._http_thread: Optional[threading.Thread] = None
+        self._share_worker: Optional[OutboundRelayWorker] = None
         self._running: bool = False
 
     def start_in_background(self) -> Tuple[str, int, str]:
@@ -1025,6 +1126,12 @@ class StudioBridgeServer:
             self._http_thread = http_th
             self._running = True
         http_th.start()
+        cfg = self._get_config()
+        if cfg.cloud_share_local_sw and cfg.cloud_access_token and self._share_supported():
+            try:
+                self._start_or_restart_share_worker(cfg)
+            except Exception as exc:
+                logger.warning("Failed to auto-start cloud share worker: %s", exc)
         return self.host, bound_port, self.token
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -1032,13 +1139,21 @@ class StudioBridgeServer:
             self._running = False
             httpd = self._httpd
             http_th = self._http_thread
+            share_worker = self._share_worker
             self._httpd = None
             self._http_thread = None
+            self._share_worker = None
             jobs = list(self._jobs.values())
             for job in jobs:
                 job.cancel_event.set()
                 if job.status == "queued":
                     job.status = "cancelled"
+
+        if share_worker is not None:
+            try:
+                share_worker.stop(timeout=max(1.0, float(timeout)))
+            except Exception as exc:
+                logger.debug("Cloud share worker stop error: %s", exc)
 
         if httpd is not None:
             try:
@@ -1344,6 +1459,398 @@ class StudioBridgeServer:
                 self._config = updated
         return probe
 
+    def _share_supported(self) -> bool:
+        return bool(sys.platform == "win32" or self._local_sw_engine_factory is not None)
+
+    def _build_local_share_worker(
+        self,
+        cfg: StudioConfig,
+        *,
+        display_name: str = "",
+    ) -> OutboundRelayWorker:
+        relay_url = (cfg.cloud_relay_url or DEFAULT_RELAY_URL).rstrip("/")
+        node_id = _safe_share_node_id(cfg.cloud_local_node_id)
+        eff_display_name = str(display_name or "").strip() or socket.gethostname() or node_id
+
+        def _local_sw_runner(
+            kind: str,
+            payload: Dict[str, Any],
+            log_cb: Callable[[str], None],
+            cancel_event: threading.Event,
+        ) -> Tuple[Dict[str, Any], Optional[bytes]]:
+            if kind == "ingest_dwg":
+                return _execute_local_ingest_dwg(payload)
+            if kind == "build":
+                cur_cfg = self._get_config()
+                base_cfg = build_app_config(
+                    cur_cfg,
+                    output_dir=Path(tempfile.gettempdir()),
+                )
+                return execute_build_with_engine(
+                    payload,
+                    base_cfg=base_cfg,
+                    headless=bool(cur_cfg.sw_headless_mode),
+                    engine_runner=self._run_with_local_sw_engine,
+                    log_cb=log_cb,
+                    cancel_event=cancel_event,
+                )
+            raise ValueError(f"Unsupported relay job kind: {kind!r}")
+
+        def _status_provider() -> Dict[str, Any]:
+            return {
+                "sw_connected": False,
+                "sw_message": "本机 SolidWorks 共享在线（按需连接）",
+            }
+
+        return OutboundRelayWorker(
+            relay_url=relay_url,
+            access_token=cfg.cloud_access_token,
+            node_id=node_id,
+            display_name=eff_display_name,
+            headless=bool(cfg.sw_headless_mode),
+            parallel=1,
+            local_sw_runner=_local_sw_runner,
+            status_provider=_status_provider,
+        )
+
+    def _stop_share_worker(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            worker = self._share_worker
+            self._share_worker = None
+        if worker is not None:
+            worker.stop(timeout=timeout)
+
+    def _start_or_restart_share_worker(
+        self,
+        cfg: StudioConfig,
+        *,
+        display_name: str = "",
+    ) -> OutboundRelayWorker:
+        new_worker = self._build_local_share_worker(cfg, display_name=display_name)
+        with self._lock:
+            old_worker = self._share_worker
+            self._share_worker = new_worker
+        if old_worker is not None:
+            try:
+                old_worker.stop(timeout=3.0)
+            except Exception as exc:
+                logger.debug("Previous share worker stop warning: %s", exc)
+        new_worker.start()
+        return new_worker
+
+    def _auto_select_online_node_id(
+        self,
+        nodes: List[Dict[str, Any]],
+        current_node_id: str,
+        *,
+        allow_missing_fallback: bool = False,
+    ) -> str:
+        node_ids = {str(n.get("node_id") or "") for n in nodes if isinstance(n, dict)}
+        cur = str(current_node_id or "").strip()
+        if cur and (not allow_missing_fallback or cur in node_ids):
+            return cur
+        for n in nodes:
+            if not isinstance(n, dict) or not n.get("online"):
+                continue
+            cand = str(n.get("node_id") or "").strip()
+            if cand and _CLOUD_NODE_ID_RE.fullmatch(cand):
+                return cand
+        return cur
+
+    def _resolve_remote_sw_target(self, cfg: StudioConfig) -> Tuple[str, str]:
+        if cfg.sw_execution_mode == "cloud":
+            if not cfg.cloud_access_token:
+                raise ValueError("尚未登录云端账号，请先完成 Casdoor 登录")
+            relay_url = validate_remote_url(
+                cfg.cloud_relay_url or DEFAULT_RELAY_URL,
+                require_non_empty=True,
+            )
+            node_id = cfg.cloud_node_id.strip()
+            if not node_id:
+                nodes = CloudRelayClient(relay_url, cfg.cloud_access_token).list_nodes()
+                picked = self._auto_select_online_node_id(nodes, "")
+                if not picked:
+                    raise ValueError(
+                        "当前没有在线的云端 SolidWorks 建模节点，请先在 Windows 端开启共享"
+                    )
+                node_id = picked
+                self.update_config({"cloud_node_id": node_id})
+            quoted = urllib.parse.quote(validate_node_id(node_id), safe="")
+            return f"{relay_url}/relay/v1/nodes/{quoted}", cfg.cloud_access_token
+        if cfg.sw_execution_mode == "remote":
+            return cfg.sw_remote_url, cfg.sw_remote_token
+        raise ValueError(f"不支持远程目标解析的 sw_execution_mode: {cfg.sw_execution_mode!r}")
+
+    def cloud_status(self) -> Dict[str, Any]:
+        cfg = self._get_config()
+        with self._lock:
+            worker = self._share_worker
+        if worker is not None:
+            share_status = worker.status_snapshot()
+        else:
+            share_status = {
+                "running": False,
+                "connected": False,
+                "node_id": cfg.cloud_local_node_id,
+                "display_name": "",
+                "last_error": "",
+                "running_jobs": 0,
+                "completed_jobs": 0,
+                "failed_jobs": 0,
+            }
+        logged_in = bool(cfg.cloud_access_token)
+        return {
+            "logged_in": logged_in,
+            "relay_url": cfg.cloud_relay_url or DEFAULT_RELAY_URL,
+            "user": (
+                {
+                    "user_id": cfg.cloud_user_id,
+                    "display_name": cfg.cloud_user_name,
+                    "email": cfg.cloud_user_email,
+                }
+                if logged_in
+                else None
+            ),
+            "selected_node_id": cfg.cloud_node_id,
+            "share_local_sw": bool(cfg.cloud_share_local_sw),
+            "share_supported": self._share_supported(),
+            "share_status": share_status,
+        }
+
+    def cloud_login_start(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self._get_config()
+        raw_relay_url = body.get("relay_url")
+        if raw_relay_url is not None and not isinstance(raw_relay_url, str):
+            raise ValueError("relay_url 必须是字符串")
+        eff_relay_url = (raw_relay_url or "").strip() if raw_relay_url is not None else ""
+        if not eff_relay_url:
+            eff_relay_url = cfg.cloud_relay_url or DEFAULT_RELAY_URL
+        _reject_control_chars(eff_relay_url, "relay_url")
+        clean_relay_url = validate_remote_url(eff_relay_url, require_non_empty=True)
+
+        device_name = body.get("device_name", "")
+        platform_val = body.get("platform", "")
+        role_val = body.get("role", "client")
+        if not isinstance(device_name, str) or not isinstance(platform_val, str) or not isinstance(role_val, str):
+            raise ValueError("device_name, platform 和 role 必须是字符串")
+        _reject_control_chars(device_name, "device_name")
+        _reject_control_chars(platform_val, "platform")
+        _reject_control_chars(role_val, "role")
+
+        data = CloudRelayClient(clean_relay_url).start_login(
+            device_name=device_name,
+            platform=platform_val,
+            role=role_val,
+        )
+        self.update_config({"cloud_relay_url": clean_relay_url})
+        return {
+            "login_id": str(data.get("login_id") or ""),
+            "poll_secret": str(data.get("poll_secret") or ""),
+            "auth_url": str(data.get("auth_url") or ""),
+            "expires_in": _safe_int(data.get("expires_in"), 300),
+            "relay_url": clean_relay_url,
+        }
+
+    def cloud_login_poll(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self._get_config()
+        login_id = body.get("login_id")
+        poll_secret = body.get("poll_secret")
+        if not isinstance(login_id, str) or not login_id.strip():
+            raise ValueError("login_id 必须是非空字符串")
+        if not isinstance(poll_secret, str) or not poll_secret.strip():
+            raise ValueError("poll_secret 必须是非空字符串")
+        _reject_control_chars(login_id, "login_id")
+        _reject_control_chars(poll_secret, "poll_secret")
+
+        raw_relay_url = body.get("relay_url")
+        if raw_relay_url is not None and not isinstance(raw_relay_url, str):
+            raise ValueError("relay_url 必须是字符串")
+        eff_relay_url = (raw_relay_url or "").strip() if raw_relay_url is not None else ""
+        if not eff_relay_url:
+            eff_relay_url = cfg.cloud_relay_url or DEFAULT_RELAY_URL
+        _reject_control_chars(eff_relay_url, "relay_url")
+        clean_relay_url = validate_remote_url(eff_relay_url, require_non_empty=True)
+
+        data = CloudRelayClient(clean_relay_url).poll_login(login_id.strip(), poll_secret.strip())
+        status = str(data.get("status") or "pending")
+        if status != "completed":
+            return {
+                "status": status,
+                "user": None,
+                "nodes": [],
+                "selected_node_id": cfg.cloud_node_id,
+                "config": cfg.to_dict(),
+            }
+
+        access_token = str(data.get("access_token") or "").strip()
+        if not access_token:
+            raise RuntimeError("云端中继服务登录完成但未返回有效访问令牌")
+        raw_user = data.get("user") if isinstance(data.get("user"), dict) else {}
+        user_id = str(raw_user.get("user_id") or "")
+        display_name = str(raw_user.get("display_name") or raw_user.get("name") or user_id)
+        email = str(raw_user.get("email") or "")
+
+        updates: Dict[str, Any] = {
+            "cloud_relay_url": clean_relay_url,
+            "cloud_access_token": access_token,
+            "cloud_user_id": user_id,
+            "cloud_user_name": display_name,
+            "cloud_user_email": email,
+        }
+        if sys.platform != "win32":
+            updates["sw_execution_mode"] = "cloud"
+
+        nodes: List[Dict[str, Any]] = []
+        try:
+            nodes = CloudRelayClient(clean_relay_url, access_token).list_nodes()
+        except Exception as exc:
+            logger.warning(
+                "Failed to fetch cloud nodes after login: %s",
+                _sanitize_secret(str(exc), access_token),
+            )
+            nodes = []
+
+        selected_node_id = self._auto_select_online_node_id(nodes, cfg.cloud_node_id)
+        if selected_node_id != cfg.cloud_node_id:
+            updates["cloud_node_id"] = selected_node_id
+
+        updated_cfg = self.update_config(updates)
+        return {
+            "status": "completed",
+            "user": {
+                "user_id": user_id,
+                "display_name": display_name,
+                "email": email,
+            },
+            "nodes": nodes,
+            "selected_node_id": selected_node_id,
+            "config": updated_cfg,
+        }
+
+    def cloud_logout(self) -> Dict[str, Any]:
+        self._stop_share_worker(timeout=3.0)
+        cfg = self._get_config()
+        if cfg.cloud_access_token:
+            relay_url = cfg.cloud_relay_url or DEFAULT_RELAY_URL
+            try:
+                CloudRelayClient(relay_url, cfg.cloud_access_token).logout()
+            except Exception as exc:
+                logger.debug(
+                    "Best-effort cloud logout error: %s",
+                    _sanitize_secret(str(exc), cfg.cloud_access_token),
+                )
+        updated_cfg = self.update_config(
+            {
+                "cloud_access_token": "",
+                "cloud_user_id": "",
+                "cloud_user_name": "",
+                "cloud_user_email": "",
+                "cloud_share_local_sw": False,
+                "cloud_node_id": "",
+            }
+        )
+        return {
+            "ok": True,
+            "status": self.cloud_status(),
+            "config": updated_cfg,
+        }
+
+    def cloud_list_nodes(self) -> Dict[str, Any]:
+        cfg = self._get_config()
+        if not cfg.cloud_access_token:
+            return {
+                "ok": False,
+                "nodes": [],
+                "selected_node_id": "",
+                "error": "尚未登录云端账号",
+            }
+        relay_url = cfg.cloud_relay_url or DEFAULT_RELAY_URL
+        try:
+            nodes = CloudRelayClient(relay_url, cfg.cloud_access_token).list_nodes()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "nodes": [],
+                "selected_node_id": cfg.cloud_node_id,
+                "error": _sanitize_secret(str(exc), cfg.cloud_access_token),
+            }
+        selected = self._auto_select_online_node_id(
+            nodes,
+            cfg.cloud_node_id,
+            allow_missing_fallback=True,
+        )
+        if selected != cfg.cloud_node_id:
+            self.update_config({"cloud_node_id": selected})
+        return {
+            "ok": True,
+            "nodes": nodes,
+            "selected_node_id": selected,
+            "error": "",
+        }
+
+    def cloud_select_node(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self._get_config()
+        if not cfg.cloud_access_token:
+            raise ValueError("尚未登录云端账号，请先完成 Casdoor 登录")
+        raw_node_id = body.get("node_id")
+        if not isinstance(raw_node_id, str):
+            raise ValueError("node_id 必须是字符串")
+        _reject_control_chars(raw_node_id, "node_id")
+        node_id = validate_node_id(raw_node_id)
+        relay_url = validate_remote_url(
+            cfg.cloud_relay_url or DEFAULT_RELAY_URL,
+            require_non_empty=True,
+        )
+        updated_cfg = self.update_config(
+            {"cloud_node_id": node_id, "sw_execution_mode": "cloud"}
+        )
+        quoted = urllib.parse.quote(node_id, safe="")
+        node_base_url = f"{relay_url}/relay/v1/nodes/{quoted}"
+        probe = self._probe_remote(
+            node_base_url,
+            cfg.cloud_access_token,
+            cfg.sw_remote_timeout_sec,
+        )
+        return {
+            "ok": bool(probe["ok"]),
+            "config": updated_cfg,
+            "probe": probe,
+        }
+
+    def cloud_set_share(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 必须是布尔值")
+        raw_display_name = body.get("display_name", "")
+        if raw_display_name is None:
+            raw_display_name = ""
+        if not isinstance(raw_display_name, str):
+            raise ValueError("display_name 必须是字符串")
+        _reject_control_chars(raw_display_name, "display_name")
+        display_name = raw_display_name.strip()
+
+        if enabled:
+            cfg = self._get_config()
+            if not cfg.cloud_access_token:
+                raise ValueError("尚未登录云端账号，请先完成 Casdoor 登录")
+            if not self._share_supported():
+                raise ValueError("当前非 Windows 系统，无法共享本机 SolidWorks")
+            node_id = _safe_share_node_id(cfg.cloud_local_node_id)
+            updated_cfg = self.update_config(
+                {"cloud_local_node_id": node_id, "cloud_share_local_sw": True}
+            )
+            fresh_cfg = self._get_config()
+            self._start_or_restart_share_worker(fresh_cfg, display_name=display_name)
+        else:
+            self._stop_share_worker(timeout=3.0)
+            updated_cfg = self.update_config({"cloud_share_local_sw": False})
+
+        return {
+            "ok": True,
+            "status": self.cloud_status(),
+            "config": updated_cfg,
+        }
+
     def test_remote(self, body: Dict[str, Any]) -> Dict[str, Any]:
         cfg = self._get_config()
         raw_url = body.get("url")
@@ -1353,10 +1860,16 @@ class StudioBridgeServer:
         if raw_token is not None and not isinstance(raw_token, str):
             raise ValueError("token 必须是字符串")
         eff_url = (raw_url or "").strip() if raw_url is not None else ""
-        if not eff_url:
-            eff_url = cfg.sw_remote_url
-        clean_url = validate_remote_url(eff_url, require_non_empty=True)
-        eff_token = raw_token.strip() if raw_token is not None else cfg.sw_remote_token
+        if eff_url:
+            clean_url = validate_remote_url(eff_url, require_non_empty=True)
+            eff_token = raw_token.strip() if raw_token is not None else cfg.sw_remote_token
+        elif cfg.sw_execution_mode == "cloud":
+            resolved_url, resolved_token = self._resolve_remote_sw_target(cfg)
+            clean_url = validate_remote_url(resolved_url, require_non_empty=True)
+            eff_token = raw_token.strip() if raw_token is not None else resolved_token
+        else:
+            clean_url = validate_remote_url(cfg.sw_remote_url, require_non_empty=True)
+            eff_token = raw_token.strip() if raw_token is not None else cfg.sw_remote_token
         return self._probe_remote(clean_url, eff_token, cfg.sw_remote_timeout_sec)
 
     def _active_job_kind_for_source(
@@ -1864,10 +2377,26 @@ class StudioBridgeServer:
         if src.suffix.lower() == ".dwg":
             if cfg.sw_execution_mode == "local":
                 return ingest_source_file(str(src), str(tmp_dir))
-            if cfg.sw_remote_url:
+            remote_url = ""
+            remote_token = ""
+            try:
+                if cfg.sw_execution_mode == "cloud":
+                    if cfg.cloud_access_token:
+                        remote_url, remote_token = self._resolve_remote_sw_target(cfg)
+                elif cfg.sw_remote_url:
+                    remote_url, remote_token = self._resolve_remote_sw_target(cfg)
+            except Exception as exc:
+                log_cb(f"云端/远程 DWG 节点暂不可用，回退至本地解析: {exc}")
+                remote_url = ""
+            if remote_url:
                 try:
                     log_cb("尝试通过远程 SW 建模机转码 DWG...")
-                    app_cfg = build_app_config(cfg, output_dir=tmp_dir)
+                    target_cfg = dataclasses.replace(
+                        cfg,
+                        sw_remote_url=remote_url,
+                        sw_remote_token=remote_token,
+                    )
+                    app_cfg = build_app_config(target_cfg, output_dir=tmp_dir)
                     client = self._sw_client_factory(app_cfg)
                     cache_dir = tmp_dir / "_remote_dwg"
                     ing = client.ingest_dwg(src, cache_dir)
@@ -2129,13 +2658,16 @@ class StudioBridgeServer:
             spec = BlueprintSpec.model_validate(payload["spec"])
             if is_non_part_spec(spec):
                 raise ValueError("非零件图无需执行 SolidWorks 建模")
+            remote_url = ""
+            remote_token = ""
             if cfg.sw_execution_mode == "local":
                 if sys.platform != "win32" and self._local_sw_engine_factory is None:
                     raise ValueError(
                         "当前非 Windows 系统，无法使用本机 SolidWorks 模式，请切换为远程 SW 建模机模式"
                     )
             else:
-                if not cfg.sw_remote_url:
+                remote_url, remote_token = self._resolve_remote_sw_target(cfg)
+                if not remote_url:
                     raise ValueError("尚未配置远程 SolidWorks 建模机地址，请先配对或设置 sw_remote_url")
 
             ok_dir, err_dir = ensure_companion_dirs(layout)
@@ -2167,8 +2699,17 @@ class StudioBridgeServer:
 
             with tempfile.TemporaryDirectory(prefix="bp2sw_build_") as tmp_str:
                 staging_dir = Path(tmp_str)
+                eff_cfg = (
+                    dataclasses.replace(
+                        cfg,
+                        sw_remote_url=remote_url,
+                        sw_remote_token=remote_token,
+                    )
+                    if cfg.sw_execution_mode in ("cloud", "remote")
+                    else cfg
+                )
                 app_cfg = build_app_config(
-                    cfg,
+                    eff_cfg,
                     output_dir=staging_dir,
                     export_stl_preview=True,
                 )

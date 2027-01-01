@@ -54,6 +54,12 @@ final class AppState: ObservableObject {
     @Published var remoteProbe: RemoteProbeResponse?
     @Published var isTestingRemote: Bool = false
 
+    @Published var cloudStatus: CloudStatusResponse?
+    @Published var cloudNodes: [CloudNodeDTO] = []
+    @Published var isCloudLoggingIn: Bool = false
+    @Published var pendingLoginAuthURL: String = ""
+    @Published var isRefreshingNodes: Bool = false
+
     @Published var showRemoteSheet: Bool = false
     @Published var showSettingsSheet: Bool = false
     @Published var bannerMessage: String?
@@ -70,6 +76,8 @@ final class AppState: ObservableObject {
     private let processManager = BridgeProcessManager()
     private var client: BridgeClient?
     private var pollingTasks: [String: Task<Void, Never>] = [:]
+    private var cloudLoginPollTask: Task<Void, Never>?
+    private var cloudLoginAttemptID: UUID?
     private var hasStarted = false
     private var bannerDismissTask: Task<Void, Never>?
 
@@ -90,12 +98,59 @@ final class AppState: ObservableObject {
         return jobLogsByTask[task.sourcePath] ?? []
     }
 
-    var isRemoteConfigured: Bool {
+    var isCloudLoggedIn: Bool {
+        cloudStatus?.loggedIn == true
+    }
+
+    var isCloudMode: Bool {
+        config.swExecutionMode == "cloud"
+    }
+
+    var selectedCloudNode: CloudNodeDTO? {
+        let preferred = nonEmpty(cloudStatus?.selectedNodeId) ?? nonEmpty(config.cloudNodeId)
+        guard let preferred else { return nil }
+        return cloudNodes.first(where: { $0.nodeId == preferred })
+    }
+
+    var isDirectRemoteConfigured: Bool {
         !config.swRemoteUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    var isRemoteConfigured: Bool {
+        if isCloudMode {
+            return isCloudLoggedIn && (
+                selectedCloudNode?.online == true
+                || cloudNodes.contains(where: { $0.online })
+                || (remoteProbe?.ok == true)
+            )
+        }
+        return isDirectRemoteConfigured
+    }
+
     var remoteStatusPillInfo: (color: Color, title: String, subtitle: String) {
-        if !isRemoteConfigured {
+        if isCloudMode || (isCloudLoggedIn && !isDirectRemoteConfigured) {
+            if !isCloudLoggedIn {
+                return (.secondary, "未登录账号", "点击登录匹配")
+            }
+            if let selected = selectedCloudNode, selected.online {
+                if let probe = remoteProbe, !probe.ok {
+                    return (.orange, selected.label, "云端待连接")
+                }
+                let swConnected = remoteProbe?.health?.swConnected ?? selected.swConnected
+                let swText = swConnected ? "SW已连接" : "SW待连接"
+                return (.green, selected.label, "云端 · \(swText)")
+            }
+            if let onlineNode = cloudNodes.first(where: { $0.online }) {
+                let nodeLabel = selectedCloudNode?.label ?? onlineNode.label
+                return (.orange, nodeLabel, "云端待连接")
+            }
+            let userLabel = nonEmpty(cloudStatus?.user?.displayName)
+                ?? nonEmpty(cloudStatus?.user?.email)
+                ?? nonEmpty(config.cloudUserName)
+                ?? "已登录"
+            return (.orange, "等待 Windows 上线", userLabel)
+        }
+        if !isDirectRemoteConfigured {
             return (.secondary, "SW 节点未配置", "点击配对")
         }
         guard let probe = remoteProbe else {
@@ -147,7 +202,26 @@ final class AppState: ObservableObject {
             let loadedConfig = try await newClient.getConfig()
             self.config = loadedConfig
 
-            if !loadedConfig.swRemoteUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await refreshCloudStatus()
+            let hasDirectURL = !loadedConfig.swRemoteUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if isCloudLoggedIn {
+                await refreshCloudNodes()
+                let onlineNode = selectedCloudNode.flatMap { $0.online ? $0 : nil }
+                    ?? cloudNodes.first(where: { $0.online })
+                if loadedConfig.swExecutionMode == "cloud" {
+                    if let onlineNode {
+                        if config.cloudNodeId.isEmpty {
+                            await selectCloudNode(nodeId: onlineNode.nodeId)
+                        } else {
+                            await refreshRemoteStatus()
+                        }
+                    }
+                } else if let onlineNode, !hasDirectURL {
+                    await selectCloudNode(nodeId: onlineNode.nodeId)
+                } else if hasDirectURL {
+                    await refreshRemoteStatus()
+                }
+            } else if hasDirectURL {
                 await refreshRemoteStatus()
             }
         } catch {
@@ -159,6 +233,7 @@ final class AppState: ObservableObject {
 
     func shutdown() {
         bannerDismissTask?.cancel()
+        cancelCloudLogin()
         for (_, task) in pollingTasks {
             task.cancel()
         }
@@ -278,6 +353,257 @@ final class AppState: ObservableObject {
         } catch {
             showBanner("测试远程节点失败：\(error.localizedDescription)", isError: true)
         }
+    }
+
+    // MARK: - Cloud Account & Relay Nodes
+
+    func refreshCloudStatus() async {
+        guard let client else { return }
+        do {
+            let status = try await client.cloudStatus()
+            cloudStatus = status
+        } catch {
+            showBanner("获取云端账号状态失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func refreshCloudNodes() async {
+        guard let client else { return }
+        isRefreshingNodes = true
+        defer { isRefreshingNodes = false }
+        do {
+            let resp = try await client.listCloudNodes()
+            if resp.ok {
+                cloudNodes = resp.nodes
+                config.cloudNodeId = resp.selectedNodeId
+                if let existing = cloudStatus {
+                    cloudStatus = CloudStatusResponse(
+                        loggedIn: existing.loggedIn,
+                        relayUrl: existing.relayUrl,
+                        user: existing.user,
+                        selectedNodeId: resp.selectedNodeId,
+                        shareLocalSw: existing.shareLocalSw,
+                        shareSupported: existing.shareSupported,
+                        shareStatus: existing.shareStatus
+                    )
+                }
+            } else if !resp.error.isEmpty {
+                showBanner("刷新云端节点失败：\(resp.error)", isError: true)
+            }
+        } catch {
+            showBanner("刷新云端节点失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func startCloudLogin(relayUrl: String) async {
+        guard let client else {
+            showBanner("本地桥接服务尚未就绪", isError: true)
+            return
+        }
+        cancelCloudLogin()
+        let attemptID = UUID()
+        cloudLoginAttemptID = attemptID
+        isCloudLoggingIn = true
+        pendingLoginAuthURL = ""
+
+        let trimmedRelay = relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let startResp = try await client.startCloudLogin(
+                relayUrl: trimmedRelay.isEmpty ? nil : trimmedRelay
+            )
+            guard cloudLoginAttemptID == attemptID else { return }
+            guard let authURL = Self.validateCloudAuthURL(startResp.authUrl) else {
+                isCloudLoggingIn = false
+                pendingLoginAuthURL = ""
+                cloudLoginAttemptID = nil
+                showBanner("云端返回的登录地址无效或协议不安全", isError: true)
+                return
+            }
+            if !startResp.relayUrl.isEmpty {
+                config.cloudRelayUrl = startResp.relayUrl
+            }
+            pendingLoginAuthURL = startResp.authUrl
+            NSWorkspace.shared.open(authURL)
+
+            cloudLoginPollTask = Task { [weak self] in
+                let maxPolls = 200
+                let maxConsecutiveErrors = 6
+                var consecutiveErrors = 0
+
+                for _ in 0..<maxPolls {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    guard let self, self.cloudLoginAttemptID == attemptID, let activeClient = self.client else {
+                        return
+                    }
+                    do {
+                        let poll = try await activeClient.pollCloudLogin(
+                            loginId: startResp.loginId,
+                            pollSecret: startResp.pollSecret,
+                            relayUrl: startResp.relayUrl.isEmpty ? nil : startResp.relayUrl
+                        )
+                        consecutiveErrors = 0
+                        guard !Task.isCancelled, self.cloudLoginAttemptID == attemptID else { return }
+
+                        let status = poll.status.lowercased()
+                        if status == "pending" {
+                            continue
+                        }
+                        if status == "completed" {
+                            if let updatedCfg = poll.config {
+                                self.config = updatedCfg
+                            }
+                            self.cloudNodes = poll.nodes
+                            self.isCloudLoggingIn = false
+                            self.pendingLoginAuthURL = ""
+                            self.cloudLoginPollTask = nil
+                            self.cloudLoginAttemptID = nil
+
+                            await self.refreshCloudStatus()
+                            let hasOnlineNode = poll.nodes.contains(where: { $0.online })
+                            if self.config.swExecutionMode == "cloud" && hasOnlineNode {
+                                await self.refreshRemoteStatus()
+                            }
+
+                            let displayName = self.nonEmpty(poll.user?.displayName)
+                                ?? self.nonEmpty(self.cloudStatus?.user?.displayName)
+                                ?? self.nonEmpty(self.config.cloudUserName)
+                                ?? "云端账号"
+                            if let matched = self.selectedCloudNode, matched.online {
+                                self.showBanner("已登录 \(displayName)，已自动匹配在线节点：\(matched.label)", isError: false)
+                            } else {
+                                self.showBanner("已登录 \(displayName)", isError: false)
+                            }
+                            return
+                        }
+                        if status == "expired" {
+                            self.finishCloudLoginFailure("登录会话已过期，请重新发起登录", attemptID: attemptID)
+                            return
+                        }
+                        if status == "consumed" {
+                            self.finishCloudLoginFailure("登录会话已被使用，请重新发起登录", attemptID: attemptID)
+                            return
+                        }
+                        let detail = poll.error.isEmpty ? "登录未完成（状态：\(poll.status)）" : poll.error
+                        self.finishCloudLoginFailure(detail, attemptID: attemptID)
+                        return
+                    } catch let error as BridgeError {
+                        guard !Task.isCancelled, self.cloudLoginAttemptID == attemptID else { return }
+                        if case .httpError(let statusCode, let message) = error,
+                           (400...499).contains(statusCode),
+                           statusCode != 408,
+                           statusCode != 429 {
+                            let detail = message.isEmpty ? error.localizedDescription : message
+                            self.finishCloudLoginFailure("登录失败：\(detail)", attemptID: attemptID)
+                            return
+                        }
+                        consecutiveErrors += 1
+                        if consecutiveErrors >= maxConsecutiveErrors {
+                            self.finishCloudLoginFailure("登录状态轮询连续失败：\(error.localizedDescription)", attemptID: attemptID)
+                            return
+                        }
+                    } catch {
+                        guard !Task.isCancelled, self.cloudLoginAttemptID == attemptID else { return }
+                        consecutiveErrors += 1
+                        if consecutiveErrors >= maxConsecutiveErrors {
+                            self.finishCloudLoginFailure("登录状态轮询连续失败：\(error.localizedDescription)", attemptID: attemptID)
+                            return
+                        }
+                    }
+                }
+                guard !Task.isCancelled, let self, self.cloudLoginAttemptID == attemptID else { return }
+                self.finishCloudLoginFailure("登录等待超时（5 分钟），请重新发起登录", attemptID: attemptID)
+            }
+        } catch {
+            guard cloudLoginAttemptID == attemptID else { return }
+            finishCloudLoginFailure("启动云端登录失败：\(error.localizedDescription)", attemptID: attemptID)
+        }
+    }
+
+    func cancelCloudLogin() {
+        cloudLoginAttemptID = nil
+        cloudLoginPollTask?.cancel()
+        cloudLoginPollTask = nil
+        isCloudLoggingIn = false
+        pendingLoginAuthURL = ""
+    }
+
+    func logoutCloud() async {
+        cancelCloudLogin()
+        guard let client else {
+            showBanner("本地桥接服务尚未就绪", isError: true)
+            return
+        }
+        do {
+            let resp = try await client.logoutCloud()
+            cloudNodes = []
+            remoteProbe = nil
+            if let status = resp.status {
+                cloudStatus = status
+            } else {
+                await refreshCloudStatus()
+            }
+            if let updatedCfg = resp.config {
+                config = updatedCfg
+            }
+            showBanner("已退出云端账号", isError: false)
+        } catch {
+            showBanner("退出登录失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func selectCloudNode(nodeId: String) async {
+        guard let client else {
+            showBanner("本地桥接服务尚未就绪", isError: true)
+            return
+        }
+        isTestingRemote = true
+        defer { isTestingRemote = false }
+        do {
+            let resp = try await client.selectCloudNode(nodeId: nodeId)
+            if let updatedCfg = resp.config {
+                config = updatedCfg
+            }
+            remoteProbe = resp.probe
+            await refreshCloudStatus()
+            if resp.ok {
+                let label = selectedCloudNode?.label ?? nodeId
+                showBanner("已切换到云端节点：\(label)", isError: false)
+            } else {
+                let errText = resp.probe?.error ?? ""
+                showBanner(errText.isEmpty ? "已选择节点，但当前不可达" : errText, isError: true)
+            }
+        } catch {
+            showBanner("切换云端节点失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func finishCloudLoginFailure(_ message: String, attemptID: UUID) {
+        guard cloudLoginAttemptID == attemptID else { return }
+        isCloudLoggingIn = false
+        pendingLoginAuthURL = ""
+        cloudLoginPollTask = nil
+        cloudLoginAttemptID = nil
+        showBanner(message, isError: true)
+    }
+
+    static func validateCloudAuthURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              let url = components.url else {
+            return nil
+        }
+        if scheme == "https" {
+            return url
+        }
+        if scheme == "http", (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]") {
+            return url
+        }
+        return nil
     }
 
     // MARK: - Task Actions

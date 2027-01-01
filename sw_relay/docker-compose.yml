@@ -1,0 +1,16 @@
+services:
+  sw-relay:
+    build:
+      context: ..
+      dockerfile: sw_relay/Dockerfile
+    container_name: sw-relay
+    ports:
+      - "8788:8788"
+    volumes:
+      - sw_relay_data:/data
+    env_file:
+      - .env
+    restart: unless-stopped
+
+volumes:
+  sw_relay_data:

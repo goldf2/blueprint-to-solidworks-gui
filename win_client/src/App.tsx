@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Server,
   Laptop,
+  Cloud,
   Settings,
   Terminal,
   Square,
@@ -21,9 +22,13 @@ import {
 import {
   DEFAULT_BRIDGE_CONFIG,
   isTerminalJobStatus,
+  resolveTopNodePill,
+  sanitizeBridgeConfig,
   taskEffectiveBlueprintPath,
   type BridgeConfig,
   type BridgeStatus,
+  type CloudNode,
+  type CloudStatusResponse,
   type LocalHealth,
   type LocalSWTestResponse,
   type RemoteProbeResponse,
@@ -68,6 +73,8 @@ export function App() {
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [health, setHealth] = useState<LocalHealth | null>(null);
   const [config, setConfig] = useState<BridgeConfig>(DEFAULT_BRIDGE_CONFIG);
+  const [cloudStatus, setCloudStatus] = useState<CloudStatusResponse | null>(null);
+  const [cloudNodes, setCloudNodes] = useState<CloudNode[]>([]);
   const [remoteProbe, setRemoteProbe] = useState<RemoteProbeResponse | null>(null);
   const [localTest, setLocalTest] = useState<LocalSWTestResponse | null>(null);
 
@@ -155,21 +162,41 @@ export function App() {
         }
         const [h, cfg] = await Promise.all([bridgeApi.health(), bridgeApi.getConfig()]);
         if (cancelled) return;
+        const safeCfg = sanitizeBridgeConfig(cfg);
         setHealth(h);
-        setConfig({ ...DEFAULT_BRIDGE_CONFIG, ...cfg });
+        setConfig(safeCfg);
         appendLog(
           `[ready] v${h.app_version} | platform=${h.platform} | local_sw=${String(h.local_sw_supported)}`
         );
-        if (cfg.sw_execution_mode === "remote" && cfg.sw_remote_url) {
+        bridgeApi
+          .cloudStatus()
+          .then((cs) => {
+            if (cancelled) return;
+            setCloudStatus(cs);
+            if (cs.logged_in) {
+              bridgeApi
+                .listCloudNodes()
+                .then((res) => {
+                  if (!cancelled && res.ok) setCloudNodes(res.nodes);
+                })
+                .catch(() => {
+                  // Non-blocking initial cloud node list fetch.
+                });
+            }
+          })
+          .catch(() => {
+            // Non-blocking initial cloud status fetch.
+          });
+        if (safeCfg.sw_execution_mode === "remote" && safeCfg.sw_remote_url) {
           bridgeApi
-            .testRemote(cfg.sw_remote_url, cfg.sw_remote_token)
+            .testRemote(safeCfg.sw_remote_url, safeCfg.sw_remote_token)
             .then((probe) => {
               if (!cancelled) setRemoteProbe(probe);
             })
             .catch(() => {
               // Silent initial remote check; node pill displays disconnected state.
             });
-        } else if (cfg.sw_execution_mode === "local" && h.local_sw_supported) {
+        } else if (safeCfg.sw_execution_mode === "local" && h.local_sw_supported) {
           bridgeApi
             .testLocalSW()
             .then((res) => {
@@ -412,6 +439,21 @@ export function App() {
     );
   }, [activeJobs, appendLog]);
 
+  const handleCloudChanged = useCallback(
+    (update: {
+      status?: CloudStatusResponse | null;
+      nodes?: CloudNode[];
+      config?: BridgeConfig;
+      probe?: RemoteProbeResponse | null;
+    }) => {
+      if (update.status !== undefined) setCloudStatus(update.status);
+      if (update.nodes !== undefined) setCloudNodes(update.nodes);
+      if (update.config !== undefined) setConfig(sanitizeBridgeConfig(update.config));
+      if (update.probe !== undefined) setRemoteProbe(update.probe);
+    },
+    []
+  );
+
   const selectedTask = useMemo(
     () => tasks.find((t) => t.source_path === selectedSourcePath) ?? null,
     [tasks, selectedSourcePath]
@@ -428,20 +470,18 @@ export function App() {
   const activeJobCount = Object.keys(activeJobs).length;
 
   const isLocalMode = config.sw_execution_mode === "local";
-  const nodeConnected = isLocalMode
-    ? Boolean(localTest?.ok)
-    : Boolean(remoteProbe?.ok);
-  const nodeLabel = isLocalMode
-    ? localTest?.ok
-      ? `本机 SW ${localTest.version}`
-      : "本机 SolidWorks"
-    : remoteProbe?.ok
-      ? `远程 ${remoteProbe.health?.hostname || "SW"}${
-          remoteProbe.latency_ms !== null ? ` (${Math.round(remoteProbe.latency_ms)}ms)` : ""
-        }`
-      : config.sw_remote_url
-        ? "远程 SW 未连通"
-        : "未配置 SW 节点";
+  const isCloudMode = config.sw_execution_mode === "cloud";
+  const nodePill = useMemo(
+    () =>
+      resolveTopNodePill({
+        config,
+        localTest,
+        remoteProbe,
+        cloudStatus,
+        cloudNodes,
+      }),
+    [config, localTest, remoteProbe, cloudStatus, cloudNodes]
+  );
 
   return (
     <div className="app-shell">
@@ -493,11 +533,18 @@ export function App() {
             type="button"
             className="node-pill"
             onClick={() => setNodeModalOpen(true)}
-            title="配置本机或远程 SolidWorks 节点"
+            title="配置本机、云端或局域网 SolidWorks 节点"
           >
-            <span className={`status-dot ${nodeConnected ? "dot-ok" : "dot-warn"}`} />
-            {isLocalMode ? <Laptop size={14} /> : <Server size={14} />}
-            <span>{nodeLabel}</span>
+            <span className={`status-dot ${nodePill.connected ? "dot-ok" : "dot-warn"}`} />
+            {isLocalMode ? (
+              <Laptop size={14} />
+            ) : isCloudMode ? (
+              <Cloud size={14} />
+            ) : (
+              <Server size={14} />
+            )}
+            <span>{nodePill.label}</span>
+            {nodePill.sharing ? <span className="pill-share-tag">本机共享中</span> : null}
           </button>
 
           <button
@@ -621,21 +668,24 @@ export function App() {
       <NodeModal
         open={nodeModalOpen}
         config={config}
+        cloudStatus={cloudStatus}
+        cloudNodes={cloudNodes}
         localSwSupported={Boolean(health?.local_sw_supported)}
         platform={health?.platform ?? ""}
         onClose={() => setNodeModalOpen(false)}
         onSaved={(next, probe, local) => {
-          setConfig(next);
+          setConfig(sanitizeBridgeConfig(next));
           if (probe !== undefined) setRemoteProbe(probe);
           if (local !== undefined) setLocalTest(local);
         }}
+        onCloudChanged={handleCloudChanged}
       />
 
       <SettingsModal
         open={settingsModalOpen}
         config={config}
         onClose={() => setSettingsModalOpen(false)}
-        onSaved={(next) => setConfig(next)}
+        onSaved={(next) => setConfig(sanitizeBridgeConfig(next))}
       />
     </div>
   );

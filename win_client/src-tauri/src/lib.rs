@@ -1,6 +1,12 @@
 pub mod bridge;
 
-use bridge::{frame_binary_response, reveal_in_explorer as reveal_path, BridgeProcessManager, BridgeStatus};
+use bridge::{
+    frame_binary_response,
+    open_external_url as open_auth_url,
+    reveal_in_explorer as reveal_path,
+    BridgeProcessManager,
+    BridgeStatus,
+};
 use serde_json::Value;
 use tauri::ipc::Response;
 use tauri::{Manager, RunEvent, State};
@@ -34,6 +40,11 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     reveal_path(&path)
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    open_auth_url(&url)
+}
+
 pub fn run() {
     let manager = BridgeProcessManager::new();
     let app = tauri::Builder::default()
@@ -51,7 +62,8 @@ pub fn run() {
             get_bridge_status,
             bridge_request,
             bridge_read_file,
-            reveal_in_explorer
+            reveal_in_explorer,
+            open_external_url
         ])
         .build(tauri::generate_context!())
         .expect("error while building SW Studio Tauri application");
