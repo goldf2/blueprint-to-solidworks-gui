@@ -198,12 +198,14 @@ class GeminiBlueprintAgent:
         with self._usage_lock:
             self._accumulated_usage = self._accumulated_usage.merged(call_usage)
 
-    def _build_client(self) -> genai.Client:
+    def _build_client(self, timeout_floor_s: int = 0) -> genai.Client:
         api_key = self.cfg.resolve_api_key()
         if not api_key:
             raise ValueError("未配置 Gemini API Key，请先点击顶部【设置】填写 API Key 或配置环境变量 GEMINI_API_KEY。")
 
-        http_options: dict = {"timeout": max(30000, int(self.cfg.timeout_ms))}
+        http_options: dict = {
+            "timeout": max(30000, int(self.cfg.timeout_ms), int(timeout_floor_s or 0) * 1000)
+        }
         proxy = self.cfg.http_proxy.strip()
         if proxy:
             http_options["client_args"] = {"proxy": proxy}
@@ -259,12 +261,12 @@ class GeminiBlueprintAgent:
         Analyze a blueprint image via Gemini Interactions API.
         Returns (BlueprintSpec, final_applied_rotation_cw_deg).
         """
-        client = self._build_client()
         applied_rot = current_rotation_deg % 360
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
         cleaned_feedback = (repair_feedback or "").strip()
 
         raw_model = self.cfg.gemini_model
+        timeout_floor_s = 0
         if is_auto_model(raw_model):
             decision = route_model_for_analyze(
                 "gemini_api",
@@ -276,10 +278,12 @@ class GeminiBlueprintAgent:
                 previous_spec=previous_spec,
             )
             effective_model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
             if progress_cb:
                 progress_cb(decision.summary_line())
         else:
             effective_model = raw_model
+        client = self._build_client(timeout_floor_s=timeout_floor_s) if timeout_floor_s > 0 else self._build_client()
 
         def _call_once(rot_deg: int, stage: str) -> BlueprintSpec:
             if progress_cb:
@@ -387,7 +391,25 @@ class GeminiBlueprintAgent:
         """Generate (or self-repair) a SolidWorks Python build script for custom/complex geometry."""
         if progress_cb:
             progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
-        client = self._build_client()
+        raw_model = self.cfg.gemini_model
+        timeout_floor_s = 0
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_error,
+                previous_code=previous_code,
+                image_path=image_path or "",
+            )
+            effective_model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+        client = self._build_client(timeout_floor_s=timeout_floor_s) if timeout_floor_s > 0 else self._build_client()
         text_parts = [
             "以下是零件的结构化规格 JSON：\n" + spec.model_dump_json(indent=2),
         ]
@@ -454,23 +476,6 @@ class GeminiBlueprintAgent:
                     "resolution": self.cfg.media_resolution,
                 }
             )
-
-        raw_model = self.cfg.gemini_model
-        if is_auto_model(raw_model):
-            decision = route_model_for_script(
-                "gemini_api",
-                self.cfg.timeout_ms,
-                spec=spec,
-                vector_summary=vector_summary,
-                previous_error=previous_error,
-                previous_code=previous_code,
-                image_path=image_path or "",
-            )
-            effective_model = decision.model
-            if progress_cb:
-                progress_cb(decision.summary_line())
-        else:
-            effective_model = raw_model
 
         t0 = time.monotonic()
         interaction = client.interactions.create(

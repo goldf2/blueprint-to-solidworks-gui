@@ -6,6 +6,8 @@ import fnmatch
 import json
 import os
 import re
+import stat
+import sys
 import threading
 import urllib.parse
 import uuid
@@ -17,8 +19,48 @@ from .model_router import AUTO_MODEL_SENTINEL, normalize_model_setting
 from .platform_utils import default_sw_execution_mode
 
 
+def _darwin_canonical_path(resolved: str) -> str:
+    """Resolve the true on-disk path casing on macOS via F_GETPATH without conflating case-sensitive volumes."""
+    if sys.platform != "darwin":
+        return resolved
+    try:
+        import fcntl
+    except ImportError:
+        return resolved
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is None:
+        return resolved
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return resolved
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        return resolved
+    try:
+        fd = os.open(resolved, os.O_RDONLY)
+    except OSError:
+        return resolved
+    try:
+        buf = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024)
+    except (OSError, ValueError):
+        return resolved
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    canon = os.fsdecode(buf.split(b"\x00", 1)[0])
+    if canon and os.path.exists(canon):
+        try:
+            if os.path.samefile(resolved, canon):
+                return canon
+        except OSError:
+            pass
+    return resolved
+
+
 def canonicalize_path(path: str | os.PathLike[str]) -> str:
-    """Canonicalize a filesystem path, resolving Windows 8.3 short names and relative segments."""
+    """Canonicalize a filesystem path, resolving Windows 8.3 short names, macOS on-disk casing, and relative segments."""
     if isinstance(path, str):
         raw = path
     elif isinstance(path, os.PathLike):
@@ -35,7 +77,7 @@ def canonicalize_path(path: str | os.PathLike[str]) -> str:
     if not cleaned or "\x00" in cleaned:
         return ""
     try:
-        return str(Path(cleaned).resolve())
+        return _darwin_canonical_path(str(Path(cleaned).resolve()))
     except (OSError, ValueError):
         try:
             return os.path.abspath(cleaned)

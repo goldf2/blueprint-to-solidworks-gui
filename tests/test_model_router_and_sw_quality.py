@@ -456,6 +456,381 @@ class TestModelRouter(unittest.TestCase):
             self.assertEqual(recorded_cmd["cmd"][idx + 1], DEFAULT_AGY_MODEL)
             self.assertEqual(fake_proc.communicate.call_args.kwargs.get("timeout"), 480)
 
+    def test_sheet_size_regex_matches_filename_only(self):
+        # Parent directory containing A0/A1/A2/A3 must NOT trigger sheet-size complexity bonus
+        base_score, base_tier, base_reasons, _ = assess_analyze_complexity(
+            image_path="flat_washer.png",
+            bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+        )
+        posix_dir_score, posix_dir_tier, posix_dir_reasons, _ = assess_analyze_complexity(
+            image_path="/path/A0_project/A1_batch/flat_washer.png",
+            bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+        )
+        win_dir_score, win_dir_tier, win_dir_reasons, _ = assess_analyze_complexity(
+            image_path=r"C:\A2_drawings\A3+_folder\flat_washer.png",
+            bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+        )
+        self.assertEqual(posix_dir_score, base_score)
+        self.assertEqual(posix_dir_tier, base_tier)
+        self.assertFalse(any("图幅" in r for r in posix_dir_reasons))
+        self.assertEqual(win_dir_score, base_score)
+        self.assertEqual(win_dir_tier, base_tier)
+        self.assertFalse(any("图幅" in r for r in win_dir_reasons))
+
+        # Filename containing sheet size token MUST trigger +15 score and reason
+        fn_a1_score, _, fn_a1_reasons, _ = assess_analyze_complexity(
+            image_path="/path/project/flat_washer_A1.png",
+            bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+        )
+        self.assertEqual(fn_a1_score, base_score + 15)
+        self.assertIn("图幅A1", fn_a1_reasons)
+
+        fn_a3p_score, _, fn_a3p_reasons, _ = assess_analyze_complexity(
+            image_path=r"C:\project\frame_A3+_rev2.png",
+            bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+        )
+        self.assertEqual(fn_a3p_score, base_score + 15)
+        self.assertIn("图幅A3+", fn_a3p_reasons)
+
+    def test_openai_codex_gemini_auto_routing_integration(self):
+        import json
+        from PIL import Image
+        import bp2sw.gemini_agent as gem_mod
+        import bp2sw.openai_agent as oai_mod
+        from bp2sw.gemini_agent import GeminiBlueprintAgent
+        from bp2sw.openai_agent import CodexCLIAgent, OpenAICompatibleAgent
+
+        simple_spec = BlueprintSpec(
+            drawing_number="S-01",
+            part_name="平板固定片",
+            category="custom_script",
+            recommended_sheet_size="A4",
+            drawing_annotations=[DrawingDimensionItem(label="100"), DrawingDimensionItem(label="50")],
+            custom_geometry_summary="简单平板",
+        )
+        heavy_spec = BlueprintSpec(
+            drawing_number="H-01",
+            part_name="钣金焊接护盖",
+            category="custom_script",
+            recommended_sheet_size="A3",
+            blueprint_weight_kg=65.0,
+            drawing_views=DrawingViewPlan(need_top_view=True, need_side_view=True, need_section_aa=True),
+            drawing_annotations=[DrawingDimensionItem(label=f"D{i}") for i in range(60)],
+            machining_features={"blank_type": "焊接钣金", "hole_count": 16, "tapped_count": 6},
+            custom_geometry_summary="包含多腔结构、斜筋、补强板、折弯护盖与油槽。" * 15,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            simple_img = Path(tmp) / "flat_washer.png"
+            medium_img = Path(tmp) / "bracket.png"
+            heavy_img = Path(tmp) / "BED_A1_钻孔图.png"
+            Image.new("RGB", (64, 64), color=(255, 255, 255)).save(simple_img)
+            Image.new("RGB", (64, 64), color=(255, 255, 255)).save(medium_img)
+            Image.new("RGB", (64, 64), color=(255, 255, 255)).save(heavy_img)
+
+            # 1) OpenAICompatibleAgent "auto" routing (analyze + script + escalation + timeout floor + guard)
+            oai_calls: list[dict] = []
+
+            class _FakeHTTPXClient:
+                def __init__(self, *, timeout=None, proxy=None, trust_env=False):
+                    self._timeout = timeout
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    oai_calls.append({"timeout": self._timeout, "payload": json})
+                    sys_prompt = json["messages"][0]["content"]
+                    if "python_code" in sys_prompt or "SelectByRay" in sys_prompt:
+                        body = {"explanation": "ok", "python_code": "pass"}
+                    else:
+                        body = {
+                            "drawing_number": "O-01",
+                            "part_name": "件",
+                            "category": "custom_script",
+                        }
+                    resp = MagicMock()
+                    resp.status_code = 200
+                    resp.text = ""
+                    resp.json.return_value = {
+                        "choices": [{"message": {"content": __import__("json").dumps(body, ensure_ascii=False)}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+                    return resp
+
+            cfg_oai = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-test-auto",
+                openai_model="auto",
+                openai_script_model="auto",
+                timeout_ms=240000,
+                output_dir=tmp,
+            )
+            oai_agent = OpenAICompatibleAgent(cfg_oai)
+            oai_logs: list[str] = []
+            with patch.object(oai_mod.httpx, "Client", _FakeHTTPXClient):
+                # fast tier
+                oai_agent.analyze_blueprint(
+                    str(simple_img),
+                    bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+                    auto_retry_upright=False,
+                    progress_cb=oai_logs.append,
+                )
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-4.1-mini")
+                self.assertEqual(oai_calls[-1]["timeout"], 240.0)
+                self.assertTrue(any("[自动挡]" in ln for ln in oai_logs))
+
+                # fast -> balanced escalation on repair_feedback
+                oai_logs.clear()
+                oai_agent.analyze_blueprint(
+                    str(simple_img),
+                    bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+                    repair_feedback="外径偏差",
+                    auto_retry_upright=False,
+                    progress_cb=oai_logs.append,
+                )
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-5.2")
+                self.assertTrue(any("[自动挡·返工升档]" in ln for ln in oai_logs))
+
+                # balanced tier (direct, non-escalated)
+                oai_agent.analyze_blueprint(
+                    str(medium_img),
+                    bom_hint={"part_name": "支架", "weight_kg": 12.0},
+                    auto_retry_upright=False,
+                )
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-5.2")
+
+                # high tier -> gpt-5.4 + 360s timeout floor
+                oai_agent.analyze_blueprint(
+                    str(heavy_img),
+                    bom_hint={"part_name": "床身木模", "weight_kg": 180.0, "vector_summary": "实体: 520, SPLINE: 4"},
+                    auto_retry_upright=False,
+                )
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-5.4")
+                self.assertEqual(oai_calls[-1]["timeout"], 360.0)
+
+                # script fast -> balanced escalation -> high + prompt rules
+                oai_agent.generate_custom_sw_script(simple_spec)
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-4.1-mini")
+                sys_p = oai_calls[-1]["payload"]["messages"][0]["content"]
+                self.assertIn("SelectByRay", sys_p)
+                self.assertIn("u = +X, v = -Z", sys_p)
+                self.assertIn("u = -Z, v = +Y", sys_p)
+                self.assertIn("0.1~0.5mm", sys_p)
+
+                oai_logs.clear()
+                oai_agent.generate_custom_sw_script(
+                    simple_spec, previous_error="拉伸失败", progress_cb=oai_logs.append
+                )
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-5.2")
+                self.assertTrue(any("[自动挡·返工升档]" in ln for ln in oai_logs))
+
+                oai_agent.generate_custom_sw_script(heavy_spec)
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-5.4")
+                self.assertEqual(oai_calls[-1]["timeout"], 360.0)
+
+                # Direct _post_chat_json call must never send literal "auto"
+                oai_agent._post_chat_json(
+                    model="auto",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    image_pairs=[],
+                )
+                self.assertNotEqual(oai_calls[-1]["payload"]["model"], "auto")
+                self.assertEqual(oai_calls[-1]["payload"]["model"], "gpt-5.2")
+
+            for c in oai_calls:
+                self.assertNotEqual(c["payload"]["model"], "auto")
+
+            # 2) CodexCLIAgent "auto" routing (analyze + script + escalation + prompt rules + timeout floor)
+            cdx_calls: list[dict] = []
+
+            def _fake_codex_popen(cmd, **kw):
+                proc = MagicMock()
+                proc.returncode = 0
+
+                def _fake_comm(input=None, timeout=None):
+                    cdx_calls.append({"cmd": list(cmd), "stdin": input or "", "timeout": timeout})
+                    if "python_code" in (input or "") or "SelectByRay" in (input or ""):
+                        payload = json.dumps({"explanation": "ok", "python_code": "pass"}, ensure_ascii=False)
+                    else:
+                        payload = json.dumps(
+                            {"drawing_number": "C-01", "part_name": "件", "category": "custom_script"},
+                            ensure_ascii=False,
+                        )
+                    return payload, ""
+
+                proc.communicate.side_effect = _fake_comm
+                return proc
+
+            cfg_cdx = AppConfig(
+                ai_engine="codex_cli",
+                codex_model="auto",
+                codex_script_model="auto",
+                timeout_ms=240000,
+                output_dir=tmp,
+            )
+            cdx_agent = CodexCLIAgent(cfg_cdx, ignore_global_cancel=True)
+            cdx_logs: list[str] = []
+            with patch.object(CodexCLIAgent, "resolve_codex_binary", return_value="codex"), \
+                 patch("bp2sw.openai_agent.subprocess.Popen", side_effect=_fake_codex_popen):
+                cdx_agent.analyze_blueprint(
+                    str(simple_img),
+                    bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+                    auto_retry_upright=False,
+                    progress_cb=cdx_logs.append,
+                )
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.2")
+                self.assertEqual(cdx_calls[-1]["timeout"], 240.0)
+                self.assertTrue(any("[自动挡]" in ln for ln in cdx_logs))
+
+                cdx_logs.clear()
+                cdx_agent.analyze_blueprint(
+                    str(simple_img),
+                    bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+                    repair_feedback="漏孔",
+                    auto_retry_upright=False,
+                    progress_cb=cdx_logs.append,
+                )
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.3-codex")
+                self.assertEqual(cdx_calls[-1]["timeout"], 360.0)
+                self.assertTrue(any("[自动挡·返工升档]" in ln for ln in cdx_logs))
+
+                cdx_agent.analyze_blueprint(
+                    str(medium_img),
+                    bom_hint={"part_name": "支架", "weight_kg": 12.0},
+                    auto_retry_upright=False,
+                )
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.3-codex")
+                self.assertEqual(cdx_calls[-1]["timeout"], 360.0)
+
+                cdx_agent.analyze_blueprint(
+                    str(heavy_img),
+                    bom_hint={"part_name": "床身木模", "weight_kg": 180.0, "vector_summary": "实体: 520, SPLINE: 4"},
+                    auto_retry_upright=False,
+                )
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.4")
+                self.assertEqual(cdx_calls[-1]["timeout"], 360.0)
+
+                cdx_agent.generate_custom_sw_script(simple_spec)
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.2")
+                self.assertIn("SelectByRay", cdx_calls[-1]["stdin"])
+                self.assertIn("u = +X, v = -Z", cdx_calls[-1]["stdin"])
+                self.assertIn("u = -Z, v = +Y", cdx_calls[-1]["stdin"])
+                self.assertIn("0.1~0.5mm", cdx_calls[-1]["stdin"])
+
+                cdx_logs.clear()
+                cdx_agent.generate_custom_sw_script(
+                    simple_spec, previous_error="切除失败", progress_cb=cdx_logs.append
+                )
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.3-codex")
+                self.assertEqual(cdx_calls[-1]["timeout"], 360.0)
+                self.assertTrue(any("[自动挡·返工升档]" in ln for ln in cdx_logs))
+
+                cdx_agent.generate_custom_sw_script(heavy_spec)
+                self.assertEqual(cdx_calls[-1]["cmd"][cdx_calls[-1]["cmd"].index("-m") + 1], "gpt-5.4")
+                self.assertEqual(cdx_calls[-1]["timeout"], 360.0)
+
+            for c in cdx_calls:
+                self.assertNotIn("auto", c["cmd"])
+
+            # 3) GeminiBlueprintAgent "auto" routing (analyze + script + escalation + prompt rules + timeout floor)
+            gem_calls: list[dict] = []
+
+            class _FakeGenAIClient:
+                def __init__(self, *, api_key=None, http_options=None):
+                    self._http_options = dict(http_options or {})
+                    self.interactions = self
+
+                def create(self, **kwargs):
+                    gem_calls.append({"http_options": self._http_options, "kwargs": kwargs})
+                    sys_instr = kwargs.get("system_instruction", "")
+                    if "SelectByRay" in sys_instr:
+                        out = CustomScriptResponse(explanation="ok", python_code="pass").model_dump_json()
+                    else:
+                        out = BlueprintSpec(
+                            drawing_number="G-01",
+                            part_name="件",
+                            category="custom_script",
+                        ).model_dump_json()
+                    inter = MagicMock()
+                    inter.output_text = out
+                    inter.usage = None
+                    return inter
+
+            cfg_gem = AppConfig(
+                ai_engine="gemini_api",
+                gemini_api_key="gem-test-auto",
+                gemini_model="auto",
+                timeout_ms=240000,
+                output_dir=tmp,
+            )
+            gem_agent = GeminiBlueprintAgent(cfg_gem)
+            gem_logs: list[str] = []
+            with patch.object(gem_mod.genai, "Client", _FakeGenAIClient):
+                gem_agent.analyze_blueprint(
+                    str(simple_img),
+                    bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+                    auto_retry_upright=False,
+                    progress_cb=gem_logs.append,
+                )
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-helium")
+                self.assertEqual(gem_calls[-1]["http_options"]["timeout"], 240000)
+                self.assertTrue(any("[自动挡]" in ln for ln in gem_logs))
+
+                gem_logs.clear()
+                gem_agent.analyze_blueprint(
+                    str(simple_img),
+                    bom_hint={"part_name": "平垫圈", "weight_kg": 0.05},
+                    repair_feedback="尺寸偏差",
+                    auto_retry_upright=False,
+                    progress_cb=gem_logs.append,
+                )
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-4-carbon")
+                self.assertEqual(gem_calls[-1]["http_options"]["timeout"], 360000)
+                self.assertTrue(any("[自动挡·返工升档]" in ln for ln in gem_logs))
+
+                gem_agent.analyze_blueprint(
+                    str(medium_img),
+                    bom_hint={"part_name": "支架", "weight_kg": 12.0},
+                    auto_retry_upright=False,
+                )
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-4-carbon")
+                self.assertEqual(gem_calls[-1]["http_options"]["timeout"], 360000)
+
+                gem_agent.analyze_blueprint(
+                    str(heavy_img),
+                    bom_hint={"part_name": "床身木模", "weight_kg": 180.0, "vector_summary": "实体: 520, SPLINE: 4"},
+                    auto_retry_upright=False,
+                )
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-4-neon")
+                self.assertEqual(gem_calls[-1]["http_options"]["timeout"], 360000)
+
+                gem_agent.generate_custom_sw_script(simple_spec)
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-helium")
+                self.assertIn("SelectByRay", gem_calls[-1]["kwargs"]["system_instruction"])
+                self.assertIn("u = +X, v = -Z", gem_calls[-1]["kwargs"]["system_instruction"])
+                self.assertIn("u = -Z, v = +Y", gem_calls[-1]["kwargs"]["system_instruction"])
+                self.assertIn("0.1~0.5mm", gem_calls[-1]["kwargs"]["system_instruction"])
+
+                gem_logs.clear()
+                gem_agent.generate_custom_sw_script(
+                    simple_spec, previous_error="凸台失败", progress_cb=gem_logs.append
+                )
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-4-carbon")
+                self.assertEqual(gem_calls[-1]["http_options"]["timeout"], 360000)
+                self.assertTrue(any("[自动挡·返工升档]" in ln for ln in gem_logs))
+
+                gem_agent.generate_custom_sw_script(heavy_spec)
+                self.assertEqual(gem_calls[-1]["kwargs"]["model"], "gemini-4-neon")
+                self.assertEqual(gem_calls[-1]["http_options"]["timeout"], 360000)
+
+            for c in gem_calls:
+                self.assertNotEqual(c["kwargs"]["model"], "auto")
+
 
 class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
     def test_extrude_boss_merge_false_fallback_and_double_failure(self):
@@ -776,13 +1151,26 @@ class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             img = Path(tmp) / "bp.png"
             img.write_bytes(b"png")
+
+            # Backward compatibility: legacy serialized JSON without qa_reannotate_round loads cleanly as 0
+            legacy_json = '{"task_id": "leg", "image_path": "", "qa_repair_round": 2}'
+            leg_task = TaskRecord.model_validate_json(legacy_json)
+            self.assertEqual(leg_task.qa_repair_round, 2)
+            self.assertEqual(leg_task.qa_reannotate_round, 0)
+            self.assertEqual(TaskRecord(task_id="neg", image_path="", qa_reannotate_round=-3).qa_reannotate_round, 0)
+            rt_task = TaskRecord.model_validate_json(
+                TaskRecord(task_id="rt", image_path="", qa_reannotate_round=1).model_dump_json()
+            )
+            self.assertEqual(rt_task.qa_reannotate_round, 1)
+
+            # 1) Prior rebuild_3d rounds (even at auto_qa_repair_rounds limit) must NOT block the 1 independent reannotate_2d round
             task = TaskRecord(
                 task_id="t1",
                 drawing_number="D-01",
                 image_path=str(img),
                 mass_diff_pct=1.0,
-                qa_repair_round=0,
-                qa_reannotate_round=1,
+                qa_repair_round=2,
+                qa_reannotate_round=0,
             )
             fake_win = MagicMock()
             fake_win._closing = False
@@ -790,17 +1178,18 @@ class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
             fake_win.cfg = AppConfig(
                 ai_engine="antigravity_cli",
                 auto_qa_after_sw=True,
-                auto_qa_repair_rounds=3,
+                auto_qa_repair_rounds=2,
                 qa_pass_score_threshold=85,
             )
             fake_win._queues_cancelled = False
             fake_win._is_cli_engine_cancelled.return_value = False
             fake_win._quota_breaker_tripped = False
             fake_win._check_engine_ready.return_value = True
+            fake_win._qa_repair_pending_build = set()
             logged = []
             fake_win.log.side_effect = logged.append
 
-            report = QAReport(
+            report_2d = QAReport(
                 passed=False,
                 score=72,
                 geometry_3d_score=92,
@@ -808,11 +1197,42 @@ class TestSolidWorksEngineQualityAndSelfRepair(unittest.TestCase):
                 summary="2D漏标",
                 issues=[QAIssue(severity="warning", description="2D视图漏标尺寸", category="drawing_2d")],
             )
-            MainWindow._on_qa_finished(fake_win, "t1", report)
+            MainWindow._on_qa_finished(fake_win, "t1", report_2d)
+            fake_win._dispatch_sw.assert_called_once_with([task], high_priority=True, repair_mode="reannotate_2d")
+            self.assertEqual(task.qa_reannotate_round, 1)
+            self.assertEqual(task.qa_repair_round, 2)  # rebuild_3d counter untouched
+
+            # 2) Second reannotate_2d attempt is capped at 1 round
+            fake_win._dispatch_sw.reset_mock()
+            logged.clear()
+            MainWindow._on_qa_finished(fake_win, "t1", report_2d)
             fake_win._dispatch_sw.assert_not_called()
             self.assertEqual(task.qa_reannotate_round, 1)
-            self.assertEqual(task.qa_repair_round, 0)
+            self.assertEqual(task.qa_repair_round, 2)
             self.assertTrue(any("2D 工程图已重出 1 轮，停止重复重出图" in ln for ln in logged))
+
+            # 3) Running reannotate_2d must NOT consume rebuild_3d rounds
+            task2 = TaskRecord(
+                task_id="t2",
+                drawing_number="D-02",
+                image_path=str(img),
+                mass_diff_pct=1.0,
+                qa_repair_round=0,
+                qa_reannotate_round=1,
+            )
+            fake_win.task_map["t2"] = task2
+            report_3d = QAReport(
+                passed=False,
+                score=55,
+                geometry_3d_score=50,
+                drawing_2d_score=85,
+                summary="3D缺失凸台",
+                issues=[QAIssue(severity="critical", description="缺少侧凸台", category="geometry_3d")],
+            )
+            MainWindow._on_qa_finished(fake_win, "t2", report_3d)
+            fake_win._dispatch_qa_repair_analyze.assert_called_once()
+            self.assertEqual(task2.qa_repair_round, 1)
+            self.assertEqual(task2.qa_reannotate_round, 1)
 
     def test_sw_remote_carries_failed_boss_fields(self):
         from bp2sw.sw_remote import RemoteSWModelingServer, RemoteSWClient

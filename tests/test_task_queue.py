@@ -130,11 +130,12 @@ class TestManagedRunQueue(unittest.TestCase):
         self.assertEqual(q.counts(), (1, 0))
         self.assertTrue(q.is_active("ai", "b"))
 
-        # clear_all resets pause and empties active + pending
+        # clear_all resets pause and empties active + pending (preserving payloads for both)
         q.enqueue("qa", "x", "px")
         q.pause()
         removed_all = q.clear_all()
         self.assertEqual(len(removed_all), 2)
+        self.assertEqual({tid: payload for _k, tid, payload in removed_all}, {"b": "pb", "x": "px"})
         self.assertFalse(q.is_paused())
         self.assertEqual(q.counts(), (0, 0))
 
@@ -596,6 +597,99 @@ class TestMainWindowQueueWiring(unittest.TestCase):
                         win._enqueue_selected_priority([t_un_ai, t_sw_only])
                         mock_sw.assert_called_once()
                         self.assertEqual([x.task_id for x in mock_sw.call_args.args[0]], ["t_sw"])
+                finally:
+                    win.save_and_prepare_close()
+                    win.deleteLater()
+
+    def test_stop_queues_preserves_manual_pass_prev_qa_status_queued_and_running(self):
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "bp.png"
+            drw = Path(td) / "drw.png"
+            img.write_bytes(b"png")
+            drw.write_bytes(b"png")
+            cfg_path = Path(td) / "cfg.json"
+            cfg = AppConfig(
+                output_dir=str(Path(td) / "out"),
+                auto_check_updates=False,
+                ai_engine="antigravity_cli",
+                max_gemini_workers=2,
+                sw_prefetch_custom_scripts=False,
+                qa_pass_score_threshold=85,
+            )
+
+            class DummySWWorker(SolidWorksQueueWorker):
+                def start(self, *_a, **_kw):
+                    return None
+
+                def shutdown(self, timeout_ms: int = 4000) -> bool:
+                    return True
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", DummySWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None), \
+                 patch.object(AntigravityCLIAgent, "is_available", return_value=(True, r"C:\fake\agy.exe")):
+                cfg.save()
+                win = mw_mod.MainWindow()
+                try:
+                    t_q = _make_task("t_mq", "MQ-01", "垫片", image_path=str(img), preview_drw_path=str(drw), spec=_make_spec("垫片"))
+                    t_q.qa_score = 58
+                    t_q.qa_status = "通过(人工)"
+
+                    t_r1 = _make_task("t_mr1", "MR-01", "压板", image_path=str(img), preview_drw_path=str(drw), spec=_make_spec("压板"))
+                    t_r1.qa_score = None
+                    t_r1.qa_status = "通过(人工)"
+
+                    t_r2 = _make_task("t_mr2", "MR-02", "底座", image_path=str(img), preview_drw_path=str(drw), spec=_make_spec("底座"))
+                    t_r2.qa_score = 62
+                    t_r2.qa_status = "通过(人工)"
+
+                    win.tasks = [t_q, t_r1, t_r2]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    win._rebuild_table()
+
+                    # Case 1: Queued QA stopped via _stop_queues restores "通过(人工)" instead of "未通过(58)"
+                    win._run_queue.pause()
+                    win._dispatch_qa([t_q])
+                    self.assertEqual(t_q.qa_status, "排队中")
+                    win._stop_queues()
+                    self.assertEqual(t_q.qa_status, "通过(人工)")
+
+                    # Case 2: Running (in-flight) QA stopped via _stop_queues restores "通过(人工)" (both None & low score)
+                    started = []
+                    with patch.object(win.thread_pool, "start", side_effect=started.append):
+                        win._dispatch_qa([t_r1, t_r2])
+                    self.assertTrue(win._run_queue.is_active("qa", "t_mr1"))
+                    self.assertTrue(win._run_queue.is_active("qa", "t_mr2"))
+                    self.assertEqual(t_r1.qa_status, "质检中...")
+                    self.assertEqual(t_r2.qa_status, "质检中...")
+                    win._stop_queues()
+                    self.assertEqual(t_r1.qa_status, "通过(人工)")
+                    self.assertEqual(t_r2.qa_status, "通过(人工)")
+
+                    # Case 3: Repeated antigravity_bridge QA dispatch must NOT overwrite saved "通过(人工)" with transient status
+                    t_br = _make_task("t_mbr", "MBR-01", "压块", image_path=str(img), preview_drw_path=str(drw), spec=_make_spec("压块"))
+                    t_br.qa_score = 58
+                    t_br.qa_status = "通过(人工)"
+                    win.tasks.append(t_br)
+                    win.task_map[t_br.task_id] = t_br
+                    win.cfg.ai_engine = "antigravity_bridge"
+                    with patch.object(
+                        mw_mod.AntigravityBridgeManager,
+                        "export_pending_qa_batch",
+                        return_value=(str(Path(td) / "qa_batch.json"), "prompt"),
+                    ), patch.object(mw_mod, "AntigravityBridgeDialog"):
+                        win._dispatch_qa([t_br], interactive=True)
+                        self.assertEqual(t_br.qa_status, "等待AGY质检...")
+                        # Second dispatch while already waiting for AGY bridge
+                        win._dispatch_qa([t_br], interactive=True)
+                        self.assertEqual(t_br.qa_status, "等待AGY质检...")
+                    win._stop_queues()
+                    self.assertEqual(t_br.qa_status, "通过(人工)")
                 finally:
                     win.save_and_prepare_close()
                     win.deleteLater()

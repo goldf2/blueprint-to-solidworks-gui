@@ -630,6 +630,8 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
             "RunA",
             [TaskRecord(task_id="r1", drawing_number="P-01", image_path="", spec_json=plate_json)],
         )
+        # Ensure SW build actions are enabled cross-platform (macOS defaults sw_execution_mode to "disabled")
+        AppConfig(sw_execution_mode="local", output_dir=str(self.root / "out")).save()
         with patch.object(SolidWorksQueueWorker, "start", return_value=None):
             shell = MultiProjectShellWindow(skip_startup_restore=True, skip_auto_update_check=True)
             try:

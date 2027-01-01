@@ -845,13 +845,20 @@ class MultiProjectShellWindow(QMainWindow):
         return None
 
     def find_tab_index_by_package(self, package_path: str) -> int:
-        target_key = _norm_pkg_key(package_path)
+        canon_target = canonicalize_path(package_path)
+        target_key = _norm_pkg_key(canon_target)
         if not target_key:
             return -1
         for idx, win in enumerate(self._tabs):
             if win._active_package is not None:
-                if _norm_pkg_key(str(win._active_package.root)) == target_key:
+                win_root = str(win._active_package.root)
+                if _norm_pkg_key(win_root) == target_key:
                     return idx
+                try:
+                    if os.path.samefile(win_root, canon_target):
+                        return idx
+                except OSError:
+                    pass
         return -1
 
     def open_project_tab(

@@ -2265,6 +2265,24 @@ class EquipmentProjectPackage:
                 return True
             cur = parent
 
+    @staticmethod
+    def _is_case_only_same_entry(src_path: Path, dst_path: Path) -> bool:
+        """Return True iff `dst_path` refers to the same single directory entry as `src_path`, differing only by case."""
+        if src_path.parent != dst_path.parent:
+            return False
+        if src_path.name == dst_path.name or src_path.name.casefold() != dst_path.name.casefold():
+            return False
+        if _is_link_or_reparse_point(dst_path):
+            return False
+        try:
+            if not os.path.samefile(src_path, dst_path):
+                return False
+            entries = os.listdir(src_path.parent)
+        except OSError:
+            return False
+        same_ci = [e for e in entries if e.casefold() == dst_path.name.casefold()]
+        return len(same_ci) == 1 and (dst_path.name not in entries)
+
     def _safe_move_within_package(self, src: Path, dst: Path) -> None:
         """Atomically move a regular file strictly inside `self.root`, rejecting symlinks/escapes."""
         if self._has_link_component_in_pkg(src) or self._has_link_component_in_pkg(dst):
@@ -2282,6 +2300,29 @@ class EquipmentProjectPackage:
             raise ProjectStoreError(f"拒绝移动到项目包之外：{dst}")
         try:
             os.replace(src_res, dst_res)
+            if (
+                src_res.parent == dst_parent_res
+                and src_res.name != dst_res.name
+                and src_res.name.casefold() == dst_res.name.casefold()
+            ):
+                try:
+                    cur_entries = os.listdir(dst_parent_res)
+                except OSError:
+                    cur_entries = [dst_res.name]
+                if dst_res.name not in cur_entries:
+                    tmp_hop = (
+                        dst_parent_res
+                        / f".{dst_res.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.case"
+                    )
+                    os.replace(src_res, tmp_hop)
+                    try:
+                        os.replace(tmp_hop, dst_res)
+                    except Exception:
+                        try:
+                            os.replace(tmp_hop, src_res)
+                        except OSError:
+                            pass
+                        raise
             return
         except OSError as exc:
             is_cross_dev = exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
@@ -3571,9 +3612,12 @@ class EquipmentProjectPackage:
                 result["new_filename"] = src_path.name
                 return result
 
-            # Allow case-only rename on Windows; otherwise reject existing target collision
-            same_file_ci = os.path.normcase(str(dst_path)) == os.path.normcase(str(src_path))
-            if not same_file_ci and (dst_path.exists() or _is_link_or_reparse_point(dst_path)):
+            # Allow case-only rename on case-insensitive filesystems (Windows/macOS APFS),
+            # while rejecting collisions with distinct files, hardlinks, or symlinks.
+            if _is_link_or_reparse_point(dst_path):
+                result["errors"].append({"path": str(dst_path), "error": f"同目录已存在同名文件：{safe_name}"})
+                return result
+            if dst_path.exists() and not self._is_case_only_same_entry(src_path, dst_path):
                 result["errors"].append({"path": str(dst_path), "error": f"同目录已存在同名文件：{safe_name}"})
                 return result
 
@@ -3584,18 +3628,18 @@ class EquipmentProjectPackage:
                 return result
 
             dst_str = str(dst_path.parent.resolve() / safe_name)
-            old_norm = _norm_path_key(str(src_path))
+            old_norms = {_norm_path_key(str(src_path)), _norm_path_key(src_raw)}
             snap = {
                 "source_path": task.source_path,
                 "image_path": task.image_path,
                 "dxf_path": task.dxf_path,
                 "drawing_number": task.drawing_number,
             }
-            if (task.source_path or "").strip() and _norm_path_key(task.source_path) == old_norm:
+            if (task.source_path or "").strip() and _norm_path_key(task.source_path) in old_norms:
                 task.source_path = dst_str
-            if (task.image_path or "").strip() and _norm_path_key(task.image_path) == old_norm:
+            if (task.image_path or "").strip() and _norm_path_key(task.image_path) in old_norms:
                 task.image_path = dst_str
-            if (task.dxf_path or "").strip() and _norm_path_key(task.dxf_path) == old_norm:
+            if (task.dxf_path or "").strip() and _norm_path_key(task.dxf_path) in old_norms:
                 task.dxf_path = dst_str
             if update_drawing_number:
                 guessed = guess_drawing_no_from_filename(safe_name)

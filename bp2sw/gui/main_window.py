@@ -211,6 +211,14 @@ ACTIVE_STATUS_TOKENS: Tuple[str, ...] = (
     "执行",
 )
 
+_TRANSIENT_QA_STATUS_TOKENS: Tuple[str, ...] = (
+    "排队",
+    "质检中",
+    "等待AGY",
+    "自愈纠错",
+    "重出2D",
+)
+
 
 def _classify_analyzed_spec(
     spec: BlueprintSpec,
@@ -904,6 +912,7 @@ class MainWindow(QMainWindow):
         self._run_queue = ManagedRunQueue()
         self._queue_dialog: Optional[TaskQueueDialog] = None
         self._runnable_queue_keys: Dict[int, Tuple[str, str]] = {}
+        self._bridge_prev_qa_status: Dict[str, str] = {}
 
         if shared_sw_worker is not None:
             self._sw_proxy = ProjectSWProxy(shared_sw_worker, project_id=self.project_id, parent=self)
@@ -7581,6 +7590,7 @@ class MainWindow(QMainWindow):
             for t in valid:
                 self._snapshot_task_if_recoverable(t)
                 t.qa_repair_round = 0
+                t.qa_reannotate_round = 0
                 self._qa_repair_pending_build.discard(t.task_id)
                 t.analyze_status = "等待AGY并发..."
                 r = row_by_id.get(t.task_id)
@@ -7638,6 +7648,7 @@ class MainWindow(QMainWindow):
                 continue
             self._snapshot_task_if_recoverable(t)
             t.qa_repair_round = 0
+            t.qa_reannotate_round = 0
             self._qa_repair_pending_build.discard(t.task_id)
             t.analyze_status = "排队中"
             r = row_by_id.get(t.task_id)
@@ -8054,6 +8065,9 @@ class MainWindow(QMainWindow):
             )
             for t in ready:
                 self._remember_prior_qa_status(t)
+                prev_qa_str = (t.qa_status or "").strip()
+                if prev_qa_str and not any(k in prev_qa_str for k in _TRANSIENT_QA_STATUS_TOKENS):
+                    self._bridge_prev_qa_status[t.task_id] = prev_qa_str
                 t.qa_status = "等待AGY质检..."
                 r = row_by_id.get(t.task_id)
                 if r is not None:
@@ -8319,6 +8333,9 @@ class MainWindow(QMainWindow):
         if self._closing or not shiboken6.isValid(self):
             return
         self._run_queue.mark_finished("qa", tid)
+        bridge_prev = getattr(self, "_bridge_prev_qa_status", None)
+        if isinstance(bridge_prev, dict):
+            bridge_prev.pop(tid, None)
         t = self.task_map.get(tid)
         if not t:
             return
@@ -8365,7 +8382,6 @@ class MainWindow(QMainWindow):
             and not self._queues_cancelled
             and not self._is_cli_engine_cancelled()
             and not self._quota_breaker_tripped
-            and t.qa_repair_round < self.cfg.auto_qa_repair_rounds
             and bool(t.image_path)
             and os.path.exists(t.image_path)
             and self._check_engine_ready(interactive=False)
@@ -8394,24 +8410,28 @@ class MainWindow(QMainWindow):
                 )
                 self._dispatch_sw([t], high_priority=True, repair_mode="reannotate_2d")
             elif repair_action == "rebuild_3d":
-                need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
-                if need_repair:
-                    self._snapshot_task_if_recoverable(t)
-                    t.qa_repair_round += 1
-                    self._remember_prior_qa_status(t)
-                    t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
-                    t.analyze_status = "排队中"
-                    self._qa_repair_pending_build.add(tid)
-                    self._refresh_task_row(tid)
-                    self.log(
-                        f"[{t.drawing_number}] 视觉质检第 {t.qa_repair_round} 轮未达标 ({report.score}分)，自动回灌缺陷重新识图并重建..."
-                    )
-                    self._dispatch_qa_repair_analyze(t, feedback)
+                if t.qa_repair_round < self.cfg.auto_qa_repair_rounds:
+                    need_repair, feedback = needs_qa_repair(report, self.cfg.qa_pass_score_threshold)
+                    if need_repair:
+                        self._snapshot_task_if_recoverable(t)
+                        t.qa_repair_round += 1
+                        self._remember_prior_qa_status(t)
+                        t.qa_status = f"自愈纠错({t.qa_repair_round}/{self.cfg.auto_qa_repair_rounds})"
+                        t.analyze_status = "排队中"
+                        self._qa_repair_pending_build.add(tid)
+                        self._refresh_task_row(tid)
+                        self.log(
+                            f"[{t.drawing_number}] 视觉质检第 {t.qa_repair_round} 轮未达标 ({report.score}分)，自动回灌缺陷重新识图并重建..."
+                        )
+                        self._dispatch_qa_repair_analyze(t, feedback)
 
     def _on_qa_failed(self, tid: str, err: str):
         if self._closing or not shiboken6.isValid(self):
             return
         self._run_queue.mark_finished("qa", tid)
+        bridge_prev = getattr(self, "_bridge_prev_qa_status", None)
+        if isinstance(bridge_prev, dict):
+            bridge_prev.pop(tid, None)
         self._qa_repair_pending_build.discard(tid)
         self._qa_prev_status.pop(tid, None)
         t = self.task_map.get(tid)
@@ -9313,7 +9333,7 @@ class MainWindow(QMainWindow):
     def _remember_prior_qa_status(self, t: TaskRecord, status: Optional[str] = None) -> None:
         raw = t.qa_status if status is None else status
         cand = (raw or "").strip()
-        if cand and not any(k in cand for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
+        if cand and not any(k in cand for k in _TRANSIENT_QA_STATUS_TOKENS):
             prev_map = getattr(self, "_qa_prev_status", None)
             if isinstance(prev_map, dict):
                 prev_map[t.task_id] = cand
@@ -9323,7 +9343,7 @@ class MainWindow(QMainWindow):
         saved = prev_map.pop(t.task_id, "") if isinstance(prev_map, dict) else ""
         for raw in (prev_status, saved):
             cand = (raw or "").strip()
-            if cand and not any(k in cand for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
+            if cand and not any(k in cand for k in _TRANSIENT_QA_STATUS_TOKENS):
                 return cand
         if "[人工复核] 已手动标记通过。" in (t.qa_summary or ""):
             return "通过(人工)"
@@ -9477,7 +9497,17 @@ class MainWindow(QMainWindow):
     def _stop_queues(self, reason: Optional[str] = None):
         self._queues_cancelled = True
         self._qa_repair_pending_build.clear()
-        self._run_queue.clear_all()
+        removed_run = self._run_queue.clear_all()
+        prev_qa_by_tid: Dict[str, str] = {}
+        bridge_prev = getattr(self, "_bridge_prev_qa_status", None)
+        if isinstance(bridge_prev, dict):
+            prev_qa_by_tid.update(bridge_prev)
+            bridge_prev.clear()
+        for kind, tid, payload in removed_run:
+            if kind == "qa" and isinstance(payload, dict):
+                prev_qa = str(payload.get("prev_qa_status") or "").strip()
+                if prev_qa:
+                    prev_qa_by_tid[tid] = prev_qa
         self._runnable_queue_keys.clear()
         self._pending_import_batches.clear()
         self._pending_import_scanned_dirs.clear()
@@ -9522,8 +9552,8 @@ class MainWindow(QMainWindow):
                         t.analyze_status = "待识图"
             if t.sw_status == "排队中":
                 t.sw_status = "完成" if has_completed_sw_artifacts(t) else "待建模"
-            if any(k in t.qa_status for k in ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")):
-                t.qa_status = self._restore_prior_qa_status(t)
+            if any(k in t.qa_status for k in _TRANSIENT_QA_STATUS_TOKENS):
+                t.qa_status = self._restore_prior_qa_status(t, prev_qa_by_tid.get(t.task_id, ""))
         self._rebuild_table()
         self._tick_running_progress()
         if reason:

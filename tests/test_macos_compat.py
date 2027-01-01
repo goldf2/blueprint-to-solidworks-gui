@@ -440,6 +440,9 @@ class TestPhase3MacMigrationArtifacts(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_start_sw_server_ps1_crlf_zero_emoji(self) -> None:
+        gitattr = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.sh text eol=lf", gitattr)
+        self.assertIn("*.ps1 text eol=crlf", gitattr)
         ps1_path = REPO_ROOT / "scripts" / "start_sw_server.ps1"
         self.assertTrue(ps1_path.is_file(), "Missing scripts/start_sw_server.ps1")
         raw = ps1_path.read_bytes()

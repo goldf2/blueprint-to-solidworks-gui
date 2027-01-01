@@ -499,14 +499,59 @@ class TestPhase2ReworkRegressions(unittest.TestCase):
             self.assertFalse(rogue_dir.exists(), "Manifest entry outside derived allowed_root must be ignored")
 
     def test_case_only_rename_succeeds(self) -> None:
+        from unittest.mock import patch
+
         with tempfile.TemporaryDirectory() as td:
             with EquipmentProjectPackage(Path(td) / "Case.bp2sw", create_if_missing=True, decorate=False) as pkg:
                 s1 = pkg.sources_dir / "Grp" / "a-01.png"
                 s1.parent.mkdir(parents=True, exist_ok=True)
                 s1.write_bytes(b"img")
+                other = pkg.sources_dir / "Grp" / "b-02.png"
+                other.write_bytes(b"other")
                 t1 = TaskRecord(task_id="c1", drawing_number="a-01", source_group="Grp", source_path=str(s1), image_path=str(s1))
                 tasks = [t1]
                 pkg.save_tasks(tasks)
+
+                # Exact-case distinct file collision must be rejected on all filesystems
+                res_exact_distinct = pkg.rename_task_source_file(t1, "b-02.png", tasks, update_drawing_number=True)
+                self.assertEqual(res_exact_distinct["status"], "error")
+
+                # Exact-case symlink target collision must be rejected on all filesystems
+                sym = pkg.sources_dir / "Grp" / "sym-03.png"
+                try:
+                    os.symlink(str(other), str(sym))
+                except (OSError, NotImplementedError):
+                    sym = None
+                if sym is not None:
+                    res_exact_sym = pkg.rename_task_source_file(t1, "sym-03.png", tasks, update_drawing_number=True)
+                    self.assertEqual(res_exact_sym["status"], "error")
+
+                # Detect filesystem case-sensitivity dynamically
+                is_ci = (pkg.sources_dir / "Grp" / "A-01.png").exists()
+                if is_ci:
+                    # Case-insensitive FS (Windows / macOS APFS):
+                    # 1) Simulated dual-entry collision in os.listdir must be rejected
+                    with patch("bp2sw.project_store.os.listdir", return_value=["a-01.png", "A-01.png", "b-02.png"]):
+                        res_cs_coll = pkg.rename_task_source_file(t1, "A-01.png", tasks, update_drawing_number=True)
+                    self.assertEqual(res_cs_coll["status"], "error")
+                    # 2) Case-folded distinct file and symlink collisions must be rejected
+                    res_ci_distinct = pkg.rename_task_source_file(t1, "B-02.png", tasks, update_drawing_number=True)
+                    self.assertEqual(res_ci_distinct["status"], "error")
+                    if sym is not None:
+                        res_ci_sym = pkg.rename_task_source_file(t1, "SYM-03.png", tasks, update_drawing_number=True)
+                        self.assertEqual(res_ci_sym["status"], "error")
+                else:
+                    # Case-sensitive FS (Linux / Case-Sensitive APFS):
+                    # A genuinely distinct A-01.png file must block renaming a-01.png -> A-01.png
+                    colliding = pkg.sources_dir / "Grp" / "A-01.png"
+                    colliding.write_bytes(b"distinct-upper")
+                    try:
+                        res_cs_real = pkg.rename_task_source_file(t1, "A-01.png", tasks, update_drawing_number=True)
+                        self.assertEqual(res_cs_real["status"], "error")
+                    finally:
+                        colliding.unlink(missing_ok=True)
+
+                # Genuine case-only rename succeeds on APFS / Windows / POSIX
                 res = pkg.rename_task_source_file(t1, "A-01.png", tasks, update_drawing_number=True)
                 self.assertEqual(res["status"], "ok")
                 self.assertEqual(res["new_filename"], "A-01.png")

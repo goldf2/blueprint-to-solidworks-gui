@@ -594,8 +594,11 @@ class OpenAICompatibleAgent:
         user_prompt: str,
         image_pairs: Sequence[Tuple[str, str]],
         cancel_event: Optional[threading.Event] = None,
+        timeout_floor_s: int = 0,
     ) -> dict:
         self._check_cancelled(cancel_event)
+        if is_auto_model(model):
+            model = resolve_model_for_tier("openai_api", "balanced")
         base_url = self.cfg.resolve_openai_base_url()
         is_local = self.cfg.is_local_openai_base_url()
         api_key = self.cfg.resolve_openai_api_key()
@@ -607,7 +610,11 @@ class OpenAICompatibleAgent:
 
         endpoint = _build_chat_completions_url(base_url)
         proxy_url = _resolve_proxy_url(self.cfg, target_base_url=base_url)
-        timeout_s = max(30.0, float(self.cfg.timeout_ms) / 1000.0)
+        timeout_s = max(
+            30.0,
+            float(self.cfg.timeout_ms) / 1000.0,
+            float(timeout_floor_s or 0),
+        )
 
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if api_key:
@@ -720,6 +727,7 @@ class OpenAICompatibleAgent:
         applied_rot = current_rotation_deg % 360
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
         raw_model = self._model_for_analyze()
+        timeout_floor_s = 0
         if is_auto_model(raw_model):
             decision = route_model_for_analyze(
                 "openai_api",
@@ -731,6 +739,7 @@ class OpenAICompatibleAgent:
                 previous_spec=previous_spec,
             )
             model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
             if progress_cb:
                 progress_cb(decision.summary_line())
         else:
@@ -769,6 +778,7 @@ class OpenAICompatibleAgent:
                 user_prompt=user_prompt,
                 image_pairs=image_pairs,
                 cancel_event=cancel_event,
+                timeout_floor_s=timeout_floor_s,
             )
             return BlueprintSpec.model_validate(data)
 
@@ -806,6 +816,7 @@ class OpenAICompatibleAgent:
             progress_cb("生成异形件SW脚本中..." if not previous_error else "自动修复SW脚本中...")
 
         raw_model = self._model_for_script()
+        timeout_floor_s = 0
         if is_auto_model(raw_model):
             decision = route_model_for_script(
                 "openai_api",
@@ -817,6 +828,7 @@ class OpenAICompatibleAgent:
                 image_path=image_path or "",
             )
             model = decision.model
+            timeout_floor_s = decision.timeout_floor_s
             if progress_cb:
                 progress_cb(decision.summary_line())
         else:
@@ -857,6 +869,7 @@ class OpenAICompatibleAgent:
             user_prompt=user_prompt,
             image_pairs=image_pairs,
             cancel_event=cancel_event,
+            timeout_floor_s=timeout_floor_s,
         )
         return CustomScriptResponse.model_validate(data)
 

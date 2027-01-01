@@ -102,6 +102,7 @@ class _PendingSlot:
 class _ActiveSlot:
     kind: RunQueueKind
     task_id: str
+    payload: Any = None
     priority: int = 10
     drawing_number: str = ""
     part_name: str = ""
@@ -230,6 +231,7 @@ class ManagedRunQueue:
                 self._active[key] = _ActiveSlot(
                     kind=slot.kind,
                     task_id=slot.task_id,
+                    payload=slot.payload,
                     priority=slot.priority,
                     drawing_number=slot.drawing_number,
                     part_name=slot.part_name,
@@ -310,7 +312,7 @@ class ManagedRunQueue:
                 (slot.kind, slot.task_id, slot.payload) for slot in self._pending
             ]
             for slot in self._active.values():
-                removed.append((slot.kind, slot.task_id, None))
+                removed.append((slot.kind, slot.task_id, slot.payload))
             self._pending.clear()
             self._active.clear()
             self._paused = False

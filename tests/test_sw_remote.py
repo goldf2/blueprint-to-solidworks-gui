@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox
 
 import bp2sw.config as cfg_mod
+import bp2sw.platform_utils as platform_utils
 import bp2sw.workers as workers_mod
 from bp2sw.config import SW_EXECUTION_MODES, AppConfig
 from bp2sw.gui.settings_dialog import SettingsDialog
@@ -209,7 +210,7 @@ class TestAppConfigRemoteFields(unittest.TestCase):
     def test_defaults_validation_clamp_and_roundtrip(self):
         self.assertEqual(set(SW_EXECUTION_MODES.keys()), {"local", "remote", "disabled"})
         cfg = AppConfig()
-        self.assertEqual(cfg.sw_execution_mode, "local")
+        self.assertEqual(cfg.sw_execution_mode, platform_utils.default_sw_execution_mode(""))
         self.assertFalse(cfg.sw_connect_on_startup)
         self.assertEqual(cfg.sw_remote_url, "")
         self.assertEqual(cfg.sw_remote_token, "")
@@ -221,10 +222,37 @@ class TestAppConfigRemoteFields(unittest.TestCase):
             sw_remote_token="  abc123  ",
             sw_remote_timeout_sec=5,
         )
-        self.assertEqual(cfg_norm.sw_execution_mode, "local")
+        self.assertEqual(
+            cfg_norm.sw_execution_mode,
+            platform_utils.default_sw_execution_mode("http://192.168.1.50:8765"),
+        )
         self.assertEqual(cfg_norm.sw_remote_url, "http://192.168.1.50:8765")
         self.assertEqual(cfg_norm.sw_remote_token, "abc123")
         self.assertEqual(cfg_norm.sw_remote_timeout_sec, 30)
+
+        # Explicit cross-platform default / invalid-mode fallback verification
+        with patch.object(platform_utils.sys, "platform", "win32"):
+            self.assertEqual(AppConfig().sw_execution_mode, "local")
+            self.assertEqual(
+                AppConfig(
+                    sw_execution_mode="invalid_mode",
+                    sw_remote_url="http://192.168.1.50:8765",
+                ).sw_execution_mode,
+                "local",
+            )
+        with patch.object(platform_utils.sys, "platform", "darwin"):
+            self.assertEqual(AppConfig().sw_execution_mode, "disabled")
+            self.assertEqual(
+                AppConfig(sw_execution_mode="invalid_mode", sw_remote_url="").sw_execution_mode,
+                "disabled",
+            )
+            self.assertEqual(
+                AppConfig(
+                    sw_execution_mode="invalid_mode",
+                    sw_remote_url="http://192.168.1.50:8765",
+                ).sw_execution_mode,
+                "remote",
+            )
 
         self.assertEqual(AppConfig(sw_remote_timeout_sec=99999).sw_remote_timeout_sec, 3600)
         self.assertEqual(AppConfig(sw_remote_timeout_sec=True).sw_remote_timeout_sec, 600)  # type: ignore[arg-type]
