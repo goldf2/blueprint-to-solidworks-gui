@@ -115,10 +115,10 @@ class BomComponentQuotePanel(QWidget):
         frame = QFrame()
         frame.setObjectName("kpiCard")
         frame.setMinimumWidth(0)
-        frame.setMaximumHeight(64)
+        frame.setMaximumHeight(52)
         lay = QVBoxLayout(frame)
-        lay.setContentsMargins(10, 6, 10, 6)
-        lay.setSpacing(1)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(0)
         t_lbl = QLabel(title)
         t_lbl.setObjectName("kpiTitle")
         v_lbl = QLabel("--")
@@ -144,13 +144,13 @@ class BomComponentQuotePanel(QWidget):
             "最终含税总报价", "kpiValueAccent"
         )
         c2, self.kpi_bom_title, self.kpi_bom_val, self.kpi_bom_sub = self._make_kpi_card(
-            "BOM 组件自制小计", "kpiValue"
+            "BOM 自制组件小计", "kpiValue"
         )
         c3, self.kpi_pur_title, self.kpi_pur_val, self.kpi_pur_sub = self._make_kpi_card(
             "外购与标准件", "kpiValue"
         )
         c4, self.kpi_hours_title, self.kpi_hours_val, self.kpi_hours_sub = self._make_kpi_card(
-            "总制造工时 / 复审", "kpiValueSuccess"
+            "制造与装配工时", "kpiValueSuccess"
         )
         for card in (c1, c2, c3, c4):
             kpi_row.addWidget(card, 1)
@@ -160,6 +160,7 @@ class BomComponentQuotePanel(QWidget):
         action_bar = QFrame()
         action_bar.setObjectName("compactSummaryBar")
         action_bar.setFixedHeight(32)
+        self.action_bar = action_bar
         bar_lay = QHBoxLayout(action_bar)
         bar_lay.setContentsMargins(6, 2, 6, 2)
         bar_lay.setSpacing(6)
@@ -188,7 +189,7 @@ class BomComponentQuotePanel(QWidget):
         self.btn_compare_schemes.clicked.connect(self.open_scheme_compare_requested.emit)
         bar_lay.addWidget(self.btn_compare_schemes)
 
-        self.lbl_action_hint = QLabel("勾选/取消组件即可将该组件下全部零件计入或移出当前方案报价")
+        self.lbl_action_hint = QLabel("勾选组件整组计入或移出当前方案报价")
         self.lbl_action_hint.setObjectName("mutedLabel")
         self.lbl_action_hint.setMinimumWidth(0)
         self.lbl_action_hint.setSizePolicy(
@@ -212,21 +213,19 @@ class BomComponentQuotePanel(QWidget):
         # 3. Main Vertical Splitter
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
 
-        # Top: BOM Component Bundle Table (11 columns, hairline)
-        self.bom_bundle_table = QTableWidget(0, 11)
+        # Top: BOM Component Bundle Table (8 columns, hairline)
+        self.bom_bundle_table = QTableWidget(0, 8)
         self.bom_bundle_table.setHorizontalHeaderLabels([
             "计入",
             "BOM 组件名称",
             "计入/总种数",
-            "总件数",
-            "总净重(kg)",
-            "总工时(h)",
+            "工时(h)",
             "材料成本(元)",
-            "加工/铆焊(元)",
-            "热/表处理(元)",
+            "加工/外协(元)",
             "组件小计(元)",
             "占比",
         ])
+        self.bom_bundle_table.setMinimumHeight(140)
         self.bom_bundle_table.setShowGrid(False)
         self.bom_bundle_table.setAlternatingRowColors(True)
         self.bom_bundle_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -240,18 +239,15 @@ class BomComponentQuotePanel(QWidget):
         b_hdr = self.bom_bundle_table.horizontalHeader()
         b_hdr.setStretchLastSection(False)
         b_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        b_hdr.resizeSection(0, 46)
+        b_hdr.resizeSection(0, 44)
         b_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for col, width in (
-            (2, 88),
-            (3, 64),
-            (4, 86),
-            (5, 82),
-            (6, 98),
-            (7, 102),
-            (8, 96),
-            (9, 106),
-            (10, 68),
+            (2, 84),
+            (3, 76),
+            (4, 98),
+            (5, 108),
+            (6, 108),
+            (7, 66),
         ):
             b_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             b_hdr.resizeSection(col, width)
@@ -263,8 +259,8 @@ class BomComponentQuotePanel(QWidget):
         self.detail_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         self.detail_tabs.tabBar().setExpanding(False)
 
-        # Sub-tab 0: Selected Component Parts
-        self.bom_parts_table = QTableWidget(0, 10)
+        # Sub-tab 0: Selected Component Parts (8 columns, hairline)
+        self.bom_parts_table = QTableWidget(0, 8)
         self.bom_parts_table.setHorizontalHeaderLabels([
             "计入",
             "图号",
@@ -273,9 +269,7 @@ class BomComponentQuotePanel(QWidget):
             "件数",
             "工序路线",
             "工时(h)",
-            "材料成本",
-            "加工成本",
-            "总成本(元)",
+            "小计(元)",
         ])
         self.bom_parts_table.setShowGrid(False)
         self.bom_parts_table.setAlternatingRowColors(True)
@@ -290,17 +284,15 @@ class BomComponentQuotePanel(QWidget):
         p_hdr = self.bom_parts_table.horizontalHeader()
         p_hdr.setStretchLastSection(False)
         p_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        p_hdr.resizeSection(0, 46)
+        p_hdr.resizeSection(0, 44)
         p_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         for col, width in (
-            (1, 106),
-            (2, 146),
-            (3, 86),
-            (4, 58),
+            (1, 112),
+            (2, 148),
+            (3, 84),
+            (4, 56),
             (6, 74),
-            (7, 88),
-            (8, 88),
-            (9, 96),
+            (7, 98),
         ):
             p_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             p_hdr.resizeSection(col, width)
@@ -331,7 +323,7 @@ class BomComponentQuotePanel(QWidget):
         w_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         w_hdr.resizeSection(2, 118)
         w_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.detail_tabs.addTab(self.waterfall_table, "整机商务报价汇总")
+        self.detail_tabs.addTab(self.waterfall_table, "商务报价汇总")
 
         # Sub-tab 2: Cost Structure & Original Audit
         audit_tab = QWidget()
@@ -339,8 +331,9 @@ class BomComponentQuotePanel(QWidget):
         audit_lay.setContentsMargins(6, 6, 6, 6)
         audit_lay.setSpacing(6)
         audit_split = QSplitter(Qt.Orientation.Vertical)
+        audit_split.setChildrenCollapsible(True)
         if self._cost_charts is not None:
-            self._cost_charts.setMinimumHeight(210)
+            self._cost_charts.setMinimumHeight(110)
             audit_split.addWidget(self._cost_charts)
         audit_bottom = QWidget()
         ab_lay = QVBoxLayout(audit_bottom)
@@ -358,17 +351,20 @@ class BomComponentQuotePanel(QWidget):
             audit_split.setStretchFactor(1, 4)
             audit_split.setSizes([260, 200])
         audit_lay.addWidget(audit_split, 1)
-        self.detail_tabs.addTab(audit_tab, "成本构成与原表校验")
+        self.detail_tabs.addTab(audit_tab, "成本图表与校验")
 
         self.main_splitter.addWidget(self.detail_tabs)
-        self.main_splitter.setStretchFactor(0, 5)
-        self.main_splitter.setStretchFactor(1, 5)
-        self.main_splitter.setSizes([310, 320])
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setStretchFactor(0, 6)
+        self.main_splitter.setStretchFactor(1, 4)
+        self.main_splitter.setSizes([380, 220])
         root.addWidget(self.main_splitter, 1)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    def set_compact_header_mode(self, compact: bool) -> None:
+        self.action_bar.setVisible(not bool(compact))
     def included_module_names(self) -> List[str]:
         """Return sorted module names that currently have at least one included part."""
         names: List[str] = []
@@ -452,7 +448,7 @@ class BomComponentQuotePanel(QWidget):
         vat_tag = "含税" if res.rates.include_vat else "未税"
         self.kpi_quote_title.setText(f"最终{vat_tag}总报价")
         self.kpi_quote_val.setText(f"¥{res.grand_total_quote:,.2f}")
-        q_sub = f"方案: {res.active_scheme_name} | 单台 ¥{res.unit_machine_quote:,.0f}"
+        q_sub = f"单台 ¥{res.unit_machine_quote:,.0f} · 直接成本 ¥{res.direct_cost_subtotal:,.0f}"
         self.kpi_quote_sub.setText(q_sub)
         self.kpi_quote_sub.setToolTip(
             f"方案: {res.active_scheme_name}\n"
@@ -470,7 +466,7 @@ class BomComponentQuotePanel(QWidget):
         self.kpi_bom_sub.setToolTip(b_sub)
 
         self.kpi_pur_val.setText(f"¥{res.purchased_cost:,.2f}")
-        p_sub = f"{len(res.purchased_items)} 项外购/标准件 · 装配 ¥{res.final_assembly_cost:,.0f}"
+        p_sub = f"{len(res.purchased_items)} 项外购件 · 装配 ¥{res.final_assembly_cost:,.0f}"
         self.kpi_pur_sub.setText(p_sub)
         self.kpi_pur_sub.setToolTip(p_sub)
 
@@ -479,7 +475,7 @@ class BomComponentQuotePanel(QWidget):
             h_sub = "暂无待加工零件"
         else:
             self_h = sum(p.total_process_hours for p in res.parts if p.included_in_cost)
-            h_sub = f"自制加工 {self_h:.1f} h | 复审 {res.reviewed_part_count}/{res.total_part_types}"
+            h_sub = f"自制加工 {self_h:.1f} h · 整机装配 {res.final_assembly_hours:.1f} h"
         self.kpi_hours_sub.setText(h_sub)
         self.kpi_hours_sub.setToolTip(h_sub)
 
@@ -552,16 +548,25 @@ class BomComponentQuotePanel(QWidget):
                     parts, batch_sets, included_only=True
                 )
                 share_pct = (sub_c / self_total * 100.0) if self_total > 0.0 else 0.0
+                proc_out_c = mw_c + htsf_c + extra_c
 
-                self.bom_bundle_table.setItem(r, 3, _NumericItem(str(pcs), float(pcs)))
-                self.bom_bundle_table.setItem(r, 4, _NumericItem(f"{net_wt:.2f}", net_wt))
-                self.bom_bundle_table.setItem(r, 5, _NumericItem(f"{hrs:.1f}", hrs))
-                self.bom_bundle_table.setItem(r, 6, _NumericItem(f"{mat_c:,.2f}", mat_c))
-                self.bom_bundle_table.setItem(r, 7, _NumericItem(f"{mw_c:,.2f}", mw_c))
-                self.bom_bundle_table.setItem(r, 8, _NumericItem(f"{htsf_c:,.2f}", htsf_c))
+                cnt_item.setToolTip(f"计入 {pcs} 件 · 总净重 {net_wt:.2f} kg")
+                self.bom_bundle_table.setItem(r, 3, _NumericItem(f"{hrs:.1f}", hrs))
+                self.bom_bundle_table.setItem(r, 4, _NumericItem(f"{mat_c:,.2f}", mat_c))
+
+                proc_item = _NumericItem(f"{proc_out_c:,.2f}", proc_out_c)
+                proc_item.setToolTip(
+                    f"加工/铆焊 ¥{mw_c:,.2f} | 热/表处理 ¥{htsf_c:,.2f} | 其他 ¥{extra_c:,.2f}"
+                )
+                self.bom_bundle_table.setItem(r, 5, proc_item)
+
                 sub_item = _NumericItem(f"{sub_c:,.2f}", sub_c)
-                self.bom_bundle_table.setItem(r, 9, sub_item)
-                self.bom_bundle_table.setItem(r, 10, _NumericItem(f"{share_pct:.1f}%", share_pct))
+                if inc_cnt > 0:
+                    sub_font = QFont(sub_item.font())
+                    sub_font.setBold(True)
+                    sub_item.setFont(sub_font)
+                self.bom_bundle_table.setItem(r, 6, sub_item)
+                self.bom_bundle_table.setItem(r, 7, _NumericItem(f"{share_pct:.1f}%", share_pct))
 
                 if inc_cnt < tot_cnt:
                     _fc, _fp, _fw, _fh, fm, fmw, fhtsf, fext, fsub = self._module_totals(
@@ -577,12 +582,12 @@ class BomComponentQuotePanel(QWidget):
                     sub_item.setToolTip(f"含其他/工装附加费: ¥{extra_c:,.2f}")
 
                 if inc_cnt == 0:
-                    for c in range(1, 11):
+                    for c in range(1, 8):
                         cell = self.bom_bundle_table.item(r, c)
                         if cell is None:
                             continue
                         font = QFont(cell.font())
-                        font.setStrikeOut(6 <= c <= 9)
+                        font.setStrikeOut(4 <= c <= 6)
                         cell.setFont(font)
                         cell.setForeground(QColor(pal.text_disabled))
                 elif inc_cnt < tot_cnt:
@@ -606,6 +611,14 @@ class BomComponentQuotePanel(QWidget):
 
         self._updating_tables = True
         try:
+            if self._selected_module and parts:
+                inc_m = sum(1 for p in parts if p.included_in_cost)
+                self.detail_tabs.setTabText(
+                    0, f"组件零件 · {self._selected_module} ({inc_m}/{len(parts)})"
+                )
+            else:
+                self.detail_tabs.setTabText(0, "组件内零件明细")
+
             self.bom_parts_table.setRowCount(len(parts))
             for r, p in enumerate(parts):
                 chk_item = QTableWidgetItem()
@@ -630,18 +643,20 @@ class BomComponentQuotePanel(QWidget):
                 self.bom_parts_table.setItem(r, 5, QTableWidgetItem(p.route_summary))
                 hrs = p.total_process_hours
                 self.bom_parts_table.setItem(r, 6, _NumericItem(f"{hrs:.2f}", hrs))
-                self.bom_parts_table.setItem(r, 7, _NumericItem(f"{p.material_cost:,.2f}", p.material_cost))
-                mw = p.machining_cost + p.welding_cost
-                self.bom_parts_table.setItem(r, 8, _NumericItem(f"{mw:,.2f}", mw))
-                self.bom_parts_table.setItem(r, 9, _NumericItem(f"{p.batch_cost:,.2f}", p.batch_cost))
+                sub_item = _NumericItem(f"{p.batch_cost:,.2f}", p.batch_cost)
+                sub_item.setToolTip(
+                    f"材料 ¥{p.material_cost:,.2f} | 加工/焊 ¥{p.machining_cost + p.welding_cost:,.2f} | "
+                    f"热/表 ¥{p.heat_treat_cost + p.surface_treat_cost:,.2f}（双击跳转工艺明细）"
+                )
+                self.bom_parts_table.setItem(r, 7, sub_item)
 
                 if not p.included_in_cost:
-                    for c in range(1, 10):
+                    for c in range(1, 8):
                         cell = self.bom_parts_table.item(r, c)
                         if cell is None:
                             continue
                         font = QFont(cell.font())
-                        font.setStrikeOut(7 <= c <= 9)
+                        font.setStrikeOut(c == 7)
                         cell.setFont(font)
                         cell.setForeground(QColor(pal.text_disabled))
                         cell.setToolTip("当前方案不计入总成本（双击可跳转至工艺明细）")
@@ -656,22 +671,7 @@ class BomComponentQuotePanel(QWidget):
         def _pct(amount: float) -> str:
             return f"{amount / direct_base * 100.0:.1f}%" if direct_base > 0.0 else "-"
 
-        rows: List[Tuple[str, float, str, str, str]] = []
-        for mod_name, parts in self._grouped_parts.items():
-            cnt, pcs, _wt, hrs, mat_c, mw_c, htsf_c, _ext, sub_c = self._module_totals(
-                parts, batch_sets, included_only=True
-            )
-            if cnt == 0:
-                continue
-            rows.append((
-                f"组件 · {mod_name}",
-                sub_c,
-                _pct(sub_c),
-                f"计入 {cnt}/{len(parts)} 种 · {pcs} 件 · {hrs:.1f} h（材料 ¥{mat_c:,.0f} / 加工焊 ¥{mw_c:,.0f} / 热表 ¥{htsf_c:,.0f}）",
-                "normal",
-            ))
-
-        rows.extend([
+        rows: List[Tuple[str, float, str, str, str]] = [
             (
                 "自制组件合计",
                 res.self_made_cost,
@@ -742,7 +742,7 @@ class BomComponentQuotePanel(QWidget):
                 "总报价 ÷ 生产批量",
                 "grand",
             ),
-        ])
+        ]
 
         grand_bg = QColor(pal.banner_bg)
         sub_bg = QColor(pal.surface_alt_bg)

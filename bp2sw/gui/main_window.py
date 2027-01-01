@@ -2752,7 +2752,7 @@ class MainWindow(QMainWindow):
         elided = QFontMetrics(self.lbl_quote_status_unified.font()).elidedText(
             full_text,
             Qt.TextElideMode.ElideRight,
-            348,
+            300,
         )
         self.lbl_quote_status_unified.setText(elided)
         self.lbl_quote_status_unified.setToolTip(full_text)
@@ -2767,6 +2767,11 @@ class MainWindow(QMainWindow):
         try:
             if section == "blueprint":
                 self._shell_section = "blueprint"
+                if self.embedded_in_shell:
+                    if hasattr(self, "lbl_token_stats"):
+                        self.lbl_token_stats.setVisible(True)
+                    if hasattr(self, "lbl_stats"):
+                        self.lbl_stats.setVisible(True)
                 if hasattr(self, "lbl_quote_status_unified"):
                     self.lbl_quote_status_unified.setVisible(False)
                 if self.workspace_tabs.currentIndex() != 0:
@@ -2778,7 +2783,12 @@ class MainWindow(QMainWindow):
                 wb = self.ensure_quote_workbench()
                 wb.set_shell_section(section)
                 if hasattr(self, "quote_sync_bar"):
-                    self.quote_sync_bar.setVisible(section != "master")
+                    self.quote_sync_bar.setVisible(section == "process")
+                if self.embedded_in_shell:
+                    if hasattr(self, "lbl_token_stats"):
+                        self.lbl_token_stats.setVisible(False)
+                    if hasattr(self, "lbl_stats"):
+                        self.lbl_stats.setVisible(False)
                 if hasattr(self, "lbl_quote_status_unified"):
                     self.lbl_quote_status_unified.setVisible(True)
                 if self.workspace_tabs.currentIndex() != 1:
@@ -2822,6 +2832,10 @@ class MainWindow(QMainWindow):
         if index != 1:
             if self.embedded_in_shell and not self._syncing_shell_section:
                 self._shell_section = "blueprint"
+                if hasattr(self, "lbl_token_stats"):
+                    self.lbl_token_stats.setVisible(True)
+                if hasattr(self, "lbl_stats"):
+                    self.lbl_stats.setVisible(True)
                 if hasattr(self, "lbl_quote_status_unified"):
                     self.lbl_quote_status_unified.setVisible(False)
                 self.shell_section_changed.emit("blueprint")
@@ -2833,7 +2847,11 @@ class MainWindow(QMainWindow):
                 self._shell_section = self._last_quote_section
             wb.set_shell_section(self._shell_section)
             if hasattr(self, "quote_sync_bar"):
-                self.quote_sync_bar.setVisible(self._shell_section != "master")
+                self.quote_sync_bar.setVisible(self._shell_section == "process")
+            if hasattr(self, "lbl_token_stats"):
+                self.lbl_token_stats.setVisible(False)
+            if hasattr(self, "lbl_stats"):
+                self.lbl_stats.setVisible(False)
             if hasattr(self, "lbl_quote_status_unified"):
                 self.lbl_quote_status_unified.setVisible(True)
             self.shell_section_changed.emit(self._shell_section)

@@ -6,7 +6,7 @@ import re
 from typing import Tuple
 
 APP_NAME = "蓝图转 SolidWorks 智能工作台"
-APP_VERSION = "1.3.2-rc.5"
+APP_VERSION = "1.3.2-rc.6"
 
 GITHUB_OWNER = "goldf2"
 GITHUB_REPO = "blueprint-to-solidworks-gui"

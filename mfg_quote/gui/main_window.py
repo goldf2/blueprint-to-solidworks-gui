@@ -759,7 +759,7 @@ class MainWindow(QMainWindow):
         self.btn_import_menu.setMenu(import_menu)
         self.btn_import_menu.setToolTip("点击打开自定义 BOM Excel，或展开载入 Z25-20 / 图纸目录 / 规格目录 / 已复审 Excel")
         self.btn_import_menu.clicked.connect(self._on_open_custom_bom)
-        tb.addWidget(self.btn_import_menu)
+        self._act_btn_import_menu = tb.addWidget(self.btn_import_menu)
 
         self.btn_project_library = QPushButton("项目库", tb)
         self.btn_project_library.setIconSize(QSize(15, 15))
@@ -768,7 +768,7 @@ class MainWindow(QMainWindow):
         self.btn_project_library.clicked.connect(self.act_project_library.trigger)
         self._act_btn_project_library = tb.addWidget(self.btn_project_library)
 
-        tb.addSeparator()
+        self._act_tb_sep1 = tb.addSeparator()
 
         # Group 2 (Center-Left): Core Actions
         self.btn_save_reviews = QPushButton("保存复审", tb)
@@ -777,14 +777,14 @@ class MainWindow(QMainWindow):
         self.btn_save_reviews.setFixedHeight(32)
         self.btn_save_reviews.setToolTip("保存全部人工复审调参及 5 套基础参数预置库 (Ctrl+S)")
         self.btn_save_reviews.clicked.connect(self.act_save_reviews.trigger)
-        tb.addWidget(self.btn_save_reviews)
+        self._act_btn_save_reviews = tb.addWidget(self.btn_save_reviews)
 
         self.btn_recalc = QPushButton("重新计算", tb)
         self.btn_recalc.setIconSize(QSize(15, 15))
         self.btn_recalc.setFixedHeight(32)
         self.btn_recalc.setToolTip("重新执行工艺成本核算与交期排程 (F5)")
         self.btn_recalc.clicked.connect(self.act_recalc.trigger)
-        tb.addWidget(self.btn_recalc)
+        self._act_btn_recalc = tb.addWidget(self.btn_recalc)
 
         export_menu = QMenu(tb)
         export_menu.addAction(self.act_exp_master)
@@ -806,12 +806,12 @@ class MainWindow(QMainWindow):
         self.btn_export_menu.setMenu(export_menu)
         self.btn_export_menu.setToolTip("点击一键导出全部文件，或展开单项导出 8 表总表/工艺卡/客户报价单")
         self.btn_export_menu.clicked.connect(self.act_exp_all.trigger)
-        tb.addWidget(self.btn_export_menu)
+        self._act_btn_export_menu = tb.addWidget(self.btn_export_menu)
 
         # Expanding Spacer
         spacer = QWidget(tb)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        tb.addWidget(spacer)
+        self._act_spacer_left = tb.addWidget(spacer)
 
         # Group 3 (Right): Costing Scheme Switcher + Rate Profile Combo + Presets + Theme Quick Menu
         self.lbl_cost_scheme = QLabel("报价方案:", tb)
@@ -837,6 +837,12 @@ class MainWindow(QMainWindow):
         self._act_scheme_dup.triggered.connect(self._on_scheme_duplicate_current)
         self._act_scheme_from_checked = scheme_menu.addAction("按当前勾选零件新建方案...")
         self._act_scheme_from_checked.triggered.connect(self._on_scheme_new_from_checked)
+        self._act_scheme_from_components = scheme_menu.addAction("按当前计入组件新建方案...")
+        self._act_scheme_from_components.triggered.connect(
+            lambda: self._on_scheme_new_from_components(
+                self.bom_quote_panel.included_module_names()
+            )
+        )
         self._act_scheme_rename = scheme_menu.addAction("重命名当前方案...")
         self._act_scheme_rename.triggered.connect(self._on_scheme_rename_current)
         self._act_scheme_delete = scheme_menu.addAction("删除当前方案")
@@ -855,6 +861,39 @@ class MainWindow(QMainWindow):
         self.btn_cost_schemes.setMenu(scheme_menu)
         self.btn_cost_schemes.setToolTip("新建、复制、重命名、删除或并排对比不同 BOM 组件/零件报价方案")
         self._act_btn_cost_schemes = tb.addWidget(self.btn_cost_schemes)
+
+        # Quote-mode-only controls (hidden in process & standalone modes)
+        self.btn_include_all_quote = QPushButton("全部计入", tb)
+        self.btn_include_all_quote.setFixedHeight(32)
+        self.btn_include_all_quote.setToolTip("将当前项目全部 BOM 组件与零件重新计入当前方案报价")
+        self.btn_include_all_quote.clicked.connect(self._include_all_parts)
+        self._act_btn_include_all_quote = tb.addWidget(self.btn_include_all_quote)
+        self._act_btn_include_all_quote.setVisible(False)
+
+        spacer_cost = QWidget(tb)
+        spacer_cost.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._act_spacer_cost = tb.addWidget(spacer_cost)
+        self._act_spacer_cost.setVisible(False)
+
+        quote_export_menu = QMenu(tb)
+        quote_export_menu.addAction(self.act_exp_quote)
+        quote_export_menu.addAction(self.act_exp_master)
+        quote_export_menu.addAction(self.act_exp_all)
+        quote_export_menu.addSeparator()
+        quote_export_menu.addAction(self.act_open_export_dir)
+
+        self.btn_quote_export = QToolButton(tb)
+        self.btn_quote_export.setObjectName("primaryBtn")
+        self.btn_quote_export.setText("导出报价单")
+        self.btn_quote_export.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_quote_export.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_quote_export.setIconSize(QSize(15, 15))
+        self.btn_quote_export.setFixedHeight(32)
+        self.btn_quote_export.setMenu(quote_export_menu)
+        self.btn_quote_export.setToolTip("点击导出客户报价单，或展开导出 8 表总表/一键全部导出")
+        self.btn_quote_export.clicked.connect(self.act_exp_quote.trigger)
+        self._act_btn_quote_export = tb.addWidget(self.btn_quote_export)
+        self._act_btn_quote_export.setVisible(False)
 
         self.cb_rate_profile = QComboBox(tb)
         self.cb_rate_profile.setFixedHeight(32)
@@ -1238,7 +1277,7 @@ class MainWindow(QMainWindow):
 
     def _build_tab_cost_validation(self) -> QWidget:
         self.cost_charts = CostAnalysisChartsWidget(palette=self._theme_palette)
-        self.cost_charts.setMinimumHeight(210)
+        self.cost_charts.setMinimumHeight(110)
 
         self.audit_summary_lbl = QLabel("原表错漏校验清单")
         self.audit_summary_lbl.setObjectName("warnLabel")
@@ -1345,11 +1384,10 @@ class MainWindow(QMainWindow):
 
         btn_row = QHBoxLayout()
         self.btn_add_purchased = QPushButton("新增外购/标准件")
-        self.btn_add_purchased.setObjectName("primaryBtn")
         self.btn_del_purchased = QPushButton("删除选中行")
-        self.btn_del_purchased.setObjectName("dangerBtn")
+        self.btn_del_purchased.setObjectName("mutedDangerBtn")
         self.btn_save_purchased = QPushButton("保存外购清单")
-        self.btn_save_purchased.setObjectName("successBtn")
+        self.btn_save_purchased.setObjectName("primaryBtn")
         self.btn_reset_purchased = QPushButton("恢复默认清单")
 
         self.btn_add_purchased.clicked.connect(self._on_add_purchased_item)
@@ -1385,6 +1423,8 @@ class MainWindow(QMainWindow):
             "备注/供应商",
         ])
         self.purchased_table.setAlternatingRowColors(True)
+        self.purchased_table.setShowGrid(False)
+        self.purchased_table.verticalHeader().setVisible(False)
         self.purchased_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.purchased_table.itemChanged.connect(self._on_purchased_item_edited)
         p_hdr = self.purchased_table.horizontalHeader()
@@ -1561,10 +1601,21 @@ class MainWindow(QMainWindow):
                 btn.style().polish(btn)
             self.compact_summary_bar.setVisible(False)
             self.main_toolbar.setVisible(True)
+            self._act_btn_import_menu.setVisible(True)
+            self._act_btn_project_library.setVisible(True)
+            self._act_tb_sep1.setVisible(True)
+            self._act_btn_save_reviews.setVisible(True)
+            self._act_btn_recalc.setVisible(True)
+            self._act_btn_export_menu.setVisible(True)
+            self._act_spacer_left.setVisible(True)
             self._act_lbl_cost_scheme.setVisible(True)
             self._act_cb_cost_scheme.setVisible(True)
             self._act_btn_cost_schemes.setVisible(True)
+            self._act_btn_include_all_quote.setVisible(False)
+            self._act_spacer_cost.setVisible(False)
+            self._act_btn_quote_export.setVisible(False)
             self._act_cb_rate_profile.setVisible(True)
+            self.bom_quote_panel.set_compact_header_mode(False)
             self._apply_quote_tab_labels(compact_cost=False)
             self.tabs.tabBar().setVisible(True)
             for i in range(self.tabs.count()):
@@ -1584,13 +1635,23 @@ class MainWindow(QMainWindow):
             visible_indices = (0, 1)
             self.main_toolbar.setVisible(True)
             show_standalone = not self._shell_chrome_compact
+            self._act_btn_import_menu.setVisible(True)
             self._act_btn_project_library.setVisible(show_standalone)
+            self._act_tb_sep1.setVisible(True)
+            self._act_btn_save_reviews.setVisible(True)
+            self._act_btn_recalc.setVisible(True)
+            self._act_btn_export_menu.setVisible(True)
+            self._act_spacer_left.setVisible(True)
             self._act_cb_rate_profile.setVisible(show_standalone)
             self._act_btn_presets.setVisible(show_standalone)
             self._act_btn_theme_menu.setVisible(show_standalone)
             self._act_lbl_cost_scheme.setVisible(show_standalone)
             self._act_cb_cost_scheme.setVisible(show_standalone)
             self._act_btn_cost_schemes.setVisible(show_standalone)
+            self._act_btn_include_all_quote.setVisible(False)
+            self._act_spacer_cost.setVisible(False)
+            self._act_btn_quote_export.setVisible(False)
+            self.bom_quote_panel.set_compact_header_mode(False)
             self._apply_quote_tab_labels(compact_cost=False)
             self.kpi_strip.setVisible(False if self._shell_chrome_compact else self._ui_prefs.show_kpi_strip)
             for i in visible_indices:
@@ -1608,13 +1669,23 @@ class MainWindow(QMainWindow):
             visible_indices = (3, 5)
             self.main_toolbar.setVisible(True)
             show_standalone = not self._shell_chrome_compact
+            self._act_btn_import_menu.setVisible(show_standalone)
             self._act_btn_project_library.setVisible(show_standalone)
+            self._act_tb_sep1.setVisible(show_standalone)
+            self._act_btn_save_reviews.setVisible(show_standalone)
+            self._act_btn_recalc.setVisible(show_standalone)
+            self._act_btn_export_menu.setVisible(show_standalone)
+            self._act_spacer_left.setVisible(show_standalone)
             self._act_cb_rate_profile.setVisible(show_standalone)
             self._act_btn_presets.setVisible(show_standalone)
             self._act_btn_theme_menu.setVisible(show_standalone)
             self._act_lbl_cost_scheme.setVisible(True)
             self._act_cb_cost_scheme.setVisible(True)
             self._act_btn_cost_schemes.setVisible(True)
+            self._act_btn_include_all_quote.setVisible(self._shell_chrome_compact)
+            self._act_spacer_cost.setVisible(self._shell_chrome_compact)
+            self._act_btn_quote_export.setVisible(self._shell_chrome_compact)
+            self.bom_quote_panel.set_compact_header_mode(self._shell_chrome_compact)
             self._apply_quote_tab_labels(compact_cost=self._shell_chrome_compact)
             self.kpi_strip.setVisible(False if self._shell_chrome_compact else self._ui_prefs.show_kpi_strip)
             for i in visible_indices:
@@ -1625,9 +1696,7 @@ class MainWindow(QMainWindow):
             for i in range(self.tabs.count()):
                 if i not in visible_indices:
                     self.tabs.setTabVisible(i, False)
-            self.compact_summary_bar.setVisible(
-                self._shell_chrome_compact and self.tabs.currentIndex() != 3
-            )
+            self.compact_summary_bar.setVisible(False)
             self.tabs.tabBar().setVisible(True)
         else:
             self._shell_section = "master"
@@ -1635,6 +1704,9 @@ class MainWindow(QMainWindow):
             self._act_lbl_cost_scheme.setVisible(False)
             self._act_cb_cost_scheme.setVisible(False)
             self._act_btn_cost_schemes.setVisible(False)
+            self._act_btn_include_all_quote.setVisible(False)
+            self._act_spacer_cost.setVisible(False)
+            self._act_btn_quote_export.setVisible(False)
             self.kpi_strip.setVisible(False)
             self.compact_summary_bar.setVisible(False)
             if 2 < self.tabs.count():
@@ -1693,6 +1765,7 @@ class MainWindow(QMainWindow):
         export_icon_fg = fg if self._shell_chrome_compact else white
         self.btn_export_menu.setIcon(make_icon("export", export_icon_fg, disabled_color=dis, size=15))
         self.btn_cost_schemes.setIcon(make_icon("layers", fg, disabled_color=dis, size=15))
+        self.btn_quote_export.setIcon(make_icon("export", white, disabled_color=dis, size=15))
         self.btn_presets.setIcon(make_icon("sliders", fg, disabled_color=dis, size=15))
         self.btn_theme_menu.setIcon(make_icon("palette", fg, disabled_color=dis, size=15))
 
@@ -1701,8 +1774,8 @@ class MainWindow(QMainWindow):
             self.tabs.setTabIcon(idx, make_icon(name, fg, disabled_color=dis, size=15))
 
         # Tab 6 purchased buttons
-        self.btn_add_purchased.setIcon(make_icon("plus", white, disabled_color=dis, size=14))
-        self.btn_del_purchased.setIcon(make_icon("trash", white, disabled_color=dis, size=14))
+        self.btn_add_purchased.setIcon(make_icon("plus", fg, disabled_color=dis, size=14))
+        self.btn_del_purchased.setIcon(make_icon("trash", p.kpi_danger_fg, disabled_color=dis, size=14))
         self.btn_save_purchased.setIcon(make_icon("save", white, disabled_color=dis, size=14))
         self.btn_reset_purchased.setIcon(make_icon("reset", fg, disabled_color=dis, size=14))
 
@@ -2937,6 +3010,12 @@ class MainWindow(QMainWindow):
         self.all_steps_widget.set_result(res)
         self.rate_settings.update_cost_summary(res)
         self.bom_quote_panel.set_result(res)
+        if hasattr(self, "btn_include_all_quote"):
+            excl = res.excluded_part_types
+            self.btn_include_all_quote.setEnabled(True)
+            self.btn_include_all_quote.setText(
+                f"全部计入 (已排除 {excl})" if excl > 0 else "全部计入"
+            )
         self._populate_audit_tab(res)
         self._populate_schedule_tab(res)
         self._populate_purchased_table(res.purchased_items)
@@ -3423,9 +3502,7 @@ class MainWindow(QMainWindow):
             self.set_shell_section(target_sec)
             self.shell_section_requested.emit(target_sec)
         if self._shell_chrome_compact:
-            if self._shell_section == "cost":
-                self.compact_summary_bar.setVisible(tab_index != 3)
-            elif self._shell_section == "process":
+            if self._shell_section == "process":
                 self.compact_summary_bar.setVisible(True)
             else:
                 self.compact_summary_bar.setVisible(False)

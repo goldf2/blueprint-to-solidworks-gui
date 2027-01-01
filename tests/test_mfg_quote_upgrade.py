@@ -2327,13 +2327,26 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertTrue(wb.compact_summary_bar.isHidden())
 
                 panel = wb.bom_quote_panel
-                self.assertEqual(panel.bom_bundle_table.columnCount(), 11)
+                self.assertTrue(panel.action_bar.isHidden())
+                self.assertEqual(panel.bom_bundle_table.columnCount(), 8)
+                self.assertEqual(panel.bom_parts_table.columnCount(), 8)
+                self.assertEqual(panel.waterfall_table.rowCount(), 10)
                 self.assertFalse(panel.bom_bundle_table.showGrid())
                 self.assertEqual(panel.bom_bundle_table.rowCount(), 3)  # 传动, 机座, 模架
+                self.assertTrue(panel.detail_tabs.tabText(0).startswith("组件零件 · "))
+                self.assertEqual(panel.detail_tabs.tabText(1), "商务报价汇总")
+                self.assertEqual(panel.detail_tabs.tabText(2), "成本图表与校验")
+
+                # Tab 5 anti-rainbow buttons & hairline grid
+                self.assertEqual(wb.btn_add_purchased.objectName(), "")
+                self.assertEqual(wb.btn_del_purchased.objectName(), "mutedDangerBtn")
+                self.assertEqual(wb.btn_save_purchased.objectName(), "primaryBtn")
+                self.assertEqual(wb.btn_reset_purchased.objectName(), "")
+                self.assertFalse(wb.purchased_table.showGrid())
 
                 # Component sums match result.self_made_cost
                 bundle_sum = sum(
-                    float(panel.bom_bundle_table.item(r, 9).text().replace(",", ""))
+                    float(panel.bom_bundle_table.item(r, 6).text().replace(",", ""))
                     for r in range(panel.bom_bundle_table.rowCount())
                 )
                 self.assertAlmostEqual(bundle_sum, wb.result.self_made_cost, places=2)
@@ -2410,9 +2423,13 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertIn("cost", emitted_sections)
                 self.assertEqual(wb.tabs.currentIndex(), 3)
 
-                # Include all components restores full quote
-                panel.btn_include_all_components.click()
+                # Include all components via quote toolbar button restores full quote
+                self.assertIn("已排除", wb.btn_include_all_quote.text())
+                self.assertTrue(wb.btn_include_all_quote.isEnabled())
+                wb.btn_include_all_quote.click()
                 self.app.processEvents()
+                self.assertEqual(wb.btn_include_all_quote.text(), "全部计入")
+                self.assertTrue(wb.btn_include_all_quote.isEnabled())
                 self.assertAlmostEqual(wb.result.grand_total_quote, full_quote, places=2)
 
                 # Toggling compact chrome off restores standalone tab labels & toolbar controls (Tab 4 still hidden)
@@ -2423,11 +2440,15 @@ class TestPhase2BCostingSchemes(unittest.TestCase):
                 self.assertTrue(wb._act_btn_project_library.isVisible())
                 self.assertTrue(wb._act_cb_rate_profile.isVisible())
                 self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
+                self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+                self.assertFalse(wb._act_btn_quote_export.isVisible())
+                self.assertFalse(panel.action_bar.isHidden())
                 wb.set_shell_chrome_compact(True)
                 wb.set_shell_section("cost")
                 self.assertEqual(wb.tabs.tabText(3), "1. BOM 组件打包报价")
                 self.assertEqual(wb.tabs.tabText(5), "2. 外购件与标准件")
                 self.assertFalse(wb.tabs.isTabVisible(4))
+                self.assertTrue(panel.action_bar.isHidden())
 
                 # Verify customer quote HTML & Excel contain BOM breakdown and zero fake 日历天
                 q_html, q_xlsx = export_customer_quote(

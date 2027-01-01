@@ -99,7 +99,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped_to_rc5(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.2-rc.5")
+        self.assertEqual(APP_VERSION, "1.3.2-rc.6")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (
@@ -856,7 +856,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                     self.assertFalse(wb.tabs.isTabVisible(idx))
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
 
-                # Ultra-clean compact "process" toolbar: 项目库, 费率方案, presets, theme, AND scheme controls ALL hidden
+                # Ultra-clean compact "process" toolbar: 项目库, 费率方案, presets, theme, AND scheme/quote controls ALL hidden
                 self.assertFalse(wb._act_btn_project_library.isVisible())
                 self.assertFalse(wb._act_cb_rate_profile.isVisible())
                 self.assertFalse(wb._act_btn_presets.isVisible())
@@ -864,6 +864,17 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertFalse(wb._act_lbl_cost_scheme.isVisible())
                 self.assertFalse(wb._act_cb_cost_scheme.isVisible())
                 self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+                self.assertFalse(wb._act_spacer_cost.isVisible())
+                self.assertFalse(wb._act_btn_quote_export.isVisible())
+                self.assertTrue(wb._act_btn_import_menu.isVisible())
+                self.assertTrue(wb._act_btn_save_reviews.isVisible())
+                self.assertTrue(wb._act_btn_recalc.isVisible())
+                self.assertTrue(wb._act_btn_export_menu.isVisible())
+                self.assertFalse(win_a.quote_sync_bar.isHidden())
+                self.assertTrue(win_a.lbl_token_stats.isHidden())
+                self.assertTrue(win_a.lbl_stats.isHidden())
+                self.assertFalse(win_a.lbl_quote_status_unified.isHidden())
 
                 # Sync bar omits redundant project-package prefix in embedded shell mode
                 win_a._refresh_quote_sync_bar()
@@ -885,8 +896,17 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                     self.assertFalse(wb.tabs.isTabVisible(idx))
                 self.assertTrue(wb.kpi_strip.isHidden())
                 self.assertTrue(wb.compact_summary_bar.isHidden())
+                self.assertTrue(wb.bom_quote_panel.action_bar.isHidden())
+                self.assertTrue(win_a.quote_sync_bar.isHidden())
+                self.assertTrue(win_a.lbl_token_stats.isHidden())
+                self.assertTrue(win_a.lbl_stats.isHidden())
+                self.assertFalse(win_a.lbl_quote_status_unified.isHidden())
 
-                # Compact "cost" toolbar shows 报价方案 controls while 项目库 & 费率方案 stay hidden
+                # Compact "cost" toolbar shows ONLY quote controls; process & standalone controls are hidden
+                self.assertFalse(wb._act_btn_import_menu.isVisible())
+                self.assertFalse(wb._act_btn_save_reviews.isVisible())
+                self.assertFalse(wb._act_btn_recalc.isVisible())
+                self.assertFalse(wb._act_btn_export_menu.isVisible())
                 self.assertFalse(wb._act_btn_project_library.isVisible())
                 self.assertFalse(wb._act_cb_rate_profile.isVisible())
                 self.assertFalse(wb._act_btn_presets.isVisible())
@@ -894,17 +914,29 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertTrue(wb._act_lbl_cost_scheme.isVisible())
                 self.assertTrue(wb._act_cb_cost_scheme.isVisible())
                 self.assertTrue(wb._act_btn_cost_schemes.isVisible())
+                self.assertTrue(wb._act_btn_include_all_quote.isVisible())
+                self.assertTrue(wb._act_btn_quote_export.isVisible())
                 self.assertEqual(wb.btn_cost_schemes.text(), "方案管理")
 
-                # Switching to Tab 5 inside "cost" keeps "cost" active and shows compact_summary_bar
+                # Switching to Tab 5 inside "cost" keeps "cost" active and keeps compact_summary_bar hidden
                 wb.tabs.setCurrentIndex(5)
                 self.assertEqual(shell._current_section, "cost")
-                self.assertFalse(wb.compact_summary_bar.isHidden())
-                # Clicking "前往报价" from Tab 5 returns cleanly to Tab 3 and hides compact_summary_bar
-                wb.btn_goto_cost_analysis.click()
+                self.assertTrue(wb.compact_summary_bar.isHidden())
+                # Returning to Tab 3 keeps compact_summary_bar hidden
+                wb.tabs.setCurrentIndex(3)
                 self.assertEqual(shell._current_section, "cost")
                 self.assertEqual(wb.tabs.currentIndex(), 3)
                 self.assertTrue(wb.compact_summary_bar.isHidden())
+
+                # Switching back to "blueprint" restores SW-only status bar counters
+                shell.set_active_section("blueprint")
+                self.assertFalse(win_a.lbl_token_stats.isHidden())
+                self.assertFalse(win_a.lbl_stats.isHidden())
+                self.assertTrue(win_a.lbl_quote_status_unified.isHidden())
+                shell.set_active_section("cost")
+                self.assertTrue(win_a.lbl_token_stats.isHidden())
+                self.assertTrue(win_a.lbl_stats.isHidden())
+                self.assertFalse(win_a.lbl_quote_status_unified.isHidden())
 
                 # Switch to "master" from "cost"
                 shell.set_active_section("master")
@@ -914,25 +946,27 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertFalse(wb._act_lbl_cost_scheme.isVisible())
                 self.assertFalse(wb._act_cb_cost_scheme.isVisible())
                 self.assertFalse(wb._act_btn_cost_schemes.isVisible())
+                self.assertFalse(wb._act_btn_include_all_quote.isVisible())
+                self.assertFalse(wb._act_btn_quote_export.isVisible())
                 self.assertTrue(wb.tabs.tabBar().isHidden())
                 self.assertTrue(wb.statusBar().isHidden())
                 self.assertFalse(shell.lbl_global_scope_badge.isHidden())
                 self.assertEqual(wb.tabs.currentIndex(), 2)
 
-                # Clicking the already-selected project tab via tabBarClicked exits "master" back to "cost"
+                # Clicking the already-selected project tab via tabBarClicked exits "master" back to "cost" (sync bar stays hidden)
                 shell.project_tab_bar.tabBarClicked.emit(shell.project_tab_bar.currentIndex())
                 self.assertEqual(shell._current_section, "cost")
                 self.assertTrue(shell.btn_rail_cost.isChecked())
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
-                self.assertFalse(win_a.quote_sync_bar.isHidden())
+                self.assertTrue(win_a.quote_sync_bar.isHidden())
 
-                # Re-opening the already active package while in "master" exits back to "cost"
+                # Re-opening the already active package while in "master" exits back to "cost" (sync bar stays hidden)
                 shell.set_active_section("master")
                 reused = shell.open_project_tab(str(pkg_a))
                 self.assertIs(reused, win_a)
                 self.assertEqual(shell._current_section, "cost")
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
-                self.assertFalse(win_a.quote_sync_bar.isHidden())
+                self.assertTrue(win_a.quote_sync_bar.isHidden())
 
                 # Switching project tab while in "master" exits "master" back to "cost"
                 shell.set_active_section("master")
@@ -941,13 +975,19 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
                 self.assertEqual(shell._current_section, "cost")
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
 
-                # Switching to "process" -> "master" -> tabBarClicked exits back to "process"
+                # Switching to "process" -> "master" -> tabBarClicked exits back to "process" (sync bar restored visible)
+                active_b = shell.active_window()
+                self.assertIsNotNone(active_b)
+                assert active_b is not None
                 shell.set_active_section("process")
+                self.assertFalse(active_b.quote_sync_bar.isHidden())
                 shell.set_active_section("master")
+                self.assertTrue(active_b.quote_sync_bar.isHidden())
                 shell.project_tab_bar.tabBarClicked.emit(shell.project_tab_bar.currentIndex())
                 self.assertEqual(shell._current_section, "process")
                 self.assertTrue(shell.btn_rail_process.isChecked())
                 self.assertTrue(shell.lbl_global_scope_badge.isHidden())
+                self.assertFalse(active_b.quote_sync_bar.isHidden())
             finally:
                 shell.close()
                 shell.deleteLater()
