@@ -1,2 +1,20 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
+.github/workflows/build-macos.yml text eol=lf
+.github/workflows/release-sw-studio.yml text eol=lf
+.github/workflows/release-quote-studio.yml text eol=lf
+sw_relay/** text eol=lf
+bp2sw/studio_updater.py text eol=lf
+bp2sw/studio_bridge.py text eol=lf
+bp2sw/sw_remote.py text eol=lf
+sw_server/server.py text eol=lf
+sw_server/relay_worker.py text eol=lf
+packaging/studio_bridge.spec text eol=lf
+mfg_quote/updater.py text eol=lf
+mfg_quote/gui/update_dialog.py text eol=lf
+mfg_quote/__main__.py text eol=lf
+quote_app/packaging/*.spec text eol=lf
+tests/test_sw_relay.py text eol=lf
+tests/test_auto_updater.py text eol=lf
+tests/test_quote_studio.py text eol=lf
+
