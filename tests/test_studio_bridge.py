@@ -30,6 +30,7 @@ from bp2sw.studio_bridge import (
     MAX_MEDIA_FILE_BYTES,
     StudioBridgeServer,
     StudioConfig,
+    _move_file_atomic,
     build_app_config,
     default_studio_sw_mode,
 )
@@ -680,6 +681,7 @@ class TestStudioBridge(unittest.TestCase):
             method="POST",
             token=self.token,
             payload={
+                "sw_execution_mode": "remote",
                 "sw_remote_url": sw_url,
                 "sw_remote_token": "e2e-tok",
                 "output_layout": "sidecar",
@@ -767,6 +769,7 @@ class TestStudioBridge(unittest.TestCase):
             method="POST",
             token=self.token,
             payload={
+                "sw_execution_mode": "remote",
                 "sw_remote_url": sw_url,
                 "sw_remote_token": "cent-tok",
                 "output_layout": "centralized",
@@ -861,6 +864,7 @@ class TestStudioBridge(unittest.TestCase):
             method="POST",
             token=self.token,
             payload={
+                "sw_execution_mode": "remote",
                 "sw_remote_url": sw_url,
                 "sw_remote_token": "cent-sym-tok",
                 "output_layout": "centralized",
@@ -1601,6 +1605,100 @@ class TestStudioBridge(unittest.TestCase):
             self.assertEqual(hdrs.get("cache-control"), "no-store")
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             self.assertEqual(body, expected_bytes)
+
+    def test_move_file_atomic_fsyncs_writable_fd_for_readonly_source(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "readonly.bin"
+            dst = Path(td) / "copied.bin"
+            payload = b"atomic-readonly-payload"
+            src.write_bytes(payload)
+            os.chmod(src, 0o444)
+
+            real_open = open
+            real_fsync = os.fsync
+            fd_modes: Dict[int, str] = {}
+            fsync_modes: List[str] = []
+
+            def _tracking_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(file, mode, *args, **kwargs)
+                fd_modes[fh.fileno()] = mode
+                return fh
+
+            def _tracking_fsync(fd: int) -> None:
+                fsync_modes.append(fd_modes.get(fd, ""))
+                real_fsync(fd)
+
+            try:
+                with (
+                    mock.patch("bp2sw.studio_bridge.open", side_effect=_tracking_open, create=True),
+                    mock.patch("bp2sw.studio_bridge.os.fsync", side_effect=_tracking_fsync),
+                ):
+                    result = _move_file_atomic(src, dst)
+                self.assertEqual(result, dst)
+                self.assertEqual(dst.read_bytes(), payload)
+                self.assertEqual(len(fsync_modes), 1)
+                self.assertTrue(
+                    any(ch in fsync_modes[0] for ch in ("w", "a", "+")),
+                    msg=f"os.fsync called on non-writable mode: {fsync_modes!r}",
+                )
+            finally:
+                for p in (src, dst):
+                    if p.exists():
+                        os.chmod(p, 0o644)
+
+    def test_local_file_passes_o_binary_when_present(self) -> None:
+        ws = self.root / "binary_flag_ws"
+        png_file = _make_rect_png(ws / "part.png", size=(16, 16))
+        code, scan_resp = _http_json(
+            self.base_url,
+            "/local/workspace/scan",
+            method="POST",
+            token=self.token,
+            payload={"paths": [str(ws)], "recursive": True},
+        )
+        self.assertEqual(code, 200, msg=scan_resp)
+
+        had_o_binary = hasattr(os, "O_BINARY")
+        if had_o_binary:
+            o_binary_flag = int(getattr(os, "O_BINARY"))
+        else:
+            used_bits = 0
+            for attr in dir(os):
+                if attr.startswith("O_"):
+                    val = getattr(os, attr)
+                    if isinstance(val, int) and val > 0:
+                        used_bits |= val
+            o_binary_flag = 1 << 28
+            while used_bits & o_binary_flag:
+                o_binary_flag <<= 1
+
+        recorded_flags: List[int] = []
+        real_os_open = os.open
+
+        def _tracking_os_open(path_arg: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if os.fspath(path_arg) in {str(png_file), str(png_file.resolve())}:
+                recorded_flags.append(flags)
+            clean_flags = flags if had_o_binary else (flags & ~o_binary_flag)
+            return real_os_open(path_arg, clean_flags, *args, **kwargs)
+
+        query = urllib.parse.urlencode({"path": str(png_file)})
+        req = urllib.request.Request(
+            f"{self.base_url}/local/file?{query}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with (
+            mock.patch.object(os, "O_BINARY", o_binary_flag, create=True),
+            mock.patch("bp2sw.studio_bridge.os.open", side_effect=_tracking_os_open),
+        ):
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                self.assertEqual(int(resp.status), 200)
+                self.assertEqual(resp.read(), png_file.read_bytes())
+
+        self.assertEqual(len(recorded_flags), 1)
+        self.assertTrue(
+            bool(recorded_flags[0] & o_binary_flag),
+            msg=f"Expected O_BINARY bit {hex(o_binary_flag)} in {hex(recorded_flags[0])}",
+        )
 
     def test_studio_bridge_spec_ast_excludes_and_hiddenimports(self) -> None:
         spec_path = REPO_ROOT / "packaging" / "studio_bridge.spec"

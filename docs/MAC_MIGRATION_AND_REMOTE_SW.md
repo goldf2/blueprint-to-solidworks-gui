@@ -160,7 +160,7 @@ bash scripts/build_macos.sh
 ```
 产物位于 `dist/Blueprint2SolidWorksStudio.app`、`dist/Blueprint2SolidWorksStudio-v*-macos-arm64.zip` 以及对应的 `.sha256` 校验文件。
 
-### 5.3 GitHub Actions `macos-14` 云构建
+### 5.3 GitHub Actions `macos-15` 云构建
 仓库已内置 `.github/workflows/build-macos.yml`：
 - **手动触发**：进入 GitHub Actions -> `Build macOS (Apple Silicon)` -> `Run workflow`（可选 `arm64` 或 `x86_64`）。
 - **标签发布**：推送 `v*` 标签后会自动校验 `APP_VERSION`、运行测试、打包 `.app` 并上传到 GitHub Release。

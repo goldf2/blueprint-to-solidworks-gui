@@ -392,7 +392,7 @@ class TestMacOSPackagingArtifacts(unittest.TestCase):
         text = raw.decode("utf-8")
         for token in (
             "workflow_dispatch",
-            "macos-14",
+            "macos-15",
             "bp2sw_macos.spec",
             "--smoke-check",
             "APP_VERSION",

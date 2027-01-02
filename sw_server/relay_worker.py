@@ -108,7 +108,7 @@ def save_relay_session_atomic(data: Dict[str, Any], path: Optional[Path] = None)
     raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
         fd = os.open(str(tmp), flags, 0o600)
         try:
             fh = os.fdopen(fd, "wb")

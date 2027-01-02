@@ -76,4 +76,4 @@ Both specs explicitly exclude `bp2sw`, `sw_server`, `win32com`, `pythoncom`, `py
 
 ## Releases
 
-GitHub Actions workflow `.github/workflows/release-quote-studio.yml` builds and tests macOS (`macos-14`) and Windows (`windows-latest`) on tags matching `quote-studio-v*` or manual `workflow_dispatch`.
+GitHub Actions workflow `.github/workflows/release-quote-studio.yml` builds and tests macOS (`macos-15`) and Windows (`windows-latest`) on tags matching `quote-studio-v*` or manual `workflow_dispatch`.

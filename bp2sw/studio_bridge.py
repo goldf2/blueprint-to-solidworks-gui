@@ -392,9 +392,14 @@ def _move_file_atomic(src: Path, dst: Path, *, forbidden_target: Optional[Path] 
         / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
     )
     try:
-        shutil.copy2(str(src), str(tmp_path))
-        with open(tmp_path, "rb") as fh:
-            os.fsync(fh.fileno())
+        with open(src, "rb") as src_fh, open(tmp_path, "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+        try:
+            shutil.copystat(str(src), str(tmp_path))
+        except OSError:
+            pass
         os.replace(str(tmp_path), str(dst))
     except Exception:
         try:
@@ -624,7 +629,7 @@ def save_studio_config_atomic(config_path: Path, cfg: StudioConfig) -> Path:
     try:
         fd = os.open(
             str(tmp_path),
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
             0o600,
         )
         try:
@@ -899,7 +904,7 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                     resolved, content_type, file_size = self._owner._resolve_allowed_media_file(
                         raw_paths[0]
                     )
-                    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                     fd = os.open(str(resolved), open_flags)
                     try:
                         fh = os.fdopen(fd, "rb")

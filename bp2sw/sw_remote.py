@@ -1802,6 +1802,12 @@ class RemoteSWClient:
                     log_offset = next_off
 
                 job_status = str(st_resp.get("status") or "")
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        self._request_json("POST", f"/api/v1/jobs/{job_id}/cancel", timeout=5.0)
+                    except Exception:
+                        pass
+                    raise RuntimeError("建模任务已被用户取消。")
                 if job_status == "completed":
                     result_meta = st_resp.get("result") or {}
                     break

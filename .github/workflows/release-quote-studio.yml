@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -128,7 +128,7 @@ jobs:
   build-quote-macos-arm64:
     name: build-quote-macos-arm64
     needs: test-quote-studio
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 25
     permissions:
       contents: read

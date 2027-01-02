@@ -591,7 +591,7 @@ class TestSidecarStore(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            (root / "SYMDIR-01").symlink_to(real_sibling)
+            (root / "SYMDIR-01").symlink_to(real_sibling, target_is_directory=True)
             self.assertIsNone(load_sidecar_json(sym_src))
 
     def test_scan_blueprints_with_sidecars_skips_outputs_and_symlinks(self) -> None:

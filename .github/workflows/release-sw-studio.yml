@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -46,6 +46,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: Compile and run core unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           python -m compileall -q main.py bp2sw sw_server sw_relay tests
           python -m unittest tests.test_sidecar_store tests.test_sw_server_and_sidecar tests.test_studio_bridge tests.test_sw_remote tests.test_sw_relay tests.test_auto_updater tests.test_macos_compat
@@ -169,7 +171,7 @@ jobs:
   build-mac-client-arm64:
     name: build-mac-client-arm64
     needs: test-and-verify
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 25
     permissions:
       contents: read
