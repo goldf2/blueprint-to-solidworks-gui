@@ -15,6 +15,7 @@ Antigravity subscription-powered concurrent blueprint recognition backends:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -90,6 +91,73 @@ _MODEL_EFFORT_SUFFIX_RE = re.compile(
     r"(?:-(?:none|low|medium|high|xhigh|max)|\((?:none|low|medium|high|xhigh|max)\))\s*$",
     re.IGNORECASE,
 )
+_AGY_STREAM_STDIN_PROMPT_THRESHOLD: int = 8000
+_AGY_MAX_CMDLINE_CHARS: int = 12000
+
+
+def _should_use_stream_json_stdin(cmd_args_without_prompt: Sequence[str], prompt: str) -> bool:
+    """Return True when passing `prompt` via `-p` risks exceeding OS command-line limits."""
+    if len(prompt) >= _AGY_STREAM_STDIN_PROMPT_THRESHOLD:
+        return True
+    try:
+        cmdline_len = len(subprocess.list2cmdline(list(cmd_args_without_prompt) + ["-p", prompt]))
+    except (TypeError, ValueError):
+        return False
+    return cmdline_len >= _AGY_MAX_CMDLINE_CHARS
+
+
+def _is_cmdline_too_long_oserror(exc: OSError) -> bool:
+    """Return True when `exc` indicates Windows WinError 206 or POSIX E2BIG."""
+    return getattr(exc, "winerror", None) == 206 or getattr(exc, "errno", None) == errno.E2BIG
+
+
+def _build_stream_json_user_input(prompt: str) -> str:
+    """Serialize a prompt as a single-line NDJSON user event for `agy --input-format stream-json`."""
+    return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+
+
+def _extract_stream_json_envelope(stdout_text: str) -> Optional[dict]:
+    """Extract the final result (or error) envelope from `agy --output-format stream-json` NDJSON."""
+    last_result: Optional[dict] = None
+    last_error: Optional[dict] = None
+    for raw_line in (stdout_text or "").split("\n"):
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(ev, dict):
+            continue
+        event_kind = ev.get("event")
+        if event_kind == "result" and isinstance(ev.get("result"), dict):
+            last_result = ev["result"]
+        elif event_kind == "error":
+            last_error = ev
+    if last_result is not None:
+        return last_result
+    if last_error is not None:
+        err_val = last_error.get("error") or last_error.get("message")
+        if not err_val:
+            err_val = json.dumps(last_error, ensure_ascii=False)
+        return {"status": "ERROR", "error": err_val}
+    return None
+
+
+def _has_stream_json_event_line(stdout_text: str) -> bool:
+    """Return True when any NDJSON line parses as a JSON object carrying an `event` key."""
+    for raw_line in (stdout_text or "").split("\n"):
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(ev, dict) and "event" in ev:
+            return True
+    return False
 
 
 def _model_has_effort_suffix(model: str) -> bool:
@@ -972,14 +1040,21 @@ class AntigravityCLIAgent:
         *,
         fallback_duration_sec: float = 0.0,
         model_name: Optional[str] = None,
+        stream_json: bool = False,
     ) -> None:
         text = (stdout_text or "").strip()
         if not text:
             return
-        try:
-            obj = self._parse_json_str(text)
-        except RuntimeError:
-            return
+        obj: Optional[dict] = None
+        if stream_json or '"event"' in text:
+            obj = _extract_stream_json_envelope(text)
+            if obj is None and stream_json and _has_stream_json_event_line(text):
+                return
+        if obj is None:
+            try:
+                obj = self._parse_json_str(text)
+            except RuntimeError:
+                return
         if isinstance(obj, dict) and (isinstance(obj.get("usage"), dict) or obj.get("duration_seconds")):
             self._record_usage(
                 self._extract_agy_usage(
@@ -996,11 +1071,18 @@ class AntigravityCLIAgent:
         fallback_duration_sec: float = 0.0,
         model_name: Optional[str] = None,
         record_on_error: bool = False,
+        stream_json: bool = False,
     ) -> Tuple[dict, TokenUsageStats]:
         text = stdout_text.strip()
         if not text:
             raise RuntimeError("agy CLI 未返回任何输出。")
-        obj = self._parse_json_str(text)
+        obj: Optional[dict] = None
+        if stream_json or '"event"' in text:
+            obj = _extract_stream_json_envelope(text)
+            if obj is None and stream_json and _has_stream_json_event_line(text):
+                raise RuntimeError("agy CLI stream-json 未返回最终 result 事件")
+        if obj is None:
+            obj = self._parse_json_str(text)
         call_usage = self._extract_agy_usage(
             obj,
             fallback_duration_sec=fallback_duration_sec,
@@ -1086,6 +1168,83 @@ class AntigravityCLIAgent:
                     AntigravityCLIAgent._last_spawn_monotonic = prev_slot
             raise RuntimeError("任务已被用户取消。")
 
+    def _communicate_agy_proc(
+        self,
+        proc: subprocess.Popen,
+        *,
+        stdin_payload: Optional[str],
+        timeout_s: float,
+        cancel_event: Optional[threading.Event],
+        use_stream_stdin: bool,
+    ) -> Tuple[str, str, float, bool]:
+        """Run `proc.communicate` with cancellation and stream-stdin write-deadline watchdog."""
+        stop_watch = threading.Event()
+        timed_out = threading.Event()
+        watch_thread: Optional[threading.Thread] = None
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+        if cancel_event is not None or use_stream_stdin:
+            def _watch_cancel() -> None:
+                while not stop_watch.wait(0.05):
+                    if cancel_event is not None and cancel_event.is_set():
+                        _kill_process_tree(proc)
+                        return
+                    if use_stream_stdin and time.monotonic() >= deadline:
+                        poll_fn = getattr(proc, "poll", None)
+                        if callable(poll_fn) and isinstance(poll_fn(), int):
+                            return
+                        timed_out.set()
+                        _kill_process_tree(proc)
+                        return
+
+            watch_thread = threading.Thread(
+                target=_watch_cancel,
+                name="AgyCancelWatch",
+                daemon=True,
+            )
+            watch_thread.start()
+
+        def _reap_and_close_pipes() -> None:
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+
+        t0 = time.monotonic()
+        try:
+            if use_stream_stdin:
+                stdout_s, stderr_s = proc.communicate(input=stdin_payload, timeout=timeout_s)
+            else:
+                stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+        except OSError:
+            if self._is_cancelled(cancel_event):
+                _reap_and_close_pipes()
+                raise RuntimeError("任务已被用户取消。")
+            if timed_out.is_set():
+                _reap_and_close_pipes()
+                raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+            raise
+        finally:
+            stop_watch.set()
+            if watch_thread is not None:
+                watch_thread.join(timeout=0.5)
+
+        return stdout_s, stderr_s, time.monotonic() - t0, timed_out.is_set()
+
     def _run_agy(
         self,
         prompt: str,
@@ -1107,10 +1266,7 @@ class AntigravityCLIAgent:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
 
-        cmd = [
-            exe,
-            "-p", prompt,
-            "--output-format", "json",
+        common_flags: List[str] = [
             "--json-schema", str(schema_path),
             "--disable-slash-commands",
         ]
@@ -1121,10 +1277,10 @@ class AntigravityCLIAgent:
         if is_auto_model(effective_model):
             effective_model = DEFAULT_AGY_MODEL
         if effective_model:
-            cmd.extend(["--model", effective_model])
+            common_flags.extend(["--model", effective_model])
         effort = (self.cfg.agy_effort or "").strip().lower()
         if effort in _VALID_AGY_EFFORTS and not _model_has_effort_suffix(effective_model):
-            cmd.extend(["--effort", effort])
+            common_flags.extend(["--effort", effort])
         if agent_name and agent_name.strip():
             cleaned_agent = agent_name.strip()
             resolved_agent = self._resolve_agent_name(cleaned_agent)
@@ -1145,14 +1301,19 @@ class AntigravityCLIAgent:
                     if progress_cb:
                         progress_cb(f"未检测到脚本智能体 {cleaned_agent}，回退只读智能体 {resolved_agent}...")
             if resolved_agent:
-                cmd.extend(["--agent", resolved_agent])
+                common_flags.extend(["--agent", resolved_agent])
                 if progress_cb and not used_fallback:
                     progress_cb(f"调用智能体 {resolved_agent} 执行中...")
             elif progress_cb:
                 progress_cb(f"未检测到智能体 {cleaned_agent}，回退默认引擎...")
         for d in add_dirs:
             if d and os.path.isdir(d):
-                cmd.extend(["--add-dir", d])
+                common_flags.extend(["--add-dir", d])
+
+        use_stream_stdin = _should_use_stream_json_stdin(
+            [exe, "--output-format", "json", *common_flags],
+            prompt,
+        )
 
         timeout_s = max(
             240,
@@ -1165,31 +1326,74 @@ class AntigravityCLIAgent:
         backoff_delays: Tuple[float, ...] = (1.5, 3.5)
         timeout_retries = 0
         attempt = 0
+        skip_spawn_slot = False
 
         initial_agy_env = self._build_agy_env()
         agy_env = initial_agy_env
         while True:
             try:
-                self._wait_for_spawn_slot(cancel_event=cancel_event)
+                if skip_spawn_slot:
+                    skip_spawn_slot = False
+                    if self._is_cancelled(cancel_event):
+                        raise RuntimeError("任务已被用户取消。")
+                else:
+                    self._wait_for_spawn_slot(cancel_event=cancel_event)
+
+                if use_stream_stdin:
+                    cmd = [
+                        exe,
+                        "--input-format", "stream-json",
+                        "--output-format", "stream-json",
+                        *common_flags,
+                    ]
+                    stdin_payload: Optional[str] = _build_stream_json_user_input(prompt)
+                else:
+                    cmd = [
+                        exe,
+                        "-p", prompt,
+                        "--output-format", "json",
+                        *common_flags,
+                    ]
+                    stdin_payload = None
+
                 cancelled_after_spawn = False
+                cmdline_fallback = False
                 with self._proc_lock:
                     if self._is_cancelled(cancel_event):
                         raise RuntimeError("任务已被用户取消。")
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=cwd,
-                        env=agy_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    if self._is_cancelled(cancel_event):
-                        cancelled_after_spawn = True
-                    else:
-                        self._register_proc_locked(proc, cancel_event)
+                    try:
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=cwd,
+                            env=agy_env,
+                            stdin=subprocess.PIPE if use_stream_stdin else None,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except OSError as os_exc:
+                        if (not use_stream_stdin) and _is_cmdline_too_long_oserror(os_exc):
+                            use_stream_stdin = True
+                            cmdline_fallback = True
+                            skip_spawn_slot = True
+                            logger.info(
+                                "Prompt command line too long (%s); switching to agy stream-json stdin.",
+                                os_exc,
+                            )
+                        else:
+                            raise
+                    if not cmdline_fallback:
+                        if self._is_cancelled(cancel_event):
+                            cancelled_after_spawn = True
+                        else:
+                            self._register_proc_locked(proc, cancel_event)
+                if cmdline_fallback:
+                    if progress_cb:
+                        progress_cb("提示词较长，自动切换 stdin 流式模式执行...")
+                    continue
                 if cancelled_after_spawn:
                     _kill_process_tree(proc)
                     try:
@@ -1197,53 +1401,34 @@ class AntigravityCLIAgent:
                     except (subprocess.TimeoutExpired, OSError):
                         pass
                     raise RuntimeError("任务已被用户取消。")
-                stop_watch = threading.Event()
-                watch_thread: Optional[threading.Thread] = None
-                if cancel_event is not None:
-                    def _watch_cancel() -> None:
-                        while not stop_watch.wait(0.05):
-                            if cancel_event.is_set():
-                                _kill_process_tree(proc)
-                                return
-
-                    watch_thread = threading.Thread(
-                        target=_watch_cancel,
-                        name="AgyCancelWatch",
-                        daemon=True,
-                    )
-                    watch_thread.start()
-
-                t0 = time.monotonic()
                 try:
-                    stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    _kill_process_tree(proc)
-                    try:
-                        proc.communicate(timeout=2)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
-                    raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+                    stdout_s, stderr_s, elapsed_s, timed_out_flag = self._communicate_agy_proc(
+                        proc,
+                        stdin_payload=stdin_payload,
+                        timeout_s=timeout_s,
+                        cancel_event=cancel_event,
+                        use_stream_stdin=use_stream_stdin,
+                    )
                 finally:
-                    stop_watch.set()
-                    if watch_thread is not None:
-                        watch_thread.join(timeout=0.5)
                     with self._proc_lock:
                         self._unregister_proc_locked(proc, cancel_event)
-
-                elapsed_s = time.monotonic() - t0
                 model_label = effective_model or "antigravity_cli"
                 if self._is_cancelled(cancel_event):
                     self._try_record_usage_from_stdout(
                         stdout_s,
                         fallback_duration_sec=elapsed_s,
                         model_name=model_label,
+                        stream_json=use_stream_stdin,
                     )
                     raise RuntimeError("任务已被用户取消。")
+                if timed_out_flag:
+                    raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
                 if proc.returncode != 0:
                     self._try_record_usage_from_stdout(
                         stdout_s,
                         fallback_duration_sec=elapsed_s,
                         model_name=model_label,
+                        stream_json=use_stream_stdin,
                     )
                     raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
                 payload, call_usage = self._extract_json_and_usage_from_cli_stdout(
@@ -1251,6 +1436,7 @@ class AntigravityCLIAgent:
                     fallback_duration_sec=elapsed_s,
                     model_name=model_label,
                     record_on_error=True,
+                    stream_json=use_stream_stdin,
                 )
                 self._record_usage(call_usage)
                 return payload
