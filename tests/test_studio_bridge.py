@@ -853,7 +853,7 @@ class TestStudioBridge(unittest.TestCase):
         real_target = self.root / "symlink_target"
         real_target.mkdir()
         sym_central = self.root / "sym_central_out"
-        sym_central.symlink_to(real_target)
+        sym_central.symlink_to(real_target, target_is_directory=True)
 
         _http_json(
             self.base_url,
@@ -899,7 +899,7 @@ class TestStudioBridge(unittest.TestCase):
         # Case 2: parts subdir inside central_root is a symlink -> must fail closed without writing to target
         real_cent = self.root / "real_central_out"
         real_cent.mkdir()
-        (real_cent / "parts").symlink_to(real_target)
+        (real_cent / "parts").symlink_to(real_target, target_is_directory=True)
         with mock.patch("bp2sw.studio_bridge._default_centralized_output_dir", return_value=real_cent):
             code2, bsub2 = _http_json(
                 self.base_url,
@@ -1496,7 +1496,7 @@ class TestStudioBridge(unittest.TestCase):
         outside_dir = self.root / "outside_dir"
         outside_dir_png = _make_rect_png(outside_dir / "hidden.png", size=(16, 16))
         link_dir = ws / "link_dir"
-        link_dir.symlink_to(outside_dir)
+        link_dir.symlink_to(outside_dir, target_is_directory=True)
 
         def _fetch(
             raw_path: Optional[str],

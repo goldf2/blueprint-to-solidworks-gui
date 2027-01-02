@@ -47,8 +47,8 @@ jobs:
 
       - name: Compile and run core unit tests
         run: |
-          python -m compileall -q main.py bp2sw sw_server tests
-          python -m unittest tests.test_sidecar_store tests.test_sw_server_and_sidecar tests.test_studio_bridge tests.test_sw_remote tests.test_macos_compat
+          python -m compileall -q main.py bp2sw sw_server sw_relay tests
+          python -m unittest tests.test_sidecar_store tests.test_sw_server_and_sidecar tests.test_studio_bridge tests.test_sw_remote tests.test_sw_relay tests.test_auto_updater tests.test_macos_compat
 
       - name: Check zero emojis and script line endings
         shell: python
@@ -68,9 +68,10 @@ jobs:
           roots = [
               pathlib.Path("win_client"),
               pathlib.Path("mac_client"),
+              pathlib.Path("sw_relay"),
               pathlib.Path(".github/workflows/release-sw-studio.yml"),
           ]
-          exts = {".rs", ".ts", ".tsx", ".css", ".html", ".json", ".yml", ".ps1", ".sh", ".md", ".swift"}
+          exts = {".rs", ".ts", ".tsx", ".css", ".html", ".json", ".yml", ".ps1", ".sh", ".md", ".swift", ".py"}
           skip_dirs = {"node_modules", "dist", "target", ".build", ".git", "icons"}
           errors = []
           for root in roots:
