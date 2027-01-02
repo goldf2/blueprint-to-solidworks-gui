@@ -1258,6 +1258,18 @@ class MainWindow(QMainWindow):
         act_redraw_batch.triggered.connect(self._run_batch_redraw_only)
         m_task.addAction(act_redraw_batch)
 
+        self.act_task_patch_rework_failed = QAction("局部返工：质检未通过零件", self)
+        self.act_task_patch_rework_failed.triggered.connect(
+            lambda _c=False: self._run_batch_patch_rework(mode="qa_failed")
+        )
+        m_task.addAction(self.act_task_patch_rework_failed)
+
+        self.act_task_full_rework_failed = QAction("全局返工：质检未通过零件", self)
+        self.act_task_full_rework_failed.triggered.connect(
+            lambda _c=False: self._run_batch_full_rework(mode="qa_failed")
+        )
+        m_task.addAction(self.act_task_full_rework_failed)
+
         self.act_task_qa_rework_only = QAction("视觉质检：仅复检返工零件", self)
         self.act_task_qa_rework_only.triggered.connect(lambda _c=False: self._run_rework_only_qa(mode="auto"))
         m_task.addAction(self.act_task_qa_rework_only)
@@ -1404,18 +1416,18 @@ class MainWindow(QMainWindow):
         self.main_toolbar = tb
 
         # Group 1 — Navigation, Wizard & Import
-        self.btn_toggle_project_panel = QPushButton("面板", tb)
+        self.btn_toggle_project_panel = QPushButton("", tb)
         self.btn_toggle_project_panel.setCheckable(True)
         self.btn_toggle_project_panel.setChecked(self.cfg.show_project_panel)
-        self.btn_toggle_project_panel.setIconSize(QSize(14, 14))
-        self.btn_toggle_project_panel.setFixedHeight(32)
+        self.btn_toggle_project_panel.setIconSize(QSize(15, 15))
+        self.btn_toggle_project_panel.setFixedSize(30, 32)
         self.btn_toggle_project_panel.setToolTip("显示 / 隐藏左侧项目导航面板 (Ctrl+B)")
         self.btn_toggle_project_panel.toggled.connect(self._set_project_panel_visible)
         tb.addWidget(self.btn_toggle_project_panel)
 
-        self.btn_workspace_wizard = QPushButton("向导", tb)
-        self.btn_workspace_wizard.setIconSize(QSize(14, 14))
-        self.btn_workspace_wizard.setFixedHeight(32)
+        self.btn_workspace_wizard = QPushButton("", tb)
+        self.btn_workspace_wizard.setIconSize(QSize(15, 15))
+        self.btn_workspace_wizard.setFixedSize(30, 32)
         self.btn_workspace_wizard.setToolTip("打开工作区与导入向导：选择项目包模式或临时目录模式")
         self.btn_workspace_wizard.clicked.connect(self.open_workspace_wizard)
         tb.addWidget(self.btn_workspace_wizard)
@@ -1476,9 +1488,9 @@ class MainWindow(QMainWindow):
         self.btn_project_menu.setFixedHeight(32)
         tb.addWidget(self.btn_project_menu)
 
-        self.btn_file_manager = QPushButton("文件", tb)
-        self.btn_file_manager.setIconSize(QSize(14, 14))
-        self.btn_file_manager.setFixedHeight(32)
+        self.btn_file_manager = QPushButton("", tb)
+        self.btn_file_manager.setIconSize(QSize(15, 15))
+        self.btn_file_manager.setFixedSize(30, 32)
         self.btn_file_manager.setToolTip("打开项目文件/目录同步管理与回收站 (99_回收站_Trash)")
         self.btn_file_manager.clicked.connect(lambda: self._open_file_manager_dialog(initial_tab=0))
         tb.addWidget(self.btn_file_manager)
@@ -1502,10 +1514,41 @@ class MainWindow(QMainWindow):
         self.btn_sw_batch.clicked.connect(self._run_batch_sw)
         tb.addWidget(self.btn_sw_batch)
 
-        self.btn_redrw_batch = QPushButton("重出图 (0)", tb)
+        self.redrw_batch_menu = QMenu(tb)
+        self.redrw_batch_menu.aboutToShow.connect(self._refresh_redrw_batch_menu_counts)
+        self.act_redrw_only = self.redrw_batch_menu.addAction(
+            "仅重出 2D 工程图（复用3D·0 Token）",
+            self._run_batch_redraw_only,
+        )
+        self.redrw_batch_menu.addSeparator()
+        self.act_redrw_patch_qa_failed = self.redrw_batch_menu.addAction(
+            "局部返工：质检未通过零件 (0)",
+            lambda _c=False: self._run_batch_patch_rework(mode="qa_failed"),
+        )
+        self.act_redrw_patch_checked = self.redrw_batch_menu.addAction(
+            "局部返工：已勾选可补修零件 (0)",
+            lambda _c=False: self._run_batch_patch_rework(mode="checked"),
+        )
+        self.redrw_batch_menu.addSeparator()
+        self.act_redrw_full_qa_failed = self.redrw_batch_menu.addAction(
+            "全局返工：质检未通过零件 (0)",
+            lambda _c=False: self._run_batch_full_rework(mode="qa_failed"),
+        )
+        self.act_redrw_full_checked = self.redrw_batch_menu.addAction(
+            "全局返工：已勾选任务 (0)",
+            lambda _c=False: self._run_batch_full_rework(mode="checked"),
+        )
+
+        self.btn_redrw_batch = QToolButton(tb)
+        self.btn_redrw_batch.setText("重出图 (0)")
+        self.btn_redrw_batch.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_redrw_batch.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_redrw_batch.setIconSize(QSize(14, 14))
         self.btn_redrw_batch.setFixedHeight(32)
-        self.btn_redrw_batch.setToolTip("复用硬盘已有 .SLDPRT 用新版引擎重新生成工程图与 PDF（0 Token，支持并发与远程 SW）")
+        self.btn_redrw_batch.setMenu(self.redrw_batch_menu)
+        self.btn_redrw_batch.setToolTip(
+            "复用硬盘已有 .SLDPRT 仅重出 2D 工程图（0 Token）；下拉可按质检未通过或已勾选任务执行局部返工 / 全局返工"
+        )
         self.btn_redrw_batch.clicked.connect(self._run_batch_redraw_only)
         tb.addWidget(self.btn_redrw_batch)
 
@@ -1555,7 +1598,7 @@ class MainWindow(QMainWindow):
         self.cb_engine_bar.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_engine_bar.setMinimumContentsLength(0)
         self.cb_engine_bar.setFixedHeight(32)
-        self.cb_engine_bar.setFixedWidth(120)
+        self.cb_engine_bar.setFixedWidth(116)
         self._engine_keys = list(AI_ENGINES.keys())
         for idx, k in enumerate(self._engine_keys):
             self.cb_engine_bar.addItem(ENGINE_SHORT_LABELS.get(k, k), k)
@@ -1566,9 +1609,9 @@ class MainWindow(QMainWindow):
         self.cb_engine_bar.currentIndexChanged.connect(self._on_engine_switched)
         tb.addWidget(self.cb_engine_bar)
 
-        self.btn_settings = QPushButton("设置", tb)
-        self.btn_settings.setIconSize(QSize(14, 14))
-        self.btn_settings.setFixedHeight(32)
+        self.btn_settings = QPushButton("", tb)
+        self.btn_settings.setIconSize(QSize(15, 15))
+        self.btn_settings.setFixedSize(30, 32)
         self.btn_settings.setToolTip("打开系统设置 (Ctrl+,)")
         self.btn_settings.clicked.connect(lambda: self._open_settings(tab_index=0))
         tb.addWidget(self.btn_settings)
@@ -2493,7 +2536,7 @@ class MainWindow(QMainWindow):
         stage_specs = (
             ("ai", "btn_analyze_batch", "当前运行中：AI 并发识图", "当前未运行（队列空闲，不会自动执行识图）"),
             ("sw", "btn_sw_batch", "当前运行中：SolidWorks 建模与出图", "当前未运行（队列空闲，不会自动执行 SW 建模）"),
-            ("redrw", "btn_redrw_batch", "当前运行中：仅重出 2D 工程图", "当前未运行（队列空闲，不会自动执行重出图）"),
+            ("redrw", "btn_redrw_batch", "当前运行中：仅重出 2D 工程图（下拉可执行局部返工 / 全局返工）", "当前未运行（队列空闲，不会自动执行重出图）；下拉可按质检未通过或已勾选任务执行局部返工 / 全局返工"),
             ("qa", "btn_qa_batch", "当前运行中：视觉质检", "当前未运行（队列空闲，不会自动执行视觉质检）"),
         )
         for key, attr, active_tip, idle_tip in stage_specs:
@@ -9147,6 +9190,313 @@ class MainWindow(QMainWindow):
             return set(self.sw_worker.active_build_task_ids())
         return set()
 
+    def _queued_and_active_sw_task_ids(self) -> Set[str]:
+        ids = self._active_sw_task_ids()
+        if callable(getattr(self.sw_worker, "list_queue_snapshot", None)):
+            try:
+                for row in self.sw_worker.list_queue_snapshot():
+                    state = str(row.get("state") or "")
+                    if state in ("running", "queued"):
+                        tid = str(row.get("task_id") or "")
+                        if tid:
+                            ids.add(tid)
+            except Exception as exc:
+                logger.debug("Failed reading SW queue snapshot for rework busy check: %s", exc)
+        return ids
+
+    def _is_task_busy_for_rework(self, t: TaskRecord, busy_sw_ids: Optional[Set[str]] = None) -> bool:
+        """Return True when a task is actively running, queued, or pending rebuild/rework."""
+        sw_ids = self._queued_and_active_sw_task_ids() if busy_sw_ids is None else busy_sw_ids
+        return (
+            self._is_task_active(t)
+            or (t.task_id in self._active_rework_kinds)
+            or (t.task_id in self._qa_repair_pending_build)
+            or (t.task_id in sw_ids)
+            or self._run_queue.is_active("ai", t.task_id)
+            or self._run_queue.is_pending("ai", t.task_id)
+            or self._run_queue.is_active("qa", t.task_id)
+            or self._run_queue.is_pending("qa", t.task_id)
+        )
+
+    def _stubborn_escalation_note(self, tasks: Sequence[TaskRecord]) -> str:
+        if not bool(getattr(self.cfg, "auto_escalate_stubborn_rework", True)):
+            return ""
+        n_stubborn = sum(
+            1
+            for t in tasks
+            if max(0, int(t.rework_fail_count or 0)) >= 1
+            or max(0, int(t.qa_repair_round or 0)) >= 2
+        )
+        if n_stubborn <= 0:
+            return ""
+        return f"\n（其中 {n_stubborn} 项顽固件将自动单件升档至高配模型，其余零件保持原配置）"
+
+    def _collect_patch_rework_buckets(
+        self, mode: str = "qa_failed"
+    ) -> Tuple[List[TaskRecord], List[TaskRecord], List[TaskRecord]]:
+        """Collect incremental patch rework tasks as (patch_ready, fallback_only, busy)."""
+        busy_sw_ids = self._queued_and_active_sw_task_ids()
+        if mode == "qa_failed":
+            pool = [
+                t
+                for t in self.tasks
+                if t.get_spec() is not None
+                and not is_task_non_part(t)
+                and is_qa_failed(t.qa_status)
+            ]
+        else:
+            pool = [
+                t
+                for t in self._get_checked_tasks()
+                if t.get_spec() is not None and not is_task_non_part(t)
+            ]
+        patch_ready: List[TaskRecord] = []
+        fallback_only: List[TaskRecord] = []
+        busy: List[TaskRecord] = []
+        for t in pool:
+            if self._is_task_busy_for_rework(t, busy_sw_ids):
+                busy.append(t)
+            elif can_use_incremental_patch(t, parse_task_qa_issues(t), force_incremental=True)[0]:
+                patch_ready.append(t)
+            elif mode == "qa_failed" or is_qa_failed(t.qa_status):
+                fallback_only.append(t)
+        return patch_ready, fallback_only, busy
+
+    def _collect_full_rework_buckets(
+        self, mode: str = "qa_failed"
+    ) -> Tuple[List[TaskRecord], List[TaskRecord], List[TaskRecord]]:
+        """Collect full rework tasks as (qa_failed_ready, other_ready, busy)."""
+        busy_sw_ids = self._queued_and_active_sw_task_ids()
+        if mode == "qa_failed":
+            pool = [
+                t
+                for t in self.tasks
+                if t.get_spec() is not None
+                and not is_task_non_part(t)
+                and is_qa_failed(t.qa_status)
+            ]
+        else:
+            pool = [
+                t
+                for t in self._get_checked_tasks()
+                if t.get_spec() is not None and not is_task_non_part(t)
+            ]
+        qa_failed_ready: List[TaskRecord] = []
+        other_ready: List[TaskRecord] = []
+        busy: List[TaskRecord] = []
+        for t in pool:
+            if self._is_task_busy_for_rework(t, busy_sw_ids):
+                busy.append(t)
+            elif is_qa_failed(t.qa_status):
+                qa_failed_ready.append(t)
+            else:
+                other_ready.append(t)
+        return qa_failed_ready, other_ready, busy
+
+    def _refresh_redrw_batch_menu_counts(self) -> None:
+        patch_failed, _fb_f, _busy_pf = self._collect_patch_rework_buckets("qa_failed")
+        patch_checked, _fb_c, _busy_pc = self._collect_patch_rework_buckets("checked")
+        full_failed, _other_f, _busy_ff = self._collect_full_rework_buckets("qa_failed")
+        full_c_failed, full_c_other, _busy_fc = self._collect_full_rework_buckets("checked")
+        if hasattr(self, "act_redrw_patch_qa_failed"):
+            self.act_redrw_patch_qa_failed.setText(f"局部返工：质检未通过零件 ({len(patch_failed)})")
+        if hasattr(self, "act_redrw_patch_checked"):
+            self.act_redrw_patch_checked.setText(f"局部返工：已勾选可补修零件 ({len(patch_checked)})")
+        if hasattr(self, "act_redrw_full_qa_failed"):
+            self.act_redrw_full_qa_failed.setText(f"全局返工：质检未通过零件 ({len(full_failed)})")
+        if hasattr(self, "act_redrw_full_checked"):
+            self.act_redrw_full_checked.setText(
+                f"全局返工：已勾选任务 ({len(full_c_failed) + len(full_c_other)})"
+            )
+
+    def _run_batch_patch_rework(self, mode: str = "qa_failed") -> None:
+        if self.cfg.ai_engine == "antigravity_bridge":
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前为【Antigravity 桥接协作】模式，请先切换为【Antigravity 自动并发】、【Gemini API】、【OpenAI / GPT 兼容 API】或【Codex CLI】以执行局部增量补修。",
+            )
+            return
+        patch_ready, fallback_only, busy = self._collect_patch_rework_buckets(mode)
+        busy_note = f"\n（另有 {len(busy)} 项正在执行或排队中，已自动跳过）" if busy else ""
+        if not patch_ready:
+            if fallback_only:
+                scope_prefix = "已勾选的" if mode == "checked" else "当前"
+                ans = QMessageBox.question(
+                    self,
+                    "局部返工不可用",
+                    f"{scope_prefix} {len(fallback_only)} 项质检未通过零件不满足局部增量补修条件（缺少现有 SolidWorks 脚本，且非带已有 .SLDPRT 的纯 2D 漏标）。"
+                    f"是否改用【全局返工】重建这 {len(fallback_only)} 项？"
+                    f"{busy_note}{self._stubborn_escalation_note(fallback_only)}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._rework_tasks(fallback_only)
+                return
+            if busy:
+                QMessageBox.information(
+                    self,
+                    "提示",
+                    f"符合条件的 {len(busy)} 项零件当前正在执行或排队中，请等待完成。",
+                )
+                return
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前没有满足局部返工条件的零件（需已有规格 JSON、非零件图跳过，且具备现有 SolidWorks 脚本，或存在可定位的纯 2D 漏标缺陷及已有 .SLDPRT）。",
+            )
+            return
+        if patch_ready and fallback_only:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("局部返工确认")
+            if mode == "checked":
+                lead_text = (
+                    f"已勾选 {len(patch_ready) + len(fallback_only)} 项可处理零件，"
+                    f"其中 {len(patch_ready)} 项可局部增量补修，{len(fallback_only)} 项质检未通过但需回退全量返工。"
+                )
+            else:
+                lead_text = (
+                    f"共发现 {len(patch_ready) + len(fallback_only)} 项质检未通过零件，"
+                    f"其中 {len(patch_ready)} 项可局部增量补修，{len(fallback_only)} 项需回退全量返工。"
+                )
+            box.setText(
+                f"{lead_text}{busy_note}{self._stubborn_escalation_note(patch_ready + fallback_only)}"
+            )
+            btn_patch_only = box.addButton(
+                f"仅局部返工可补修项 ({len(patch_ready)})",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            btn_all = box.addButton(
+                f"全部返工（含 {len(fallback_only)} 项回退全量）",
+                QMessageBox.ButtonRole.DestructiveRole,
+            )
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_patch_only)
+            box.setEscapeButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_patch_only:
+                self._patch_rework_tasks(patch_ready, force_incremental=True)
+            elif clicked == btn_all:
+                self._patch_rework_tasks(patch_ready + fallback_only, force_incremental=True)
+            return
+        if len(patch_ready) > 1:
+            ans = QMessageBox.question(
+                self,
+                "局部返工确认",
+                f"确定对 {len(patch_ready)} 项零件执行局部增量补修吗？"
+                f"{busy_note}{self._stubborn_escalation_note(patch_ready)}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._patch_rework_tasks(patch_ready, force_incremental=True)
+
+    def _run_batch_full_rework(self, mode: str = "qa_failed") -> None:
+        if self.cfg.ai_engine == "antigravity_bridge":
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前为【Antigravity 桥接协作】模式，请先切换为【Antigravity 自动并发】、【Gemini API】、【OpenAI / GPT 兼容 API】或【Codex CLI】以执行自动返工修正。",
+            )
+            return
+        qa_failed_ready, other_ready, busy = self._collect_full_rework_buckets(mode)
+        busy_note = f"\n（另有 {len(busy)} 项正在执行或排队中，已自动跳过）" if busy else ""
+        if mode == "qa_failed":
+            if not qa_failed_ready:
+                if busy:
+                    QMessageBox.information(
+                        self,
+                        "提示",
+                        f"质检未通过的 {len(busy)} 项零件当前正在执行或排队中，请等待完成。",
+                    )
+                else:
+                    QMessageBox.information(self, "提示", "当前没有质检未通过的可返工零件。")
+                return
+            if len(qa_failed_ready) > 1:
+                ans = QMessageBox.question(
+                    self,
+                    "全局返工确认",
+                    f"确定对 {len(qa_failed_ready)} 项质检未通过零件执行全局返工重建吗？"
+                    f"{busy_note}{self._stubborn_escalation_note(qa_failed_ready)}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+            self._rework_tasks(qa_failed_ready)
+            return
+
+        all_ready = qa_failed_ready + other_ready
+        if not all_ready:
+            if busy:
+                QMessageBox.information(
+                    self,
+                    "提示",
+                    f"已勾选的 {len(busy)} 项可返工零件当前正在执行或排队中，请等待完成。",
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "提示",
+                    "已勾选中没有可执行全局返工的零件（需已有规格 JSON 且跳过非零件图）。",
+                )
+            return
+        if qa_failed_ready and other_ready:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("全局返工确认")
+            box.setText(
+                f"已勾选 {len(all_ready)} 项可返工零件，其中 {len(qa_failed_ready)} 项质检未通过，"
+                f"{len(other_ready)} 项为已通过或未质检状态。"
+                f"{busy_note}{self._stubborn_escalation_note(all_ready)}"
+            )
+            btn_failed = box.addButton(
+                f"仅全局返工质检未通过项 ({len(qa_failed_ready)})",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            btn_all = box.addButton(
+                f"全部全局返工 ({len(all_ready)})",
+                QMessageBox.ButtonRole.DestructiveRole,
+            )
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_failed)
+            box.setEscapeButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_failed:
+                self._rework_tasks(qa_failed_ready)
+            elif clicked == btn_all:
+                self._rework_tasks(all_ready)
+            return
+        if other_ready and not qa_failed_ready:
+            ans = QMessageBox.question(
+                self,
+                "全局返工确认",
+                f"已勾选的 {len(other_ready)} 项零件均非【质检未通过】状态，确定全部执行全局返工重建吗？"
+                f"{busy_note}{self._stubborn_escalation_note(other_ready)}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._rework_tasks(other_ready)
+            return
+        if len(qa_failed_ready) > 1:
+            ans = QMessageBox.question(
+                self,
+                "全局返工确认",
+                f"确定对 {len(qa_failed_ready)} 项质检未通过零件执行全局返工重建吗？"
+                f"{busy_note}{self._stubborn_escalation_note(qa_failed_ready)}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._rework_tasks(qa_failed_ready)
+
     def _is_task_busy_for_qa(self, t: TaskRecord, active_sw_ids: Optional[Set[str]] = None) -> bool:
         """Return True when a task is actively running, queued, or mid-rework so its preview may be stale."""
         sw_ids = self._active_sw_task_ids() if active_sw_ids is None else active_sw_ids
@@ -9629,9 +9979,7 @@ class MainWindow(QMainWindow):
         if not self._ensure_sw_mode_ready_for_build():
             return
 
-        active_sw_ids: Set[str] = set()
-        if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
-            active_sw_ids = set(self.sw_worker.active_build_task_ids())
+        busy_sw_ids = self._queued_and_active_sw_task_ids()
 
         try:
             enq_params = inspect.signature(self.sw_worker.enqueue_build).parameters
@@ -9646,7 +9994,7 @@ class MainWindow(QMainWindow):
         for t in task_list:
             if t.get_spec() is None or is_task_non_part(t):
                 continue
-            if self._is_task_active(t) or t.task_id in active_sw_ids:
+            if self._is_task_busy_for_rework(t, busy_sw_ids):
                 continue
             target_issues = (
                 list(selected_issues_by_tid.get(t.task_id, []))
@@ -9734,15 +10082,13 @@ class MainWindow(QMainWindow):
             return
         if not self._check_engine_ready(interactive=True):
             return
-        active_sw_ids: Set[str] = set()
-        if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
-            active_sw_ids = set(self.sw_worker.active_build_task_ids())
+        busy_sw_ids = self._queued_and_active_sw_task_ids()
         dispatched = 0
         skipped_active = 0
         for t in task_list:
             if t.get_spec() is None or is_task_non_part(t):
                 continue
-            if self._is_task_active(t) or t.task_id in active_sw_ids:
+            if self._is_task_busy_for_rework(t, busy_sw_ids):
                 skipped_active += 1
                 continue
             feedback = (t.qa_last_issues or "").strip() or (t.qa_summary or "").strip()

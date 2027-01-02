@@ -517,34 +517,34 @@ QToolBar {{
 }}
 
 QToolBar#mainToolBar {{
-    padding: 3px 4px;
-    spacing: 2px;
+    padding: 3px 2px;
+    spacing: 1px;
 }}
 
 QToolBar#mainToolBar QToolButton, QToolBar#mainToolBar QPushButton {{
-    padding: 3px 4px;
+    padding: 3px 2px;
 }}
 
 QToolBar#mainToolBar QPushButton[stageActive="true"],
 QToolBar#mainToolBar QToolButton[stageActive="true"] {{
     border: 2px solid {stage_active_border};
-    padding: 2px 3px;
+    padding: 2px 1px;
 }}
 
 QToolBar#mainToolBar QToolButton[popupMode="1"] {{
-    padding-right: 16px;
+    padding-right: 14px;
 }}
 
 QToolBar#mainToolBar QToolButton[popupMode="1"][stageActive="true"] {{
-    padding-right: 15px;
+    padding-right: 13px;
 }}
 
 QToolBar#mainToolBar QToolButton::menu-button {{
-    width: 15px;
+    width: 13px;
 }}
 
 QToolBar#mainToolBar QComboBox {{
-    padding: 3px 5px;
+    padding: 3px 4px;
 }}
 
 QToolBar#mainToolBar::separator {{

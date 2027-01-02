@@ -352,6 +352,7 @@ class TestReworkFailTrackingMainWindow(unittest.TestCase):
 
             # Round 1: full rework -> AI done -> SW done -> QA fails => count 1
             win._rework_tasks([t])
+            win._run_queue.pop_ready(10)
             self.assertEqual(win._active_rework_kinds.get(t.task_id), "full_rework")
             win._on_ai_finished(
                 t.task_id, self.spec.model_dump_json(), 0, val, "val = 2", force_auto_build=True
@@ -369,6 +370,7 @@ class TestReworkFailTrackingMainWindow(unittest.TestCase):
 
             # Round 2: full rework -> QA fails => count 2
             win._rework_tasks([t])
+            win._run_queue.pop_ready(10)
             win._on_ai_finished(
                 t.task_id, self.spec.model_dump_json(), 0, val, "val = 3", force_auto_build=True
             )
@@ -380,6 +382,7 @@ class TestReworkFailTrackingMainWindow(unittest.TestCase):
 
             # Round 3: full rework -> QA passes => count MUST remain 2
             win._rework_tasks([t])
+            win._run_queue.pop_ready(10)
             win._on_ai_finished(
                 t.task_id, self.spec.model_dump_json(), 0, val, "val = 4", force_auto_build=True
             )
