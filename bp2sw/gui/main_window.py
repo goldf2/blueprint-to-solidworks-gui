@@ -106,12 +106,16 @@ from ..dedup import (
     reuse_canonical_spec_on_duplicate,
 )
 from ..defect_patch import (
+    REWORK_LESSONS_HEADER,
     TaskPatchBackup,
     can_use_incremental_patch,
     cleanup_task_patch_backup,
     create_task_patch_backup,
     export_rework_lessons_report,
+    filter_issues_for_rework,
+    format_recent_rework_lessons,
     restore_task_patch_backup,
+    should_prefer_full_rework_over_patch,
 )
 from ..excel_tracker import (
     export_progress_excel,
@@ -164,6 +168,7 @@ from ..schemas import (
     TokenUsageStats,
     detect_non_part_filename,
     format_non_part_skip_reason,
+    format_qa_issues_for_patch,
     format_qa_rework_feedback,
     format_token_count,
     is_non_part_spec,
@@ -9256,10 +9261,15 @@ class MainWindow(QMainWindow):
         for t in pool:
             if self._is_task_busy_for_rework(t, busy_sw_ids):
                 busy.append(t)
-            elif can_use_incremental_patch(t, parse_task_qa_issues(t), force_incremental=True)[0]:
-                patch_ready.append(t)
-            elif mode == "qa_failed" or is_qa_failed(t.qa_status):
-                fallback_only.append(t)
+            else:
+                can_patch = can_use_incremental_patch(
+                    t, parse_task_qa_issues(t), force_incremental=True
+                )[0]
+                prefer_full, _pf_reason = should_prefer_full_rework_over_patch(t)
+                if can_patch and not prefer_full:
+                    patch_ready.append(t)
+                elif mode == "qa_failed" or is_qa_failed(t.qa_status):
+                    fallback_only.append(t)
         return patch_ready, fallback_only, busy
 
     def _collect_full_rework_buckets(
@@ -9322,10 +9332,25 @@ class MainWindow(QMainWindow):
         if not patch_ready:
             if fallback_only:
                 scope_prefix = "已勾选的" if mode == "checked" else "当前"
+                n_prefer_full = sum(
+                    1 for t in fallback_only if should_prefer_full_rework_over_patch(t)[0]
+                )
+                n_missing_base = len(fallback_only) - n_prefer_full
+                reason_parts: List[str] = []
+                if n_prefer_full:
+                    reason_parts.append(f"{n_prefer_full} 项因 3D 评分过低或局部补修累计失败过多")
+                if n_missing_base:
+                    reason_parts.append(
+                        f"{n_missing_base} 项缺少现有 SolidWorks 脚本且非带已有 .SLDPRT 的纯 2D 漏标"
+                    )
+                reason_note = (
+                    "；".join(reason_parts)
+                    or "3D 评分过低、局部补修多次失败，或缺少现有脚本/纯 2D 条件，不建议继续局部补修"
+                )
                 ans = QMessageBox.question(
                     self,
                     "局部返工不可用",
-                    f"{scope_prefix} {len(fallback_only)} 项质检未通过零件不满足局部增量补修条件（缺少现有 SolidWorks 脚本，且非带已有 .SLDPRT 的纯 2D 漏标）。"
+                    f"{scope_prefix} {len(fallback_only)} 项质检未通过零件不适合局部增量补修（{reason_note}）。"
                     f"是否改用【全局返工】重建这 {len(fallback_only)} 项？"
                     f"{busy_note}{self._stubborn_escalation_note(fallback_only)}",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -9380,7 +9405,14 @@ class MainWindow(QMainWindow):
             if clicked == btn_patch_only:
                 self._patch_rework_tasks(patch_ready, force_incremental=True)
             elif clicked == btn_all:
-                self._patch_rework_tasks(patch_ready + fallback_only, force_incremental=True)
+                if not self._check_engine_ready(interactive=True):
+                    return
+                if not self._ensure_sw_mode_ready_for_build():
+                    return
+                if patch_ready:
+                    self._patch_rework_tasks(patch_ready, force_incremental=True)
+                if fallback_only:
+                    self._rework_tasks(fallback_only)
             return
         if len(patch_ready) > 1:
             ans = QMessageBox.question(
@@ -9809,6 +9841,13 @@ class MainWindow(QMainWindow):
         self.list_qa_issues.blockSignals(True)
         try:
             self.list_qa_issues.clear()
+            is_3d_only = self.cfg.qa_acceptance_mode == "3d_only"
+            has_3d_or_manual = any(
+                iss.category == "geometry_3d"
+                or iss.defect_type == "missing_feature"
+                or iss.source == "manual"
+                for iss in issues
+            )
             for idx, iss in enumerate(issues, start=1):
                 cat_lbl = _QA_CAT_LABELS.get(iss.category, "综合").replace(" ", "")
                 dt_lbl = _QA_TYPE_LABELS.get(iss.defect_type, "")
@@ -9817,7 +9856,13 @@ class MainWindow(QMainWindow):
                 desc = (iss.description or "").strip() or "（无描述）"
                 it = QListWidgetItem(f"#{idx} [{tag}] {desc}{src_suffix}")
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                it.setCheckState(Qt.CheckState.Checked)
+                is_focus = (
+                    iss.category == "geometry_3d"
+                    or iss.defect_type == "missing_feature"
+                    or iss.source == "manual"
+                )
+                checked = (not is_3d_only) or (not has_3d_or_manual) or is_focus
+                it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
                 it.setData(Qt.ItemDataRole.UserRole, idx - 1)
                 self.list_qa_issues.addItem(it)
             if hasattr(self, "qa_bottom_tabs") and self.qa_bottom_tabs.count() > 0:
@@ -9999,7 +10044,10 @@ class MainWindow(QMainWindow):
             target_issues = (
                 list(selected_issues_by_tid.get(t.task_id, []))
                 if selected_issues_by_tid is not None
-                else parse_task_qa_issues(t)
+                else filter_issues_for_rework(
+                    parse_task_qa_issues(t),
+                    acceptance_mode=self.cfg.qa_acceptance_mode,
+                )
             )
             eligible, reason = can_use_incremental_patch(
                 t, target_issues, force_incremental=force_incremental
@@ -10038,6 +10086,7 @@ class MainWindow(QMainWindow):
                 enq_kw["patch_payload"] = {
                     "target_issues": [iss.model_dump() for iss in target_issues],
                     "force_incremental": force_incremental,
+                    "explicit_selection": selected_issues_by_tid is not None,
                 }
             if supports_cfg_snap:
                 enq_kw["cfg_snapshot"] = dataclasses.replace(self.cfg)
@@ -10091,9 +10140,30 @@ class MainWindow(QMainWindow):
             if self._is_task_busy_for_rework(t, busy_sw_ids):
                 skipped_active += 1
                 continue
-            feedback = (t.qa_last_issues or "").strip() or (t.qa_summary or "").strip()
+            feedback = ""
+            if self.cfg.qa_acceptance_mode == "3d_only":
+                parsed_issues = parse_task_qa_issues(t)
+                has_3d_or_manual = any(
+                    iss.category == "geometry_3d"
+                    or iss.defect_type == "missing_feature"
+                    or iss.source == "manual"
+                    for iss in parsed_issues
+                )
+                if has_3d_or_manual:
+                    focused = filter_issues_for_rework(parsed_issues, acceptance_mode="3d_only")
+                    feedback = format_qa_issues_for_patch(focused)
+            if not feedback:
+                feedback = (t.qa_last_issues or "").strip() or (t.qa_summary or "").strip()
+            if REWORK_LESSONS_HEADER in feedback:
+                feedback = feedback.split(REWORK_LESSONS_HEADER, 1)[0].strip()
             if not feedback:
                 feedback = "视觉质检未通过，请逐像素复核原蓝图与 3D 模型几何特征并修正。"
+            lessons_block = format_recent_rework_lessons(t, max_items=2)
+            repair_feedback = (
+                f"{feedback}\n\n{lessons_block}"
+                if lessons_block and REWORK_LESSONS_HEADER not in feedback
+                else feedback
+            )
             self._queues_cancelled = False
             self._quota_breaker_tripped = False
             self._quota_paused_banner = ""
@@ -10110,7 +10180,7 @@ class MainWindow(QMainWindow):
             self._active_rework_kinds[t.task_id] = "full_rework"
             self._refresh_task_row(t.task_id)
             self.log(f"[手动返工] {t.drawing_number}: 第 {t.qa_repair_round} 轮缺陷引导重读修正并重建...")
-            self._dispatch_qa_repair_analyze(t, feedback)
+            self._dispatch_qa_repair_analyze(t, repair_feedback)
             dispatched += 1
         if skipped_active and not dispatched:
             self.log(f"[返工跳过] 选中的 {skipped_active} 项任务当前正在执行或排队中，请稍后再试。")

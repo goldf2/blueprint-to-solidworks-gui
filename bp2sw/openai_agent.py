@@ -56,6 +56,7 @@ from .image_utils import (
     save_part_region_crop,
 )
 from .defect_patch import build_script_patch_prompt
+from .physics_validator import QA_CAD_SIMPLIFICATION_RULE
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
@@ -435,6 +436,7 @@ def _build_qa_composite_prompt(
         + ctx
         + "\n审查要求：务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
         "请勿因缩放失真误读原始蓝图数字。"
+        f"\n{QA_CAD_SIMPLIFICATION_RULE}"
         "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
@@ -486,6 +488,7 @@ def _build_qa_multi_image_prompt(
         + ctx
         + "\n审查要求：务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
         "请直接在高清原图上确认尺寸数字，避免因缩放失真误读原始蓝图。"
+        f"\n{QA_CAD_SIMPLIFICATION_RULE}"
         "\n请同步填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
         "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（SW 生成工程图已标出总数，留意漏标数量），"
         "并为每条 `issues` 标注 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"

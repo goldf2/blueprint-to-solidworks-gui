@@ -803,3 +803,84 @@ def export_rework_lessons_report(
     if (md_path or "").strip():
         _atomic_write_utf8(md_path, _format_rework_lessons_markdown(report))
     return report
+
+
+REWORK_LESSONS_HEADER: str = "【历史返工失败教训（切勿重复以下错误）】"
+
+
+def _is_3d_or_manual_issue(issue: QAIssue) -> bool:
+    return (
+        issue.category == "geometry_3d"
+        or issue.defect_type == "missing_feature"
+        or issue.source == "manual"
+    )
+
+
+def filter_issues_for_rework(
+    issues: Sequence[QAIssue],
+    *,
+    acceptance_mode: str = "3d_and_2d",
+) -> List[QAIssue]:
+    """Filter QA issues for rework according to acceptance_mode without ever emptying a non-empty list."""
+    items = list(issues)
+    if acceptance_mode != "3d_only" or not items:
+        return items
+    focused = [iss for iss in items if _is_3d_or_manual_issue(iss)]
+    return focused if focused else items
+
+
+def should_prefer_full_rework_over_patch(task: TaskRecord) -> Tuple[bool, str]:
+    """Return (True, reason) when a task is better served by full rework than incremental patching."""
+    raw_3d = task.qa_3d_score
+    if raw_3d is not None and not isinstance(raw_3d, bool):
+        try:
+            score_3d = int(raw_3d)
+        except (TypeError, ValueError):
+            score_3d = None
+        if score_3d is not None and score_3d < 55:
+            return (True, f"3D 评分过低 ({score_3d} < 55)，建议全局返工重建主体")
+
+    history = coerce_rework_fail_history(task.rework_fail_history)
+    patch_fails = sum(
+        1 for entry in history if entry.get("kind") in ("patch_3d", "patch_rollback")
+    )
+    if patch_fails >= 2:
+        return (
+            True,
+            f"局部补修已累计失败 {patch_fails} 次，原脚本结构可能不适合继续打补丁，建议全局返工",
+        )
+    return (False, "")
+
+
+def format_recent_rework_lessons(task: TaskRecord, *, max_items: int = 2) -> str:
+    """Format the most recent rework failure lessons with local paths scrubbed."""
+    if isinstance(max_items, bool):
+        return ""
+    try:
+        limit = int(max_items)
+    except (TypeError, ValueError):
+        return ""
+    if limit <= 0:
+        return ""
+
+    history = coerce_rework_fail_history(task.rework_fail_history)
+    if not history:
+        return ""
+
+    start_idx = max(0, len(history) - limit)
+    lines: List[str] = []
+    for round_idx, entry in enumerate(history[start_idx:], start=start_idx + 1):
+        raw_summary = entry.get("summary")
+        if not isinstance(raw_summary, str):
+            continue
+        cleaned = re.sub(r"\s+", " ", _redact_local_paths(raw_summary)).strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > 160:
+            cleaned = cleaned[:157] + "..."
+        kind = str(entry.get("kind") or "full_rework").strip() or "full_rework"
+        lines.append(f"- 第{round_idx}次 ({kind}): {cleaned}")
+
+    if not lines:
+        return ""
+    return f"{REWORK_LESSONS_HEADER}\n" + "\n".join(lines)

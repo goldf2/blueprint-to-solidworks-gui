@@ -46,6 +46,7 @@ from .image_utils import (
     save_part_region_crop,
 )
 from .defect_patch import build_script_patch_prompt
+from .physics_validator import QA_CAD_SIMPLIFICATION_RULE
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
@@ -1909,6 +1910,7 @@ class AntigravityCLIAgent:
         qa_angle_rule = (
             "务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
             "请在高分辨率原图上直接核对尺寸数字，避免因缩放误读。"
+            f"\n{QA_CAD_SIMPLIFICATION_RULE}"
         )
         try:
             # Prefer separate high-resolution images; fall back to composite sheet only if multi-image fails

@@ -30,9 +30,12 @@ from .antigravity_agent import AntigravityCLIAgent
 from .cad_ingest import extract_bom_fallback_from_title_attrs, ingest_source_file
 from .config import AppConfig
 from .defect_patch import (
+    REWORK_LESSONS_HEADER,
     ScriptPatchApplyError,
     apply_script_patch,
     crop_defect_regions,
+    filter_issues_for_rework,
+    format_recent_rework_lessons,
     is_2d_annotation_only_issues,
     merge_incremental_drawing_annotations,
 )
@@ -2415,10 +2418,21 @@ class SolidWorksQueueWorker(QThread):
                 patch_payload = self._task_patch_payloads.pop(bkey, None)
 
             if repair_mode == "patch_3d":
+                explicit_selection = bool(
+                    isinstance(patch_payload, dict) and patch_payload.get("explicit_selection")
+                )
                 target_issues = _coerce_patch_issues(patch_payload, task)
+                if not explicit_selection:
+                    target_issues = filter_issues_for_rework(
+                        target_issues,
+                        acceptance_mode=cmd_cfg.qa_acceptance_mode,
+                    )
                 defect_instructions = format_qa_issues_for_patch(target_issues) or (
                     (task.qa_last_issues or "").strip() or "请对照红框区域补修缺陷。"
                 )
+                lessons_block = format_recent_rework_lessons(task, max_items=2)
+                if lessons_block and REWORK_LESSONS_HEADER not in defect_instructions:
+                    defect_instructions = f"{defect_instructions}\n\n{lessons_block}"
                 patch_retries = max(0, int(cmd_cfg.auto_repair_script_retries))
                 max_patch_attempts = max(1, patch_retries + 1)
                 if not _can_use_ai_script(cmd_cfg):
@@ -2639,6 +2653,35 @@ class SolidWorksQueueWorker(QThread):
                             )
                             if p_attempt + 1 >= max_patch_attempts:
                                 raise
+                            continue
+
+                        failed_boss_cnt = int(getattr(out, "failed_boss_count", 0) or 0)
+                        failed_cut_cnt = int(getattr(out, "failed_cut_count", 0) or 0)
+                        if (failed_boss_cnt > 0 or failed_cut_cnt > 0) and (
+                            p_attempt + 1 < max_patch_attempts
+                        ):
+                            if self._is_build_cancelled(cmd_cancel, cmd_gen):
+                                raise RuntimeError("建模任务已被用户取消。")
+                            feat_details = list(getattr(out, "failed_feature_details", None) or [])
+                            detail_lines = (
+                                "\n".join(f"- {d}" for d in feat_details)
+                                if feat_details
+                                else f"- 凸台拉伸失败 {failed_boss_cnt} 处 / 切除失败 {failed_cut_cnt} 处"
+                            )
+                            silent_patch_err = (
+                                f"SolidWorks 静默特征失败检测（未抛异常但实体缺失）：\n{detail_lines}\n"
+                                "请重点排查：\n"
+                                "1. 禁止使用 SelectByRay 选实体面草绘；统一在标准基准面或偏置基准面上草绘；\n"
+                                "2. 核对三大标准基准面局部 (u, v) 与模型 (X, Y, Z) 符号对照："
+                                "前视(XY): u=+X, v=+Y；上视(XZ): u=+X, v=-Z；右视(YZ): u=-Z, v=+Y；\n"
+                                "3. 相邻薄板/折板/补强板与主壳交接处请重叠 0.1~0.5mm 避免零厚度接缝导致拉伸返回 None。"
+                            )
+                            prev_patch_err = silent_patch_err
+                            self._emit_task_log(
+                                tid,
+                                f"{log_prefix}[局部补修·自动修复] 检测到 {failed_boss_cnt} 处凸台失败 / {failed_cut_cnt} 处切除失败，触发补丁重试 ({p_attempt + 1}/{max_patch_attempts})...",
+                                project_id=project_id,
+                            )
                             continue
 
                         out.updated_spec_json = patched_spec.model_dump_json(indent=2)

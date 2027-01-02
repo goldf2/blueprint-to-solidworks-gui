@@ -11,6 +11,13 @@ from typing import Dict, List, Literal, Optional, Sequence, Tuple
 from .schemas import BlueprintSpec, QAIssue, QAReport, TaskRecord
 
 
+QA_CAD_SIMPLIFICATION_RULE: str = (
+    "工程标准简化口径：齿轮（直齿/斜齿/锥齿/蜗轮）按齿顶圆/分度圆光坯加准确轮毂、腹板、内孔、键槽与质量建模属 SolidWorks 常规标准做法，"
+    "不得仅因未切真实渐开线螺旋齿廓而判定 3D 不合格或扣超 5 分（记为 info 即可）；"
+    "外螺纹/内螺孔按标准光杆/底孔加退刀槽与倒角建模、未切物理螺旋牙亦属标准做法，不得据此判 3D 不合格。"
+)
+
+
 _PARAMETRIC_CATEGORY_ATTR: Dict[str, str] = {
     "plate_with_holes": "plate",
     "shaft_or_bolt": "shaft_or_bolt",

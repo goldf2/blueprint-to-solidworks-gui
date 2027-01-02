@@ -21,6 +21,7 @@ from .model_router import (
 )
 from .image_utils import compose_dual_3d_preview, image_to_base64_png, save_part_region_crop
 from .defect_patch import build_script_patch_prompt
+from .physics_validator import QA_CAD_SIMPLIFICATION_RULE
 from .schemas import (
     BlueprintSpec,
     CustomScriptResponse,
@@ -122,7 +123,7 @@ QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
 - `issues[].category`：每条缺陷必须归类为 `"geometry_3d"`（3D 几何缺陷）、`"drawing_2d"`（2D 工程图/标注缺陷）或 `"title_block"`（标题栏/技术要求缺陷）。
 
 若存在致命几何错误（如漏孔、尺寸数量级错误、槽数不对、3D 实体造型明显不符），`passed` 必须为 `false`，并在 `issues` 中给出明确、可执行的修复建议。
-"""
+""" + QA_CAD_SIMPLIFICATION_RULE + "\n"
 
 
 def _pick_usage_int(obj: object, *keys: str) -> int:

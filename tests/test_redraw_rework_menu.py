@@ -325,7 +325,12 @@ class TestRedrawReworkMenu(unittest.TestCase):
             win._patch_rework_tasks.assert_called_once()
             self.assertEqual(
                 [t.task_id for t in win._patch_rework_tasks.call_args.args[0]],
-                ["p-1", "fb-1"],
+                ["p-1"],
+            )
+            win._rework_tasks.assert_called_once()
+            self.assertEqual(
+                [t.task_id for t in win._rework_tasks.call_args.args[0]],
+                ["fb-1"],
             )
 
             # 3. Mixed smart split -> close/X (clickedButton returns None) fails closed
@@ -433,7 +438,12 @@ class TestRedrawReworkMenu(unittest.TestCase):
             win._patch_rework_tasks.assert_called_once()
             self.assertEqual(
                 [t.task_id for t in win._patch_rework_tasks.call_args.args[0]],
-                ["cp-1", "cpass-1", "cfb-1"],
+                ["cp-1", "cpass-1"],
+            )
+            win._rework_tasks.assert_called_once()
+            self.assertEqual(
+                [t.task_id for t in win._rework_tasks.call_args.args[0]],
+                ["cfb-1"],
             )
 
             # 3. Mixed checked -> close/X fails closed
