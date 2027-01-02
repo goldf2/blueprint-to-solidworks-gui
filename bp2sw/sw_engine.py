@@ -993,6 +993,23 @@ _TOL_CENTER_DIST_RE = re.compile(
 )
 
 
+_TRACKED_SOLID_FEATURE_TYPES: FrozenSet[str] = frozenset({
+    "Extrusion",
+    "Revolution",
+    "ICE",
+    "Fillet",
+    "Chamfer",
+    "CosmeticThread",
+    "CutRevolution",
+    "RevCut",
+    "Sweep",
+    "SweptCut",
+    "Loft",
+    "LoftCut",
+    "HoleWzd",
+})
+
+
 def _condense_tolerance_table_line(text: str) -> str:
     """Condense verbose >95-char multi-band general tolerance table dumps into a single crisp GB note."""
     if len(text) <= 95:
@@ -1052,6 +1069,35 @@ def _visual_char_cols(ch: str) -> float:
 
 def _visual_str_cols(text: str) -> float:
     return sum(_visual_char_cols(ch) for ch in text)
+
+
+def format_drawing_tech_notes_lines(spec: BlueprintSpec) -> Tuple[List[str], List[str]]:
+    """Clean, condense, deduplicate, and sequentially number drawing technical notes."""
+    safe_roughness = normalize_roughness_to_gb(spec.default_roughness)
+    sanitized_user_notes: List[str] = []
+    seen_keys: Set[str] = set()
+    if spec.technical_notes:
+        for line in spec.technical_notes:
+            raw = re.sub(r"^\d+[\.、\s]+", "", str(line or "").strip())
+            clean = _condense_tolerance_table_line(sanitize_sw_note_text(raw)).strip()
+            if not clean:
+                continue
+            dedup_key = re.sub(r"\s+", " ", clean).strip()
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            sanitized_user_notes.append(clean)
+
+    tech_lines = ["技术要求："]
+    if sanitized_user_notes:
+        for idx, clean in enumerate(sanitized_user_notes, start=1):
+            tech_lines.append(f"{idx}. {clean}")
+    else:
+        tech_lines.append(f"1. 材料：{sanitize_sw_note_text(spec.material)}；")
+        if spec.heat_treatment:
+            tech_lines.append(f"2. {sanitize_sw_note_text(spec.heat_treatment)}；")
+        tech_lines.append(f"3. 其余表面粗糙度 {safe_roughness}，锐边倒钝；未注公差按 GB/T 1804-m。")
+    return tech_lines, sanitized_user_notes
 
 
 def wrap_tech_notes_lines(
@@ -5619,19 +5665,7 @@ class SolidWorksEngine:
 
             # Technical requirements block & roughness corner note (sanitized & wrapped cleanly)
             safe_roughness = normalize_roughness_to_gb(spec.default_roughness)
-            sanitized_user_notes: List[str] = []
-            tech_lines = ["技术要求："]
-            if spec.technical_notes:
-                for idx, line in enumerate(spec.technical_notes, start=1):
-                    clean = sanitize_sw_note_text(re.sub(r"^\d+[\.、\s]+", "", str(line or "").strip()))
-                    if clean:
-                        sanitized_user_notes.append(clean)
-                        tech_lines.append(f"{idx}. {clean}")
-            else:
-                tech_lines.append(f"1. 材料：{sanitize_sw_note_text(spec.material)}；")
-                if spec.heat_treatment:
-                    tech_lines.append(f"2. {sanitize_sw_note_text(spec.heat_treatment)}；")
-                tech_lines.append(f"3. 其余表面粗糙度 {safe_roughness}，锐边倒钝；未注公差按 GB/T 1804-m。")
+            tech_lines, sanitized_user_notes = format_drawing_tech_notes_lines(spec)
 
             font_mm = 3.5 if use_a3 else 3.1
             line_pitch_mm = font_mm * 1.55
@@ -6216,7 +6250,7 @@ class SolidWorksEngine:
                     f = unwrap(doc.FirstFeature)
                     while f is not None:
                         ft = unwrap(f.GetTypeName2)
-                        if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
+                        if ft in _TRACKED_SOLID_FEATURE_TYPES:
                             feats.append(f"{f.Name}({ft})")
                         f = unwrap(f.GetNextFeature)
                     view_names["_has_revolve"] = any("(Revolution)" in x for x in feats)
@@ -6364,7 +6398,7 @@ class SolidWorksEngine:
                             visited_f.add(id(f))
                             iters_f += 1
                             ft = self._read_feature_type_name(f)
-                            if ft in ("Extrusion", "Revolution", "ICE", "Fillet", "Chamfer", "CosmeticThread"):
+                            if ft in _TRACKED_SOLID_FEATURE_TYPES:
                                 feats.append(f"{self._read_feature_name(f)}({ft})")
                             nxt_attr = getattr(f, "GetNextFeature", None)
                             if nxt_attr is None:

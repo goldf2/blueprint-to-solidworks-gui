@@ -238,6 +238,15 @@ class SettingsDialog(QDialog):
         )
         form_agy.addRow("视觉质检验收口径:", self.cb_qa_acceptance_mode)
 
+        self.chk_escalate_stubborn = QCheckBox("顽固件返工自动单件升档至高级模型（仅升档该零件，不影响其他零件）")
+        self.chk_escalate_stubborn.setChecked(cfg.auto_escalate_stubborn_rework)
+        self.chk_escalate_stubborn.setToolTip(
+            "当单个零件返工后仍未通过（累计返工失败 >= 1）或进入第 2 轮质检返工时，\n"
+            "仅针对该顽固件临时升档至高配模型（如 gemini-4-neon-high / gpt-5.4）攻克，\n"
+            "队列中其余及后续普通零件仍保持当前低成本模型，绝不修改全局配置。"
+        )
+        form_agy.addRow(self.chk_escalate_stubborn)
+
         self.chk_auto_upd = QCheckBox("启动时自动检查 GitHub Releases 新版本")
         self.chk_auto_upd.setChecked(cfg.auto_check_updates)
         form_agy.addRow(self.chk_auto_upd)
@@ -949,6 +958,7 @@ class SettingsDialog(QDialog):
         self.cfg.auto_qa_repair_rounds = self.sp_qa_repair_rounds.value()
         self.cfg.qa_pass_score_threshold = self.sp_qa_pass_threshold.value()
         self.cfg.qa_acceptance_mode = str(self.cb_qa_acceptance_mode.currentData() or "3d_and_2d")
+        self.cfg.auto_escalate_stubborn_rework = self.chk_escalate_stubborn.isChecked()
         self.cfg.auto_check_updates = self.chk_auto_upd.isChecked()
         self.cfg.include_prerelease_updates = self.chk_include_prerelease.isChecked()
 

@@ -19,7 +19,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 import shiboken6
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal
@@ -43,6 +43,7 @@ from .excel_tracker import (
     resolve_best_drawing_no,
 )
 from .gemini_agent import GeminiBlueprintAgent
+from .model_router import resolve_stubborn_escalation_model
 from .openai_agent import CodexCLIAgent, OpenAICompatibleAgent
 from .physics_validator import (
     is_better_or_equal_spec_candidate,
@@ -66,6 +67,7 @@ from .schemas import (
     QAReport,
     TaskRecord,
     TokenUsageStats,
+    coerce_non_neg_int,
     format_non_part_skip_reason,
     format_qa_issues_for_patch,
     is_non_part_spec,
@@ -224,6 +226,67 @@ _FATAL_COM_ERROR_MARKERS = (
 
 
 _CANCEL_AWARE_AGENTS = (AntigravityCLIAgent, OpenAICompatibleAgent, CodexCLIAgent)
+
+
+def _resolve_stubborn_task_ai_cfg(
+    base_cfg: AppConfig,
+    task: TaskRecord,
+    *,
+    stage: Literal["analyze", "script"],
+) -> Tuple[AppConfig, str]:
+    """Return an ephemeral high-tier AppConfig clone for a single stubborn task without mutating base_cfg."""
+    if not getattr(base_cfg, "auto_escalate_stubborn_rework", True):
+        return base_cfg, ""
+    rework_fail_count = coerce_non_neg_int(getattr(task, "rework_fail_count", 0))
+    qa_repair_round = coerce_non_neg_int(getattr(task, "qa_repair_round", 0))
+    eng = (base_cfg.ai_engine or "").strip().lower()
+    if eng == "antigravity_cli":
+        configured_model = base_cfg.resolve_agy_model(for_script=(stage == "script"))
+    elif eng == "gemini_api":
+        configured_model = base_cfg.gemini_model
+    elif eng == "openai_api":
+        configured_model = (
+            (base_cfg.openai_script_model or base_cfg.openai_model)
+            if stage == "script"
+            else base_cfg.openai_model
+        )
+    elif eng == "codex_cli":
+        configured_model = (
+            (base_cfg.codex_script_model or base_cfg.codex_model)
+            if stage == "script"
+            else base_cfg.codex_model
+        )
+    else:
+        configured_model = ""
+
+    esc = resolve_stubborn_escalation_model(
+        base_cfg.ai_engine,
+        configured_model,
+        base_cfg.timeout_ms,
+        rework_fail_count=rework_fail_count,
+        qa_repair_round=qa_repair_round,
+        is_local_openai=(eng == "openai_api" and base_cfg.is_local_openai_base_url()),
+    )
+    if esc is None:
+        return base_cfg, ""
+    target_model, esc_timeout_ms, reason = esc
+    updates: Dict[str, Any] = {"timeout_ms": esc_timeout_ms}
+    if eng == "antigravity_cli":
+        updates["agy_model"] = target_model
+        updates["agy_script_model"] = target_model
+    elif eng == "gemini_api":
+        updates["gemini_model"] = target_model
+    elif eng == "openai_api":
+        updates["openai_model"] = target_model
+        updates["openai_script_model"] = target_model
+    elif eng == "codex_cli":
+        updates["codex_model"] = target_model
+        updates["codex_script_model"] = target_model
+    msg = (
+        f"[顽固件单件升档] {reason} -> {target_model}"
+        f"（仅升档本零件，后续其他零件保持原配置 {configured_model or '默认'}）"
+    )
+    return dataclasses.replace(base_cfg, **updates), msg
 
 
 def _make_agent(cfg: AppConfig, *, ignore_global_cancel: bool = False):
@@ -772,7 +835,10 @@ class GeminiAnalyzeRunnable(QRunnable):
                 return
             _safe_emit(self.signals, self.signals.started, tid)
 
-            agent = _make_agent(self.cfg, ignore_global_cancel=self.ignore_global_cancel)
+            ai_cfg, esc_msg = _resolve_stubborn_task_ai_cfg(self.cfg, self.task, stage="analyze")
+            if esc_msg:
+                _emit_progress(esc_msg)
+            agent = _make_agent(ai_cfg, ignore_global_cancel=self.ignore_global_cancel)
             cancel_kw = {"cancel_event": self._cancel_event} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             merged_hint = dict(self.bom_hint or {})
             best_hint_dno = resolve_best_drawing_no(
@@ -887,9 +953,25 @@ class GeminiAnalyzeRunnable(QRunnable):
                 if is_qa_repair_pass:
                     script_extra["previous_error"] = self.repair_feedback
                     script_extra["previous_code"] = self.previous_script
+                script_agent = agent
+                script_cancel_kw = cancel_kw
+                if ai_cfg is self.cfg:
+                    script_ai_cfg, script_esc_msg = _resolve_stubborn_task_ai_cfg(
+                        self.cfg, self.task, stage="script"
+                    )
+                    if script_esc_msg and script_ai_cfg is not self.cfg:
+                        _emit_progress(script_esc_msg)
+                        script_agent = _make_agent(
+                            script_ai_cfg, ignore_global_cancel=self.ignore_global_cancel
+                        )
+                        script_cancel_kw = (
+                            {"cancel_event": self._cancel_event}
+                            if isinstance(script_agent, _CANCEL_AWARE_AGENTS)
+                            else {}
+                        )
                 try:
                     script_resp = _call_generate_custom_sw_script(
-                        agent,
+                        script_agent,
                         spec,
                         image_path=self.task.image_path,
                         rotation_deg=applied_rot,
@@ -898,10 +980,10 @@ class GeminiAnalyzeRunnable(QRunnable):
                         part_crop_path=self.task.part_crop_path,
                         progress_cb=_emit_progress,
                         **script_extra,
-                        **cancel_kw,
+                        **script_cancel_kw,
                     )
                 finally:
-                    step2_usage = _drain_usage(agent)
+                    step2_usage = _drain_usage(script_agent)
                     if step2_usage.has_usage():
                         self.last_usage = self.last_usage.merged(step2_usage)
                 custom_code = script_resp.python_code
@@ -1207,7 +1289,10 @@ class SolidWorksQueueWorker(QThread):
         try:
             if self._is_build_cancelled(cancel_ev, gen):
                 return ""
-            agent = _make_agent(cfg_snap, ignore_global_cancel=True)
+            ai_cfg, esc_msg = _resolve_stubborn_task_ai_cfg(cfg_snap, task_copy, stage="script")
+            if esc_msg:
+                self._emit_task_log(tid, esc_msg, project_id=project_id)
+            agent = _make_agent(ai_cfg, ignore_global_cancel=True)
             cancel_kw = {"cancel_event": cancel_ev} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
             try:
                 gen_resp = _call_generate_custom_sw_script(
@@ -2315,6 +2400,16 @@ class SolidWorksQueueWorker(QThread):
                     raise RuntimeError(f"SolidWorks 连接失败: {conn_msg}")
 
             script = task.custom_script or ""
+            ai_cfg, esc_msg = _resolve_stubborn_task_ai_cfg(cmd_cfg, task, stage="script")
+            esc_logged = False
+
+            def _make_task_ai_agent():
+                nonlocal esc_logged
+                if esc_msg and not esc_logged:
+                    esc_logged = True
+                    self._emit_task_log(tid, f"{log_prefix}{esc_msg}", project_id=project_id)
+                return _make_agent(ai_cfg, ignore_global_cancel=True)
+
             with self._cond:
                 repair_mode = self._task_repair_modes.pop(bkey, "rebuild_3d")
                 patch_payload = self._task_patch_payloads.pop(bkey, None)
@@ -2419,7 +2514,7 @@ class SolidWorksQueueWorker(QThread):
                     for p_attempt in range(max_patch_attempts):
                         if self._is_build_cancelled(cmd_cancel, cmd_gen):
                             raise RuntimeError("建模任务已被用户取消。")
-                        agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                        agent = _make_task_ai_agent()
                         cancel_kw = (
                             {"cancel_event": cmd_cancel}
                             if isinstance(agent, _CANCEL_AWARE_AGENTS)
@@ -2622,7 +2717,7 @@ class SolidWorksQueueWorker(QThread):
                     f"{log_prefix}正在根据视觉质检意见生成/修正 SolidWorks 建模脚本...",
                     project_id=project_id,
                 )
-                agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                agent = _make_task_ai_agent()
                 cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                 try:
                     gen_resp = _call_generate_custom_sw_script(
@@ -2728,7 +2823,7 @@ class SolidWorksQueueWorker(QThread):
                         f"{log_prefix}当前任务为自定义异形件且尚未生成建模脚本，正在调用智能体生成 SolidWorks 脚本...",
                         project_id=project_id,
                     )
-                    agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                    agent = _make_task_ai_agent()
                     cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                     extra_kw = (
                         {"previous_error": f"上次建模结果未通过视觉质检，请按以下意见精确修正：\n{rework_feedback}"}
@@ -2831,7 +2926,7 @@ class SolidWorksQueueWorker(QThread):
                         )
                         agent = None
                         try:
-                            agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                            agent = _make_task_ai_agent()
                             cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                             fixed = _call_generate_custom_sw_script(
                                 agent,
@@ -2885,7 +2980,7 @@ class SolidWorksQueueWorker(QThread):
                             f"{log_prefix}自定义脚本第 {attempt+1} 次执行报错，正在调用智能体自动修复...",
                             project_id=project_id,
                         )
-                        agent = _make_agent(cmd_cfg, ignore_global_cancel=True)
+                        agent = _make_task_ai_agent()
                         cancel_kw = {"cancel_event": cmd_cancel} if isinstance(agent, _CANCEL_AWARE_AGENTS) else {}
                         try:
                             fixed = _call_generate_custom_sw_script(

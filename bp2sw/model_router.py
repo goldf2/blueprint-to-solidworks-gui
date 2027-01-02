@@ -16,7 +16,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
-from .schemas import BlueprintSpec
+from .schemas import BlueprintSpec, coerce_non_neg_int
 
 logger = logging.getLogger(__name__)
 
@@ -395,6 +395,7 @@ def assess_analyze_complexity(
     repair_feedback: str = "",
     previous_spec: Optional[BlueprintSpec] = None,
     probe_image: bool = True,
+    rework_fail_count: int = 0,
 ) -> Tuple[int, ModelTier, List[str], bool]:
     """Deterministically score Stage-1 blueprint analysis complexity (0..100)."""
     hint = bom_hint if isinstance(bom_hint, dict) else {}
@@ -482,6 +483,11 @@ def assess_analyze_complexity(
         tier = _escalate_tier(tier)
         escalated = True
         reasons.append("反馈重读升档")
+    rw_fails = coerce_non_neg_int(rework_fail_count)
+    if rw_fails >= 1:
+        tier = "high"
+        escalated = True
+        reasons.append(f"顽固件返工失败×{rw_fails}直升高配")
 
     return final_score, tier, reasons, escalated
 
@@ -492,6 +498,7 @@ def assess_script_complexity(
     previous_error: str = "",
     previous_code: str = "",
     image_path: str = "",
+    rework_fail_count: int = 0,
 ) -> Tuple[int, ModelTier, List[str], bool]:
     """Deterministically score Stage-2 SolidWorks custom script generation complexity (0..100)."""
     _ = previous_code
@@ -599,8 +606,64 @@ def assess_script_complexity(
         tier = _escalate_tier(tier)
         escalated = True
         reasons.append("报错返工升档")
+    rw_fails = coerce_non_neg_int(rework_fail_count)
+    if rw_fails >= 1:
+        tier = "high"
+        escalated = True
+        reasons.append(f"顽固件返工失败×{rw_fails}直升高配")
 
     return final_score, tier, reasons, escalated
+
+
+_HIGH_TIER_MODEL_SUBSTRINGS: Tuple[str, ...] = (
+    "neon-high",
+    "carbon-high",
+    "gpt-5.4",
+    "opus",
+)
+_O3_MODEL_TOKEN_RE = re.compile(r"(?:^|[-_/:])o3(?:$|[-_/:])")
+
+
+def _is_already_high_tier_model(engine: str, model: str) -> bool:
+    """Return True if `model` is already at or above the high tier for `engine`."""
+    m = (model or "").strip().lower()
+    if not m:
+        return False
+    eng_key = (engine or "").strip().lower()
+    if eng_key in _TIER_MODELS and m == _TIER_MODELS[eng_key]["high"].strip().lower():
+        return True
+    if _O3_MODEL_TOKEN_RE.search(m):
+        return True
+    return any(tok in m for tok in _HIGH_TIER_MODEL_SUBSTRINGS)
+
+
+def resolve_stubborn_escalation_model(
+    engine: str,
+    configured_model: str,
+    base_timeout_ms: int = 240000,
+    *,
+    rework_fail_count: int = 0,
+    qa_repair_round: int = 0,
+    is_local_openai: bool = False,
+) -> Optional[Tuple[str, int, str]]:
+    """Return `(target_model, timeout_ms, reason)` when a stubborn part should escalate per-task."""
+    rw_fails = coerce_non_neg_int(rework_fail_count)
+    qa_round = coerce_non_neg_int(qa_repair_round)
+    if rw_fails < 1 and qa_round < 2:
+        return None
+    eng_key = (engine or "").strip().lower()
+    if eng_key not in _TIER_MODELS:
+        return None
+    if eng_key == "openai_api" and is_local_openai:
+        return None
+    if _is_already_high_tier_model(eng_key, configured_model):
+        return None
+    target_model = resolve_model_for_tier(eng_key, "high")
+    raw_base_ms = coerce_non_neg_int(base_timeout_ms)
+    base_ms = raw_base_ms if raw_base_ms > 0 else 240000
+    timeout_ms = max(base_ms, int(recommended_timeout_s_for_model(target_model, base_ms) * 1000))
+    reason = f"返工后仍未通过×{rw_fails}" if rw_fails >= 1 else f"质检返工第{qa_round}轮"
+    return target_model, timeout_ms, reason
 
 
 def resolve_model_for_tier(engine: str, tier: str) -> str:
@@ -621,6 +684,7 @@ def route_model_for_analyze(
     repair_feedback: str = "",
     previous_spec: Optional[BlueprintSpec] = None,
     probe_image: bool = True,
+    rework_fail_count: int = 0,
 ) -> ModelRoutingDecision:
     """Compute Stage-1 routing decision including model name and timeout floor."""
     score, tier, reasons, escalated = assess_analyze_complexity(
@@ -630,6 +694,7 @@ def route_model_for_analyze(
         repair_feedback=repair_feedback,
         previous_spec=previous_spec,
         probe_image=probe_image,
+        rework_fail_count=rework_fail_count,
     )
     model = resolve_model_for_tier(engine, tier)
     timeout_floor_s = recommended_timeout_s_for_model(model, base_timeout_ms)
@@ -654,6 +719,7 @@ def route_model_for_script(
     previous_error: str = "",
     previous_code: str = "",
     image_path: str = "",
+    rework_fail_count: int = 0,
 ) -> ModelRoutingDecision:
     """Compute Stage-2 routing decision including model name and timeout floor."""
     score, tier, reasons, escalated = assess_script_complexity(
@@ -662,6 +728,7 @@ def route_model_for_script(
         previous_error=previous_error,
         previous_code=previous_code,
         image_path=image_path,
+        rework_fail_count=rework_fail_count,
     )
     model = resolve_model_for_tier(engine, tier)
     timeout_floor_s = recommended_timeout_s_for_model(model, base_timeout_ms)

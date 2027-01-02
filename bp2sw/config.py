@@ -340,6 +340,7 @@ class AppConfig:
     auto_qa_repair_rounds: int = 2
     qa_pass_score_threshold: int = 85
     qa_acceptance_mode: str = "3d_and_2d"
+    auto_escalate_stubborn_rework: bool = True
 
     output_dir: str = str(
         Path.home() / "Documents" / "Blueprint2SolidWorks_Output"
@@ -475,6 +476,7 @@ class AppConfig:
         self.qa_pass_score_threshold = _clamp_int(self.qa_pass_score_threshold, 50, 100, 85)
         if self.qa_acceptance_mode not in QA_ACCEPTANCE_MODES:
             self.qa_acceptance_mode = "3d_and_2d"
+        self.auto_escalate_stubborn_rework = bool(self.auto_escalate_stubborn_rework)
 
         def _clamp_strict_int(val: object, lo: int, hi: int, default: int) -> int:
             if isinstance(val, (bool, float)):
