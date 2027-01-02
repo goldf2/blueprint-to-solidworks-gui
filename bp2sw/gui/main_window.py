@@ -1286,6 +1286,15 @@ class MainWindow(QMainWindow):
 
         # 视图(&V)
         m_view = mb.addMenu("视图(&V)")
+        self.act_refresh_workspace = QAction("刷新工作区与预览", self)
+        self.act_refresh_workspace.setShortcut(QKeySequence("F5"))
+        self.act_refresh_workspace.setToolTip(
+            "重新读取磁盘项目状态、同步输出文件并刷新 3D/工程图预览缓存 (F5)；队列运行中时仅安全刷新预览与非运行任务"
+        )
+        self.act_refresh_workspace.triggered.connect(self._refresh_workspace)
+        m_view.addAction(self.act_refresh_workspace)
+        m_view.addSeparator()
+
         self.act_toggle_project_panel = QAction("显示左侧项目面板", self)
         self.act_toggle_project_panel.setCheckable(True)
         self.act_toggle_project_panel.setChecked(self.cfg.show_project_panel)
@@ -1614,6 +1623,15 @@ class MainWindow(QMainWindow):
         self.lbl_banner_desc.setObjectName("bannerDesc")
         self.lbl_banner_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         banner_row.addWidget(self.lbl_banner_desc, stretch=1)
+
+        self.btn_banner_refresh = QPushButton("刷新")
+        self.btn_banner_refresh.setFixedHeight(26)
+        self.btn_banner_refresh.setIconSize(QSize(14, 14))
+        self.btn_banner_refresh.setToolTip(
+            "重新读取磁盘项目状态、同步输出文件并刷新 3D/工程图预览缓存 (F5)；队列运行中时仅安全刷新预览与非运行任务"
+        )
+        self.btn_banner_refresh.clicked.connect(self._refresh_workspace)
+        banner_row.addWidget(self.btn_banner_refresh)
 
         self.btn_banner_primary = QPushButton("打包为项目包")
         self.btn_banner_primary.setFixedHeight(26)
@@ -2254,6 +2272,10 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "menu_theme"):
             self.menu_theme.setIcon(make_icon("palette", fg, disabled_color=dis, size=14))
+        if hasattr(self, "act_refresh_workspace"):
+            self.act_refresh_workspace.setIcon(make_icon("refresh", fg, disabled_color=dis, size=14))
+        if hasattr(self, "btn_banner_refresh"):
+            self.btn_banner_refresh.setIcon(make_icon("refresh", fg, disabled_color=dis, size=14))
 
         if hasattr(self, "workspace_tabs"):
             self.workspace_tabs.setTabIcon(0, make_icon("cube", fg, disabled_color=dis, size=15))
@@ -3856,6 +3878,151 @@ class MainWindow(QMainWindow):
             has_more = self._excel_pending_snapshot is not None
         if has_more and not self._closing and shiboken6.isValid(self):
             QTimer.singleShot(0, lambda: self._excel_export_timer.start() if (not self._closing and shiboken6.isValid(self) and not self._excel_export_timer.isActive()) else None)
+
+    def _refresh_active_preview_now(self) -> None:
+        if hasattr(self, "_preview_debounce_timer") and self._preview_debounce_timer.isActive():
+            self._preview_debounce_timer.stop()
+        if self.current_task_id and self.current_task_id in self.task_map:
+            self._load_tab_images(self.center_tabs.currentIndex(), force=True)
+
+    def _refresh_workspace_live_view(
+        self,
+        *,
+        is_busy: bool,
+        has_unsaved_edit: bool,
+        log_msg: Optional[str] = None,
+    ) -> int:
+        exclude_ids: Set[str] = {
+            tid for kind, tid in self._running_jobs if kind not in ("import", "archive")
+        }
+        if callable(getattr(self.sw_worker, "active_build_task_ids", None)):
+            exclude_ids.update(self.sw_worker.active_build_task_ids())
+        if callable(getattr(self.sw_worker, "list_queue_snapshot", None)):
+            try:
+                for row in self.sw_worker.list_queue_snapshot():
+                    tid = str(row.get("task_id") or "")
+                    if tid:
+                        exclude_ids.add(tid)
+            except Exception as exc:
+                logger.debug("Failed reading SW queue snapshot during refresh: %s", exc)
+        try:
+            for entry in self._run_queue.snapshot():
+                exclude_ids.add(entry.task_id)
+        except Exception as exc:
+            logger.debug("Failed reading run queue snapshot during refresh: %s", exc)
+        recovered = reconcile_tasks_with_disk_outputs(
+            self.tasks,
+            self.cfg,
+            exclude_task_ids=exclude_ids,
+        )
+        if recovered > 0 and not is_busy:
+            self._schedule_save_state()
+        self._rebuild_table(refresh_fs=True)
+        self._refresh_active_preview_now()
+        if log_msg is not None:
+            self.log(log_msg)
+        elif is_busy:
+            self.log(
+                f"[刷新] 队列运行中，已刷新预览缓存、左侧面板与非运行任务磁盘状态（共同步 {recovered} 项，保留运行中内存状态）。"
+            )
+        elif has_unsaved_edit:
+            self.log(
+                f"[刷新] 检测到尚未落盘的界面修改，已保留内存状态并刷新预览缓存与磁盘输出（共同步 {recovered} 项）。"
+            )
+        return recovered
+
+    def _refresh_workspace(self) -> None:
+        if self._closing or not shiboken6.isValid(self):
+            return
+        ImageViewerWidget.clear_preview_cache()
+        self._rendered_tab_specs.clear()
+
+        is_busy = self._has_active_or_queued_jobs() or (
+            callable(getattr(self.sw_worker, "is_busy_with_builds", None))
+            and bool(self.sw_worker.is_busy_with_builds())
+        )
+        has_unsaved_edit = (
+            bool(self._state_dirty)
+            or (hasattr(self, "_save_state_timer") and self._save_state_timer.isActive())
+            or bool(self._saving_state)
+        )
+        if is_busy or has_unsaved_edit:
+            self._refresh_workspace_live_view(
+                is_busy=is_busy,
+                has_unsaved_edit=has_unsaved_edit,
+            )
+            return
+
+        self._wait_for_async_save_state(timeout_s=5.0)
+        with self._save_state_lock:
+            save_th = self._save_state_thread
+        if (
+            (save_th is not None and save_th.is_alive())
+            or bool(self._state_dirty)
+            or bool(self._saving_state)
+            or (hasattr(self, "_save_state_timer") and self._save_state_timer.isActive())
+        ):
+            self._refresh_workspace_live_view(
+                is_busy=False,
+                has_unsaved_edit=True,
+                log_msg="[刷新] 后台状态保存尚未完成，已保留内存状态并刷新预览缓存。",
+            )
+            return
+        reloaded: List[TaskRecord] = []
+        try:
+            if self._active_package is not None:
+                reloaded = self._active_package.load_tasks(reingest_missing_previews=True)
+            else:
+                sf = self._state_file()
+                if not sf.is_file():
+                    self._refresh_workspace_live_view(
+                        is_busy=False,
+                        has_unsaved_edit=False,
+                        log_msg="[刷新] 未找到磁盘状态文件，已保留当前列表并刷新预览缓存。",
+                    )
+                    return
+                raw = json.loads(sf.read_text(encoding="utf-8"))
+                if not isinstance(raw, list):
+                    raise ValueError("状态文件根节点不是任务列表")
+                for item in raw:
+                    t = TaskRecord.model_validate(item)
+                    if self.cfg.output_layout_mode == "sidecar":
+                        try:
+                            hydrate_task_from_sidecar(t)
+                        except Exception as exc:
+                            logger.debug("Sidecar hydrate skipped for %s: %s", t.source_path, exc)
+                    reloaded.append(t)
+        except Exception as exc:
+            self._refresh_workspace_live_view(
+                is_busy=False,
+                has_unsaved_edit=False,
+                log_msg=f"[刷新失败] 读取磁盘状态失败，已保留当前列表：{exc}",
+            )
+            return
+
+        if not reloaded and self.tasks and not self._user_cleared_all_tasks:
+            self._refresh_workspace_live_view(
+                is_busy=False,
+                has_unsaved_edit=False,
+                log_msg="[刷新] 磁盘状态文件为空，已保留当前列表并刷新预览缓存。",
+            )
+            return
+
+        for t in reloaded:
+            _normalize_loaded_task_statuses(t)
+        recovered = reconcile_tasks_with_disk_outputs(reloaded, self.cfg)
+        self.tasks = reloaded
+        self.task_map = {t.task_id: t for t in reloaded}
+        self._qa_repair_pending_build.clear()
+        if reloaded:
+            self._user_cleared_all_tasks = False
+        if recovered > 0:
+            self._schedule_save_state()
+        self._refresh_project_mode_ui(refresh_panel=False)
+        self._rebuild_table(refresh_fs=True)
+        self._refresh_active_preview_now()
+        suffix = f"（同步恢复 {recovered} 项输出）" if recovered else ""
+        self.log(f"[刷新] 已从磁盘重新加载 {len(self.tasks)} 项任务并刷新预览缓存{suffix}。")
 
     def _manual_reconcile_disk_outputs(self) -> None:
         if not self.tasks:
