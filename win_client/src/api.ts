@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BatchAction,
+  BatchSubmitResponse,
   BridgeConfig,
   BridgeStatus,
   CloudLoginPollResponse,
@@ -15,9 +17,12 @@ import type {
   JobStatus,
   LocalHealth,
   LocalSWTestResponse,
+  QueueSnapshotResponse,
+  QueueSortMode,
   RemoteProbeResponse,
   RepairMode,
   TaskMutationResponse,
+  TaskPreviewResponse,
   UpdateApplyResponse,
   UpdateCheckResponse,
   UpdateSource,
@@ -188,6 +193,14 @@ export const bridgeApi = {
     ),
   scanWorkspace: (paths: string[], recursive = true) =>
     bridgeRequest<WorkspaceScanResponse>("POST", "/local/workspace/scan", { paths, recursive }),
+  ensurePreview: (source_path: string) =>
+    bridgeRequest<TaskPreviewResponse>("POST", "/local/tasks/preview", { source_path }),
+  submitBatch: (source_paths: string[], action: BatchAction, repair_mode?: RepairMode) =>
+    bridgeRequest<BatchSubmitResponse>("POST", "/local/tasks/batch", {
+      source_paths,
+      action,
+      ...(repair_mode !== undefined ? { repair_mode } : {}),
+    }),
   rotateTask: (source_path: string, delta_deg = 90) =>
     bridgeRequest<TaskMutationResponse>("POST", "/local/tasks/rotate", { source_path, delta_deg }),
   saveTaskSpec: (payload: {
@@ -201,13 +214,39 @@ export const bridgeApi = {
       source_path,
       repair_feedback,
     }),
-  enqueueBuild: (source_path: string, repair_mode: RepairMode = "rebuild_3d") =>
+  enqueueBuild: (
+    source_path: string,
+    repair_mode: RepairMode = "rebuild_3d",
+    regenerate_script?: boolean
+  ) =>
     bridgeRequest<JobEnqueueResponse>("POST", "/local/tasks/build", {
       source_path,
       repair_mode,
+      ...(regenerate_script !== undefined ? { regenerate_script } : {}),
     }),
   enqueueQA: (source_path: string) =>
     bridgeRequest<JobEnqueueResponse>("POST", "/local/tasks/qa", { source_path }),
+  getQueue: () => bridgeRequest<QueueSnapshotResponse>("GET", "/local/queue"),
+  pauseQueue: () => bridgeRequest<QueueSnapshotResponse>("POST", "/local/queue/pause", {}),
+  resumeQueue: () => bridgeRequest<QueueSnapshotResponse>("POST", "/local/queue/resume", {}),
+  promoteQueueItem: (kind: string, task_id: string) =>
+    bridgeRequest<QueueSnapshotResponse>("POST", "/local/queue/promote", { kind, task_id }),
+  moveQueueItem: (kind: string, task_id: string, delta: number) =>
+    bridgeRequest<QueueSnapshotResponse>("POST", "/local/queue/move", { kind, task_id, delta }),
+  sortQueue: (mode: QueueSortMode) =>
+    bridgeRequest<QueueSnapshotResponse>("POST", "/local/queue/sort", { mode }),
+  removeQueueItem: (kind: string, task_id: string, job_id?: string) =>
+    bridgeRequest<QueueSnapshotResponse>("POST", "/local/queue/remove", {
+      kind,
+      task_id,
+      ...(job_id !== undefined ? { job_id } : {}),
+    }),
+  clearQueue: (kind?: string) =>
+    bridgeRequest<QueueSnapshotResponse>(
+      "POST",
+      "/local/queue/clear",
+      kind !== undefined ? { kind } : {}
+    ),
   pollJob: (jobId: string, logOffset = 0) =>
     bridgeRequest<JobStatus>(
       "GET",

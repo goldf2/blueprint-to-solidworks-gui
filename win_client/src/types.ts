@@ -2,13 +2,88 @@ export type OutputLayout = "sidecar" | "centralized";
 export type SWExecutionMode = "local" | "cloud" | "remote";
 export type AIEngine = "antigravity_cli" | "codex_cli" | "gemini_api" | "openai_api";
 export type RepairMode = "rebuild_3d" | "reannotate_2d";
-export type ViewportTab = "blueprint" | "3d" | "2d" | "split";
+export type ViewportTab =
+  | "blueprint"
+  | "3d"
+  | "2d"
+  | "split"
+  | "split-v"
+  | "split-2d"
+  | "triple";
 export type UpdateSource = "auto" | "relay" | "github";
+
+export type PanelId = "tasks" | "inspector" | "logs";
+export type PanelDockMode = "docked" | "floating" | "collapsed";
+export type LogDockSide = "bottom" | "right";
+
+export interface PanelFloatRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PanelState {
+  mode: PanelDockMode;
+  dockSize: number;
+  floatRect: PanelFloatRect;
+  dockSide?: LogDockSide;
+}
+
+export interface WorkspacePanelsState {
+  tasks: PanelState;
+  inspector: PanelState;
+  logs: PanelState & { dockSide: LogDockSide };
+}
+
+export type BatchAction = "analyze" | "build" | "qa" | "pipeline";
+export type QueueSortMode = "complexity_asc" | "complexity_desc" | "filename";
+
+export const BLUEPRINT_FILE_EXTENSIONS: readonly string[] = [
+  "wmf",
+  "emf",
+  "pdf",
+  "png",
+  "jpg",
+  "jpeg",
+  "bmp",
+  "tif",
+  "tiff",
+  "webp",
+  "dwg",
+  "dxf",
+  "dwf",
+  "dwfx",
+];
+
+const NON_RASTER_BLUEPRINT_EXTENSIONS = new Set([
+  ".wmf",
+  ".emf",
+  ".pdf",
+  ".dwg",
+  ".dxf",
+  ".dwf",
+  ".dwfx",
+]);
+
+export function isNonRasterBlueprintPath(filePath: string): boolean {
+  const cleaned = (filePath || "").split(/[?#]/, 1)[0].trim().toLowerCase();
+  if (!cleaned) return false;
+  const slashIdx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  const dotIdx = cleaned.lastIndexOf(".");
+  if (dotIdx <= slashIdx) return false;
+  return NON_RASTER_BLUEPRINT_EXTENSIONS.has(cleaned.slice(dotIdx));
+}
 
 export interface AIEngineOption {
   id: AIEngine;
   displayName: string;
   subtitle: string;
+}
+
+export interface ModelPresetOption {
+  value: string;
+  label: string;
 }
 
 export const AI_ENGINE_OPTIONS: readonly AIEngineOption[] = [
@@ -17,6 +92,43 @@ export const AI_ENGINE_OPTIONS: readonly AIEngineOption[] = [
   { id: "gemini_api", displayName: "Gemini API", subtitle: "Google AI Studio API Key" },
   { id: "openai_api", displayName: "OpenAI 兼容 API", subtitle: "官方 / 中转 / 本地服务" },
 ];
+
+export const ENGINE_MODEL_PRESETS: Record<AIEngine, readonly ModelPresetOption[]> = {
+  antigravity_cli: [
+    { value: "auto", label: "auto（自动挡 · 按复杂度选型）" },
+    { value: "gemini-helium-medium", label: "gemini-helium-medium（轻量推荐）" },
+    { value: "gemini-helium-low", label: "gemini-helium-low（极速）" },
+    { value: "gemini-4-neon-low", label: "gemini-4-neon-low" },
+    { value: "gemini-4-neon-medium", label: "gemini-4-neon-medium（均衡推荐）" },
+    { value: "gemini-4-neon-high", label: "gemini-4-neon-high（高精）" },
+    { value: "gemini-4-carbon-medium", label: "gemini-4-carbon-medium" },
+    { value: "gemini-4-carbon-high", label: "gemini-4-carbon-high（复杂件高精）" },
+    { value: "gemini-4-hydrogen-medium", label: "gemini-4-hydrogen-medium" },
+  ],
+  codex_cli: [
+    { value: "auto", label: "auto（自动挡）" },
+    { value: "gpt-5.4", label: "gpt-5.4" },
+    { value: "gpt-5.3-codex", label: "gpt-5.3-codex" },
+    { value: "gpt-5.2", label: "gpt-5.2" },
+    { value: "o4-mini", label: "o4-mini" },
+  ],
+  gemini_api: [
+    { value: "auto", label: "auto（自动挡）" },
+    { value: "gemini-4-neon", label: "gemini-4-neon" },
+    { value: "gemini-4-carbon", label: "gemini-4-carbon" },
+    { value: "gemini-helium", label: "gemini-helium" },
+    { value: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite" },
+  ],
+  openai_api: [
+    { value: "auto", label: "auto（自动挡）" },
+    { value: "gpt-5.4", label: "gpt-5.4" },
+    { value: "gpt-5.2", label: "gpt-5.2" },
+    { value: "gpt-4.1", label: "gpt-4.1" },
+    { value: "gpt-4.1-mini", label: "gpt-4.1-mini" },
+    { value: "gpt-4o", label: "gpt-4o" },
+    { value: "o4-mini", label: "o4-mini" },
+  ],
+};
 
 export interface BridgeStatus {
   running: boolean;
@@ -37,6 +149,8 @@ export interface LocalHealth {
   active_jobs: number;
   platform: string;
   local_sw_supported: boolean;
+  log_dir?: string;
+  log_file_path?: string;
 }
 
 export interface BridgeConfig {
@@ -54,6 +168,10 @@ export interface BridgeConfig {
   cloud_share_local_sw: boolean;
   cloud_local_node_id: string;
   output_layout: OutputLayout;
+  output_dir: string;
+  max_ai_workers: number;
+  recent_input_dirs: string[];
+  last_workspace_paths: string[];
   export_sldprt: boolean;
   export_step: boolean;
   export_slddrw: boolean;
@@ -61,6 +179,8 @@ export interface BridgeConfig {
   export_dwg: boolean;
   ai_engine: AIEngine;
   model: string;
+  script_model: string;
+  qa_model: string;
   gemini_api_key: string;
   openai_api_key: string;
   openai_base_url: string;
@@ -88,6 +208,10 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   cloud_share_local_sw: false,
   cloud_local_node_id: "",
   output_layout: "sidecar",
+  output_dir: "",
+  max_ai_workers: 3,
+  recent_input_dirs: [],
+  last_workspace_paths: [],
   export_sldprt: true,
   export_step: true,
   export_slddrw: true,
@@ -95,6 +219,8 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   export_dwg: false,
   ai_engine: "antigravity_cli",
   model: "auto",
+  script_model: "",
+  qa_model: "",
   gemini_api_key: "",
   openai_api_key: "",
   openai_base_url: "",
@@ -107,12 +233,44 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   ignored_update_version: "",
 };
 
+function sanitizeStringArray(raw: unknown, maxItems: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function sanitizeMaxAiWorkers(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return DEFAULT_BRIDGE_CONFIG.max_ai_workers;
+  }
+  return Math.max(1, Math.min(6, Math.round(raw)));
+}
+
 export function sanitizeBridgeConfig(raw: Partial<BridgeConfig> | null | undefined): BridgeConfig {
   const safe: Record<string, unknown> = { ...(raw ?? {}) };
   delete safe.cloud_access_token;
   return {
     ...DEFAULT_BRIDGE_CONFIG,
     ...(safe as Partial<BridgeConfig>),
+    output_dir: typeof safe.output_dir === "string" ? safe.output_dir.trim() : DEFAULT_BRIDGE_CONFIG.output_dir,
+    max_ai_workers: sanitizeMaxAiWorkers(safe.max_ai_workers),
+    recent_input_dirs: sanitizeStringArray(safe.recent_input_dirs, 10),
+    last_workspace_paths: sanitizeStringArray(safe.last_workspace_paths, 200),
+    script_model:
+      typeof safe.script_model === "string"
+        ? safe.script_model.trim()
+        : DEFAULT_BRIDGE_CONFIG.script_model,
+    qa_model:
+      typeof safe.qa_model === "string" ? safe.qa_model.trim() : DEFAULT_BRIDGE_CONFIG.qa_model,
   };
 }
 
@@ -401,6 +559,54 @@ export interface TaskMutationResponse {
   task: TaskItem | null;
   theoretical_mass_kg?: number | null;
   warnings?: string[];
+}
+
+export interface TaskPreviewResponse {
+  ok: boolean;
+  preview_path: string;
+  task: TaskItem;
+}
+
+export interface BatchJobRef {
+  job_id: string;
+  kind: string;
+  source_path: string;
+}
+
+export interface BatchSkippedItem {
+  source_path: string;
+  reason: string;
+}
+
+export interface BatchSubmitResponse {
+  jobs: BatchJobRef[];
+  skipped: BatchSkippedItem[];
+}
+
+export interface QueueCounts {
+  running: number;
+  pending: number;
+}
+
+export interface QueueEntryItem {
+  job_id: string;
+  kind: "analyze" | "build" | "qa" | string;
+  task_id: string;
+  source_path: string;
+  filename: string;
+  part_name: string;
+  drawing_number: string;
+  status: "running" | "queued" | string;
+  priority: number;
+  complexity_score: number;
+  model_label: string;
+  enqueued_at: number;
+}
+
+export interface QueueSnapshotResponse {
+  paused: boolean;
+  counts: QueueCounts;
+  items: QueueEntryItem[];
 }
 
 export interface JobEnqueueResponse {

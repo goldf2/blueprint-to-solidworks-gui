@@ -9,6 +9,7 @@ import hmac
 import inspect
 import json
 import logging
+import logging.handlers
 import os
 import re
 import secrets
@@ -30,9 +31,27 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Typ
 from bp2sw.cad_ingest import ALL_SUPPORTED_EXTS, RASTER_EXTS, ingest_source_file
 from bp2sw.config import AppConfig
 from bp2sw.image_utils import save_oriented_copy
-from bp2sw.model_router import AUTO_MODEL_SENTINEL, normalize_model_setting
+from bp2sw.model_router import (
+    AUTO_MODEL_SENTINEL,
+    assess_analyze_complexity,
+    assess_script_complexity,
+    is_auto_model,
+    normalize_model_setting,
+    resolve_model_for_tier,
+)
+from bp2sw.task_queue import (
+    ManagedRunQueue,
+    QueueEntryView,
+    format_auto_tier_label,
+)
 from bp2sw.physics_validator import validate_blueprint_spec
-from bp2sw.schemas import BlueprintSpec, QAReport, is_non_part_spec
+from bp2sw.schemas import (
+    BlueprintSpec,
+    DrawingDimensionItem,
+    DrawingViewPlan,
+    QAReport,
+    is_non_part_spec,
+)
 from bp2sw.sidecar_store import (
     CompanionLayout,
     SIDECAR_SCHEMA_VERSION,
@@ -73,6 +92,7 @@ from sw_server.relay_worker import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_STUDIO_CONFIG_PATH: Path = Path.home() / ".bp2sw_studio_config.json"
+DEFAULT_STUDIO_LOG_DIR: Path = Path.home() / ".bp2sw_studio_logs"
 MAX_REQUEST_BYTES: int = 16 * 1024 * 1024  # 16 MB
 MAX_MEDIA_FILE_BYTES: int = 100 * 1024 * 1024  # 100 MB
 VALID_SW_EXECUTION_MODES: Tuple[str, ...] = ("local", "cloud", "remote")
@@ -112,6 +132,9 @@ VALID_AI_ENGINES: Tuple[str, ...] = (
     "openai_api",
 )
 VALID_REPAIR_MODES: Tuple[str, ...] = ("rebuild_3d", "reannotate_2d")
+VALID_QUEUE_KINDS: Tuple[str, ...] = ("analyze", "build", "qa")
+VALID_QUEUE_SORT_MODES: Tuple[str, ...] = ("complexity_asc", "complexity_desc", "filename")
+VALID_BATCH_ACTIONS: Tuple[str, ...] = ("analyze", "build", "qa", "pipeline")
 OUTPUT_LAYOUTS: Tuple[str, ...] = ("sidecar", "centralized")
 _LEGACY_LAYOUT_ALIASES: Dict[str, str] = {"per_file_folder": "sidecar"}
 _DELIVERABLE_ART_KEYS = frozenset({"sldprt", "step", "slddrw", "pdf", "dwg"})
@@ -121,6 +144,9 @@ _SECRET_CONFIG_FIELDS = frozenset(
 )
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _MAX_JOB_RECORDS = 512
+_MAX_RECENT_INPUT_DIRS = 10
+_MAX_LAST_WORKSPACE_PATHS = 200
+_MACOS_SYSTEM_SYMLINK_DIRS = frozenset({"/var", "/tmp", "/etc", "/var/run", "/var/tmp"})
 
 _T = TypeVar("_T")
 JobKind = Literal["analyze", "build", "qa"]
@@ -182,8 +208,11 @@ _STR_CONFIG_FIELDS: Tuple[str, ...] = (
     "cloud_node_id",
     "cloud_local_node_id",
     "output_layout",
+    "output_dir",
     "ai_engine",
     "model",
+    "script_model",
+    "qa_model",
     "gemini_api_key",
     "openai_api_key",
     "openai_base_url",
@@ -218,6 +247,58 @@ def _clamp_timeout(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError("sw_remote_timeout_sec 必须是整数")
     return max(30, min(3600, int(raw)))
+
+
+def _clamp_max_ai_workers(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError("max_ai_workers 必须是整数")
+    return max(1, min(6, int(raw)))
+
+
+def _validate_path_list(raw: Any, field_name: str, max_items: int) -> List[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f"字段 {field_name} 必须是字符串数组")
+    result: List[str] = []
+    seen: Set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"字段 {field_name} 元素必须是字符串")
+        _reject_control_chars(item, field_name)
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        key = os.path.normcase(cleaned)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+        if len(result) >= max_items:
+            break
+    return result
+
+
+def _has_unsafe_symlink(path: Path) -> bool:
+    """Return True if path or any non-system ancestor is a symlink or directory junction."""
+    isjunction = getattr(os.path, "isjunction", None)
+    cur = path if path.is_absolute() else path.absolute()
+    for candidate in (cur, *cur.parents):
+        if sys.platform == "darwin" and str(candidate) in _MACOS_SYSTEM_SYMLINK_DIRS:
+            continue
+        try:
+            if candidate.is_symlink():
+                return True
+            if callable(isjunction) and isjunction(candidate):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _normalize_rotation_deg(raw: Any) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        norm = int(raw) % 360
+        return norm if norm in (0, 90, 180, 270) else 0
+    return 0
 
 
 def _task_id_for_source(source_path: Path) -> str:
@@ -304,6 +385,14 @@ def _default_centralized_output_dir() -> Path:
     return Path(AppConfig().output_dir)
 
 
+def _resolve_centralized_output_dir(cfg: Optional["StudioConfig"]) -> Path:
+    if cfg is not None:
+        raw = str(cfg.output_dir or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    return _default_centralized_output_dir()
+
+
 def _new_sidecar_payload(src: Path) -> Dict[str, Any]:
     file_size, mtime_ns = _stat_source_meta(src)
     return {
@@ -365,6 +454,7 @@ def _resolve_deliverable_from_payload(
     payload: Dict[str, Any],
     layout: CompanionLayout,
     art_key: str,
+    cfg: Optional["StudioConfig"] = None,
 ) -> str:
     artifacts = payload.get("artifacts")
     if isinstance(artifacts, dict):
@@ -378,7 +468,14 @@ def _resolve_deliverable_from_payload(
         if isinstance(cent_artifacts, dict):
             cent_rel = cent_artifacts.get(art_key)
             if isinstance(cent_rel, str) and cent_rel.strip():
-                return _safe_resolve_under(_default_centralized_output_dir(), cent_rel)
+                primary_dir = _resolve_centralized_output_dir(cfg)
+                if not _has_unsafe_symlink(primary_dir):
+                    found = _safe_resolve_under(primary_dir, cent_rel)
+                    if found:
+                        return found
+                default_dir = _default_centralized_output_dir()
+                if default_dir != primary_dir and not _has_unsafe_symlink(default_dir):
+                    return _safe_resolve_under(default_dir, cent_rel)
     return ""
 
 
@@ -508,6 +605,10 @@ class StudioConfig:
     cloud_share_local_sw: bool = False
     cloud_local_node_id: str = ""
     output_layout: str = "sidecar"
+    output_dir: str = ""
+    max_ai_workers: int = 3
+    recent_input_dirs: List[str] = field(default_factory=list)
+    last_workspace_paths: List[str] = field(default_factory=list)
     export_sldprt: bool = True
     export_step: bool = True
     export_slddrw: bool = True
@@ -515,6 +616,8 @@ class StudioConfig:
     export_dwg: bool = False
     ai_engine: str = "antigravity_cli"
     model: str = AUTO_MODEL_SENTINEL
+    script_model: str = ""
+    qa_model: str = ""
     gemini_api_key: str = ""
     openai_api_key: str = ""
     openai_base_url: str = _DEFAULT_OPENAI_BASE_URL
@@ -552,6 +655,21 @@ class StudioConfig:
 
         if "sw_remote_timeout_sec" in updates:
             data["sw_remote_timeout_sec"] = _clamp_timeout(updates["sw_remote_timeout_sec"])
+
+        if "max_ai_workers" in updates:
+            data["max_ai_workers"] = _clamp_max_ai_workers(updates["max_ai_workers"])
+
+        if "recent_input_dirs" in updates:
+            data["recent_input_dirs"] = _validate_path_list(
+                updates["recent_input_dirs"], "recent_input_dirs", _MAX_RECENT_INPUT_DIRS
+            )
+
+        if "last_workspace_paths" in updates:
+            data["last_workspace_paths"] = _validate_path_list(
+                updates["last_workspace_paths"],
+                "last_workspace_paths",
+                _MAX_LAST_WORKSPACE_PATHS,
+            )
 
         if data["sw_execution_mode"] not in VALID_SW_EXECUTION_MODES:
             raise ValueError(
@@ -595,6 +713,18 @@ class StudioConfig:
 
         if data["model"]:
             data["model"] = normalize_model_setting(data["model"])
+
+        if data["script_model"]:
+            data["script_model"] = normalize_model_setting(data["script_model"])
+
+        if data["qa_model"]:
+            if (
+                data["qa_model"].strip().lower() == AUTO_MODEL_SENTINEL
+                or is_auto_model(data["qa_model"])
+            ):
+                data["qa_model"] = ""
+            else:
+                data["qa_model"] = data["qa_model"].strip()
 
         if data["update_source"] not in VALID_UPDATE_SOURCES:
             raise ValueError(
@@ -664,18 +794,34 @@ def build_app_config(
 ) -> AppConfig:
     """Construct a decoupled AppConfig from StudioConfig without reading workbench config."""
     model_val = normalize_model_setting(cfg.model) if cfg.model else AUTO_MODEL_SENTINEL
+    eff_script_model = (
+        normalize_model_setting(cfg.script_model)
+        if cfg.script_model.strip()
+        else model_val
+    )
+    default_qa_model = str(AppConfig.__dataclass_fields__["qa_model"].default)
+    raw_qa = cfg.qa_model.strip()
+    if raw_qa and raw_qa.lower() != AUTO_MODEL_SENTINEL and not is_auto_model(raw_qa):
+        eff_qa_model = raw_qa
+    else:
+        eff_qa_model = default_qa_model if model_val == AUTO_MODEL_SENTINEL else model_val
     return AppConfig(
         ai_engine=cfg.ai_engine,
         agy_cli_path=cfg.agy_cli_path or "agy",
         agy_model=model_val,
+        agy_script_model=eff_script_model,
         gemini_api_key=cfg.gemini_api_key,
         gemini_model=model_val,
-        qa_model=model_val,
+        qa_model=eff_qa_model,
         openai_api_key=cfg.openai_api_key,
         openai_base_url=cfg.openai_base_url or _DEFAULT_OPENAI_BASE_URL,
         openai_model=model_val,
+        openai_script_model=eff_script_model,
+        openai_qa_model=eff_qa_model,
         codex_cli_path=cfg.codex_cli_path or "codex",
         codex_model=model_val,
+        codex_script_model=eff_script_model,
+        codex_qa_model=eff_qa_model,
         output_dir=str(output_dir),
         use_type_subfolders=False,
         export_sldprt=bool(cfg.export_sldprt),
@@ -692,6 +838,36 @@ def build_app_config(
         sw_remote_token=cfg.sw_remote_token,
         sw_remote_timeout_sec=int(cfg.sw_remote_timeout_sec),
     )
+
+
+def _merge_script_drawing_metadata(spec: BlueprintSpec, script_resp: Any) -> BlueprintSpec:
+    """Merge non-empty drawing_annotations and DrawingViewPlan from script response onto spec."""
+    updates: Dict[str, Any] = {}
+    anns = getattr(script_resp, "drawing_annotations", None)
+    if isinstance(anns, list) and anns:
+        valid_anns = [a for a in anns if isinstance(a, DrawingDimensionItem)]
+        if valid_anns:
+            updates["drawing_annotations"] = valid_anns
+    views = getattr(script_resp, "drawing_views", None)
+    if isinstance(views, DrawingViewPlan):
+        updates["drawing_views"] = views
+    return spec.model_copy(update=updates) if updates else spec
+
+
+def _is_custom_script_exec_error(exc: BaseException, *, is_remote: bool) -> bool:
+    """Return True if exc represents a custom_script 3D execution failure suitable for auto-repair."""
+    from bp2sw.sw_engine import CustomScriptExecutionError
+
+    if isinstance(exc, CustomScriptExecutionError):
+        return True
+    if is_remote:
+        msg = str(exc or "")
+        if any(
+            marker in msg
+            for marker in ("CustomScriptExecutionError", "自定义脚本", "脚本执行失败")
+        ):
+            return True
+    return False
 
 
 def _default_agent_factory(app_cfg: AppConfig) -> Any:
@@ -762,12 +938,22 @@ class _StudioJob:
     job_id: str
     kind: JobKind
     source_path: str
+    task_id: str = ""
+    filename: str = ""
+    part_name: str = ""
+    drawing_number: str = ""
+    priority: int = 10
+    complexity_score: Optional[int] = None
+    model_label: str = ""
+    enqueued_at: float = field(default_factory=time.time)
     status: JobStatus = "queued"
     logs: List[str] = field(default_factory=list)
     error: str = ""
     task: Optional[Dict[str, Any]] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
+    runner: Optional[Callable[["_StudioJob", Callable[[str], None]], Dict[str, Any]]] = None
+    on_complete: Optional[Callable[["_StudioJob", Optional[Dict[str, Any]]], None]] = None
 
 
 class _StudioHTTPServer(ThreadingHTTPServer):
@@ -892,6 +1078,10 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
 
             if path == "/local/updates/status":
                 self._send_json(200, self._owner.get_update_status())
+                return
+
+            if path == "/local/queue":
+                self._send_json(200, self._owner.get_queue_snapshot())
                 return
 
             if path == "/local/file":
@@ -1071,11 +1261,74 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, self._owner.rotate_task(body))
                     return
 
+                if path == "/local/tasks/preview":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.preview_task(body))
+                    return
+
                 if path == "/local/tasks/spec":
                     body = self._read_json_body()
                     if body is None:
                         return
                     self._send_json(200, self._owner.update_task_spec(body))
+                    return
+
+                if path == "/local/tasks/batch":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(202, self._owner.submit_batch_jobs(body))
+                    return
+
+                if path == "/local/queue/pause":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.pause_queue())
+                    return
+
+                if path == "/local/queue/resume":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.resume_queue())
+                    return
+
+                if path == "/local/queue/promote":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.promote_queue_item(body))
+                    return
+
+                if path == "/local/queue/move":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.move_queue_item(body))
+                    return
+
+                if path == "/local/queue/sort":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.sort_queue(body))
+                    return
+
+                if path == "/local/queue/remove":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.remove_queue_item(body))
+                    return
+
+                if path == "/local/queue/clear":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.clear_queue(body))
                     return
 
                 if path == "/local/tasks/analyze":
@@ -1138,6 +1391,7 @@ class StudioBridgeServer:
         host: str = "127.0.0.1",
         port: int = 0,
         config_path: Optional[Path] = None,
+        log_dir: Optional[Path] = None,
         token: Optional[str] = None,
         agent_factory: Optional[AgentFactory] = None,
         sw_client_factory: Optional[SWClientFactory] = None,
@@ -1153,6 +1407,10 @@ class StudioBridgeServer:
         self.requested_port = port
         self.bound_port: int = 0
         self.config_path = Path(config_path) if config_path is not None else DEFAULT_STUDIO_CONFIG_PATH
+        self.log_dir = Path(log_dir) if log_dir is not None else DEFAULT_STUDIO_LOG_DIR
+        self._log_file_path: Optional[Path] = None
+        self._file_log_handler: Optional[logging.handlers.RotatingFileHandler] = None
+        self._file_log_lock = threading.Lock()
         self.token: str = token if (token and isinstance(token, str)) else secrets.token_urlsafe(32)
         self._agent_factory: AgentFactory = agent_factory or _default_agent_factory
         self._sw_client_factory: SWClientFactory = sw_client_factory or _default_sw_client_factory
@@ -1160,6 +1418,14 @@ class StudioBridgeServer:
 
         self._lock = threading.Lock()
         self._local_sw_lock = threading.Lock()
+        self._preview_locks: Dict[str, threading.Lock] = {}
+        self._queue_cond = threading.Condition()
+        self._ai_queue = ManagedRunQueue()
+        self._sw_queue = ManagedRunQueue()
+        self._queued_meta: Dict[Tuple[str, str], _StudioJob] = {}
+        self._queue_paused: bool = False
+        self._dispatcher_stop: bool = False
+        self._dispatcher_thread: Optional[threading.Thread] = None
         self._allowed_roots: Set[Path] = set()
         self._config: StudioConfig = load_studio_config(self.config_path)
         self._jobs: Dict[str, _StudioJob] = {}
@@ -1183,6 +1449,81 @@ class StudioBridgeServer:
             "staged_file": "",
         }
 
+    def _setup_file_logger(self) -> None:
+        """Attach a dedicated rotating file handler owned by this bridge instance."""
+        with self._file_log_lock:
+            if self._file_log_handler is not None:
+                return
+            try:
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                log_path = self.log_dir / "studio_bridge.log"
+                handler = logging.handlers.RotatingFileHandler(
+                    str(log_path),
+                    maxBytes=5 * 1024 * 1024,
+                    backupCount=5,
+                    encoding="utf-8",
+                )
+                handler.setFormatter(
+                    logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+                )
+                self._file_log_handler = handler
+                self._log_file_path = log_path
+            except OSError as exc:
+                logger.warning(
+                    "Failed to initialize rotating bridge log file under %s: %s",
+                    self.log_dir,
+                    exc,
+                )
+                self._file_log_handler = None
+                self._log_file_path = None
+
+    def _close_file_logger(self) -> None:
+        with self._file_log_lock:
+            handler = self._file_log_handler
+            self._file_log_handler = None
+            if handler is not None:
+                try:
+                    handler.flush()
+                except OSError as exc:
+                    logger.debug("Bridge log flush error: %s", exc)
+                try:
+                    handler.close()
+                except OSError as exc:
+                    logger.debug("Bridge log close error: %s", exc)
+
+    def _write_bridge_log(self, message: str, *, level: int = logging.INFO) -> None:
+        text = str(message or "")
+        if not text:
+            return
+        with self._lock:
+            secrets_to_scrub = (
+                self.token,
+                self._config.sw_remote_token,
+                self._config.cloud_access_token,
+                self._config.gemini_api_key,
+                self._config.openai_api_key,
+            )
+        for sec in secrets_to_scrub:
+            if sec:
+                text = _sanitize_secret(text, sec)
+        with self._file_log_lock:
+            handler = self._file_log_handler
+            if handler is None:
+                return
+            try:
+                record = logging.LogRecord(
+                    name="studio_bridge",
+                    level=level,
+                    pathname="",
+                    lineno=0,
+                    msg="%s",
+                    args=(text,),
+                    exc_info=None,
+                )
+                handler.handle(record)
+            except OSError as exc:
+                logger.warning("Bridge log write failed: %s", exc)
+
     def start_in_background(self) -> Tuple[str, int, str]:
         with self._lock:
             if self._running:
@@ -1195,12 +1536,25 @@ class StudioBridgeServer:
             name="StudioBridge-HTTP",
             daemon=True,
         )
+        self._setup_file_logger()
+        with self._queue_cond:
+            self._dispatcher_stop = False
+            disp_th = threading.Thread(
+                target=self._queue_dispatcher_loop,
+                name="StudioBridge-QueueDispatch",
+                daemon=True,
+            )
+            self._dispatcher_thread = disp_th
+        disp_th.start()
         with self._lock:
             self._httpd = httpd
             self.bound_port = bound_port
             self._http_thread = http_th
             self._running = True
         http_th.start()
+        self._write_bridge_log(
+            f"[server] started on {self.host}:{bound_port} (version={APP_VERSION}, platform={sys.platform})"
+        )
         cfg = self._get_config()
         if cfg.cloud_share_local_sw and cfg.cloud_access_token and self._share_supported():
             try:
@@ -1210,6 +1564,19 @@ class StudioBridgeServer:
         return self.host, bound_port, self.token
 
     def stop(self, timeout: float = 5.0) -> None:
+        removed_pending_jobs: List[_StudioJob] = []
+        with self._queue_cond:
+            self._dispatcher_stop = True
+            disp_th = self._dispatcher_thread
+            self._dispatcher_thread = None
+            for q, is_sw in ((self._ai_queue, False), (self._sw_queue, True)):
+                for q_kind, tid, payload in q.clear_pending():
+                    pub_kind = "build" if is_sw else q_kind
+                    self._queued_meta.pop((pub_kind, tid), None)
+                    if isinstance(payload, _StudioJob):
+                        removed_pending_jobs.append(payload)
+            self._queue_cond.notify_all()
+
         with self._lock:
             self._running = False
             httpd = self._httpd
@@ -1220,11 +1587,17 @@ class StudioBridgeServer:
             self._share_worker = None
             update_cancel = self._update_cancel_event
             update_thread = self._update_thread
+            for pjob in removed_pending_jobs:
+                pjob.cancel_event.set()
+                if pjob.status == "queued":
+                    pjob.status = "cancelled"
+                    pjob.error = "任务已取消"
             jobs = list(self._jobs.values())
             for job in jobs:
                 job.cancel_event.set()
                 if job.status == "queued":
                     job.status = "cancelled"
+                    job.error = "任务已取消"
 
         if update_cancel is not None:
             update_cancel.set()
@@ -1245,6 +1618,8 @@ class StudioBridgeServer:
             except Exception as exc:
                 logger.debug("Studio bridge httpd close error: %s", exc)
 
+        if disp_th is not None and disp_th.is_alive():
+            disp_th.join(timeout=max(0.2, float(timeout)))
         if http_th is not None and http_th.is_alive():
             http_th.join(timeout=max(0.2, float(timeout)))
         for job in jobs:
@@ -1252,6 +1627,8 @@ class StudioBridgeServer:
                 job.thread.join(timeout=max(0.2, float(timeout) / max(1, len(jobs))))
         if update_thread is not None and update_thread.is_alive():
             update_thread.join(timeout=max(0.2, float(timeout)))
+        self._write_bridge_log(f"[server] stopped ({self.host}:{self.bound_port})")
+        self._close_file_logger()
 
     def _get_config(self) -> StudioConfig:
         with self._lock:
@@ -1545,7 +1922,10 @@ class StudioBridgeServer:
             updated = self._config.apply_updates(updates)
             save_studio_config_atomic(self.config_path, updated)
             self._config = updated
-            return updated.to_dict()
+            result = updated.to_dict()
+        with self._queue_cond:
+            self._queue_cond.notify_all()
+        return result
 
     def health_payload(self) -> Dict[str, Any]:
         cfg = self._get_config()
@@ -1564,6 +1944,8 @@ class StudioBridgeServer:
             "agy_cli_path": _detect_executable(cfg.agy_cli_path, ("agy",)),
             "codex_cli_path": _detect_executable(cfg.codex_cli_path, ("codex", "codex.cmd")),
             "active_jobs": active_jobs,
+            "log_dir": str(self.log_dir),
+            "log_file_path": str(self._log_file_path) if self._log_file_path is not None else "",
         }
 
     def _register_allowed_root(self, path: Path) -> None:
@@ -2281,7 +2663,7 @@ class StudioBridgeServer:
         def _art(art_key: str) -> str:
             if not has_sidecar:
                 return ""
-            return _resolve_deliverable_from_payload(data, eff_layout, art_key)
+            return _resolve_deliverable_from_payload(data, eff_layout, art_key, cfg=cfg)
 
         preview_bp = _art("preview_upright")
         if not preview_bp and src.suffix.lower() in RASTER_EXTS and src.is_file():
@@ -2325,9 +2707,15 @@ class StudioBridgeServer:
         )
         output_dir = str(eff_layout.companion_dir.resolve()) if has_sidecar else ""
         if has_sidecar and output_layout == "centralized":
-            cent_dir = _default_centralized_output_dir()
-            if cent_dir.exists() or isinstance(data.get("centralized_artifacts"), dict):
+            cent_dir = _resolve_centralized_output_dir(cfg)
+            if not _has_unsafe_symlink(cent_dir) and (
+                cent_dir.exists() or isinstance(data.get("centralized_artifacts"), dict)
+            ):
                 output_dir = str(cent_dir.resolve())
+            else:
+                def_dir = _default_centralized_output_dir()
+                if not _has_unsafe_symlink(def_dir) and def_dir.exists():
+                    output_dir = str(def_dir.resolve())
         sc_path_str = str(eff_layout.meta_json_path.resolve()) if has_sidecar else ""
         source_kind = (
             str(data.get("source_kind") or "")
@@ -2427,9 +2815,17 @@ class StudioBridgeServer:
             data is not None
             and _normalize_output_layout(str(data.get("output_layout") or "")) == "centralized"
         ):
-            cent_dir = _default_centralized_output_dir()
-            if cent_dir.is_dir() and not cent_dir.is_symlink():
-                self._register_allowed_root(cent_dir)
+            cfg = self._get_config()
+            primary_dir = _resolve_centralized_output_dir(cfg)
+            if primary_dir.is_dir() and not _has_unsafe_symlink(primary_dir):
+                self._register_allowed_root(primary_dir)
+            default_dir = _default_centralized_output_dir()
+            if (
+                default_dir != primary_dir
+                and default_dir.is_dir()
+                and not _has_unsafe_symlink(default_dir)
+            ):
+                self._register_allowed_root(default_dir)
 
     def scan_workspace(self, body: Dict[str, Any]) -> Dict[str, Any]:
         raw_paths = body.get("paths")
@@ -2498,6 +2894,177 @@ class StudioBridgeServer:
 
         return {"tasks": tasks}
 
+    def _get_preview_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            lock = self._preview_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._preview_locks[key] = lock
+            return lock
+
+    def preview_task(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        raw_source = body.get("source_path")
+        if not isinstance(raw_source, str):
+            raise ValueError("source_path 必须是字符串")
+        cleaned_raw = raw_source.strip()
+        if not cleaned_raw or "\x00" in cleaned_raw:
+            raise ValueError("source_path 不能为空")
+        raw_path = Path(cleaned_raw)
+        if raw_path.is_symlink() or _has_unsafe_symlink(raw_path):
+            raise _BridgeHttpError(403, "禁止通过符号链接预览文件")
+
+        src = _validate_existing_file(cleaned_raw)
+        if src.suffix.lower() not in ALL_SUPPORTED_EXTS:
+            raise ValueError(f"不支持的图纸格式: {src.suffix or '(none)'}")
+
+        parent_safe = not _has_unsafe_symlink(src.parent)
+        lock_key = os.path.normcase(str(src.resolve()))
+        with self._get_preview_lock(lock_key):
+            existing_data = load_sidecar_json(src)
+            layout, payload = self._load_or_init_sidecar(src)
+            norm_rot = _normalize_rotation_deg(payload.get("rotation_deg", 0))
+
+            artifacts = dict(payload.get("artifacts") or {})
+            existing_preview_rel = str(artifacts.get("preview_upright") or "")
+            existing_preview = _safe_resolve_under(layout.companion_dir, existing_preview_rel)
+            is_raster = src.suffix.lower() in RASTER_EXTS
+
+            if parent_safe:
+                self._register_allowed_root(src.parent)
+
+            if is_raster and norm_rot == 0 and not existing_preview:
+                freshness = verify_sidecar_freshness(src, existing_data)
+                dto = self._build_task_dto(src, layout, existing_data, freshness)
+                return {
+                    "ok": True,
+                    "preview_path": str(src),
+                    "task": dto,
+                }
+
+            cur_size, cur_mtime_ns = _stat_source_meta(src)
+            if (
+                existing_data is not None
+                and existing_preview
+                and layout.preview_upright_png.is_file()
+                and not layout.companion_dir.is_symlink()
+                and not layout.preview_dir.is_symlink()
+                and not layout.preview_upright_png.is_symlink()
+                and existing_data.get("file_size") == cur_size
+                and existing_data.get("mtime_ns") == cur_mtime_ns
+                and _normalize_rotation_deg(existing_data.get("rotation_deg", 0)) == norm_rot
+            ):
+                if parent_safe:
+                    comp_resolved = layout.companion_dir.resolve()
+                    if comp_resolved.is_relative_to(src.parent.resolve()):
+                        self._register_allowed_root(layout.companion_dir)
+                freshness = verify_sidecar_freshness(src, existing_data)
+                dto = self._build_task_dto(src, layout, existing_data, freshness)
+                return {
+                    "ok": True,
+                    "preview_path": str(layout.preview_upright_png.resolve()),
+                    "task": dto,
+                }
+
+            ok_dir, err_dir = ensure_companion_dirs(layout)
+            if not ok_dir:
+                raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
+            if (
+                layout.companion_dir.is_symlink()
+                or layout.preview_dir.is_symlink()
+                or layout.preview_upright_png.is_symlink()
+            ):
+                raise RuntimeError("预览图输出目标为符号链接，已拒绝写入")
+            if parent_safe:
+                comp_resolved = layout.companion_dir.resolve()
+                if comp_resolved.is_relative_to(src.parent.resolve()):
+                    self._register_allowed_root(layout.companion_dir)
+
+            out_png = layout.preview_upright_png
+            tmp_png = (
+                out_png.parent
+                / f".{out_png.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+            )
+            tmp_dir = Path(tempfile.mkdtemp(prefix="bp2sw_preview_"))
+            source_kind = _infer_source_kind(src)
+            discarded_due_to_rotation = False
+            try:
+                if is_raster:
+                    save_oriented_copy(str(src), str(tmp_png), rotation_cw_deg=norm_rot)
+                else:
+                    cfg = self._get_config()
+                    if src.suffix.lower() == ".dwg":
+                        ing = self._ingest_for_analysis(src, tmp_dir, cfg, lambda _msg: None)
+                    else:
+                        ing = ingest_source_file(str(src), str(tmp_dir))
+                    if not ing.render_png_path or not os.path.isfile(ing.render_png_path):
+                        raise ValueError(f"无法渲染图纸预览: {src.name}")
+                    source_kind = ing.source_kind or source_kind
+                    save_oriented_copy(
+                        ing.render_png_path,
+                        str(tmp_png),
+                        rotation_cw_deg=norm_rot,
+                    )
+
+                fresh_existing = load_sidecar_json(src)
+                if (
+                    isinstance(fresh_existing, dict)
+                    and _normalize_rotation_deg(fresh_existing.get("rotation_deg", 0)) != norm_rot
+                ):
+                    discarded_due_to_rotation = True
+                else:
+                    merged = dict(fresh_existing) if isinstance(fresh_existing, dict) else dict(payload)
+                    merged_artifacts = (
+                        dict(merged.get("artifacts"))
+                        if isinstance(merged.get("artifacts"), dict)
+                        else {}
+                    )
+                    for k in _SIDECAR_ARTIFACT_KEYS:
+                        merged_artifacts.setdefault(k, "")
+                    os.replace(str(tmp_png), str(out_png))
+                    merged_artifacts["preview_upright"] = _to_posix_relpath(
+                        out_png, layout.companion_dir
+                    )
+                    merged["source_filename"] = src.name
+                    merged["source_kind"] = source_kind
+                    merged["file_size"] = cur_size
+                    merged["mtime_ns"] = cur_mtime_ns
+                    if not merged.get("source_sha256"):
+                        merged["source_sha256"] = compute_file_sha256(src)
+                    merged["artifacts"] = merged_artifacts
+                    _ensure_sidecar_saved(layout, merged)
+            except Exception:
+                try:
+                    if tmp_png.exists():
+                        tmp_png.unlink()
+                except OSError:
+                    pass
+                raise
+            finally:
+                if discarded_due_to_rotation and tmp_png.exists():
+                    try:
+                        tmp_png.unlink()
+                    except OSError:
+                        pass
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            if discarded_due_to_rotation:
+                latest = load_sidecar_json(src)
+                freshness = verify_sidecar_freshness(src, latest)
+                dto = self._build_task_dto(src, layout, latest, freshness)
+                return {
+                    "ok": True,
+                    "preview_path": str(dto.get("preview_blueprint_path") or ""),
+                    "task": dto,
+                }
+
+            saved = load_sidecar_json(src) or merged
+            freshness = verify_sidecar_freshness(src, saved)
+            return {
+                "ok": True,
+                "preview_path": str(out_png.resolve()),
+                "task": self._build_task_dto(src, layout, saved, freshness),
+            }
+
     def rotate_task(self, body: Dict[str, Any]) -> Dict[str, Any]:
         src = _validate_existing_file(body.get("source_path"))
         delta_deg = body.get("delta_deg", 90)
@@ -2506,61 +3073,63 @@ class StudioBridgeServer:
         if delta_deg % 90 != 0:
             raise ValueError("delta_deg 必须是 90 的整数倍")
 
-        layout, payload = self._load_or_init_sidecar(src)
-        ok_dir, err_dir = ensure_companion_dirs(layout)
-        if not ok_dir:
-            raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
-        self._register_allowed_root(src.parent)
-        self._register_allowed_root(layout.companion_dir)
-        old_rot_raw = payload.get("rotation_deg", 0)
-        old_rot = int(old_rot_raw) if (isinstance(old_rot_raw, int) and not isinstance(old_rot_raw, bool)) else 0
-        new_rot = (old_rot + delta_deg) % 360
+        lock_key = os.path.normcase(str(src.resolve()))
+        with self._get_preview_lock(lock_key):
+            layout, payload = self._load_or_init_sidecar(src)
+            ok_dir, err_dir = ensure_companion_dirs(layout)
+            if not ok_dir:
+                raise RuntimeError(f"无法创建伴生输出目录: {err_dir}")
+            self._register_allowed_root(src.parent)
+            self._register_allowed_root(layout.companion_dir)
+            old_rot_raw = payload.get("rotation_deg", 0)
+            old_rot = int(old_rot_raw) if (isinstance(old_rot_raw, int) and not isinstance(old_rot_raw, bool)) else 0
+            new_rot = (old_rot + delta_deg) % 360
 
-        out_png = layout.preview_upright_png
-        tmp_png = (
-            out_png.parent
-            / f".{out_png.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
-        )
-        artifacts = dict(payload.get("artifacts") or {})
-        try:
-            if src.suffix.lower() in RASTER_EXTS:
-                save_oriented_copy(str(src), str(tmp_png), rotation_cw_deg=new_rot)
-            else:
-                existing_up = _safe_resolve_under(
-                    layout.companion_dir, str(artifacts.get("preview_upright") or "")
-                )
-                if existing_up:
-                    save_oriented_copy(existing_up, str(tmp_png), rotation_cw_deg=delta_deg % 360)
-                else:
-                    with tempfile.TemporaryDirectory(prefix="bp2sw_rot_") as tmp_dir:
-                        ing = ingest_source_file(str(src), tmp_dir)
-                        if not ing.render_png_path or not os.path.isfile(ing.render_png_path):
-                            raise ValueError(f"无法渲染图纸以执行旋转: {src.name}")
-                        save_oriented_copy(ing.render_png_path, str(tmp_png), rotation_cw_deg=new_rot)
-            os.replace(str(tmp_png), str(out_png))
-        except Exception:
+            out_png = layout.preview_upright_png
+            tmp_png = (
+                out_png.parent
+                / f".{out_png.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+            )
+            artifacts = dict(payload.get("artifacts") or {})
             try:
-                if tmp_png.exists():
-                    tmp_png.unlink()
-            except OSError:
-                pass
-            raise
+                if src.suffix.lower() in RASTER_EXTS:
+                    save_oriented_copy(str(src), str(tmp_png), rotation_cw_deg=new_rot)
+                else:
+                    existing_up = _safe_resolve_under(
+                        layout.companion_dir, str(artifacts.get("preview_upright") or "")
+                    )
+                    if existing_up:
+                        save_oriented_copy(existing_up, str(tmp_png), rotation_cw_deg=delta_deg % 360)
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="bp2sw_rot_") as tmp_dir:
+                            ing = ingest_source_file(str(src), tmp_dir)
+                            if not ing.render_png_path or not os.path.isfile(ing.render_png_path):
+                                raise ValueError(f"无法渲染图纸以执行旋转: {src.name}")
+                            save_oriented_copy(ing.render_png_path, str(tmp_png), rotation_cw_deg=new_rot)
+                os.replace(str(tmp_png), str(out_png))
+            except Exception:
+                try:
+                    if tmp_png.exists():
+                        tmp_png.unlink()
+                except OSError:
+                    pass
+                raise
 
-        file_size, mtime_ns = _stat_source_meta(src)
-        artifacts["preview_upright"] = _to_posix_relpath(out_png, layout.companion_dir)
-        payload["source_filename"] = src.name
-        payload["source_sha256"] = compute_file_sha256(src)
-        payload["file_size"] = file_size
-        payload["mtime_ns"] = mtime_ns
-        payload["rotation_deg"] = new_rot
-        payload["artifacts"] = artifacts
-        _ensure_sidecar_saved(layout, payload)
-        saved = load_sidecar_json(src) or payload
-        freshness = verify_sidecar_freshness(src, saved)
-        return {
-            "ok": True,
-            "task": self._build_task_dto(src, layout, saved, freshness),
-        }
+            file_size, mtime_ns = _stat_source_meta(src)
+            artifacts["preview_upright"] = _to_posix_relpath(out_png, layout.companion_dir)
+            payload["source_filename"] = src.name
+            payload["source_sha256"] = compute_file_sha256(src)
+            payload["file_size"] = file_size
+            payload["mtime_ns"] = mtime_ns
+            payload["rotation_deg"] = new_rot
+            payload["artifacts"] = artifacts
+            _ensure_sidecar_saved(layout, payload)
+            saved = load_sidecar_json(src) or payload
+            freshness = verify_sidecar_freshness(src, saved)
+            return {
+                "ok": True,
+                "task": self._build_task_dto(src, layout, saved, freshness),
+            }
 
     def update_task_spec(self, body: Dict[str, Any]) -> Dict[str, Any]:
         src = _validate_existing_file(body.get("source_path"))
@@ -2638,14 +3207,297 @@ class StudioBridgeServer:
             "warnings": warnings,
         }
 
-    def _register_and_start_job(
+    def _queue_target(self, kind: JobKind) -> Tuple[ManagedRunQueue, str]:
+        if kind == "analyze":
+            return self._ai_queue, "ai"
+        if kind == "qa":
+            return self._ai_queue, "qa"
+        if kind == "build":
+            return self._sw_queue, "ai"
+        raise ValueError(f"不支持的任务类型: {kind!r}")
+
+    def _public_kind(self, is_sw_queue: bool, internal_kind: str) -> JobKind:
+        if is_sw_queue:
+            return "build"
+        if internal_kind == "qa":
+            return "qa"
+        return "analyze"
+
+    def _estimate_job_routing_meta(
         self,
         kind: JobKind,
-        source_path: Path,
-        runner: Callable[[_StudioJob, Callable[[str], None]], Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        job_id = uuid.uuid4().hex
-        job = _StudioJob(job_id=job_id, kind=kind, source_path=str(source_path))
+        src: Path,
+        cfg: StudioConfig,
+        *,
+        repair_feedback: str = "",
+    ) -> Tuple[int, str, str, str]:
+        data = load_sidecar_json(src)
+        part_name = ""
+        drawing_number = ""
+        vector_summary = ""
+        spec_obj: Optional[BlueprintSpec] = None
+        if isinstance(data, dict):
+            part_name = str(data.get("part_name") or "")
+            drawing_number = str(data.get("drawing_number") or "")
+            vector_summary = str(data.get("vector_summary") or "")
+            if isinstance(data.get("spec"), dict):
+                try:
+                    spec_obj = BlueprintSpec.model_validate(data["spec"])
+                except Exception:
+                    spec_obj = None
+        if spec_obj is not None:
+            part_name = spec_obj.part_name or part_name
+            drawing_number = spec_obj.drawing_number or drawing_number
+
+        score = 50
+        tier = "balanced"
+        try:
+            if kind == "analyze":
+                hint: Dict[str, Any] = {}
+                if drawing_number:
+                    hint["drawing_number"] = drawing_number
+                if part_name:
+                    hint["part_name"] = part_name
+                if vector_summary:
+                    hint["vector_summary"] = vector_summary
+                score, tier, _reasons, _esc = assess_analyze_complexity(
+                    image_path=str(src) if src.suffix.lower() in RASTER_EXTS else "",
+                    bom_hint=hint or None,
+                    vector_summary=vector_summary,
+                    repair_feedback=repair_feedback,
+                    previous_spec=spec_obj,
+                )
+            elif spec_obj is not None:
+                score, tier, _reasons, _esc = assess_script_complexity(
+                    spec=spec_obj,
+                    vector_summary=vector_summary,
+                    image_path=str(src) if src.suffix.lower() in RASTER_EXTS else "",
+                )
+        except Exception as exc:
+            logger.debug("Complexity estimation fallback for %s (%s): %s", src.name, kind, exc)
+            score = 50
+            tier = "balanced"
+
+        if is_auto_model(cfg.model) or not cfg.model.strip():
+            resolved_model = resolve_model_for_tier(cfg.ai_engine, tier)
+            model_label = format_auto_tier_label(tier, resolved_model) or resolved_model
+        else:
+            model_label = format_auto_tier_label(tier, cfg.model) or cfg.model.strip()
+        return int(score), model_label, part_name, drawing_number
+
+    def _queue_snapshot_locked(self) -> Dict[str, Any]:
+        ai_running, ai_pending = self._ai_queue.counts()
+        sw_running, sw_pending = self._sw_queue.counts()
+        items: List[Dict[str, Any]] = []
+
+        def _append_views(views: List[QueueEntryView], *, is_sw_queue: bool) -> None:
+            for view in views:
+                pub_kind = self._public_kind(is_sw_queue, str(view.kind))
+                job = self._queued_meta.get((pub_kind, view.task_id))
+                items.append(
+                    {
+                        "job_id": job.job_id if job is not None else "",
+                        "kind": pub_kind,
+                        "task_id": view.task_id,
+                        "source_path": job.source_path if job is not None else "",
+                        "filename": job.filename if job is not None else view.source_group,
+                        "part_name": view.part_name or (job.part_name if job is not None else ""),
+                        "drawing_number": view.drawing_number
+                        or (job.drawing_number if job is not None else ""),
+                        "status": view.state,
+                        "priority": view.priority,
+                        "complexity_score": view.complexity_score,
+                        "model_label": view.tier_label or (job.model_label if job is not None else ""),
+                        "enqueued_at": view.enqueued_at,
+                    }
+                )
+
+        _append_views(self._ai_queue.snapshot(), is_sw_queue=False)
+        _append_views(self._sw_queue.snapshot(), is_sw_queue=True)
+        return {
+            "paused": self._queue_paused,
+            "counts": {
+                "running": ai_running + sw_running,
+                "pending": ai_pending + sw_pending,
+            },
+            "items": items,
+        }
+
+    def get_queue_snapshot(self) -> Dict[str, Any]:
+        with self._queue_cond:
+            return self._queue_snapshot_locked()
+
+    def pause_queue(self) -> Dict[str, Any]:
+        with self._queue_cond:
+            self._queue_paused = True
+            self._ai_queue.pause()
+            self._sw_queue.pause()
+            return self._queue_snapshot_locked()
+
+    def resume_queue(self) -> Dict[str, Any]:
+        with self._queue_cond:
+            self._queue_paused = False
+            self._ai_queue.resume()
+            self._sw_queue.resume()
+            snap = self._queue_snapshot_locked()
+            self._queue_cond.notify_all()
+            return snap
+
+    def _resolve_queue_action_target(self, body: Dict[str, Any]) -> Optional[Tuple[JobKind, str]]:
+        raw_job_id = body.get("job_id")
+        raw_kind = body.get("kind")
+        raw_task_id = body.get("task_id")
+
+        if raw_job_id is not None:
+            if not isinstance(raw_job_id, str) or not JOB_ID_RE.match(raw_job_id.strip()):
+                raise ValueError("无效的 job_id")
+            job_id = raw_job_id.strip()
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return None
+                return job.kind, job.task_id
+
+        if raw_kind is None and raw_task_id is None:
+            raise ValueError("必须提供 job_id 或 (kind, task_id)")
+        if not isinstance(raw_kind, str) or raw_kind.strip() not in VALID_QUEUE_KINDS:
+            raise ValueError(f"不支持的 kind: {raw_kind!r}（可选: {VALID_QUEUE_KINDS}）")
+        if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+            raise ValueError("task_id 必须是非空字符串")
+        kind_val: JobKind = raw_kind.strip()  # type: ignore[assignment]
+        return kind_val, raw_task_id.strip()
+
+    def promote_queue_item(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        target = self._resolve_queue_action_target(body)
+        with self._queue_cond:
+            if target is not None:
+                kind, task_id = target
+                queue, q_kind = self._queue_target(kind)
+                queue.promote(q_kind, task_id)
+            return self._queue_snapshot_locked()
+
+    def move_queue_item(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        delta = body.get("delta")
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
+            raise ValueError("delta 必须是 -1 或 1")
+        target = self._resolve_queue_action_target(body)
+        with self._queue_cond:
+            if target is not None:
+                kind, task_id = target
+                queue, q_kind = self._queue_target(kind)
+                queue.move(q_kind, task_id, delta)
+            return self._queue_snapshot_locked()
+
+    def sort_queue(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        mode = body.get("mode")
+        if not isinstance(mode, str) or mode.strip() not in VALID_QUEUE_SORT_MODES:
+            raise ValueError(f"不支持的排序模式: {mode!r}（可选: {VALID_QUEUE_SORT_MODES}）")
+        sort_mode = mode.strip()
+        if sort_mode == "complexity_asc":
+            key_fn: Callable[[Any], Any] = lambda slot: (
+                slot.complexity_score if slot.complexity_score is not None else 50,
+                slot.enqueued_at,
+            )
+            reverse = False
+        elif sort_mode == "complexity_desc":
+            key_fn = lambda slot: (
+                -(slot.complexity_score if slot.complexity_score is not None else 50),
+                slot.enqueued_at,
+            )
+            reverse = False
+        else:
+            key_fn = lambda slot: (str(slot.source_group or "").lower(), slot.enqueued_at)
+            reverse = False
+
+        with self._queue_cond:
+            self._ai_queue.sort_pending(key_fn, reverse=reverse)
+            self._sw_queue.sort_pending(key_fn, reverse=reverse)
+            return self._queue_snapshot_locked()
+
+    def remove_queue_item(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        target = self._resolve_queue_action_target(body)
+        removed_job: Optional[_StudioJob] = None
+        with self._queue_cond:
+            if target is not None:
+                kind, task_id = target
+                queue, q_kind = self._queue_target(kind)
+                payload = queue.remove_pending(q_kind, task_id)
+                if payload is not None:
+                    self._queued_meta.pop((kind, task_id), None)
+                    if isinstance(payload, _StudioJob):
+                        removed_job = payload
+            if removed_job is not None:
+                with self._lock:
+                    removed_job.cancel_event.set()
+                    if removed_job.status == "queued":
+                        removed_job.status = "cancelled"
+                        removed_job.error = "任务已取消"
+            return self._queue_snapshot_locked()
+
+    def clear_queue(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = body if isinstance(body, dict) else {}
+        raw_kind = payload.get("kind")
+        filter_kind: Optional[JobKind] = None
+        if raw_kind is not None:
+            if not isinstance(raw_kind, str) or raw_kind.strip() not in VALID_QUEUE_KINDS:
+                raise ValueError(f"不支持的 kind: {raw_kind!r}（可选: {VALID_QUEUE_KINDS}）")
+            filter_kind = raw_kind.strip()  # type: ignore[assignment]
+
+        removed_jobs: List[_StudioJob] = []
+        with self._queue_cond:
+            if filter_kind is None:
+                for q, is_sw in ((self._ai_queue, False), (self._sw_queue, True)):
+                    for q_kind, tid, item_payload in q.clear_pending():
+                        pub_kind = self._public_kind(is_sw, str(q_kind))
+                        self._queued_meta.pop((pub_kind, tid), None)
+                        if isinstance(item_payload, _StudioJob):
+                            removed_jobs.append(item_payload)
+            else:
+                queue, q_kind = self._queue_target(filter_kind)
+                for _rk, tid, item_payload in queue.clear_pending(kind=q_kind):
+                    self._queued_meta.pop((filter_kind, tid), None)
+                    if isinstance(item_payload, _StudioJob):
+                        removed_jobs.append(item_payload)
+
+            if removed_jobs:
+                with self._lock:
+                    for job in removed_jobs:
+                        job.cancel_event.set()
+                        if job.status == "queued":
+                            job.status = "cancelled"
+                            job.error = "任务已取消"
+            return self._queue_snapshot_locked()
+
+    def _queue_dispatcher_loop(self) -> None:
+        while True:
+            to_launch: List[Tuple[ManagedRunQueue, str, _StudioJob]] = []
+            with self._queue_cond:
+                while not self._dispatcher_stop:
+                    if not self._queue_paused:
+                        cfg = self._get_config()
+                        ai_max = max(1, min(6, int(cfg.max_ai_workers)))
+                        sw_max = 1 if cfg.sw_execution_mode == "local" else 2
+                        for q_kind, _tid, payload in self._ai_queue.pop_ready(ai_max):
+                            if isinstance(payload, _StudioJob):
+                                to_launch.append((self._ai_queue, str(q_kind), payload))
+                        for q_kind, _tid, payload in self._sw_queue.pop_ready(sw_max):
+                            if isinstance(payload, _StudioJob):
+                                to_launch.append((self._sw_queue, str(q_kind), payload))
+                        if to_launch:
+                            break
+                    self._queue_cond.wait(timeout=0.5)
+                if self._dispatcher_stop and not to_launch:
+                    return
+            for queue, q_kind, job in to_launch:
+                self._launch_dispatched_job(queue, q_kind, job)
+
+    def _launch_dispatched_job(
+        self,
+        queue: ManagedRunQueue,
+        q_kind: str,
+        job: _StudioJob,
+    ) -> None:
+        log_prefix = f"[{job.job_id[:8]}][{job.kind}][{job.filename}]"
 
         def _append_log(msg: str) -> None:
             line = str(msg or "")
@@ -2653,40 +3505,138 @@ class StudioBridgeServer:
                 return
             with self._lock:
                 job.logs.append(line)
+            self._write_bridge_log(f"{log_prefix} {line}")
 
         def _worker() -> None:
-            with self._lock:
-                if job.cancel_event.is_set():
-                    job.status = "cancelled"
-                    job.error = "任务已取消"
-                    return
-                job.status = "running"
+            completed_dto: Optional[Dict[str, Any]] = None
+            should_run_hook = False
             try:
-                task_dto = runner(job, _append_log)
-            except Exception as exc:
                 with self._lock:
-                    if job.cancel_event.is_set():
+                    if job.cancel_event.is_set() or not self._running:
                         job.status = "cancelled"
                         job.error = "任务已取消"
+                        cancelled_early = True
                     else:
-                        job.status = "failed"
-                        job.error = str(exc)
-                    job.logs.append(f"[{job.status}] {job.error}")
-            else:
-                with self._lock:
-                    if job.cancel_event.is_set():
-                        job.status = "cancelled"
-                        job.error = "任务已取消"
+                        job.status = "running"
+                        cancelled_early = False
+                if cancelled_early:
+                    self._write_bridge_log(f"{log_prefix} [cancelled] 任务已取消")
+                    return
+                runner = job.runner
+                if runner is None:
+                    raise RuntimeError("任务缺少执行器")
+                try:
+                    task_dto = runner(job, _append_log)
+                except Exception as exc:
+                    with self._lock:
+                        if job.cancel_event.is_set():
+                            job.status = "cancelled"
+                            job.error = "任务已取消"
+                        else:
+                            job.status = "failed"
+                            job.error = str(exc)
+                        final_status = job.status
+                        final_error = job.error
+                        job.logs.append(f"[{final_status}] {final_error}")
+                    log_level = logging.ERROR if final_status == "failed" else logging.INFO
+                    self._write_bridge_log(
+                        f"{log_prefix} [{final_status}] {final_error}", level=log_level
+                    )
+                else:
+                    with self._lock:
+                        if job.cancel_event.is_set():
+                            job.status = "cancelled"
+                            job.error = "任务已取消"
+                            final_status = "cancelled"
+                            final_error = job.error
+                        else:
+                            job.status = "completed"
+                            job.task = task_dto
+                            completed_dto = task_dto
+                            should_run_hook = job.on_complete is not None
+                            final_status = "completed"
+                            final_error = ""
+                    if final_status == "cancelled":
+                        self._write_bridge_log(f"{log_prefix} [cancelled] {final_error}")
                     else:
-                        job.status = "completed"
-                        job.task = task_dto
+                        self._write_bridge_log(f"{log_prefix} [completed]")
+            finally:
+                with self._queue_cond:
+                    queue.mark_finished(q_kind, job.task_id)
+                    self._queued_meta.pop((job.kind, job.task_id), None)
+                    self._queue_cond.notify_all()
 
-        thread = threading.Thread(target=_worker, name=f"StudioJob-{kind}-{job_id[:8]}", daemon=True)
-        job.thread = thread
+            if should_run_hook and job.on_complete is not None and not job.cancel_event.is_set():
+                try:
+                    job.on_complete(job, completed_dto)
+                except Exception as exc:
+                    self._write_bridge_log(
+                        f"{log_prefix} [hook_error] {exc}", level=logging.WARNING
+                    )
+
+        thread = threading.Thread(
+            target=_worker, name=f"StudioJob-{job.kind}-{job.job_id[:8]}", daemon=True
+        )
         with self._lock:
-            self._prune_jobs_locked()
-            self._jobs[job_id] = job
+            job.thread = thread
         thread.start()
+
+    def _register_and_start_job(
+        self,
+        kind: JobKind,
+        source_path: Path,
+        runner: Callable[[_StudioJob, Callable[[str], None]], Dict[str, Any]],
+        *,
+        repair_feedback: str = "",
+        on_complete: Optional[Callable[[_StudioJob, Optional[Dict[str, Any]]], None]] = None,
+    ) -> Dict[str, Any]:
+        cfg = self._get_config()
+        task_id = _task_id_for_source(source_path)
+        complexity_score, model_label, part_name, drawing_number = (
+            self._estimate_job_routing_meta(
+                kind, source_path, cfg, repair_feedback=repair_feedback
+            )
+        )
+        job_id = uuid.uuid4().hex
+        job = _StudioJob(
+            job_id=job_id,
+            kind=kind,
+            source_path=str(source_path),
+            task_id=task_id,
+            filename=source_path.name,
+            part_name=part_name,
+            drawing_number=drawing_number,
+            priority=10,
+            complexity_score=complexity_score,
+            model_label=model_label,
+            enqueued_at=time.time(),
+            runner=runner,
+            on_complete=on_complete,
+        )
+        queue, q_kind = self._queue_target(kind)
+        with self._queue_cond:
+            if self._dispatcher_stop:
+                raise _BridgeHttpError(503, "服务正在关闭，无法提交新任务")
+            if queue.is_pending(q_kind, task_id) or queue.is_active(q_kind, task_id):
+                raise _BridgeHttpError(409, f"该图纸已有排队或执行中的 {kind} 任务")
+            inserted = queue.enqueue(
+                q_kind,  # type: ignore[arg-type]
+                task_id,
+                job,
+                priority=job.priority,
+                drawing_number=drawing_number,
+                part_name=part_name,
+                source_group=source_path.name,
+                complexity_score=complexity_score,
+                tier_label=model_label,
+            )
+            if not inserted:
+                raise _BridgeHttpError(409, f"该图纸已有排队或执行中的 {kind} 任务")
+            self._queued_meta[(kind, task_id)] = job
+            with self._lock:
+                self._prune_jobs_locked()
+                self._jobs[job_id] = job
+            self._queue_cond.notify_all()
         return {"job_id": job_id}
 
     def _prune_jobs_locked(self) -> None:
@@ -2717,17 +3667,27 @@ class StudioBridgeServer:
             }
 
     def cancel_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                return None
-            if job.status not in _TERMINAL_JOB_STATUSES:
-                job.cancel_event.set()
-                if job.status == "queued":
+        with self._queue_cond:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return None
+                kind = job.kind
+                task_id = job.task_id
+                cur_status = job.status
+                if cur_status not in _TERMINAL_JOB_STATUSES:
+                    job.cancel_event.set()
+            if cur_status in _TERMINAL_JOB_STATUSES:
+                return {"job_id": job_id, "status": cur_status}
+            queue, q_kind = self._queue_target(kind)
+            removed = queue.remove_pending(q_kind, task_id)
+            if removed is not None:
+                self._queued_meta.pop((kind, task_id), None)
+                with self._lock:
                     job.status = "cancelled"
                     job.error = "任务已取消"
-                return {"job_id": job.job_id, "status": "cancelled"}
-            return {"job_id": job.job_id, "status": job.status}
+                self._queue_cond.notify_all()
+            return {"job_id": job_id, "status": "cancelled"}
 
     def _ingest_for_analysis(
         self,
@@ -2849,7 +3809,12 @@ class StudioBridgeServer:
         log_cb(f"质检完成: {'通过' if report.passed else '未通过'} ({report.score}/100)")
         return load_sidecar_json(src) or updated_payload
 
-    def submit_analyze_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    def submit_analyze_job(
+        self,
+        body: Dict[str, Any],
+        *,
+        _on_complete: Optional[Callable[[_StudioJob, Optional[Dict[str, Any]]], None]] = None,
+    ) -> Dict[str, Any]:
         src = _validate_existing_file(body.get("source_path"))
         repair_feedback = body.get("repair_feedback", "")
         if not isinstance(repair_feedback, str):
@@ -3000,13 +3965,22 @@ class StudioBridgeServer:
                     src, layout, saved, freshness, exclude_job_id=job.job_id
                 )
 
-        return self._register_and_start_job("analyze", src, _runner)
+        return self._register_and_start_job(
+            "analyze",
+            src,
+            _runner,
+            repair_feedback=repair_feedback,
+            on_complete=_on_complete,
+        )
 
     def submit_build_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
         src = _validate_existing_file(body.get("source_path"))
         repair_mode = body.get("repair_mode", "rebuild_3d")
         if not isinstance(repair_mode, str) or repair_mode not in VALID_REPAIR_MODES:
             raise ValueError(f"不支持的 repair_mode: {repair_mode!r}（可选: {VALID_REPAIR_MODES}）")
+        regenerate_script = body.get("regenerate_script", False)
+        if not isinstance(regenerate_script, bool):
+            raise ValueError("regenerate_script 必须是布尔值")
         self._register_allowed_root(src.parent)
 
         def _runner(job: _StudioJob, log_cb: Callable[[str], None]) -> Dict[str, Any]:
@@ -3040,20 +4014,28 @@ class StudioBridgeServer:
                 str(payload.get("output_layout") or ""), fallback=cfg.output_layout
             )
             use_centralized = eff_output_layout == "centralized"
-            central_root = _default_centralized_output_dir()
+            central_root = _resolve_centralized_output_dir(cfg)
             if use_centralized:
-                if central_root.is_symlink():
+                if _has_unsafe_symlink(central_root):
                     raise RuntimeError("集中输出目录为符号链接，已拒绝写入")
                 central_root.mkdir(parents=True, exist_ok=True)
                 self._register_allowed_root(central_root)
             self._register_allowed_root(layout.companion_dir)
 
             artifacts_existing = payload.get("artifacts") if isinstance(payload.get("artifacts"), dict) else {}
+            artifacts_working: Dict[str, Any] = dict(artifacts_existing)
             source_dxf_path = _safe_resolve_under(
-                layout.companion_dir, str(artifacts_existing.get("dxf") or "")
+                layout.companion_dir, str(artifacts_working.get("dxf") or "")
+            )
+            vector_summary = str(payload.get("vector_summary") or "")
+            rot_raw = payload.get("rotation_deg", 0)
+            rotation_deg = (
+                int(rot_raw)
+                if (isinstance(rot_raw, int) and not isinstance(rot_raw, bool))
+                else 0
             )
             existing_part_path = (
-                _resolve_deliverable_from_payload(payload, layout, "sldprt")
+                _resolve_deliverable_from_payload(payload, layout, "sldprt", cfg=cfg)
                 if repair_mode == "reannotate_2d"
                 else ""
             )
@@ -3075,88 +4057,298 @@ class StudioBridgeServer:
                     output_dir=staging_dir,
                     export_stl_preview=True,
                 )
-                if cfg.sw_execution_mode == "local":
-                    def _run_local(engine: Any) -> Any:
-                        ok, conn_msg = engine.connect()
-                        if not ok:
-                            raise RuntimeError(f"本机 SolidWorks 连接失败: {conn_msg}")
+
+                cached_script_img: Optional[Tuple[str, int]] = None
+
+                def _ensure_script_preview() -> Tuple[str, int]:
+                    nonlocal cached_script_img, source_dxf_path, vector_summary
+                    if cached_script_img is not None:
+                        return cached_script_img
+                    prev_up = _safe_resolve_under(
+                        layout.companion_dir,
+                        str(artifacts_working.get("preview_upright") or ""),
+                    )
+                    if prev_up and os.path.isfile(prev_up):
+                        cached_script_img = (prev_up, 0)
+                        return cached_script_img
+                    if src.suffix.lower() in RASTER_EXTS:
+                        cached_script_img = (str(src), rotation_deg)
+                        return cached_script_img
+                    log_cb(f"正在为脚本生成渲染图纸预览: {src.name}")
+                    ing = self._ingest_for_analysis(src, staging_dir, cfg, log_cb)
+                    if not ing.render_png_path or not os.path.isfile(ing.render_png_path):
+                        raise RuntimeError(f"无法生成图纸预览 PNG: {src.name}")
+                    if layout.preview_upright_png.is_symlink() or layout.preview_upright_png.parent.is_symlink():
+                        raise RuntimeError("预览图输出目标为符号链接，已拒绝写入")
+                    tmp_up = (
+                        layout.preview_dir
+                        / f".upright_{os.getpid()}_{uuid.uuid4().hex[:6]}.png"
+                    )
+                    try:
+                        save_oriented_copy(
+                            ing.render_png_path,
+                            str(tmp_up),
+                            rotation_cw_deg=rotation_deg,
+                        )
+                        os.replace(str(tmp_up), str(layout.preview_upright_png))
+                    except Exception:
+                        if tmp_up.exists():
+                            try:
+                                tmp_up.unlink()
+                            except OSError:
+                                pass
+                        raise
+                    artifacts_working["preview_upright"] = _to_posix_relpath(
+                        layout.preview_upright_png, layout.companion_dir
+                    )
+                    if not source_dxf_path and getattr(ing, "dxf_path", "") and os.path.isfile(ing.dxf_path):
+                        if layout.preview_dxf_path.is_symlink() or layout.preview_dxf_path.parent.is_symlink():
+                            raise RuntimeError("DXF 缓存目标为符号链接，已拒绝写入")
+                        _move_file_atomic(
+                            Path(ing.dxf_path),
+                            layout.preview_dxf_path,
+                            forbidden_target=src,
+                        )
+                        artifacts_working["dxf"] = _to_posix_relpath(
+                            layout.preview_dxf_path, layout.companion_dir
+                        )
+                        source_dxf_path = str(layout.preview_dxf_path)
+                    if not vector_summary and getattr(ing, "vector_summary", ""):
+                        vector_summary = str(ing.vector_summary)
+                    cached_script_img = (str(layout.preview_upright_png), 0)
+                    return cached_script_img
+
+                def _persist_script_state() -> None:
+                    nonlocal payload
+                    next_payload = dict(payload)
+                    next_payload.update(
+                        {
+                            "custom_script": custom_script,
+                            "spec": spec.model_dump(mode="json"),
+                            "artifacts": dict(artifacts_working),
+                            "vector_summary": vector_summary,
+                        }
+                    )
+                    _ensure_sidecar_saved(layout, next_payload)
+                    payload = next_payload
+
+                def _generate_script(
+                    *, previous_error: str = "", previous_code: str = ""
+                ) -> Tuple[str, BlueprintSpec]:
+                    img_path, img_rot = _ensure_script_preview()
+                    agent = self._agent_factory(app_cfg)
+                    gen_kwargs: Dict[str, Any] = {
+                        "image_path": img_path,
+                        "rotation_deg": img_rot,
+                        "source_dxf_path": source_dxf_path,
+                        "vector_summary": vector_summary,
+                        "progress_cb": log_cb,
+                        "cancel_event": job.cancel_event,
+                    }
+                    if previous_error:
+                        gen_kwargs["previous_error"] = previous_error
+                    if previous_code:
+                        gen_kwargs["previous_code"] = previous_code
+                    gen_resp = _call_accepting_kwargs(
+                        agent.generate_custom_sw_script,
+                        spec,
+                        **gen_kwargs,
+                    )
+                    if job.cancel_event.is_set():
+                        raise RuntimeError("任务已取消")
+                    python_code = str(getattr(gen_resp, "python_code", "") or "")
+                    merged_spec = _merge_script_drawing_metadata(spec, gen_resp)
+                    return python_code, merged_spec
+
+                is_custom_rebuild = (
+                    repair_mode == "rebuild_3d" and spec.category == "custom_script"
+                )
+                max_retries = (
+                    max(0, int(app_cfg.auto_repair_script_retries))
+                    if is_custom_rebuild
+                    else 0
+                )
+                if is_custom_rebuild and (regenerate_script or not custom_script.strip()):
+                    if job.cancel_event.is_set():
+                        raise RuntimeError("任务已取消")
+                    log_cb(
+                        "正在调用 AI 智能体重新生成 SolidWorks 自定义建模脚本..."
+                        if regenerate_script
+                        else "当前任务为 custom_script 且缺少脚本，正在调用 AI 智能体生成 SolidWorks 建模脚本..."
+                    )
+                    gen_code, gen_spec = _generate_script()
+                    if not gen_code.strip():
+                        raise RuntimeError("AI 智能体未能生成有效的 SolidWorks 建模脚本")
+                    custom_script = gen_code
+                    spec = gen_spec
+                    _persist_script_state()
+                    log_cb("自定义建模脚本已生成并写入 sidecar")
+
+                out: Any = None
+                is_remote = cfg.sw_execution_mode != "local"
+                for attempt in range(max_retries + 1):
+                    if job.cancel_event.is_set():
+                        raise RuntimeError("任务已取消")
+                    try:
+                        if not is_remote:
+                            def _run_local(engine: Any) -> Any:
+                                ok, conn_msg = engine.connect()
+                                if not ok:
+                                    raise RuntimeError(f"本机 SolidWorks 连接失败: {conn_msg}")
+                                if (
+                                    repair_mode == "reannotate_2d"
+                                    and existing_part_path
+                                    and os.path.isfile(existing_part_path)
+                                ):
+                                    drws_dir = staging_dir / "drawings"
+                                    prev_dir = staging_dir / "_previews"
+                                    drws_dir.mkdir(parents=True, exist_ok=True)
+                                    prev_dir.mkdir(parents=True, exist_ok=True)
+                                    base_name = (
+                                        layout.slddrw_path.stem
+                                        or Path(existing_part_path).stem
+                                        or "drawing"
+                                    )
+                                    out_drw = (
+                                        str(drws_dir / f"{base_name}.SLDDRW")
+                                        if cfg.export_slddrw
+                                        else ""
+                                    )
+                                    out_pdf = (
+                                        str(drws_dir / f"{base_name}.pdf")
+                                        if cfg.export_pdf
+                                        else ""
+                                    )
+                                    out_dwg = (
+                                        str(drws_dir / f"{base_name}.dwg")
+                                        if cfg.export_dwg
+                                        else ""
+                                    )
+                                    need_drw = bool(
+                                        cfg.export_slddrw or cfg.export_pdf or cfg.export_dwg
+                                    )
+                                    prev_drw = (
+                                        str(prev_dir / f"{base_name}_drw.png")
+                                        if need_drw
+                                        else ""
+                                    )
+                                    log_cb(
+                                        f"正在本机 SolidWorks 仅重出 2D 工程图: {Path(existing_part_path).name}"
+                                    )
+                                    return engine.rebuild_drawing_only(
+                                        existing_part_path,
+                                        spec,
+                                        out_drw,
+                                        out_pdf,
+                                        out_dwg,
+                                        prev_drw,
+                                        log_cb,
+                                    )
+                                log_cb(f"正在本机 SolidWorks 执行建模 ({repair_mode}): {src.name}")
+                                return _call_accepting_kwargs(
+                                    engine.build_part_and_drawing,
+                                    spec,
+                                    custom_script=custom_script,
+                                    source_dxf_path=source_dxf_path,
+                                    source_path=str(src),
+                                    log_cb=log_cb,
+                                )
+
+                            out = self._run_with_local_sw_engine(app_cfg, _run_local)
+                        else:
+                            client = self._sw_client_factory(app_cfg)
+                            log_cb(f"正在派发远程 SW 建模 ({repair_mode}): {src.name}")
+                            out = _call_accepting_kwargs(
+                                client.build_part_and_drawing,
+                                app_cfg,
+                                spec,
+                                custom_script=custom_script,
+                                source_dxf_path=source_dxf_path,
+                                source_path=str(src),
+                                log_cb=log_cb,
+                                repair_mode=repair_mode,
+                                existing_part_path=existing_part_path,
+                                cancel_event=job.cancel_event,
+                            )
+                        if job.cancel_event.is_set():
+                            raise RuntimeError("任务已取消")
+
+                        failed_boss_cnt = int(getattr(out, "failed_boss_count", 0) or 0)
+                        failed_cut_cnt = int(getattr(out, "failed_cut_count", 0) or 0)
                         if (
-                            repair_mode == "reannotate_2d"
-                            and existing_part_path
-                            and os.path.isfile(existing_part_path)
+                            is_custom_rebuild
+                            and attempt < max_retries
+                            and (failed_boss_cnt > 0 or failed_cut_cnt > 0)
+                            and not job.cancel_event.is_set()
                         ):
-                            drws_dir = staging_dir / "drawings"
-                            prev_dir = staging_dir / "_previews"
-                            drws_dir.mkdir(parents=True, exist_ok=True)
-                            prev_dir.mkdir(parents=True, exist_ok=True)
-                            base_name = (
-                                layout.slddrw_path.stem
-                                or Path(existing_part_path).stem
-                                or "drawing"
+                            feat_details = list(getattr(out, "failed_feature_details", None) or [])
+                            detail_lines = (
+                                "\n".join(f"- {d}" for d in feat_details)
+                                if feat_details
+                                else f"- 凸台拉伸失败 {failed_boss_cnt} 处 / 切除失败 {failed_cut_cnt} 处"
                             )
-                            out_drw = (
-                                str(drws_dir / f"{base_name}.SLDDRW")
-                                if cfg.export_slddrw
-                                else ""
-                            )
-                            out_pdf = (
-                                str(drws_dir / f"{base_name}.pdf")
-                                if cfg.export_pdf
-                                else ""
-                            )
-                            out_dwg = (
-                                str(drws_dir / f"{base_name}.dwg")
-                                if cfg.export_dwg
-                                else ""
-                            )
-                            need_drw = bool(
-                                cfg.export_slddrw or cfg.export_pdf or cfg.export_dwg
-                            )
-                            prev_drw = (
-                                str(prev_dir / f"{base_name}_drw.png")
-                                if need_drw
-                                else ""
+                            silent_err = (
+                                f"SolidWorks 静默特征失败检测（未抛异常但实体缺失）：\n{detail_lines}\n"
+                                "请重点排查：\n"
+                                "1. 禁止使用 SelectByRay 选实体面草绘；统一在标准基准面或偏置基准面上草绘；\n"
+                                "2. 核对三大标准基准面局部 (u, v) 与模型 (X, Y, Z) 符号对照："
+                                "前视(XY): u=+X, v=+Y；上视(XZ): u=+X, v=-Z；右视(YZ): u=-Z, v=+Y；\n"
+                                "3. 相邻薄板/折板/补强板与主壳交接处请重叠 0.1~0.5mm 避免零厚度接缝导致拉伸返回 None。\n"
+                                "请输出修复后的完整 python_code。"
                             )
                             log_cb(
-                                f"正在本机 SolidWorks 仅重出 2D 工程图: {Path(existing_part_path).name}"
+                                f"[自动修复] 检测到 {failed_boss_cnt} 处凸台拉伸失败 / "
+                                f"{failed_cut_cnt} 处切除失败，触发脚本自动修复（第 {attempt + 1}/{max_retries} 次）..."
                             )
-                            return engine.rebuild_drawing_only(
-                                existing_part_path,
-                                spec,
-                                out_drw,
-                                out_pdf,
-                                out_dwg,
-                                prev_drw,
-                                log_cb,
+                            try:
+                                fixed_code, fixed_spec = _generate_script(
+                                    previous_error=silent_err,
+                                    previous_code=custom_script,
+                                )
+                            except Exception as repair_exc:
+                                if (
+                                    job.cancel_event.is_set()
+                                    or "任务已取消" in str(repair_exc)
+                                    or "任务已被用户取消" in str(repair_exc)
+                                ):
+                                    raise
+                                log_cb(
+                                    f"[警告] 静默特征失败自动修复调用失败，已保留当前建模结果: {repair_exc}"
+                                )
+                                break
+                            if job.cancel_event.is_set():
+                                raise RuntimeError("任务已取消")
+                            if not fixed_code.strip():
+                                log_cb("[警告] 静默特征失败自动修复返回空脚本，已保留当前建模结果")
+                                break
+                            custom_script = fixed_code
+                            spec = fixed_spec
+                            _persist_script_state()
+                            continue
+                        break
+                    except Exception as exc:
+                        if job.cancel_event.is_set():
+                            raise RuntimeError("任务已取消") from exc
+                        if (
+                            is_custom_rebuild
+                            and attempt < max_retries
+                            and _is_custom_script_exec_error(exc, is_remote=is_remote)
+                        ):
+                            log_cb(
+                                f"[自动修复] 自定义脚本第 {attempt + 1} 次执行失败 ({exc})，"
+                                f"正在调用 AI 智能体自动修复（第 {attempt + 1}/{max_retries} 次）..."
                             )
-                        log_cb(f"正在本机 SolidWorks 执行建模 ({repair_mode}): {src.name}")
-                        return _call_accepting_kwargs(
-                            engine.build_part_and_drawing,
-                            spec,
-                            custom_script=custom_script,
-                            source_dxf_path=source_dxf_path,
-                            source_path=str(src),
-                            log_cb=log_cb,
-                        )
-
-                    out = self._run_with_local_sw_engine(app_cfg, _run_local)
-                else:
-                    client = self._sw_client_factory(app_cfg)
-                    log_cb(f"正在派发远程 SW 建模 ({repair_mode}): {src.name}")
-                    out = _call_accepting_kwargs(
-                        client.build_part_and_drawing,
-                        app_cfg,
-                        spec,
-                        custom_script=custom_script,
-                        source_dxf_path=source_dxf_path,
-                        source_path=str(src),
-                        log_cb=log_cb,
-                        repair_mode=repair_mode,
-                        existing_part_path=existing_part_path,
-                        cancel_event=job.cancel_event,
-                    )
-                if job.cancel_event.is_set():
-                    raise RuntimeError("任务已取消")
+                            fixed_code, fixed_spec = _generate_script(
+                                previous_error=str(exc),
+                                previous_code=custom_script,
+                            )
+                            if not fixed_code.strip():
+                                raise RuntimeError("AI 智能体未能生成有效的 SolidWorks 建模脚本")
+                            custom_script = fixed_code
+                            spec = fixed_spec
+                            _persist_script_state()
+                            continue
+                        raise
 
                 # Move deliverables into companion_dir (sidecar) or centralized_output_dir.
                 stem = layout.sldprt_path.stem
@@ -3181,7 +4373,7 @@ class StudioBridgeServer:
                         "dwg": layout.dwg_path,
                     }
 
-                artifacts = dict(artifacts_existing)
+                artifacts = dict(artifacts_working)
                 for k in _SIDECAR_ARTIFACT_KEYS:
                     artifacts.setdefault(k, "")
                 centralized_artifacts: Dict[str, str] = (
@@ -3229,6 +4421,8 @@ class StudioBridgeServer:
                 updated_payload.update(
                     {
                         "sw_status": "已完成",
+                        "spec": spec.model_dump(mode="json"),
+                        "vector_summary": vector_summary,
                         "calculated_mass_kg": calc_mass,
                         "theoretical_mass_kg": theo_mass,
                         "mass_diff_pct": mass_diff,
@@ -3300,6 +4494,194 @@ class StudioBridgeServer:
                 )
 
         return self._register_and_start_job("qa", src, _runner)
+
+    def submit_batch_jobs(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        raw_paths = body.get("source_paths")
+        if not isinstance(raw_paths, list):
+            raise ValueError("source_paths 必须是字符串数组")
+        action = body.get("action")
+        if not isinstance(action, str) or action.strip() not in VALID_BATCH_ACTIONS:
+            raise ValueError(f"不支持的 action: {action!r}（可选: {VALID_BATCH_ACTIONS}）")
+        action_val = action.strip()
+
+        repair_mode = body.get("repair_mode", "rebuild_3d")
+        if not isinstance(repair_mode, str) or repair_mode not in VALID_REPAIR_MODES:
+            raise ValueError(
+                f"不支持的 repair_mode: {repair_mode!r}（可选: {VALID_REPAIR_MODES}）"
+            )
+
+        jobs: List[Dict[str, str]] = []
+        skipped: List[Dict[str, str]] = []
+        seen: Set[str] = set()
+
+        for item in raw_paths:
+            if not isinstance(item, str):
+                raise ValueError("source_paths 元素必须是字符串")
+            cleaned = item.strip()
+            if not cleaned or "\x00" in cleaned:
+                skipped.append({"source_path": item, "reason": "无效的文件路径"})
+                continue
+            cand = Path(cleaned)
+            dedup_key = os.path.normcase(os.path.abspath(cleaned))
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            if not cand.is_file():
+                skipped.append({"source_path": cleaned, "reason": "文件不存在"})
+                continue
+            src = cand.resolve()
+            resolved_key = os.path.normcase(str(src))
+            if resolved_key != dedup_key:
+                if resolved_key in seen:
+                    continue
+                seen.add(resolved_key)
+
+            if src.suffix.lower() not in ALL_SUPPORTED_EXTS:
+                skipped.append(
+                    {
+                        "source_path": str(src),
+                        "reason": f"不支持的文件格式: {src.suffix or '(无扩展名)'}",
+                    }
+                )
+                continue
+
+            data = load_sidecar_json(src)
+            spec_obj: Optional[BlueprintSpec] = None
+            if isinstance(data, dict) and isinstance(data.get("spec"), dict):
+                try:
+                    spec_obj = BlueprintSpec.model_validate(data["spec"])
+                except Exception:
+                    spec_obj = None
+            is_non_part = bool(
+                (isinstance(data, dict) and data.get("manual_non_part"))
+                or is_non_part_spec(spec_obj)
+            )
+
+            try:
+                if action_val == "analyze":
+                    res = self.submit_analyze_job({"source_path": str(src)})
+                    jobs.append(
+                        {
+                            "job_id": res["job_id"],
+                            "kind": "analyze",
+                            "source_path": str(src),
+                        }
+                    )
+                elif action_val == "build":
+                    if spec_obj is None:
+                        skipped.append(
+                            {
+                                "source_path": str(src),
+                                "reason": "缺少识图结果，请先执行识图",
+                            }
+                        )
+                        continue
+                    if is_non_part:
+                        skipped.append(
+                            {"source_path": str(src), "reason": "非零件图无需建模"}
+                        )
+                        continue
+                    res = self.submit_build_job(
+                        {"source_path": str(src), "repair_mode": repair_mode}
+                    )
+                    jobs.append(
+                        {
+                            "job_id": res["job_id"],
+                            "kind": "build",
+                            "source_path": str(src),
+                        }
+                    )
+                elif action_val == "qa":
+                    layout = resolve_companion_layout(src)
+                    artifacts = (
+                        data.get("artifacts")
+                        if (isinstance(data, dict) and isinstance(data.get("artifacts"), dict))
+                        else {}
+                    )
+                    prev_drw = _safe_resolve_under(
+                        layout.companion_dir, str(artifacts.get("preview_drw") or "")
+                    )
+                    prev_3d = _safe_resolve_under(
+                        layout.companion_dir, str(artifacts.get("preview_3d") or "")
+                    )
+                    if not prev_drw and not prev_3d:
+                        skipped.append(
+                            {
+                                "source_path": str(src),
+                                "reason": "缺少可对比的 2D/3D 预览图，请先完成建模",
+                            }
+                        )
+                        continue
+                    res = self.submit_qa_job({"source_path": str(src)})
+                    jobs.append(
+                        {
+                            "job_id": res["job_id"],
+                            "kind": "qa",
+                            "source_path": str(src),
+                        }
+                    )
+                elif action_val == "pipeline":
+                    if is_non_part:
+                        skipped.append(
+                            {"source_path": str(src), "reason": "非零件图无需建模"}
+                        )
+                        continue
+                    if spec_obj is not None:
+                        res = self.submit_build_job(
+                            {"source_path": str(src), "repair_mode": repair_mode}
+                        )
+                        jobs.append(
+                            {
+                                "job_id": res["job_id"],
+                                "kind": "build",
+                                "source_path": str(src),
+                            }
+                        )
+                    else:
+                        def _make_build_hook(
+                            target_src: Path, target_repair: str
+                        ) -> Callable[[_StudioJob, Optional[Dict[str, Any]]], None]:
+                            def _on_analyze_done(
+                                finished_job: _StudioJob,
+                                task_dto: Optional[Dict[str, Any]],
+                            ) -> None:
+                                if finished_job.cancel_event.is_set():
+                                    return
+                                if task_dto is None or task_dto.get("is_non_part"):
+                                    return
+                                if not task_dto.get("spec_json"):
+                                    return
+                                try:
+                                    self.submit_build_job(
+                                        {
+                                            "source_path": str(target_src),
+                                            "repair_mode": target_repair,
+                                        }
+                                    )
+                                except Exception as exc:
+                                    self._write_bridge_log(
+                                        f"[pipeline][{target_src.name}] 自动派发建模失败: {exc}",
+                                        level=logging.WARNING,
+                                    )
+
+                            return _on_analyze_done
+
+                        res = self.submit_analyze_job(
+                            {"source_path": str(src)},
+                            _on_complete=_make_build_hook(src, repair_mode),
+                        )
+                        jobs.append(
+                            {
+                                "job_id": res["job_id"],
+                                "kind": "analyze",
+                                "source_path": str(src),
+                            }
+                        )
+            except (_BridgeHttpError, ValueError, FileNotFoundError) as exc:
+                skipped.append({"source_path": str(src), "reason": str(exc)})
+
+        return {"jobs": jobs, "skipped": skipped}
 
 
 def _start_stdin_eof_watcher(shutdown_event: threading.Event) -> None:

@@ -100,7 +100,7 @@ class TestMultiProjectAndIsolation(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped_to_rc7(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.3")
+        self.assertEqual(APP_VERSION, "1.3.4")
 
     def test_cancel_for_event_isolation_agy_and_codex(self) -> None:
         for cls, kill_patch_target in (

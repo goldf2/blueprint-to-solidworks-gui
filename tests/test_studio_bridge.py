@@ -24,7 +24,17 @@ from unittest import mock
 from PIL import Image
 
 from bp2sw.config import AppConfig
-from bp2sw.schemas import BlueprintSpec, HoleSpec, PlateSpec, QAIssue, QAReport
+from bp2sw.model_router import AUTO_MODEL_SENTINEL
+from bp2sw.schemas import (
+    BlueprintSpec,
+    CustomScriptResponse,
+    DrawingDimensionItem,
+    DrawingViewPlan,
+    HoleSpec,
+    PlateSpec,
+    QAIssue,
+    QAReport,
+)
 from bp2sw.sidecar_store import SIDECAR_SCHEMA_VERSION, load_sidecar_json
 from bp2sw.studio_bridge import (
     MAX_MEDIA_FILE_BYTES,
@@ -34,7 +44,7 @@ from bp2sw.studio_bridge import (
     build_app_config,
     default_studio_sw_mode,
 )
-from bp2sw.sw_engine import BuildOutput
+from bp2sw.sw_engine import BuildOutput, CustomScriptExecutionError
 from bp2sw.sw_remote import RemoteSWModelingServer
 from sw_relay.casdoor_client import RelayUser
 from sw_relay.config import RelayServerConfig
@@ -302,6 +312,7 @@ class TestStudioBridge(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             config_path=self.cfg_path,
+            log_dir=self.root / "logs",
             agent_factory=lambda _cfg: self.fake_agent,
         )
         host, port, token = self.bridge.start_in_background()
@@ -2212,6 +2223,1777 @@ class TestStudioBridge(unittest.TestCase):
             self.assertIn("mfg_quote", excludes, msg=rel_spec)
             self.assertIn(must_have_name, source)
             self.assertIn('exe_kwargs["icon"]', source)
+
+    def _make_custom_spec(self, dno: str = "13B4S-20001A", name: str = "异形支架") -> BlueprintSpec:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            category="custom_script",
+            material="Q235",
+            custom_geometry_summary="异形带筋支架",
+        )
+
+    def _seed_custom_sidecar(
+        self,
+        src: Path,
+        *,
+        custom_script: str = "",
+        rotation_deg: int = 0,
+        vector_summary: str = "",
+        artifacts: Optional[Dict[str, str]] = None,
+    ) -> None:
+        from bp2sw.sidecar_store import ensure_companion_dirs, resolve_companion_layout, save_sidecar_dict_atomic
+
+        layout = resolve_companion_layout(src)
+        ok, err = ensure_companion_dirs(layout)
+        self.assertTrue(ok, msg=err)
+        spec = self._make_custom_spec()
+        payload: Dict[str, Any] = {
+            "schema_version": SIDECAR_SCHEMA_VERSION,
+            "source_filename": src.name,
+            "source_sha256": "",
+            "rotation_deg": rotation_deg,
+            "drawing_number": spec.drawing_number,
+            "part_name": spec.part_name,
+            "material": spec.material,
+            "analyze_status": "已完成",
+            "sw_status": "",
+            "qa_status": "",
+            "spec": spec.model_dump(mode="json"),
+            "custom_script": custom_script,
+            "vector_summary": vector_summary,
+            "artifacts": dict(artifacts or {}),
+        }
+        ok_save, err_save = save_sidecar_dict_atomic(layout, payload)
+        self.assertTrue(ok_save, msg=err_save)
+
+    def test_build_app_config_routes_script_and_qa_models(self) -> None:
+        expected_qa_default = str(AppConfig.__dataclass_fields__["qa_model"].default)
+        self.assertNotEqual(expected_qa_default, AUTO_MODEL_SENTINEL)
+
+        for raw_model in ("", "auto"):
+            app_cfg = build_app_config(
+                StudioConfig(model=raw_model),
+                output_dir=self.root / "out_auto",
+            )
+            self.assertEqual(app_cfg.agy_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.agy_script_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.openai_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.openai_script_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.codex_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.codex_script_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.gemini_model, AUTO_MODEL_SENTINEL)
+            self.assertEqual(app_cfg.qa_model, expected_qa_default)
+
+        explicit_cfg = build_app_config(
+            StudioConfig(model="gemini-4-neon"),
+            output_dir=self.root / "out_explicit",
+        )
+        self.assertEqual(explicit_cfg.agy_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.agy_script_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.openai_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.openai_script_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.codex_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.codex_script_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.gemini_model, "gemini-4-neon")
+        self.assertEqual(explicit_cfg.qa_model, "gemini-4-neon")
+
+    def test_build_rejects_non_bool_regenerate_script(self) -> None:
+        src = _make_rect_png(self.root / "part.png")
+        self._seed_custom_sidecar(src, custom_script="x = 1")
+        for bad_val in ("true", "false", 1, 0, None, []):
+            code, err = _http_json(
+                self.base_url,
+                "/local/tasks/build",
+                method="POST",
+                token=self.token,
+                payload={"source_path": str(src), "regenerate_script": bad_val},
+            )
+            self.assertEqual(code, 400, msg=f"Expected 400 for {bad_val!r}: {err}")
+
+    def test_build_custom_script_auto_generates_persists_and_regenerates(self) -> None:
+        src = _make_rect_png(self.root / "custom_part.png")
+        self._seed_custom_sidecar(
+            src,
+            custom_script="",
+            rotation_deg=90,
+            vector_summary="entities=120",
+        )
+        gen_calls: List[Dict[str, Any]] = []
+        sw_scripts: List[str] = []
+
+        class _ScriptAgent:
+            def generate_custom_sw_script(
+                self,
+                spec: BlueprintSpec,
+                *,
+                image_path: str = "",
+                rotation_deg: int = 0,
+                source_dxf_path: str = "",
+                vector_summary: str = "",
+                previous_error: str = "",
+                previous_code: str = "",
+                progress_cb: Optional[Callable[[str], None]] = None,
+                cancel_event: Optional[threading.Event] = None,
+            ) -> CustomScriptResponse:
+                gen_calls.append(
+                    {
+                        "spec_cat": spec.category,
+                        "image_path": image_path,
+                        "rotation_deg": rotation_deg,
+                        "source_dxf_path": source_dxf_path,
+                        "vector_summary": vector_summary,
+                        "previous_error": previous_error,
+                        "previous_code": previous_code,
+                        "has_progress_cb": callable(progress_cb),
+                        "has_cancel_event": isinstance(cancel_event, threading.Event),
+                    }
+                )
+                n = len(gen_calls)
+                return CustomScriptResponse(
+                    explanation=f"gen {n}",
+                    python_code=f"generated_step = {n}",
+                    drawing_annotations=[
+                        DrawingDimensionItem(
+                            label="100",
+                            view="front",
+                            dim_type="linear",
+                            value_mm=100.0,
+                        )
+                    ],
+                    drawing_views=DrawingViewPlan(
+                        need_top_view=True,
+                        need_side_view=True,
+                        need_section_aa=False,
+                    ),
+                )
+
+        class _RecordingEngine(_FakeSWEngine):
+            def build_part_and_drawing(
+                self,
+                spec: BlueprintSpec,
+                custom_script: str = "",
+                source_dxf_path: str = "",
+                log_cb: Optional[Callable[[str], None]] = None,
+                output_subdir: str = "",
+                preview_tag: str = "",
+            ) -> BuildOutput:
+                sw_scripts.append(custom_script)
+                return super().build_part_and_drawing(
+                    spec,
+                    custom_script=custom_script,
+                    source_dxf_path=source_dxf_path,
+                    log_cb=log_cb,
+                    output_subdir=output_subdir,
+                    preview_tag=preview_tag,
+                )
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "cs_cfg.json",
+            log_dir=self.root / "cs_logs",
+            agent_factory=lambda _cfg: _ScriptAgent(),
+            local_sw_engine_factory=lambda cfg: _RecordingEngine(cfg),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            code, _ = _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={"sw_execution_mode": "local"},
+            )
+            self.assertEqual(code, 200)
+
+            code, sub = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src)},
+            )
+            self.assertEqual(code, 202, msg=sub)
+            job = self._wait_job_on(base, tok, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            self.assertEqual(len(gen_calls), 1)
+            self.assertEqual(gen_calls[0]["image_path"], str(src.resolve()))
+            self.assertEqual(gen_calls[0]["rotation_deg"], 90)
+            self.assertEqual(gen_calls[0]["vector_summary"], "entities=120")
+            self.assertTrue(gen_calls[0]["has_progress_cb"])
+            self.assertTrue(gen_calls[0]["has_cancel_event"])
+            self.assertEqual(sw_scripts, ["generated_step = 1"])
+
+            saved = load_sidecar_json(src)
+            assert saved is not None
+            self.assertEqual(saved["custom_script"], "generated_step = 1")
+            self.assertEqual(len(saved["spec"]["drawing_annotations"]), 1)
+            self.assertTrue(saved["spec"]["drawing_views"]["need_side_view"])
+
+            # regenerate_script=True forces regeneration even when script exists.
+            code2, sub2 = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src), "regenerate_script": True},
+            )
+            self.assertEqual(code2, 202, msg=sub2)
+            job2 = self._wait_job_on(base, tok, sub2["job_id"])
+            self.assertEqual(job2["status"], "completed", msg=job2)
+            self.assertEqual(len(gen_calls), 2)
+            self.assertEqual(sw_scripts[-1], "generated_step = 2")
+            saved2 = load_sidecar_json(src)
+            assert saved2 is not None
+            self.assertEqual(saved2["custom_script"], "generated_step = 2")
+        finally:
+            bridge.stop()
+
+    def _wait_job_on(self, base_url: str, token: str, job_id: str, timeout: float = 10.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            code, data = _http_json(base_url, f"/local/jobs/{job_id}", token=token)
+            self.assertEqual(code, 200, msg=data)
+            last = data
+            if data["status"] in ("completed", "failed", "cancelled"):
+                return data
+            time.sleep(0.05)
+        self.fail(f"Job {job_id} did not terminate within {timeout}s: {last}")
+
+    def test_build_custom_script_pdf_renders_upright_preview(self) -> None:
+        from bp2sw.sidecar_store import resolve_companion_layout
+
+        src = _make_minimal_pdf(self.root / "vector_custom.pdf")
+        self._seed_custom_sidecar(src, custom_script="", rotation_deg=90)
+        captured_img: List[Tuple[str, int]] = []
+
+        class _ScriptAgent:
+            def generate_custom_sw_script(
+                self,
+                spec: BlueprintSpec,
+                *,
+                image_path: str = "",
+                rotation_deg: int = 0,
+                **kwargs: Any,
+            ) -> CustomScriptResponse:
+                captured_img.append((image_path, rotation_deg))
+                return CustomScriptResponse(explanation="ok", python_code="pdf_script = 1")
+
+        fake_render = _make_rect_png(self.root / "fake_pdf_render.png", (120, 60))
+        fake_ing = types.SimpleNamespace(
+            render_png_path=str(fake_render),
+            dxf_path="",
+            vector_summary="pdf vec=42",
+        )
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "pdf_cfg.json",
+            log_dir=self.root / "pdf_logs",
+            agent_factory=lambda _cfg: _ScriptAgent(),
+            local_sw_engine_factory=lambda cfg: _FakeSWEngine(cfg),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={"sw_execution_mode": "local"},
+            )
+            with mock.patch.object(bridge, "_ingest_for_analysis", return_value=fake_ing):
+                code, sub = _http_json(
+                    base,
+                    "/local/tasks/build",
+                    method="POST",
+                    token=tok,
+                    payload={"source_path": str(src)},
+                )
+                self.assertEqual(code, 202, msg=sub)
+                job = self._wait_job_on(base, tok, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            layout = resolve_companion_layout(src)
+            self.assertTrue(layout.preview_upright_png.is_file())
+            self.assertEqual(len(captured_img), 1)
+            self.assertEqual(Path(captured_img[0][0]).resolve(), layout.preview_upright_png.resolve())
+            self.assertEqual(captured_img[0][1], 0)
+            saved = load_sidecar_json(src)
+            assert saved is not None
+            self.assertTrue(saved["artifacts"].get("preview_upright"))
+            self.assertEqual(saved.get("vector_summary"), "pdf vec=42")
+        finally:
+            bridge.stop()
+
+    def test_build_custom_script_empty_generation_fails(self) -> None:
+        src = _make_rect_png(self.root / "empty_gen.png")
+        self._seed_custom_sidecar(src, custom_script="")
+
+        class _EmptyAgent:
+            def generate_custom_sw_script(self, spec: BlueprintSpec, **kwargs: Any) -> CustomScriptResponse:
+                return CustomScriptResponse(explanation="empty", python_code="   ")
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "emp_cfg.json",
+            log_dir=self.root / "emp_logs",
+            agent_factory=lambda _cfg: _EmptyAgent(),
+            local_sw_engine_factory=lambda cfg: _FakeSWEngine(cfg),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={"sw_execution_mode": "local"},
+            )
+            code, sub = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src)},
+            )
+            self.assertEqual(code, 202, msg=sub)
+            job = self._wait_job_on(base, tok, sub["job_id"])
+            self.assertEqual(job["status"], "failed", msg=job)
+            self.assertIn("未能生成有效的 SolidWorks 建模脚本", job["error"])
+        finally:
+            bridge.stop()
+
+    def test_build_reannotate_2d_skips_script_gen_and_retry(self) -> None:
+        from bp2sw.sidecar_store import resolve_companion_layout
+
+        src = _make_rect_png(self.root / "reann_custom.png")
+        layout = resolve_companion_layout(src)
+        rel_part = os.path.relpath(str(layout.sldprt_path), str(layout.companion_dir)).replace("\\", "/")
+        self._seed_custom_sidecar(src, custom_script="", artifacts={"sldprt": rel_part})
+        layout.sldprt_path.parent.mkdir(parents=True, exist_ok=True)
+        layout.sldprt_path.write_bytes(b"SLDPRT-EXIST")
+
+        gen_calls: List[int] = []
+        reann_calls: List[int] = []
+
+        class _NoGenAgent:
+            def generate_custom_sw_script(self, spec: BlueprintSpec, **kwargs: Any) -> CustomScriptResponse:
+                gen_calls.append(1)
+                return CustomScriptResponse(explanation="should not run", python_code="bad = 1")
+
+        class _FailReannEngine(_FakeSWEngine):
+            def rebuild_drawing_only(self, *args: Any, **kwargs: Any) -> BuildOutput:
+                reann_calls.append(1)
+                raise CustomScriptExecutionError("boom in reannotate")
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "reann_cfg.json",
+            log_dir=self.root / "reann_logs",
+            agent_factory=lambda _cfg: _NoGenAgent(),
+            local_sw_engine_factory=lambda cfg: _FailReannEngine(cfg),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={"sw_execution_mode": "local"},
+            )
+            code, sub = _http_json(
+                base,
+                "/local/tasks/build",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src), "repair_mode": "reannotate_2d"},
+            )
+            self.assertEqual(code, 202, msg=sub)
+            job = self._wait_job_on(base, tok, sub["job_id"])
+            self.assertEqual(job["status"], "failed", msg=job)
+            self.assertEqual(gen_calls, [])
+            self.assertEqual(reann_calls, [1])
+        finally:
+            bridge.stop()
+
+    def test_build_custom_script_auto_repair_on_exec_error_local_and_remote(self) -> None:
+        # Local CustomScriptExecutionError retry.
+        src_local = _make_rect_png(self.root / "repair_local.png")
+        self._seed_custom_sidecar(src_local, custom_script="v = 1 # broken")
+        repair_calls: List[Tuple[str, str]] = []
+        sw_attempts: List[str] = []
+
+        class _RepairAgent:
+            def generate_custom_sw_script(
+                self,
+                spec: BlueprintSpec,
+                *,
+                previous_error: str = "",
+                previous_code: str = "",
+                **kwargs: Any,
+            ) -> CustomScriptResponse:
+                repair_calls.append((previous_error, previous_code))
+                return CustomScriptResponse(explanation="fixed", python_code="v = 2 # fixed")
+
+        class _FlakyEngine(_FakeSWEngine):
+            def build_part_and_drawing(
+                self,
+                spec: BlueprintSpec,
+                custom_script: str = "",
+                **kwargs: Any,
+            ) -> BuildOutput:
+                sw_attempts.append(custom_script)
+                if len(sw_attempts) == 1:
+                    raise CustomScriptExecutionError("Zero mass error")
+                return super().build_part_and_drawing(spec, custom_script=custom_script)
+
+        bridge_local = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "rl_cfg.json",
+            log_dir=self.root / "rl_logs",
+            agent_factory=lambda _cfg: _RepairAgent(),
+            local_sw_engine_factory=lambda cfg: _FlakyEngine(cfg),
+        )
+        hl, pl, tl = bridge_local.start_in_background()
+        bl = f"http://{hl}:{pl}"
+        try:
+            _http_json(bl, "/local/config", method="POST", token=tl, payload={"sw_execution_mode": "local"})
+            code, sub = _http_json(
+                bl, "/local/tasks/build", method="POST", token=tl, payload={"source_path": str(src_local)}
+            )
+            self.assertEqual(code, 202, msg=sub)
+            job = self._wait_job_on(bl, tl, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            self.assertEqual(sw_attempts, ["v = 1 # broken", "v = 2 # fixed"])
+            self.assertEqual(len(repair_calls), 1)
+            self.assertIn("Zero mass error", repair_calls[0][0])
+            self.assertEqual(repair_calls[0][1], "v = 1 # broken")
+            saved = load_sidecar_json(src_local)
+            assert saved is not None
+            self.assertEqual(saved["custom_script"], "v = 2 # fixed")
+        finally:
+            bridge_local.stop()
+
+        # Remote string-matched script execution error retry.
+        src_rem = _make_rect_png(self.root / "repair_remote.png")
+        self._seed_custom_sidecar(src_rem, custom_script="r = 1 # broken")
+        rem_repairs: List[str] = []
+        rem_attempts: List[str] = []
+
+        class _RemoteRepairAgent:
+            def generate_custom_sw_script(
+                self, spec: BlueprintSpec, *, previous_error: str = "", **kwargs: Any
+            ) -> CustomScriptResponse:
+                rem_repairs.append(previous_error)
+                return CustomScriptResponse(explanation="fixed", python_code="r = 2 # fixed")
+
+        class _FakeRemoteClient:
+            def build_part_and_drawing(
+                self,
+                app_cfg: AppConfig,
+                spec: BlueprintSpec,
+                *,
+                custom_script: str = "",
+                **kwargs: Any,
+            ) -> BuildOutput:
+                rem_attempts.append(custom_script)
+                if len(rem_attempts) == 1:
+                    raise RuntimeError("远程自定义脚本执行失败: NameError")
+                return _FakeSWEngine(app_cfg).build_part_and_drawing(spec, custom_script=custom_script)
+
+        bridge_rem = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "rr_cfg.json",
+            log_dir=self.root / "rr_logs",
+            agent_factory=lambda _cfg: _RemoteRepairAgent(),
+            sw_client_factory=lambda _cfg: _FakeRemoteClient(),
+        )
+        hr, pr, tr = bridge_rem.start_in_background()
+        br = f"http://{hr}:{pr}"
+        try:
+            code, upd = _http_json(
+                br,
+                "/local/config",
+                method="POST",
+                token=tr,
+                payload={
+                    "sw_execution_mode": "remote",
+                    "sw_remote_url": "http://127.0.0.1:9999",
+                    "sw_remote_token": "tok-123456",
+                },
+            )
+            self.assertEqual(code, 200, msg=upd)
+            code, sub = _http_json(
+                br, "/local/tasks/build", method="POST", token=tr, payload={"source_path": str(src_rem)}
+            )
+            self.assertEqual(code, 202, msg=sub)
+            job = self._wait_job_on(br, tr, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            self.assertEqual(rem_attempts, ["r = 1 # broken", "r = 2 # fixed"])
+            self.assertEqual(len(rem_repairs), 1)
+            self.assertIn("自定义脚本", rem_repairs[0])
+        finally:
+            bridge_rem.stop()
+
+    def test_build_custom_script_silent_feature_failure_repair_and_fallbacks(self) -> None:
+        # Case A: silent failure triggers repair and retry succeeds cleanly.
+        src_a = _make_rect_png(self.root / "silent_ok.png")
+        self._seed_custom_sidecar(src_a, custom_script="s = 1")
+        attempts_a: List[str] = []
+
+        class _SilentThenOkEngine(_FakeSWEngine):
+            def build_part_and_drawing(
+                self, spec: BlueprintSpec, custom_script: str = "", **kwargs: Any
+            ) -> BuildOutput:
+                attempts_a.append(custom_script)
+                out = super().build_part_and_drawing(spec, custom_script=custom_script)
+                if len(attempts_a) == 1:
+                    out.failed_cut_count = 2
+                    out.failed_feature_details = ["Cut-Extrude1 returned None"]
+                return out
+
+        class _SilentRepairAgent:
+            def generate_custom_sw_script(
+                self, spec: BlueprintSpec, *, previous_error: str = "", previous_code: str = "", **kwargs: Any
+            ) -> CustomScriptResponse:
+                self.last_err = previous_error
+                return CustomScriptResponse(explanation="fixed silent", python_code="s = 2")
+
+        agent_a = _SilentRepairAgent()
+        bridge_a = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "sa_cfg.json",
+            log_dir=self.root / "sa_logs",
+            agent_factory=lambda _cfg: agent_a,
+            local_sw_engine_factory=lambda cfg: _SilentThenOkEngine(cfg),
+        )
+        ha, pa, ta = bridge_a.start_in_background()
+        ba = f"http://{ha}:{pa}"
+        try:
+            _http_json(ba, "/local/config", method="POST", token=ta, payload={"sw_execution_mode": "local"})
+            _, sub = _http_json(
+                ba, "/local/tasks/build", method="POST", token=ta, payload={"source_path": str(src_a)}
+            )
+            job = self._wait_job_on(ba, ta, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            self.assertEqual(attempts_a, ["s = 1", "s = 2"])
+            self.assertIn("Cut-Extrude1 returned None", agent_a.last_err)
+            saved = load_sidecar_json(src_a)
+            assert saved is not None
+            self.assertEqual(saved["custom_script"], "s = 2")
+            self.assertEqual(saved["failed_cut_count"], 0)
+        finally:
+            bridge_a.stop()
+
+        # Case B: repair raises non-cancel exception -> keep built result with warning.
+        src_b = _make_rect_png(self.root / "silent_exc.png")
+        self._seed_custom_sidecar(src_b, custom_script="b = 1")
+
+        class _AlwaysSilentBossEngine(_FakeSWEngine):
+            def build_part_and_drawing(
+                self, spec: BlueprintSpec, custom_script: str = "", **kwargs: Any
+            ) -> BuildOutput:
+                out = super().build_part_and_drawing(spec, custom_script=custom_script)
+                out.failed_boss_count = 1
+                return out
+
+        class _BoomRepairAgent:
+            def generate_custom_sw_script(self, spec: BlueprintSpec, **kwargs: Any) -> CustomScriptResponse:
+                raise RuntimeError("repair service down")
+
+        bridge_b = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "sb_cfg.json",
+            log_dir=self.root / "sb_logs",
+            agent_factory=lambda _cfg: _BoomRepairAgent(),
+            local_sw_engine_factory=lambda cfg: _AlwaysSilentBossEngine(cfg),
+        )
+        hb, pb, tb = bridge_b.start_in_background()
+        bb = f"http://{hb}:{pb}"
+        try:
+            _http_json(bb, "/local/config", method="POST", token=tb, payload={"sw_execution_mode": "local"})
+            _, sub = _http_json(
+                bb, "/local/tasks/build", method="POST", token=tb, payload={"source_path": str(src_b)}
+            )
+            job = self._wait_job_on(bb, tb, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            self.assertTrue(any("已保留当前建模结果" in line for line in job["logs"]), msg=job["logs"])
+            saved = load_sidecar_json(src_b)
+            assert saved is not None
+            self.assertEqual(saved["failed_boss_count"], 1)
+            self.assertEqual(saved["custom_script"], "b = 1")
+        finally:
+            bridge_b.stop()
+
+        # Case C: repair returns empty python_code -> keep built result with warning.
+        src_c = _make_rect_png(self.root / "silent_empty.png")
+        self._seed_custom_sidecar(src_c, custom_script="c = 1")
+
+        class _EmptyRepairAgent:
+            def generate_custom_sw_script(self, spec: BlueprintSpec, **kwargs: Any) -> CustomScriptResponse:
+                return CustomScriptResponse(explanation="empty", python_code="")
+
+        bridge_c = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "sc_cfg.json",
+            log_dir=self.root / "sc_logs",
+            agent_factory=lambda _cfg: _EmptyRepairAgent(),
+            local_sw_engine_factory=lambda cfg: _AlwaysSilentBossEngine(cfg),
+        )
+        hc, pc, tc = bridge_c.start_in_background()
+        bc = f"http://{hc}:{pc}"
+        try:
+            _http_json(bc, "/local/config", method="POST", token=tc, payload={"sw_execution_mode": "local"})
+            _, sub = _http_json(
+                bc, "/local/tasks/build", method="POST", token=tc, payload={"source_path": str(src_c)}
+            )
+            job = self._wait_job_on(bc, tc, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+            self.assertTrue(any("返回空脚本" in line for line in job["logs"]), msg=job["logs"])
+        finally:
+            bridge_c.stop()
+
+    def test_rotating_bridge_log_file_redacts_secrets_and_closes_cleanly(self) -> None:
+        log_tmp = tempfile.TemporaryDirectory(prefix="bp2sw_log_test_")
+        log_dir = Path(log_tmp.name)
+        secrets_map = {
+            "sw_remote_token": "sw-top-secret-111111",
+            "cloud_access_token": "cloud-top-secret-222222",
+            "gemini_api_key": "gem-top-secret-333333",
+            "openai_api_key": "oa-top-secret-444444",
+        }
+        src = _make_rect_png(self.root / "log_test.png")
+        secret_agent = _FakeAgent(
+            log_steps=(
+                "saw " + " ".join(secrets_map.values()),
+            )
+        )
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "log_cfg.json",
+            log_dir=log_dir,
+            agent_factory=lambda _cfg: secret_agent,
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            code, health = _http_json(base, "/local/health", token=tok)
+            self.assertEqual(code, 200, msg=health)
+            self.assertEqual(health["log_dir"], str(log_dir))
+            expected_log = log_dir / "studio_bridge.log"
+            self.assertEqual(health["log_file_path"], str(expected_log))
+            self.assertTrue(expected_log.is_file())
+
+            code, upd = _http_json(
+                base, "/local/config", method="POST", token=tok, payload=secrets_map
+            )
+            self.assertEqual(code, 200, msg=upd)
+
+            code, sub = _http_json(
+                base, "/local/tasks/analyze", method="POST", token=tok, payload={"source_path": str(src)}
+            )
+            self.assertEqual(code, 202, msg=sub)
+            job = self._wait_job_on(base, tok, sub["job_id"])
+            self.assertEqual(job["status"], "completed", msg=job)
+        finally:
+            bridge.stop()
+
+        log_text = (log_dir / "studio_bridge.log").read_text(encoding="utf-8")
+        self.assertIn(f"[{sub['job_id'][:8]}][analyze][log_test.png]", log_text)
+        self.assertIn("[completed]", log_text)
+        self.assertIn("started", log_text)
+        self.assertIn("stopped", log_text)
+        for raw_secret in secrets_map.values():
+            self.assertNotIn(raw_secret, log_text)
+        self.assertIn("***", log_text)
+        # Must succeed cleanly on Windows without PermissionError.
+        log_tmp.cleanup()
+
+    def test_rotating_bridge_log_dir_oserror_degrades_gracefully(self) -> None:
+        bad_log_path = self.root / "log_file_blocker"
+        bad_log_path.write_text("not a directory", encoding="utf-8")
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "degrade_cfg.json",
+            log_dir=bad_log_path,
+        )
+        host, port, tok = bridge.start_in_background()
+        try:
+            code, health = _http_json(f"http://{host}:{port}", "/local/health", token=tok)
+            self.assertEqual(code, 200, msg=health)
+            self.assertEqual(health["log_dir"], str(bad_log_path))
+            self.assertEqual(health["log_file_path"], "")
+        finally:
+            bridge.stop()
+
+
+EXPECTED_QUEUE_ITEM_KEYS = frozenset(
+    {
+        "job_id",
+        "kind",
+        "task_id",
+        "source_path",
+        "filename",
+        "part_name",
+        "drawing_number",
+        "status",
+        "priority",
+        "complexity_score",
+        "model_label",
+        "enqueued_at",
+    }
+)
+
+
+def _make_minimal_dxf(path: Path) -> Path:
+    import ezdxf
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (100, 0))
+    msp.add_line((100, 0), (100, 50))
+    msp.add_line((100, 50), (0, 50))
+    msp.add_line((0, 50), (0, 0))
+    msp.add_circle((50, 25), radius=10)
+    doc.saveas(str(path))
+    return path
+
+
+def _make_renderable_pdf(path: Path) -> Path:
+    import pymupdf
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=120)
+    page.draw_rect(pymupdf.Rect(20, 20, 180, 100), color=(0, 0, 0), width=2)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+class TestStudioBridgeIncrementB(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="bp2sw_incb_")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _wait_job_on(self, base: str, tok: str, job_id: str, timeout: float = 15.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            code, data = _http_json(base, f"/local/jobs/{job_id}", token=tok)
+            self.assertEqual(code, 200, msg=data)
+            last = data
+            if data["status"] in ("completed", "failed", "cancelled"):
+                return data
+            time.sleep(0.05)
+        self.fail(f"Job {job_id} did not terminate within {timeout}s: {last}")
+
+    def test_health_exposes_log_paths_immediately_on_start(self) -> None:
+        log_dir = self.root / "imm_logs"
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "imm_cfg.json",
+            log_dir=log_dir,
+        )
+        host, port, tok = bridge.start_in_background()
+        try:
+            code, health = _http_json(f"http://{host}:{port}", "/local/health", token=tok)
+            self.assertEqual(code, 200, msg=health)
+            self.assertEqual(health["log_dir"], str(log_dir))
+            expected_log = log_dir / "studio_bridge.log"
+            self.assertEqual(health["log_file_path"], str(expected_log))
+            self.assertTrue(expected_log.is_file())
+        finally:
+            bridge.stop()
+
+    def test_preview_non_raster_dxf_pdf_cache_and_raster_paths(self) -> None:
+        from bp2sw.sidecar_store import (
+            ensure_companion_dirs,
+            resolve_companion_layout,
+            save_sidecar_dict_atomic,
+        )
+
+        dxf_src = _make_minimal_dxf(self.root / "prev_ws" / "plate.dxf")
+        pdf_src = _make_renderable_pdf(self.root / "prev_ws" / "bracket.pdf")
+        png_src = _make_rect_png(self.root / "prev_ws" / "photo.png", size=(120, 60))
+
+        # Seed DXF sidecar with completed statuses and spec to confirm preview does not mutate them.
+        spec = _make_plate_spec("DXF-01", "DXF板")
+        dxf_layout = resolve_companion_layout(dxf_src)
+        ensure_companion_dirs(dxf_layout)
+        seeded_payload = {
+            "schema_version": SIDECAR_SCHEMA_VERSION,
+            "source_filename": dxf_src.name,
+            "source_sha256": "",
+            "file_size": 0,
+            "mtime_ns": 0,
+            "rotation_deg": 0,
+            "analyze_status": "已完成",
+            "sw_status": "已完成",
+            "qa_status": "质检通过",
+            "spec": spec.model_dump(mode="json"),
+            "artifacts": {},
+            "qa": {"status": "质检通过", "score": 95},
+        }
+        ok, err = save_sidecar_dict_atomic(dxf_layout, seeded_payload)
+        self.assertTrue(ok, msg=err)
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "prev_cfg.json",
+            log_dir=self.root / "prev_logs",
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            # 1. DXF non-raster render preserves statuses & spec and fills missing sha256.
+            code, resp1 = _http_json(
+                base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(dxf_src)}
+            )
+            self.assertEqual(code, 200, msg=resp1)
+            self.assertTrue(resp1["ok"])
+            prev_png = Path(resp1["preview_path"])
+            self.assertTrue(prev_png.is_file())
+            with Image.open(prev_png) as img:
+                self.assertGreater(img.size[0], 0)
+                self.assertGreater(img.size[1], 0)
+
+            sc_after = load_sidecar_json(dxf_src)
+            assert sc_after is not None
+            self.assertEqual(sc_after["analyze_status"], "已完成")
+            self.assertEqual(sc_after["sw_status"], "已完成")
+            self.assertEqual(sc_after["qa_status"], "质检通过")
+            self.assertEqual(sc_after["spec"]["drawing_number"], "DXF-01")
+            self.assertTrue(bool(sc_after["source_sha256"]))
+            self.assertTrue(sc_after["artifacts"]["preview_upright"].startswith(".preview/"))
+
+            # 2. Second call hits cache without re-running ingest_source_file.
+            with mock.patch("bp2sw.studio_bridge.ingest_source_file", side_effect=AssertionError("should use cache")):
+                code2, resp2 = _http_json(
+                    base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(dxf_src)}
+                )
+            self.assertEqual(code2, 200, msg=resp2)
+            self.assertEqual(Path(resp2["preview_path"]).resolve(), prev_png.resolve())
+
+            # 3. PDF render with no prior sidecar creates preview and leaves statuses empty.
+            code_pdf, resp_pdf = _http_json(
+                base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(pdf_src)}
+            )
+            self.assertEqual(code_pdf, 200, msg=resp_pdf)
+            self.assertTrue(Path(resp_pdf["preview_path"]).is_file())
+            pdf_sc = load_sidecar_json(pdf_src)
+            assert pdf_sc is not None
+            self.assertEqual(pdf_sc["analyze_status"], "")
+            self.assertEqual(pdf_sc["sw_status"], "")
+            self.assertEqual(pdf_sc["qa_status"], "")
+            self.assertIsNone(pdf_sc["spec"])
+
+            # 4. Raster 0-deg fast path returns original source without writing sidecar.
+            code_r0, resp_r0 = _http_json(
+                base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(png_src)}
+            )
+            self.assertEqual(code_r0, 200, msg=resp_r0)
+            self.assertEqual(Path(resp_r0["preview_path"]).resolve(), png_src.resolve())
+            self.assertIsNone(load_sidecar_json(png_src))
+
+            # 5. Raster rotated preview creates rotated PNG in .preview/.
+            code_rot, _ = _http_json(
+                base,
+                "/local/tasks/rotate",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(png_src), "delta_deg": 90},
+            )
+            self.assertEqual(code_rot, 200)
+            rot_layout = resolve_companion_layout(png_src)
+            rot_layout.preview_upright_png.unlink()
+            code_r90, resp_r90 = _http_json(
+                base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(png_src)}
+            )
+            self.assertEqual(code_r90, 200, msg=resp_r90)
+            with Image.open(resp_r90["preview_path"]) as r_img:
+                self.assertEqual(r_img.size, (60, 120))
+        finally:
+            bridge.stop()
+
+    def test_config_output_dir_workers_and_workspace_persistence(self) -> None:
+        cfg_file = self.root / "legacy_cfg.json"
+        # Legacy config lacking Increment B fields must load cleanly with defaults.
+        cfg_file.write_text(json.dumps({"output_layout": "sidecar"}), encoding="utf-8")
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=cfg_file,
+            log_dir=self.root / "cfg_logs",
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            code, cfg = _http_json(base, "/local/config", token=tok)
+            self.assertEqual(code, 200, msg=cfg)
+            self.assertEqual(cfg["output_dir"], "")
+            self.assertEqual(cfg["max_ai_workers"], 3)
+            self.assertEqual(cfg["recent_input_dirs"], [])
+            self.assertEqual(cfg["last_workspace_paths"], [])
+
+            # Clamping and deduplication + caps.
+            recent_raw = [f"  /dir/{i}  " for i in range(15)] + ["/dir/0", ""]
+            ws_raw = [f"/ws/{i}.png" for i in range(210)] + ["/ws/1.png", "   "]
+            code, upd = _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={
+                    "output_dir": str(self.root / "custom_out"),
+                    "max_ai_workers": 99,
+                    "recent_input_dirs": recent_raw,
+                    "last_workspace_paths": ws_raw,
+                },
+            )
+            self.assertEqual(code, 200, msg=upd)
+            self.assertEqual(upd["max_ai_workers"], 6)
+            self.assertEqual(len(upd["recent_input_dirs"]), 10)
+            self.assertEqual(upd["recent_input_dirs"][0], "/dir/0")
+            self.assertEqual(len(upd["last_workspace_paths"]), 200)
+            self.assertEqual(upd["last_workspace_paths"][0], "/ws/0.png")
+
+            code_low, upd_low = _http_json(
+                base, "/local/config", method="POST", token=tok, payload={"max_ai_workers": 0}
+            )
+            self.assertEqual(code_low, 200)
+            self.assertEqual(upd_low["max_ai_workers"], 1)
+
+            # Reject bool/non-int/control chars.
+            for bad_payload in (
+                {"max_ai_workers": True},
+                {"max_ai_workers": "3"},
+                {"output_dir": "bad\npath"},
+                {"recent_input_dirs": "not-a-list"},
+                {"recent_input_dirs": [123]},
+                {"recent_input_dirs": ["bad\x00dir"]},
+                {"last_workspace_paths": ["ok", "bad\tpath"]},
+            ):
+                bcode, _ = _http_json(base, "/local/config", method="POST", token=tok, payload=bad_payload)
+                self.assertEqual(bcode, 400, msg=f"Expected 400 for {bad_payload}")
+        finally:
+            bridge.stop()
+
+    def test_custom_output_dir_centralized_build_symlink_and_fallback(self) -> None:
+        custom_out = self.root / "my_custom_output"
+        default_out = self.root / "my_default_output"
+        real_target = self.root / "sym_target"
+        real_target.mkdir()
+        sym_out = self.root / "sym_custom_out"
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "cout_cfg.json",
+            log_dir=self.root / "cout_logs",
+            local_sw_engine_factory=lambda cfg: _FakeSWEngine(cfg),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            src = _make_rect_png(self.root / "cout_ws" / "custom_part.png")
+            _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={
+                    "sw_execution_mode": "local",
+                    "output_layout": "centralized",
+                    "output_dir": str(custom_out),
+                    "export_sldprt": True,
+                    "export_pdf": True,
+                },
+            )
+            _http_json(
+                base,
+                "/local/tasks/spec",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(src), "spec_json": _make_plate_spec("CO-1", "板").model_dump_json()},
+            )
+
+            with mock.patch("bp2sw.studio_bridge._default_centralized_output_dir", return_value=default_out):
+                code, sub = _http_json(
+                    base, "/local/tasks/build", method="POST", token=tok, payload={"source_path": str(src)}
+                )
+                self.assertEqual(code, 202, msg=sub)
+                job = self._wait_job_on(base, tok, sub["job_id"])
+                self.assertEqual(job["status"], "completed", msg=job)
+                part_p = Path(job["task"]["part_path"])
+                self.assertTrue(part_p.resolve().is_relative_to(custom_out.resolve()))
+                self.assertFalse(default_out.exists())
+
+                # Fallback lookup: remove file from custom_out, place under default_out.
+                pdf_p = Path(job["task"]["pdf_path"])
+                rel_pdf = os.path.relpath(str(pdf_p), str(custom_out))
+                fallback_pdf = default_out / rel_pdf
+                fallback_pdf.parent.mkdir(parents=True, exist_ok=True)
+                fallback_pdf.write_bytes(pdf_p.read_bytes())
+                pdf_p.unlink()
+
+                scode, sresp = _http_json(
+                    base, "/local/workspace/scan", method="POST", token=tok, payload={"paths": [str(src)]}
+                )
+                self.assertEqual(scode, 200, msg=sresp)
+                self.assertEqual(Path(sresp["tasks"][0]["pdf_path"]).resolve(), fallback_pdf.resolve())
+
+            # Reject symlinked custom output_dir and symlinked ancestor traversal.
+            has_real_symlink = False
+            try:
+                sym_out.symlink_to(real_target, target_is_directory=True)
+                has_real_symlink = True
+            except OSError:
+                has_real_symlink = False
+
+            if has_real_symlink:
+                for bad_out in (sym_out, sym_out / "nested_dir"):
+                    _http_json(
+                        base, "/local/config", method="POST", token=tok, payload={"output_dir": str(bad_out)}
+                    )
+                    code_s, sub_s = _http_json(
+                        base, "/local/tasks/build", method="POST", token=tok, payload={"source_path": str(src)}
+                    )
+                    self.assertEqual(code_s, 202, msg=sub_s)
+                    job_s = self._wait_job_on(base, tok, sub_s["job_id"])
+                    self.assertEqual(job_s["status"], "failed", msg=job_s)
+                    self.assertIn("符号链接", job_s["error"])
+                self.assertEqual(list(real_target.rglob("*")), [])
+            else:
+                # Exercise real _has_unsafe_symlink + submit_build_job rejection path when OS denies symlink creation.
+                orig_is_symlink = Path.is_symlink
+
+                def _fake_is_symlink(p: Path) -> bool:
+                    if os.path.normcase(str(p)) == os.path.normcase(str(sym_out)):
+                        return True
+                    return orig_is_symlink(p)
+
+                with mock.patch.object(Path, "is_symlink", _fake_is_symlink):
+                    for bad_out in (sym_out, sym_out / "nested_dir"):
+                        _http_json(
+                            base, "/local/config", method="POST", token=tok, payload={"output_dir": str(bad_out)}
+                        )
+                        code_s, sub_s = _http_json(
+                            base, "/local/tasks/build", method="POST", token=tok, payload={"source_path": str(src)}
+                        )
+                        self.assertEqual(code_s, 202, msg=sub_s)
+                        job_s = self._wait_job_on(base, tok, sub_s["job_id"])
+                        self.assertEqual(job_s["status"], "failed", msg=job_s)
+                        self.assertIn("符号链接", job_s["error"])
+                self.assertFalse(sym_out.exists())
+        finally:
+            bridge.stop()
+
+    def test_queue_lifecycle_pause_reorder_sort_remove_clear_and_400s(self) -> None:
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "q_cfg.json",
+            log_dir=self.root / "q_logs",
+            agent_factory=lambda _cfg: _FakeAgent(),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            # Auth required on new endpoints.
+            for method, path, body in (
+                ("GET", "/local/queue", None),
+                ("POST", "/local/queue/pause", {}),
+                ("POST", "/local/queue/resume", {}),
+                ("POST", "/local/tasks/preview", {"source_path": "x"}),
+                ("POST", "/local/tasks/batch", {"source_paths": [], "action": "analyze"}),
+            ):
+                c_unauth, _ = _http_json(base, path, method=method, token=None, payload=body)
+                self.assertEqual(c_unauth, 401, msg=f"{method} {path}")
+
+            # Pause queue first.
+            code, q = _http_json(base, "/local/queue/pause", method="POST", token=tok, payload={})
+            self.assertEqual(code, 200, msg=q)
+            self.assertTrue(q["paused"])
+
+            f_simple = _make_rect_png(self.root / "q_ws" / "c_垫片.png")
+            f_heavy = _make_rect_png(self.root / "q_ws" / "a_床身_A0.png")
+            f_mid = _make_rect_png(self.root / "q_ws" / "b_支架.png")
+
+            jids: List[str] = []
+            for p in (f_simple, f_heavy, f_mid):
+                c, sub = _http_json(
+                    base, "/local/tasks/analyze", method="POST", token=tok, payload={"source_path": str(p)}
+                )
+                self.assertEqual(c, 202, msg=sub)
+                jids.append(sub["job_id"])
+
+            # Duplicate enqueue must return 409 without orphaning.
+            c_dup, _ = _http_json(
+                base, "/local/tasks/analyze", method="POST", token=tok, payload={"source_path": str(f_simple)}
+            )
+            self.assertEqual(c_dup, 409)
+
+            code, q = _http_json(base, "/local/queue", token=tok)
+            self.assertEqual(code, 200, msg=q)
+            self.assertTrue(q["paused"])
+            self.assertEqual(q["counts"], {"running": 0, "pending": 3})
+            for item in q["items"]:
+                self.assertEqual(set(item.keys()), EXPECTED_QUEUE_ITEM_KEYS)
+                self.assertEqual(item["status"], "queued")
+                self.assertEqual(item["kind"], "analyze")
+
+            # Sort by complexity_desc -> heavy first.
+            _, q_desc = _http_json(
+                base, "/local/queue/sort", method="POST", token=tok, payload={"mode": "complexity_desc"}
+            )
+            self.assertEqual(q_desc["items"][0]["filename"], "a_床身_A0.png")
+            self.assertEqual(q_desc["items"][-1]["filename"], "c_垫片.png")
+
+            # Sort by complexity_asc -> simple first.
+            _, q_asc = _http_json(
+                base, "/local/queue/sort", method="POST", token=tok, payload={"mode": "complexity_asc"}
+            )
+            self.assertEqual(q_asc["items"][0]["filename"], "c_垫片.png")
+
+            # Sort by filename -> a, b, c.
+            _, q_fn = _http_json(
+                base, "/local/queue/sort", method="POST", token=tok, payload={"mode": "filename"}
+            )
+            self.assertEqual(
+                [i["filename"] for i in q_fn["items"]],
+                ["a_床身_A0.png", "b_支架.png", "c_垫片.png"],
+            )
+
+            # Move b_支架 up by -1 -> first.
+            _, q_mv = _http_json(
+                base,
+                "/local/queue/move",
+                method="POST",
+                token=tok,
+                payload={"job_id": jids[2], "delta": -1},
+            )
+            self.assertEqual(q_mv["items"][0]["filename"], "b_支架.png")
+
+            # Promote c_垫片 -> first.
+            _, q_pr = _http_json(
+                base,
+                "/local/queue/promote",
+                method="POST",
+                token=tok,
+                payload={"job_id": jids[0]},
+            )
+            self.assertEqual(q_pr["items"][0]["filename"], "c_垫片.png")
+
+            # Remove b_支架 -> cancelled.
+            _, q_rm = _http_json(
+                base, "/local/queue/remove", method="POST", token=tok, payload={"job_id": jids[2]}
+            )
+            self.assertEqual(q_rm["counts"]["pending"], 2)
+            self.assertEqual(self._wait_job_on(base, tok, jids[2])["status"], "cancelled")
+
+            # Cancel queued job via /local/jobs/<id>/cancel.
+            c_can, r_can = _http_json(
+                base, f"/local/jobs/{jids[0]}/cancel", method="POST", token=tok, payload={}
+            )
+            self.assertEqual(c_can, 200, msg=r_can)
+            self.assertEqual(r_can["status"], "cancelled")
+            _, q_after_can = _http_json(base, "/local/queue", token=tok)
+            self.assertEqual(q_after_can["counts"]["pending"], 1)
+
+            # Invalid parameters return 400.
+            for path, bad in (
+                ("/local/queue/sort", {"mode": "bogus"}),
+                ("/local/queue/move", {"job_id": jids[1], "delta": 2}),
+                ("/local/queue/move", {"job_id": jids[1], "delta": True}),
+                ("/local/queue/promote", {}),
+                ("/local/queue/promote", {"kind": "bogus", "task_id": "abc"}),
+                ("/local/queue/clear", {"kind": "invalid"}),
+            ):
+                bc, _ = _http_json(base, path, method="POST", token=tok, payload=bad)
+                self.assertEqual(bc, 400, msg=f"Expected 400 for {path} {bad}")
+
+            # Resume -> remaining job finishes.
+            _, q_res = _http_json(base, "/local/queue/resume", method="POST", token=tok, payload={})
+            self.assertFalse(q_res["paused"])
+            self.assertEqual(self._wait_job_on(base, tok, jids[1])["status"], "completed")
+
+            # Clear filtered by kind & global.
+            _http_json(base, "/local/queue/pause", method="POST", token=tok, payload={})
+            _http_json(
+                base, "/local/tasks/analyze", method="POST", token=tok, payload={"source_path": str(f_simple)}
+            )
+            _, q_clr_build = _http_json(
+                base, "/local/queue/clear", method="POST", token=tok, payload={"kind": "build"}
+            )
+            self.assertEqual(q_clr_build["counts"]["pending"], 1)
+            _, q_clr_all = _http_json(
+                base, "/local/queue/clear", method="POST", token=tok, payload={}
+            )
+            self.assertEqual(q_clr_all["counts"]["pending"], 0)
+        finally:
+            bridge.stop()
+
+    def test_batch_endpoint_actions_pipeline_and_skips(self) -> None:
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "b_cfg.json",
+            log_dir=self.root / "b_logs",
+            agent_factory=lambda _cfg: _FakeAgent(),
+            local_sw_engine_factory=lambda cfg: _FakeSWEngine(cfg),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            _http_json(base, "/local/config", method="POST", token=tok, payload={"sw_execution_mode": "local"})
+            p_new = _make_rect_png(self.root / "b_ws" / "new_part.png")
+            p_ready = _make_rect_png(self.root / "b_ws" / "ready_part.png")
+            p_non = _make_rect_png(self.root / "b_ws" / "non_part.png")
+            p_txt = self.root / "b_ws" / "notes.txt"
+            p_txt.write_text("not a drawing", encoding="utf-8")
+            p_missing = self.root / "b_ws" / "missing.png"
+
+            _http_json(
+                base,
+                "/local/tasks/spec",
+                method="POST",
+                token=tok,
+                payload={
+                    "source_path": str(p_ready),
+                    "spec_json": _make_plate_spec("RD-01", "就绪件").model_dump_json(),
+                },
+            )
+            non_spec = BlueprintSpec(
+                drawing_number="NP-01",
+                part_name="非零件说明",
+                category="non_part_drawing",
+                material="N/A",
+            )
+            _http_json(
+                base,
+                "/local/tasks/spec",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(p_non), "spec_json": non_spec.model_dump_json()},
+            )
+
+            # Invalid batch args -> 400.
+            for bad in (
+                {"source_paths": "not-list", "action": "analyze"},
+                {"source_paths": [], "action": "invalid"},
+                {"source_paths": [], "action": "build", "repair_mode": "invalid"},
+            ):
+                c_bad, _ = _http_json(base, "/local/tasks/batch", method="POST", token=tok, payload=bad)
+                self.assertEqual(c_bad, 400, msg=str(bad))
+
+            # Analyze batch with duplicate + missing + unsupported.
+            code, res_an = _http_json(
+                base,
+                "/local/tasks/batch",
+                method="POST",
+                token=tok,
+                payload={
+                    "source_paths": [str(p_new), str(p_new), str(p_missing), str(p_txt)],
+                    "action": "analyze",
+                },
+            )
+            self.assertEqual(code, 202, msg=res_an)
+            self.assertEqual(len(res_an["jobs"]), 1)
+            self.assertEqual(len(res_an["skipped"]), 2)
+            self.assertEqual(self._wait_job_on(base, tok, res_an["jobs"][0]["job_id"])["status"], "completed")
+
+            # Build batch skips unanalyzed and non-part.
+            p_un = _make_rect_png(self.root / "b_ws" / "unanalyzed.png")
+            code, res_b = _http_json(
+                base,
+                "/local/tasks/batch",
+                method="POST",
+                token=tok,
+                payload={"source_paths": [str(p_un), str(p_non), str(p_ready)], "action": "build"},
+            )
+            self.assertEqual(code, 202, msg=res_b)
+            self.assertEqual(len(res_b["jobs"]), 1)
+            self.assertEqual(res_b["jobs"][0]["kind"], "build")
+            self.assertEqual(len(res_b["skipped"]), 2)
+            self.assertEqual(self._wait_job_on(base, tok, res_b["jobs"][0]["job_id"])["status"], "completed")
+
+            # QA batch skips unbuilt, runs ready.
+            code, res_q = _http_json(
+                base,
+                "/local/tasks/batch",
+                method="POST",
+                token=tok,
+                payload={"source_paths": [str(p_un), str(p_ready)], "action": "qa"},
+            )
+            self.assertEqual(code, 202, msg=res_q)
+            self.assertEqual(len(res_q["jobs"]), 1)
+            self.assertEqual(res_q["jobs"][0]["kind"], "qa")
+            self.assertEqual(len(res_q["skipped"]), 1)
+            self.assertEqual(self._wait_job_on(base, tok, res_q["jobs"][0]["job_id"])["status"], "completed")
+
+            # Pipeline batch: p_pipe_new runs analyze -> auto-enqueues build; p_ready skips analyze -> build; p_non skipped.
+            p_pipe_new = _make_rect_png(self.root / "b_ws" / "pipe_new.png")
+            code, res_p = _http_json(
+                base,
+                "/local/tasks/batch",
+                method="POST",
+                token=tok,
+                payload={"source_paths": [str(p_pipe_new), str(p_ready), str(p_non)], "action": "pipeline"},
+            )
+            self.assertEqual(code, 202, msg=res_p)
+            kinds_by_name = {Path(j["source_path"]).name: j["kind"] for j in res_p["jobs"]}
+            self.assertEqual(kinds_by_name["pipe_new.png"], "analyze")
+            self.assertEqual(kinds_by_name["ready_part.png"], "build")
+            self.assertEqual(len(res_p["skipped"]), 1)
+
+            for j in res_p["jobs"]:
+                self.assertEqual(self._wait_job_on(base, tok, j["job_id"])["status"], "completed")
+
+            # Wait briefly for the auto-chained build job on pipe_new.png to finish.
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                sc = load_sidecar_json(p_pipe_new)
+                if sc and sc.get("sw_status") == "已完成":
+                    break
+                time.sleep(0.05)
+            sc_pipe = load_sidecar_json(p_pipe_new)
+            assert sc_pipe is not None
+            self.assertEqual(sc_pipe["sw_status"], "已完成")
+        finally:
+            bridge.stop()
+
+    def test_preview_task_concurrent_spec_and_rotate_no_lost_update(self) -> None:
+        from bp2sw.cad_ingest import IngestResult
+        from bp2sw.sidecar_store import (
+            ensure_companion_dirs,
+            resolve_companion_layout,
+            save_sidecar_dict_atomic,
+        )
+
+        # Part A: concurrent update_task_spec during slow preview render must not be clobbered.
+        dxf_a = _make_minimal_dxf(self.root / "race_ws" / "part_a.dxf")
+        layout_a = resolve_companion_layout(dxf_a)
+        ensure_companion_dirs(layout_a)
+        ok, err = save_sidecar_dict_atomic(
+            layout_a,
+            {
+                "schema_version": SIDECAR_SCHEMA_VERSION,
+                "source_filename": dxf_a.name,
+                "source_sha256": "orig-sha",
+                "file_size": 0,
+                "mtime_ns": 0,
+                "rotation_deg": 0,
+                "analyze_status": "",
+                "sw_status": "已完成",
+                "qa_status": "质检通过",
+                "spec": None,
+                "artifacts": {"sldprt": "part_a.SLDPRT"},
+            },
+        )
+        self.assertTrue(ok, msg=err)
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "race_cfg.json",
+            log_dir=self.root / "race_logs",
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            entered = threading.Event()
+            release = threading.Event()
+            fake_render = _make_rect_png(self.root / "race_render.png", size=(120, 60))
+
+            def _slow_ingest(src_p: str, out_dir: str) -> IngestResult:
+                entered.set()
+                release.wait(timeout=5.0)
+                return IngestResult(
+                    source_path=src_p,
+                    source_kind="dxf",
+                    render_png_path=str(fake_render),
+                )
+
+            preview_result: Dict[str, Any] = {}
+            preview_exc: List[BaseException] = []
+
+            def _run_preview() -> None:
+                try:
+                    c, data = _http_json(
+                        base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(dxf_a)}
+                    )
+                    preview_result["code"] = c
+                    preview_result["data"] = data
+                except BaseException as exc:  # pragma: no cover
+                    preview_exc.append(exc)
+
+            with mock.patch("bp2sw.studio_bridge.ingest_source_file", side_effect=_slow_ingest):
+                th = threading.Thread(target=_run_preview, daemon=True)
+                th.start()
+                self.assertTrue(entered.wait(timeout=5.0))
+                spec = _make_plate_spec("RACE-1", "竞态件")
+                c_spec, r_spec = _http_json(
+                    base,
+                    "/local/tasks/spec",
+                    method="POST",
+                    token=tok,
+                    payload={
+                        "source_path": str(dxf_a),
+                        "spec_json": spec.model_dump_json(),
+                        "custom_script": "# concurrent script",
+                        "notes": "concurrent note",
+                    },
+                )
+                self.assertEqual(c_spec, 200, msg=r_spec)
+                release.set()
+                th.join(timeout=5.0)
+
+            self.assertEqual(preview_exc, [])
+            self.assertEqual(preview_result.get("code"), 200, msg=preview_result)
+            saved_a = load_sidecar_json(dxf_a)
+            assert saved_a is not None
+            self.assertEqual(saved_a["spec"]["drawing_number"], "RACE-1")
+            self.assertEqual(saved_a["analyze_status"], "已完成")
+            self.assertEqual(saved_a["sw_status"], "已完成")
+            self.assertEqual(saved_a["qa_status"], "质检通过")
+            self.assertEqual(saved_a["custom_script"], "# concurrent script")
+            self.assertEqual(saved_a["notes"], "concurrent note")
+            self.assertEqual(saved_a["artifacts"]["sldprt"], "part_a.SLDPRT")
+            self.assertTrue(saved_a["artifacts"]["preview_upright"].startswith(".preview/"))
+
+            # Part B: rotation changed on disk while preview render was in flight -> discard stale tmp_png.
+            dxf_b = _make_minimal_dxf(self.root / "race_ws" / "part_b.dxf")
+            layout_b = resolve_companion_layout(dxf_b)
+            ensure_companion_dirs(layout_b)
+            save_sidecar_dict_atomic(
+                layout_b,
+                {
+                    "schema_version": SIDECAR_SCHEMA_VERSION,
+                    "source_filename": dxf_b.name,
+                    "rotation_deg": 0,
+                    "artifacts": {},
+                },
+            )
+            entered_b = threading.Event()
+            release_b = threading.Event()
+
+            def _slow_ingest_b(src_p: str, out_dir: str) -> IngestResult:
+                entered_b.set()
+                release_b.wait(timeout=5.0)
+                return IngestResult(
+                    source_path=src_p,
+                    source_kind="dxf",
+                    render_png_path=str(fake_render),
+                )
+
+            res_b: Dict[str, Any] = {}
+
+            def _run_preview_b() -> None:
+                c, data = _http_json(
+                    base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(dxf_b)}
+                )
+                res_b["code"] = c
+                res_b["data"] = data
+
+            with mock.patch("bp2sw.studio_bridge.ingest_source_file", side_effect=_slow_ingest_b):
+                th_b = threading.Thread(target=_run_preview_b, daemon=True)
+                th_b.start()
+                self.assertTrue(entered_b.wait(timeout=5.0))
+                save_sidecar_dict_atomic(
+                    layout_b,
+                    {
+                        "schema_version": SIDECAR_SCHEMA_VERSION,
+                        "source_filename": dxf_b.name,
+                        "rotation_deg": 90,
+                        "artifacts": {},
+                    },
+                )
+                release_b.set()
+                th_b.join(timeout=5.0)
+
+            self.assertEqual(res_b.get("code"), 200, msg=res_b)
+            self.assertFalse(layout_b.preview_upright_png.exists())
+            saved_b = load_sidecar_json(dxf_b)
+            assert saved_b is not None
+            self.assertEqual(saved_b["rotation_deg"], 90)
+            self.assertEqual(saved_b["artifacts"].get("preview_upright", ""), "")
+
+            # Part C: rotate_task shares the per-source preview lock.
+            png_c = _make_rect_png(self.root / "race_ws" / "part_c.png", size=(80, 40))
+            lock_c = bridge._get_preview_lock(os.path.normcase(str(png_c.resolve())))
+            lock_c.acquire()
+            rot_done = threading.Event()
+            rot_res: Dict[str, Any] = {}
+
+            def _run_rot() -> None:
+                c, data = _http_json(
+                    base,
+                    "/local/tasks/rotate",
+                    method="POST",
+                    token=tok,
+                    payload={"source_path": str(png_c), "delta_deg": 90},
+                )
+                rot_res["code"] = c
+                rot_res["data"] = data
+                rot_done.set()
+
+            th_c = threading.Thread(target=_run_rot, daemon=True)
+            th_c.start()
+            try:
+                self.assertFalse(rot_done.wait(timeout=0.25))
+            finally:
+                lock_c.release()
+            self.assertTrue(rot_done.wait(timeout=5.0))
+            self.assertEqual(rot_res.get("code"), 200, msg=rot_res)
+        finally:
+            bridge.stop()
+
+    def test_preview_task_rejects_symlinked_source_and_blocks_root_poisoning(self) -> None:
+        outside_dir = self.root / "outside_secret_dir"
+        outside_png = _make_rect_png(outside_dir / "secret.png", size=(40, 40))
+        ws_dir = self.root / "preview_sym_ws"
+        ws_dir.mkdir()
+        link_path = ws_dir / "link_to_secret.png"
+
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "psym_cfg.json",
+            log_dir=self.root / "psym_logs",
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            has_real_symlink = False
+            try:
+                link_path.symlink_to(outside_png)
+                has_real_symlink = True
+            except OSError:
+                has_real_symlink = False
+
+            if has_real_symlink:
+                code, _ = _http_json(
+                    base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(link_path)}
+                )
+            else:
+                orig_is_symlink = Path.is_symlink
+
+                def _fake_is_symlink(p: Path) -> bool:
+                    if os.path.normcase(str(p)) == os.path.normcase(str(link_path)):
+                        return True
+                    return orig_is_symlink(p)
+
+                with mock.patch.object(Path, "is_symlink", _fake_is_symlink):
+                    code, _ = _http_json(
+                        base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(link_path)}
+                    )
+
+            self.assertEqual(code, 403)
+            self.assertNotIn(outside_dir.resolve(), bridge._allowed_roots)
+            media_req = urllib.request.Request(
+                f"{base}/local/file?" + urllib.parse.urlencode({"path": str(outside_png)}),
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(media_req, timeout=5.0)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+        finally:
+            bridge.stop()
+
+    def test_has_unsafe_symlink_rejects_windows_junction(self) -> None:
+        from bp2sw.studio_bridge import _has_unsafe_symlink
+
+        target_dir = self.root / "junc_target"
+        target_dir.mkdir()
+        junc_dir = self.root / "junc_link"
+
+        # Always verify mocked os.path.isjunction behavior across all platforms.
+        def _fake_isjunction(p: Any) -> bool:
+            return os.path.normcase(str(p)) == os.path.normcase(str(junc_dir))
+
+        with mock.patch.object(os.path, "isjunction", _fake_isjunction, create=True):
+            self.assertTrue(_has_unsafe_symlink(junc_dir))
+            self.assertTrue(_has_unsafe_symlink(junc_dir / "nested" / "out"))
+            self.assertFalse(_has_unsafe_symlink(target_dir))
+
+        # On Windows, also exercise a real NTFS directory junction created via mklink /J.
+        if sys.platform == "win32" and callable(getattr(os.path, "isjunction", None)):
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_dir), str(target_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and junc_dir.exists():
+                try:
+                    self.assertTrue(_has_unsafe_symlink(junc_dir))
+                    self.assertTrue(_has_unsafe_symlink(junc_dir / "sub"))
+                finally:
+                    try:
+                        os.rmdir(str(junc_dir))
+                    except OSError:
+                        pass
+
+    def test_register_and_start_job_returns_503_when_dispatcher_stopping(self) -> None:
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=self.root / "stop503_cfg.json",
+            log_dir=self.root / "stop503_logs",
+            agent_factory=lambda _cfg: _FakeAgent(),
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            src = _make_rect_png(self.root / "stop_ws" / "late.png")
+            with bridge._queue_cond:
+                bridge._dispatcher_stop = True
+            code, resp = _http_json(
+                base, "/local/tasks/analyze", method="POST", token=tok, payload={"source_path": str(src)}
+            )
+            self.assertEqual(code, 503, msg=resp)
+            self.assertEqual(len(bridge._jobs), 0)
+            self.assertEqual(bridge._ai_queue.counts(), (0, 0))
+            self.assertEqual(bridge._sw_queue.counts(), (0, 0))
+        finally:
+            bridge.stop()
+
+    def test_per_stage_script_and_qa_model_routing_and_persistence(self) -> None:
+        from bp2sw.studio_bridge import load_studio_config, save_studio_config_atomic
+
+        expected_qa_default = str(AppConfig.__dataclass_fields__["qa_model"].default)
+        self.assertNotEqual(expected_qa_default, AUTO_MODEL_SENTINEL)
+
+        # Backwards-compat: old JSON without script_model / qa_model loads defaults.
+        cfg_file = self.root / "stage_models_cfg.json"
+        cfg_file.write_text(json.dumps({"model": "auto"}), encoding="utf-8")
+        loaded_old = load_studio_config(cfg_file)
+        self.assertEqual(loaded_old.script_model, "")
+        self.assertEqual(loaded_old.qa_model, "")
+
+        # Direct save/load persistence with normalization.
+        saved_cfg = loaded_old.apply_updates(
+            {
+                "script_model": "auto (自动挡 · 按图纸复杂度分级)",
+                "qa_model": "gemini-4-carbon",
+            }
+        )
+        self.assertEqual(saved_cfg.script_model, AUTO_MODEL_SENTINEL)
+        self.assertEqual(saved_cfg.qa_model, "gemini-4-carbon")
+        save_studio_config_atomic(cfg_file, saved_cfg)
+        reloaded = load_studio_config(cfg_file)
+        self.assertEqual(reloaded.script_model, AUTO_MODEL_SENTINEL)
+        self.assertEqual(reloaded.qa_model, "gemini-4-carbon")
+
+        # HTTP persistence + auto guard + control-char rejection.
+        bridge = StudioBridgeServer(
+            host="127.0.0.1",
+            port=0,
+            config_path=cfg_file,
+            log_dir=self.root / "stage_logs",
+        )
+        host, port, tok = bridge.start_in_background()
+        base = f"http://{host}:{port}"
+        try:
+            code, upd = _http_json(
+                base,
+                "/local/config",
+                method="POST",
+                token=tok,
+                payload={
+                    "model": "auto",
+                    "script_model": "gpt-5.3-codex",
+                    "qa_model": "auto",
+                },
+            )
+            self.assertEqual(code, 200, msg=upd)
+            self.assertEqual(upd["script_model"], "gpt-5.3-codex")
+            self.assertEqual(upd["qa_model"], "")
+
+            for bad_payload in (
+                {"script_model": "bad\nmodel"},
+                {"qa_model": "bad\x00model"},
+                {"script_model": 123},
+                {"qa_model": True},
+            ):
+                bcode, _ = _http_json(
+                    base, "/local/config", method="POST", token=tok, payload=bad_payload
+                )
+                self.assertEqual(bcode, 400, msg=f"Expected 400 for {bad_payload}")
+        finally:
+            bridge.stop()
+
+        # build_app_config wiring for empty, explicit, and raw "auto" qa_model bypass.
+        app_empty = build_app_config(
+            StudioConfig(model="auto", script_model="", qa_model=""),
+            output_dir=self.root / "out_empty",
+        )
+        self.assertEqual(app_empty.agy_script_model, AUTO_MODEL_SENTINEL)
+        self.assertEqual(app_empty.openai_script_model, AUTO_MODEL_SENTINEL)
+        self.assertEqual(app_empty.codex_script_model, AUTO_MODEL_SENTINEL)
+        self.assertEqual(app_empty.qa_model, expected_qa_default)
+        self.assertEqual(app_empty.openai_qa_model, expected_qa_default)
+        self.assertEqual(app_empty.codex_qa_model, expected_qa_default)
+
+        app_explicit = build_app_config(
+            StudioConfig(
+                model="auto",
+                script_model="gpt-5.3-codex",
+                qa_model="gemini-4-carbon",
+            ),
+            output_dir=self.root / "out_exp",
+        )
+        self.assertEqual(app_explicit.agy_model, AUTO_MODEL_SENTINEL)
+        self.assertEqual(app_explicit.agy_script_model, "gpt-5.3-codex")
+        self.assertEqual(app_explicit.openai_script_model, "gpt-5.3-codex")
+        self.assertEqual(app_explicit.codex_script_model, "gpt-5.3-codex")
+        self.assertEqual(app_explicit.qa_model, "gemini-4-carbon")
+        self.assertEqual(app_explicit.openai_qa_model, "gemini-4-carbon")
+        self.assertEqual(app_explicit.codex_qa_model, "gemini-4-carbon")
+
+        # Direct StudioConfig construction bypassing apply_updates still never emits "auto" for QA.
+        app_raw_auto_qa = build_app_config(
+            StudioConfig(model="auto", script_model="auto", qa_model="auto"),
+            output_dir=self.root / "out_raw_auto",
+        )
+        self.assertEqual(app_raw_auto_qa.qa_model, expected_qa_default)
+        self.assertEqual(app_raw_auto_qa.openai_qa_model, expected_qa_default)
+        self.assertEqual(app_raw_auto_qa.codex_qa_model, expected_qa_default)
+        self.assertNotEqual(app_raw_auto_qa.qa_model, AUTO_MODEL_SENTINEL)
+
+        # When cfg.model is explicit and qa_model is "auto", fall back to cfg.model (non-auto).
+        app_model_fallback = build_app_config(
+            StudioConfig(model="gemini-4-neon", script_model="", qa_model="AUTO"),
+            output_dir=self.root / "out_fallback",
+        )
+        self.assertEqual(app_model_fallback.agy_script_model, "gemini-4-neon")
+        self.assertEqual(app_model_fallback.qa_model, "gemini-4-neon")
+        self.assertEqual(app_model_fallback.openai_qa_model, "gemini-4-neon")
+        self.assertEqual(app_model_fallback.codex_qa_model, "gemini-4-neon")
 
 
 if __name__ == "__main__":

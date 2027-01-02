@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { useEffect, useMemo, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   FilePlus2,
@@ -12,36 +11,104 @@ import {
   Trash2,
   AlertTriangle,
   FileX2,
+  RefreshCw,
+  Search,
+  Play,
 } from "lucide-react";
-import type { TaskItem } from "../types";
+import type { BatchAction, TaskItem } from "../types";
 import { resolveTaskStatusMeta, taskDisplayTitle } from "../types";
+
+type StatusFilter = "all" | "pending" | "analyzed" | "done" | "error";
 
 interface TaskSidebarProps {
   tasks: TaskItem[];
   selectedSourcePath: string | null;
   busyPaths: Record<string, string>;
+  recentInputDirs: string[];
+  activeInputDir: string;
   onSelect: (sourcePath: string) => void;
+  onOpenFiles: () => void;
+  onOpenFolder: () => void;
+  onRefreshWorkspace: () => void;
+  onSelectRecentDir: (dir: string) => void;
   onAddPaths: (paths: string[]) => void;
   onAnalyze: (task: TaskItem) => void;
   onBuild: (task: TaskItem, repairMode: "rebuild_3d" | "reannotate_2d") => void;
   onQA: (task: TaskItem) => void;
   onReveal: (path: string) => void;
   onRemove: (sourcePath: string) => void;
+  onBatchAction: (sourcePaths: string[], action: BatchAction) => void;
+  onBatchRemove: (sourcePaths: string[]) => void;
+}
+
+function matchesStatusFilter(task: TaskItem, filter: StatusFilter): boolean {
+  if (filter === "all") return true;
+  const meta = resolveTaskStatusMeta(task);
+  switch (filter) {
+    case "pending":
+      return meta.className === "badge-pending";
+    case "analyzed":
+      return meta.className === "badge-analyzed";
+    case "done":
+      return meta.className === "badge-done" || meta.className === "badge-qa-pass";
+    case "error":
+      return (
+        meta.className === "badge-error" ||
+        meta.className === "badge-qa-fail" ||
+        task.freshness === "missing_source"
+      );
+  }
+}
+
+function shortenPathLabel(fullPath: string): string {
+  const normalized = fullPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized) return "";
+  const parts = normalized.split("/");
+  if (parts.length <= 2) return normalized;
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
 export function TaskSidebar({
   tasks,
   selectedSourcePath,
   busyPaths,
+  recentInputDirs,
+  activeInputDir,
   onSelect,
+  onOpenFiles,
+  onOpenFolder,
+  onRefreshWorkspace,
+  onSelectRecentDir,
   onAddPaths,
   onAnalyze,
   onBuild,
   onQA,
   onReveal,
   onRemove,
+  onBatchAction,
+  onBatchRemove,
 }: TaskSidebarProps) {
   const [dragActive, setDragActive] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [checkedPaths, setCheckedPaths] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    setCheckedPaths((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(tasks.map((t) => t.source_path));
+      let changed = false;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (valid.has(p)) {
+          next.add(p);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [tasks]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -75,59 +142,228 @@ export function TaskSidebar({
     };
   }, [onAddPaths]);
 
-  const handleOpenFiles = async () => {
-    const selected = await open({
-      multiple: true,
-      directory: false,
-      title: "导入蓝图文件",
-      filters: [
-        {
-          name: "图纸文件",
-          extensions: ["pdf", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "dwg", "dxf"],
-        },
-      ],
+  const filteredTasks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (!matchesStatusFilter(task, statusFilter)) return false;
+      if (!q) return true;
+      return (
+        task.filename.toLowerCase().includes(q) ||
+        task.part_name.toLowerCase().includes(q) ||
+        task.drawing_number.toLowerCase().includes(q) ||
+        task.source_path.toLowerCase().includes(q)
+      );
     });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    if (paths.length > 0) onAddPaths(paths);
+  }, [tasks, searchQuery, statusFilter]);
+
+  const checkedList = useMemo(
+    () => tasks.filter((t) => checkedPaths.has(t.source_path)).map((t) => t.source_path),
+    [tasks, checkedPaths]
+  );
+
+  const batchTargets = useMemo(() => {
+    if (checkedList.length > 0) return checkedList;
+    return filteredTasks.map((t) => t.source_path);
+  }, [checkedList, filteredTasks]);
+
+  const toggleChecked = (sourcePath: string) => {
+    setCheckedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(sourcePath)) {
+        next.delete(sourcePath);
+      } else {
+        next.add(sourcePath);
+      }
+      return next;
+    });
   };
 
-  const handleOpenFolder = async () => {
-    const selected = await open({
-      multiple: false,
-      directory: true,
-      title: "导入图纸文件夹",
+  const handleSelectAllFiltered = () => {
+    setCheckedPaths((prev) => {
+      const next = new Set(prev);
+      for (const task of filteredTasks) {
+        next.add(task.source_path);
+      }
+      return next;
     });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    if (paths.length > 0) onAddPaths(paths);
+  };
+
+  const handleClearChecked = () => {
+    setCheckedPaths(new Set());
   };
 
   return (
-    <aside className={`sidebar ${dragActive ? "sidebar-drag-active" : ""}`}>
+    <div className={`sidebar ${dragActive ? "sidebar-drag-active" : ""}`}>
       <div className="sidebar-header">
-        <div className="sidebar-title-row">
-          <span className="section-label">图纸队列</span>
-          <span className="count-pill">{tasks.length}</span>
-        </div>
         <div className="sidebar-actions">
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => void handleOpenFiles()}
-            title="添加蓝图文件"
+            onClick={onOpenFiles}
+            title="导入蓝图文件"
           >
-            <FilePlus2 size={14} />
+            <FilePlus2 size={13} />
             <span>文件</span>
           </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => void handleOpenFolder()}
-            title="添加图纸目录"
+            onClick={onOpenFolder}
+            title="导入图纸文件夹"
           >
-            <FolderPlus size={14} />
+            <FolderPlus size={13} />
             <span>文件夹</span>
+          </button>
+        </div>
+
+        <div className="workspace-dir-bar">
+          <span
+            className="workspace-dir-summary"
+            title={activeInputDir || "当前尚未绑定输入目录"}
+          >
+            {activeInputDir ? shortenPathLabel(activeInputDir) : "未选择目录"}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onRefreshWorkspace}
+            disabled={tasks.length === 0 && !activeInputDir}
+            title="刷新当前工作区"
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
+
+        {recentInputDirs.length > 0 ? (
+          <select
+            className="text-input sidebar-recent-select"
+            value=""
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val) onSelectRecentDir(val);
+            }}
+            aria-label="最近目录"
+          >
+            <option value="">最近目录...</option>
+            {recentInputDirs.map((dir) => (
+              <option key={dir} value={dir} title={dir}>
+                {shortenPathLabel(dir)}
+              </option>
+            ))}
+          </select>
+        ) : null}
+
+        <div className="sidebar-search-wrap">
+          <Search size={12} className="sidebar-search-icon" />
+          <input
+            type="text"
+            className="text-input sidebar-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索图号 / 名称 / 文件名"
+          />
+        </div>
+
+        <div className="filter-pill-row">
+          {(
+            [
+              ["all", "全部"],
+              ["pending", "待识图"],
+              ["analyzed", "已识图"],
+              ["done", "已完成"],
+              ["error", "异常"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`filter-pill ${statusFilter === key ? "filter-pill-active" : ""}`}
+              onClick={() => setStatusFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="sidebar-select-row">
+          <span className="sidebar-select-hint">
+            {checkedList.length > 0
+              ? `已勾选 ${checkedList.length} 项`
+              : `筛选 ${filteredTasks.length} / ${tasks.length} 项`}
+          </span>
+          <div className="sidebar-select-btns">
+            <button
+              type="button"
+              className="link-btn"
+              disabled={filteredTasks.length === 0}
+              onClick={handleSelectAllFiltered}
+            >
+              全选
+            </button>
+            <button
+              type="button"
+              className="link-btn"
+              disabled={checkedList.length === 0}
+              onClick={handleClearChecked}
+            >
+              清空
+            </button>
+          </div>
+        </div>
+
+        <div className="sidebar-batch-bar">
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={batchTargets.length === 0}
+            onClick={() => onBatchAction(batchTargets, "analyze")}
+            title={checkedList.length > 0 ? "对已勾选图纸批量识图" : "对当前筛选图纸批量识图"}
+          >
+            <ScanSearch size={11} />
+            <span>识图</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={batchTargets.length === 0}
+            onClick={() => onBatchAction(batchTargets, "build")}
+            title={checkedList.length > 0 ? "对已勾选图纸批量建模" : "对当前筛选图纸批量建模"}
+          >
+            <Box size={11} />
+            <span>建模</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            disabled={batchTargets.length === 0}
+            onClick={() => onBatchAction(batchTargets, "pipeline")}
+            title={checkedList.length > 0 ? "对已勾选图纸一键全流程" : "对当前筛选图纸一键全流程"}
+          >
+            <Play size={11} />
+            <span>全流程</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={batchTargets.length === 0}
+            onClick={() => onBatchAction(batchTargets, "qa")}
+            title={checkedList.length > 0 ? "对已勾选图纸批量质检" : "对当前筛选图纸批量质检"}
+          >
+            <ShieldCheck size={11} />
+            <span>质检</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs btn-danger-ghost"
+            disabled={batchTargets.length === 0}
+            onClick={() => {
+              onBatchRemove(batchTargets);
+              setCheckedPaths(new Set());
+            }}
+            title={checkedList.length > 0 ? "移除已勾选图纸" : "移除当前筛选图纸"}
+          >
+            <Trash2 size={11} />
+            <span>移除</span>
           </button>
         </div>
       </div>
@@ -137,11 +373,17 @@ export function TaskSidebar({
           <div className="empty-dropzone">
             <FilePlus2 size={28} className="empty-icon" />
             <div className="empty-title">拖入图纸或文件夹</div>
-            <div className="empty-subtitle">支持 PDF、PNG、JPG、DWG、DXF</div>
+            <div className="empty-subtitle">支持 WMF、EMF、PDF、PNG、JPG、DWG、DXF、DWF</div>
+          </div>
+        ) : filteredTasks.length === 0 ? (
+          <div className="empty-dropzone">
+            <Search size={22} className="empty-icon" />
+            <div className="empty-subtitle">没有匹配的图纸任务</div>
           </div>
         ) : (
-          tasks.map((task) => {
+          filteredTasks.map((task) => {
             const selected = task.source_path === selectedSourcePath;
+            const checked = checkedPaths.has(task.source_path);
             const statusMeta = resolveTaskStatusMeta(task);
             const activeKind = busyPaths[task.source_path];
             const isStale = task.freshness === "stale_source_modified";
@@ -163,8 +405,18 @@ export function TaskSidebar({
                 }}
               >
                 <div className="task-card-top">
-                  <div className="task-title" title={task.source_path}>
-                    {taskDisplayTitle(task)}
+                  <div className="task-title-check">
+                    <input
+                      type="checkbox"
+                      className="task-checkbox"
+                      checked={checked}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleChecked(task.source_path)}
+                      aria-label={`选择 ${taskDisplayTitle(task)}`}
+                    />
+                    <div className="task-title" title={task.source_path}>
+                      {taskDisplayTitle(task)}
+                    </div>
                   </div>
                   <span className={`status-badge ${statusMeta.className}`}>
                     {activeKind ? `${activeKind}...` : statusMeta.label}
@@ -255,6 +507,6 @@ export function TaskSidebar({
           })
         )}
       </div>
-    </aside>
+    </div>
   );
 }

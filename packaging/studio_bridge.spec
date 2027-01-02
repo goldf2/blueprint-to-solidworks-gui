@@ -17,6 +17,7 @@ hiddenimports = [
     "bp2sw.sw_engine",
     "bp2sw.cad_ingest",
     "bp2sw.model_router",
+    "bp2sw.task_queue",
     "bp2sw.antigravity_agent",
     "bp2sw.openai_agent",
     "bp2sw.gemini_agent",

@@ -4,8 +4,10 @@ import {
   AI_ENGINE_OPTIONS,
   cloudNodeDisplayName,
   DEFAULT_BRIDGE_CONFIG,
+  ENGINE_MODEL_PRESETS,
   formatCloudShareStatus,
   formatUpdateSourceLabel,
+  isNonRasterBlueprintPath,
   isTerminalJobStatus,
   resolveTaskStatusMeta,
   resolveTopNodePill,
@@ -30,6 +32,71 @@ describe("studio bridge contract", () => {
     expect(DEFAULT_BRIDGE_CONFIG.output_layout).toBe("sidecar");
   });
 
+  it("defaults new workspace and concurrency config fields and sanitizes them", () => {
+    expect(DEFAULT_BRIDGE_CONFIG.output_dir).toBe("");
+    expect(DEFAULT_BRIDGE_CONFIG.max_ai_workers).toBe(3);
+    expect(DEFAULT_BRIDGE_CONFIG.recent_input_dirs).toEqual([]);
+    expect(DEFAULT_BRIDGE_CONFIG.last_workspace_paths).toEqual([]);
+
+    const sanitized = sanitizeBridgeConfig({
+      output_dir: "  D:\\SWOut  ",
+      max_ai_workers: 99,
+      recent_input_dirs: [
+        "C:\\a",
+        "C:\\a",
+        "",
+        123 as unknown as string,
+        ...Array.from({ length: 15 }, (_, i) => `C:\\dir${i}`),
+      ],
+      last_workspace_paths: [
+        "  D:\\p1.wmf  ",
+        "D:\\p1.wmf",
+        null as unknown as string,
+        ...Array.from({ length: 210 }, (_, i) => `D:\\f${i}.pdf`),
+      ],
+    });
+    expect(sanitized.output_dir).toBe("D:\\SWOut");
+    expect(sanitized.max_ai_workers).toBe(6);
+    expect(sanitized.recent_input_dirs.length).toBe(10);
+    expect(sanitized.recent_input_dirs[0]).toBe("C:\\a");
+    expect(sanitized.last_workspace_paths.length).toBe(200);
+    expect(sanitized.last_workspace_paths[0]).toBe("D:\\p1.wmf");
+
+    expect(sanitizeBridgeConfig({ max_ai_workers: 0 }).max_ai_workers).toBe(1);
+    expect(sanitizeBridgeConfig({ max_ai_workers: Number.NaN }).max_ai_workers).toBe(3);
+    expect(sanitizeBridgeConfig({ max_ai_workers: 2.6 }).max_ai_workers).toBe(3);
+    expect(
+      sanitizeBridgeConfig({
+        recent_input_dirs: "invalid" as unknown as string[],
+        last_workspace_paths: {} as unknown as string[],
+      }).recent_input_dirs
+    ).toEqual([]);
+    expect(
+      sanitizeBridgeConfig({
+        last_workspace_paths: {} as unknown as string[],
+      }).last_workspace_paths
+    ).toEqual([]);
+  });
+
+  it("detects non-raster blueprint formats accurately", () => {
+    expect(isNonRasterBlueprintPath("C:\\parts\\shaft.wmf")).toBe(true);
+    expect(isNonRasterBlueprintPath("C:\\parts\\SHAFT.WMF")).toBe(true);
+    expect(isNonRasterBlueprintPath("/tmp/a.emf")).toBe(true);
+    expect(isNonRasterBlueprintPath("/tmp/a.pdf")).toBe(true);
+    expect(isNonRasterBlueprintPath("/tmp/a.dwg")).toBe(true);
+    expect(isNonRasterBlueprintPath("/tmp/a.dxf")).toBe(true);
+    expect(isNonRasterBlueprintPath("/tmp/a.dwf")).toBe(true);
+    expect(isNonRasterBlueprintPath("/tmp/a.dwfx?v=2#page=1")).toBe(true);
+
+    expect(isNonRasterBlueprintPath("C:\\parts\\photo.png")).toBe(false);
+    expect(isNonRasterBlueprintPath("C:\\parts\\photo.JPG")).toBe(false);
+    expect(isNonRasterBlueprintPath("C:\\parts\\photo.jpeg")).toBe(false);
+    expect(isNonRasterBlueprintPath("C:\\parts\\photo.webp")).toBe(false);
+    expect(isNonRasterBlueprintPath("C:\\folder.pdf\\photo.png")).toBe(false);
+    expect(isNonRasterBlueprintPath("C:\\folder.pdf\\noext")).toBe(false);
+    expect(isNonRasterBlueprintPath("")).toBe(false);
+  });
+
   it("supports the 4 canonical AI engines", () => {
     expect(AI_ENGINE_OPTIONS.map((o) => o.id)).toEqual([
       "antigravity_cli",
@@ -37,6 +104,38 @@ describe("studio bridge contract", () => {
       "gemini_api",
       "openai_api",
     ]);
+  });
+
+  it("provides per-engine model presets starting with auto and sanitizes stage model fields", () => {
+    expect(DEFAULT_BRIDGE_CONFIG.script_model).toBe("");
+    expect(DEFAULT_BRIDGE_CONFIG.qa_model).toBe("");
+
+    const engines = ["antigravity_cli", "codex_cli", "gemini_api", "openai_api"] as const;
+    for (const engine of engines) {
+      const presets = ENGINE_MODEL_PRESETS[engine];
+      expect(presets.length).toBeGreaterThan(0);
+      expect(presets[0].value).toBe("auto");
+      const values = presets.map((p) => p.value);
+      expect(new Set(values).size).toBe(values.length);
+    }
+
+    const trimmed = sanitizeBridgeConfig({
+      script_model: "  gpt-5.4  ",
+      qa_model: "  gemini-4-neon-high  ",
+    });
+    expect(trimmed.script_model).toBe("gpt-5.4");
+    expect(trimmed.qa_model).toBe("gemini-4-neon-high");
+
+    const fallback = sanitizeBridgeConfig({
+      script_model: 42 as unknown as string,
+      qa_model: null as unknown as string,
+    });
+    expect(fallback.script_model).toBe("");
+    expect(fallback.qa_model).toBe("");
+
+    const absent = sanitizeBridgeConfig({});
+    expect(absent.script_model).toBe("");
+    expect(absent.qa_model).toBe("");
   });
 
   it("classifies HTTP client errors as non-retriable", () => {

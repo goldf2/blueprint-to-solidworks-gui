@@ -1,33 +1,103 @@
-import { useEffect, useState } from "react";
-import { ZoomIn, ZoomOut, Maximize2, RotateCw, ImageOff } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ZoomIn, ZoomOut, Maximize2, RotateCw, ImageOff, RefreshCw } from "lucide-react";
 import { readLocalFileBlobUrl } from "../api";
+import { isNonRasterBlueprintPath } from "../types";
 
 interface BlueprintViewportProps {
-  imagePath: string;
+  sourcePath: string;
+  previewPath: string;
   rotationDeg: number;
   updatedToken: string;
   onRotate: () => void;
   rotating: boolean;
+  onEnsurePreview?: (sourcePath: string) => Promise<void>;
 }
 
 export function BlueprintViewport({
-  imagePath,
+  sourcePath,
+  previewPath,
   rotationDeg,
   updatedToken,
   onRotate,
   rotating,
+  onEnsurePreview,
 }: BlueprintViewportProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [generatingPreview, setGeneratingPreview] = useState(false);
   const [error, setError] = useState("");
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [dragging, setDragging] = useState<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const [dragging, setDragging] = useState<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const requestedPreviewKeysRef = useRef<Set<string>>(new Set());
+  const inFlightPreviewKeysRef = useRef<Set<string>>(new Set());
+  const activePreviewKeyRef = useRef<string>("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const needsVectorPreview =
+    Boolean(sourcePath) && !previewPath && isNonRasterBlueprintPath(sourcePath);
+  const effectiveImagePath = previewPath || (needsVectorPreview ? "" : sourcePath);
 
   useEffect(() => {
     setScale(1);
     setPan({ x: 0, y: 0 });
-  }, [imagePath]);
+  }, [sourcePath, effectiveImagePath]);
+
+  const triggerPreviewGeneration = useCallback(
+    async (targetPath: string, key: string, force: boolean) => {
+      if (!onEnsurePreview) return;
+      if (!force && requestedPreviewKeysRef.current.has(key)) {
+        if (mountedRef.current && activePreviewKeyRef.current === key) {
+          setGeneratingPreview(inFlightPreviewKeysRef.current.has(key));
+        }
+        return;
+      }
+      requestedPreviewKeysRef.current.add(key);
+      inFlightPreviewKeysRef.current.add(key);
+      if (mountedRef.current && activePreviewKeyRef.current === key) {
+        setGeneratingPreview(true);
+        setError("");
+      }
+      try {
+        await onEnsurePreview(targetPath);
+      } catch (err) {
+        if (mountedRef.current && activePreviewKeyRef.current === key) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        inFlightPreviewKeysRef.current.delete(key);
+        if (mountedRef.current && activePreviewKeyRef.current === key) {
+          setGeneratingPreview(false);
+        }
+      }
+    },
+    [onEnsurePreview]
+  );
+
+  useEffect(() => {
+    setError("");
+    if (!needsVectorPreview || !onEnsurePreview) {
+      activePreviewKeyRef.current = "";
+      setGeneratingPreview(false);
+      return;
+    }
+    const key = `${sourcePath}::${updatedToken}`;
+    activePreviewKeyRef.current = key;
+    void triggerPreviewGeneration(sourcePath, key, false);
+  }, [needsVectorPreview, sourcePath, updatedToken, onEnsurePreview, triggerPreviewGeneration]);
 
   useEffect(() => {
     let active = true;
@@ -35,12 +105,13 @@ export function BlueprintViewport({
     setError("");
     setBlobUrl(null);
 
-    if (!imagePath) {
+    if (!effectiveImagePath) {
+      setLoading(false);
       return undefined;
     }
 
     setLoading(true);
-    readLocalFileBlobUrl(imagePath)
+    readLocalFileBlobUrl(effectiveImagePath)
       .then((url) => {
         if (!active) {
           URL.revokeObjectURL(url);
@@ -64,9 +135,9 @@ export function BlueprintViewport({
         URL.revokeObjectURL(currentUrl);
       }
     };
-  }, [imagePath, rotationDeg, updatedToken]);
+  }, [effectiveImagePath, rotationDeg, updatedToken]);
 
-  if (!imagePath) {
+  if (!sourcePath && !previewPath) {
     return (
       <div className="viewport-empty">
         <ImageOff size={28} />
@@ -74,6 +145,12 @@ export function BlueprintViewport({
       </div>
     );
   }
+
+  const handleRetryPreview = () => {
+    const key = `${sourcePath}::${updatedToken}`;
+    requestedPreviewKeysRef.current.delete(key);
+    void triggerPreviewGeneration(sourcePath, key, true);
+  };
 
   return (
     <div className="viewport-surface">
@@ -114,7 +191,7 @@ export function BlueprintViewport({
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            disabled={rotating}
+            disabled={rotating || !sourcePath}
             onClick={onRotate}
             title="顺时针旋转 90 度"
           >
@@ -157,8 +234,27 @@ export function BlueprintViewport({
             }}
           />
         ) : null}
-        {loading ? <div className="viewport-overlay">正在加载蓝图...</div> : null}
-        {error ? <div className="viewport-banner-warn">{error}</div> : null}
+        {generatingPreview ? (
+          <div className="viewport-overlay">正在渲染矢量/图纸高清预览...</div>
+        ) : loading ? (
+          <div className="viewport-overlay">正在加载蓝图...</div>
+        ) : null}
+        {error ? (
+          <div className="viewport-banner-warn viewport-banner-with-action">
+            <span>{error}</span>
+            {needsVectorPreview && onEnsurePreview ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={generatingPreview}
+                onClick={handleRetryPreview}
+              >
+                <RefreshCw size={12} />
+                <span>重试渲染</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </div>
   );
