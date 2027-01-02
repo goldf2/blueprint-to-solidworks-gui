@@ -11,6 +11,29 @@ use serde_json::Value;
 use tauri::ipc::Response;
 use tauri::{Manager, RunEvent, State};
 
+#[derive(serde::Serialize)]
+struct HostAppInfo {
+    pid: u32,
+    exe_path: String,
+}
+
+#[tauri::command]
+fn get_host_app_info() -> HostAppInfo {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    HostAppInfo {
+        pid: std::process::id(),
+        exe_path,
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle, manager: State<'_, BridgeProcessManager>) {
+    manager.stop();
+    app.exit(0);
+}
+
 #[tauri::command]
 fn get_bridge_status(manager: State<'_, BridgeProcessManager>) -> BridgeStatus {
     manager.status()
@@ -63,7 +86,9 @@ pub fn run() {
             bridge_request,
             bridge_read_file,
             reveal_in_explorer,
-            open_external_url
+            open_external_url,
+            get_host_app_info,
+            quit_app
         ])
         .build(tauri::generate_context!())
         .expect("error while building SW Studio Tauri application");

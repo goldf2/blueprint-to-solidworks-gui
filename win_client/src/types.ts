@@ -3,6 +3,7 @@ export type SWExecutionMode = "local" | "cloud" | "remote";
 export type AIEngine = "antigravity_cli" | "codex_cli" | "gemini_api" | "openai_api";
 export type RepairMode = "rebuild_3d" | "reannotate_2d";
 export type ViewportTab = "blueprint" | "3d" | "2d" | "split";
+export type UpdateSource = "auto" | "relay" | "github";
 
 export interface AIEngineOption {
   id: AIEngine;
@@ -66,6 +67,10 @@ export interface BridgeConfig {
   agy_cli_path: string;
   codex_cli_path: string;
   auto_qa_after_sw: boolean;
+  update_source: UpdateSource;
+  auto_check_updates: boolean;
+  include_prereleases: boolean;
+  ignored_update_version: string;
 }
 
 export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
@@ -96,6 +101,10 @@ export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
   agy_cli_path: "",
   codex_cli_path: "",
   auto_qa_after_sw: true,
+  update_source: "auto",
+  auto_check_updates: true,
+  include_prereleases: false,
+  ignored_update_version: "",
 };
 
 export function sanitizeBridgeConfig(raw: Partial<BridgeConfig> | null | undefined): BridgeConfig {
@@ -200,6 +209,68 @@ export interface LocalSWTestResponse {
   supported: boolean;
   version: string;
   message: string;
+}
+
+export interface UpdateReleaseInfo {
+  version: string;
+  tag_name: string;
+  name: string;
+  published_at: string;
+  is_prerelease: boolean;
+  release_notes: string;
+  html_url: string;
+  asset_name: string;
+  asset_size: number;
+  sha256: string;
+  download_url: string;
+  github_download_url: string;
+  sha256_url: string;
+  app: string;
+  platform: string;
+  source: string;
+}
+
+export interface UpdateCheckResponse {
+  ok: boolean;
+  has_update: boolean;
+  ignored: boolean;
+  current_version: string;
+  source_used: string;
+  fallback_used: boolean;
+  message: string;
+  latest: UpdateReleaseInfo | null;
+}
+
+export interface UpdateStatusResponse {
+  status: string;
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  stage: string;
+  error: string;
+  target_version: string;
+  can_auto_apply: boolean;
+  staged_file: string;
+}
+
+export interface UpdateApplyResponse {
+  ok: boolean;
+  should_quit: boolean;
+  mode: string;
+  staged_file?: string;
+  message: string;
+}
+
+export interface HostAppInfo {
+  pid: number;
+  exe_path: string;
+}
+
+export function formatUpdateSourceLabel(source: string): string {
+  const norm = (source || "").trim().toLowerCase();
+  if (norm === "relay") return "Con01 加速源";
+  if (norm === "github") return "GitHub Releases";
+  return (source || "").trim() || "未知来源";
 }
 
 export interface RemoteCapabilities {

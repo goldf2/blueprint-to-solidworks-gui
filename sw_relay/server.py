@@ -17,6 +17,12 @@ from . import RELAY_VERSION
 from .casdoor_client import RelayUser, build_authorize_url, exchange_code_for_user
 from .config import RelayServerConfig
 from .store import JOB_ID_RE, NODE_ID_RE, RelayStore
+from .updates import (
+    MAX_UPDATE_ASSET_BYTES,
+    HttpGetFn,
+    UpdateFeedCache,
+    open_validated_upstream_stream,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +286,98 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                         "public_origin": cfg.public_origin,
                     },
                 )
+                return
+
+            if path == "/updates/v1/latest":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                app_name = str((qs.get("app") or [""])[0]).strip()
+                platform_name = str((qs.get("platform") or [""])[0]).strip()
+                raw_pre = str((qs.get("include_prerelease") or ["0"])[0]).strip().lower()
+                include_pre = raw_pre in ("1", "true", "yes")
+                try:
+                    payload = self._owner.update_feed.get_latest(
+                        app_name,
+                        platform_name,
+                        include_prerelease=include_pre,
+                    )
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                except Exception as exc:
+                    self._send_error_json(502, f"Update feed unavailable: {exc}")
+                    return
+                self._send_json(200, payload)
+                return
+
+            if path == "/updates/v1/download":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                app_name = str((qs.get("app") or [""])[0]).strip()
+                platform_name = str((qs.get("platform") or [""])[0]).strip()
+                tag_name = str((qs.get("tag") or [""])[0]).strip()
+                try:
+                    upstream_url, safe_name, _expected_size = self._owner.update_feed.resolve_download_target(
+                        app_name,
+                        platform_name,
+                        tag_name,
+                    )
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                except KeyError as exc:
+                    self._send_error_json(404, str(exc))
+                    return
+                except OverflowError as exc:
+                    self._send_error_json(413, str(exc))
+                    return
+                except Exception as exc:
+                    self._send_error_json(502, f"Update lookup failed: {exc}")
+                    return
+
+                try:
+                    upstream_resp, content_length = open_validated_upstream_stream(
+                        upstream_url,
+                        allow_loopback_upstream=self._owner.update_feed.allow_loopback_upstream,
+                        timeout_s=30.0,
+                    )
+                except ValueError as exc:
+                    self._send_error_json(502, f"Blocked upstream redirect or URL: {exc}")
+                    return
+                except Exception as exc:
+                    self._send_error_json(502, f"Upstream download failed: {exc}")
+                    return
+
+                try:
+                    if content_length is not None and content_length > MAX_UPDATE_ASSET_BYTES:
+                        self._send_error_json(413, "Update asset exceeds maximum allowed size")
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header(
+                        "Content-Disposition",
+                        f'attachment; filename="{safe_name}"',
+                    )
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "public, max-age=300")
+                    if content_length is not None:
+                        self.send_header("Content-Length", str(content_length))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    streamed = 0
+                    while True:
+                        chunk = upstream_resp.read(_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        streamed += len(chunk)
+                        if streamed > MAX_UPDATE_ASSET_BYTES:
+                            break
+                        self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    try:
+                        upstream_resp.close()
+                    except Exception:
+                        pass
                 return
 
             if path == "/auth/casdoor/callback":
@@ -967,12 +1065,26 @@ class RelayHTTPServer:
         casdoor_exchange_fn: Optional[Callable[[RelayServerConfig, str], RelayUser]] = None,
         ingest_timeout_sec: float = _INGEST_WAIT_TIMEOUT_SEC,
         clock: Callable[[], float] = time.time,
+        update_feed_cache: Optional[UpdateFeedCache] = None,
+        update_http_get_fn: Optional[HttpGetFn] = None,
+        github_api_url: Optional[str] = None,
+        allow_loopback_upstream: bool = False,
     ) -> None:
         self.cfg = cfg
         self.store = RelayStore(
             cfg.data_dir,
             node_offline_sec=cfg.node_offline_sec,
             job_ttl_sec=cfg.job_ttl_sec,
+            clock=clock,
+        )
+        self.update_feed: UpdateFeedCache = update_feed_cache or UpdateFeedCache(
+            github_repo=cfg.github_repo,
+            github_token=cfg.github_token,
+            public_origin=cfg.public_origin,
+            cache_ttl_sec=cfg.update_cache_ttl_sec,
+            http_get_fn=update_http_get_fn,
+            github_api_url=github_api_url,
+            allow_loopback_upstream=allow_loopback_upstream,
             clock=clock,
         )
         self._casdoor_exchange_fn = casdoor_exchange_fn

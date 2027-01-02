@@ -8,6 +8,13 @@ from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
 from . import DEFAULT_RELAY_URL
+from .updates import (
+    DEFAULT_GITHUB_REPO,
+    DEFAULT_UPDATE_CACHE_TTL_SEC,
+    GITHUB_REPO_RE,
+    MAX_UPDATE_CACHE_TTL_SEC,
+    MIN_UPDATE_CACHE_TTL_SEC,
+)
 
 
 def _validate_http_origin(raw: str, field_name: str) -> str:
@@ -65,6 +72,9 @@ class RelayServerConfig:
     job_ttl_sec: int = 1800
     poll_timeout_sec: int = 20
     allow_dev_login: bool = False
+    github_repo: str = DEFAULT_GITHUB_REPO
+    github_token: str = field(default="", repr=False)
+    update_cache_ttl_sec: int = DEFAULT_UPDATE_CACHE_TTL_SEC
 
     def __post_init__(self) -> None:
         self.host = str(self.host or "0.0.0.0").strip()
@@ -83,6 +93,16 @@ class RelayServerConfig:
         self.job_ttl_sec = max(60, min(86400, int(self.job_ttl_sec)))
         self.poll_timeout_sec = max(1, min(25, int(self.poll_timeout_sec)))
         self.allow_dev_login = bool(self.allow_dev_login)
+        self.github_repo = str(self.github_repo or DEFAULT_GITHUB_REPO).strip()
+        if not GITHUB_REPO_RE.fullmatch(self.github_repo):
+            raise ValueError(f"RELAY_GITHUB_REPO must match owner/repo, got {self.github_repo!r}")
+        self.github_token = str(self.github_token or "").strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.github_token):
+            raise ValueError("RELAY_GITHUB_TOKEN contains illegal control characters")
+        self.update_cache_ttl_sec = max(
+            MIN_UPDATE_CACHE_TTL_SEC,
+            min(MAX_UPDATE_CACHE_TTL_SEC, int(self.update_cache_ttl_sec)),
+        )
 
     @property
     def casdoor_configured(self) -> bool:
@@ -112,4 +132,12 @@ def load_config_from_env(environ: Optional[Mapping[str, str]] = None) -> RelaySe
         job_ttl_sec=_clamp_int(env.get("RELAY_JOB_TTL_SEC"), 1800, 60, 86400),
         poll_timeout_sec=_clamp_int(env.get("RELAY_POLL_TIMEOUT_SEC"), 20, 1, 25),
         allow_dev_login=_parse_strict_bool(env.get("RELAY_ALLOW_DEV_LOGIN"), default=False),
+        github_repo=env.get("RELAY_GITHUB_REPO", DEFAULT_GITHUB_REPO),
+        github_token=env.get("RELAY_GITHUB_TOKEN", ""),
+        update_cache_ttl_sec=_clamp_int(
+            env.get("RELAY_UPDATE_CACHE_TTL_SEC"),
+            DEFAULT_UPDATE_CACHE_TTL_SEC,
+            MIN_UPDATE_CACHE_TTL_SEC,
+            MAX_UPDATE_CACHE_TTL_SEC,
+        ),
     )

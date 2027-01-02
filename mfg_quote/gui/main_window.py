@@ -89,6 +89,12 @@ from mfg_quote.gui.styles import (
     get_theme_qss,
 )
 from mfg_quote.gui.ui_prefs import UiPrefs, load_ui_prefs, save_ui_prefs
+from mfg_quote.gui.update_dialog import (
+    UpdateCheckWorker,
+    UpdateDialog,
+    retire_update_worker,
+)
+from mfg_quote.updater import QuoteUpdateInfo, normalize_version
 from mfg_quote.ingestor import (
     audit_bom,
     default_z25_purchased_items,
@@ -411,6 +417,11 @@ class MainWindow(QMainWindow):
         self._all_steps_dirty = False
         self._recalc_synced_this_click: bool = False
         self._export_worker: Optional[ExportWorker] = None
+        self._update_check_worker: Optional[UpdateCheckWorker] = None
+        self._last_update_check_result: Optional[dict] = None
+        self._auto_update_timer = QTimer(self)
+        self._auto_update_timer.setSingleShot(True)
+        self._auto_update_timer.timeout.connect(self._start_silent_update_check)
         self._recalc_feedback_timer = QTimer(self)
         self._recalc_feedback_timer.setSingleShot(True)
         self._recalc_feedback_timer.timeout.connect(self._restore_recalc_button_label)
@@ -438,6 +449,9 @@ class MainWindow(QMainWindow):
 
         if auto_load_default and DEFAULT_Z25_BOM_XLSX.exists():
             self._on_load_z25_clicked()
+
+        if self._should_auto_check_updates():
+            self._auto_update_timer.start(3000)
 
     def _configure_embedded_shortcuts(self) -> None:
         """Scope embedded shortcuts to this widget subtree and clear collisions with host bp2sw."""
@@ -619,6 +633,9 @@ class MainWindow(QMainWindow):
         self.act_import_bundle.triggered.connect(self._on_import_bundle_triggered)
 
         # Help actions
+        self.act_check_updates = QAction("检查更新...", self)
+        self.act_check_updates.triggered.connect(self._show_update_dialog)
+
         self.act_about = QAction("关于", self)
         self.act_about.triggered.connect(self._show_about_dialog)
 
@@ -701,6 +718,9 @@ class MainWindow(QMainWindow):
 
         # 帮助(&H)
         m_help = mb.addMenu("帮助(&H)")
+        if not self._embedded:
+            m_help.addAction(self.act_check_updates)
+            m_help.addSeparator()
         m_help.addAction(self.act_about)
 
     def _build_toolbar(self) -> None:
@@ -1529,6 +1549,14 @@ class MainWindow(QMainWindow):
         self.btn_status_theme.setToolTip("快速切换界面主题")
         sb.addPermanentWidget(self.btn_status_theme)
 
+        self.btn_update_notice = QPushButton("")
+        self.btn_update_notice.setObjectName("accentBtn")
+        self.btn_update_notice.setFixedHeight(22)
+        self.btn_update_notice.setVisible(False)
+        self.btn_update_notice.setToolTip("发现新版本，点击查看更新详情")
+        self.btn_update_notice.clicked.connect(self._show_update_dialog)
+        sb.addPermanentWidget(self.btn_update_notice)
+
         self.lbl_status_version = QLabel(f"v{__version__}")
         self.lbl_status_version.setObjectName("mutedLabel")
         sb.addPermanentWidget(self.lbl_status_version)
@@ -1537,6 +1565,7 @@ class MainWindow(QMainWindow):
             sb.setObjectName("embeddedStatusBar")
             sb.setSizeGripEnabled(False)
             self.btn_status_theme.setVisible(False)
+            self.btn_update_notice.setVisible(False)
             self.lbl_status_version.setVisible(False)
 
         sb.showMessage("就绪：通过「导入」菜单载入 Z25-20 项目或直接拖入 BOM / 规格目录开始分析。")
@@ -4111,6 +4140,107 @@ class MainWindow(QMainWindow):
             return
         self._open_directory(self.export_dir, "导出目录")
 
+    def _should_auto_check_updates(self) -> bool:
+        return (
+            not self._embedded
+            and bool(self._ui_prefs.auto_check_updates)
+            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        )
+
+    def _start_silent_update_check(self) -> None:
+        if self._shutdown_done or self._embedded or not shiboken6.isValid(self):
+            return
+        if not self._ui_prefs.auto_check_updates:
+            return
+        if (
+            self._update_check_worker is not None
+            and shiboken6.isValid(self._update_check_worker)
+            and self._update_check_worker.isRunning()
+        ):
+            return
+        worker = UpdateCheckWorker(
+            current_version=__version__,
+            source=self._ui_prefs.update_source,
+            relay_url=self._ui_prefs.update_relay_url,
+            include_prereleases=self._ui_prefs.include_prereleases,
+            parent=None,
+        )
+        worker.finished_result.connect(self._on_silent_update_check_result)
+        worker.failed.connect(self._on_silent_update_check_failed)
+        self._update_check_worker = worker
+        worker.start()
+
+    def _refresh_update_notice_button(self) -> None:
+        if not hasattr(self, "btn_update_notice") or not shiboken6.isValid(self.btn_update_notice):
+            return
+        if self._embedded or not isinstance(self._last_update_check_result, dict):
+            self.btn_update_notice.setVisible(False)
+            return
+        res = self._last_update_check_result
+        latest = res.get("latest")
+        if (
+            bool(res.get("ok"))
+            and bool(res.get("has_update"))
+            and isinstance(latest, QuoteUpdateInfo)
+        ):
+            ignored = self._ui_prefs.ignored_update_version.strip()
+            if ignored and normalize_version(ignored) == normalize_version(latest.version):
+                self.btn_update_notice.setVisible(False)
+                return
+            self.btn_update_notice.setText(f"发现新版本 v{latest.version}")
+            self.btn_update_notice.setVisible(True)
+        else:
+            self.btn_update_notice.setVisible(False)
+
+    def _on_silent_update_check_result(self, result: dict) -> None:
+        if self._shutdown_done or not shiboken6.isValid(self):
+            return
+        self._last_update_check_result = result
+        self._refresh_update_notice_button()
+        msg = str(result.get("message") or "").strip()
+        if msg:
+            self.append_log(f"[更新检查] {msg}")
+
+    def _on_silent_update_check_failed(self, err_msg: str) -> None:
+        if self._shutdown_done or not shiboken6.isValid(self):
+            return
+        logger.warning("Silent update check failed: %s", err_msg)
+        self.append_log(f"[更新检查失败] {err_msg}")
+
+    def _apply_update_prefs(self, updates: dict) -> None:
+        self._ui_prefs = UiPrefs(
+            theme=self._ui_prefs.theme,
+            show_kpi_strip=self._ui_prefs.show_kpi_strip,
+            show_log_drawer=self._ui_prefs.show_log_drawer,
+            sync_drawing_folder_docs=self._ui_prefs.sync_drawing_folder_docs,
+            active_db_path=self._ui_prefs.active_db_path,
+            update_source=str(updates.get("update_source", self._ui_prefs.update_source)),
+            update_relay_url=str(updates.get("update_relay_url", self._ui_prefs.update_relay_url)),
+            auto_check_updates=bool(updates.get("auto_check_updates", self._ui_prefs.auto_check_updates)),
+            include_prereleases=bool(updates.get("include_prereleases", self._ui_prefs.include_prereleases)),
+            ignored_update_version=str(updates.get("ignored_update_version", self._ui_prefs.ignored_update_version)),
+        ).sanitized()
+        self._persist_ui_prefs()
+        self._refresh_update_notice_button()
+
+    def _show_update_dialog(self) -> None:
+        dlg = UpdateDialog(
+            current_version=__version__,
+            update_source=self._ui_prefs.update_source,
+            update_relay_url=self._ui_prefs.update_relay_url,
+            auto_check_updates=self._ui_prefs.auto_check_updates,
+            include_prereleases=self._ui_prefs.include_prereleases,
+            ignored_update_version=self._ui_prefs.ignored_update_version,
+            initial_result=self._last_update_check_result,
+            on_prefs_changed=self._apply_update_prefs,
+            palette=self._theme_palette,
+            parent=self,
+        )
+        dlg.exec()
+        if dlg._last_result is not None:
+            self._last_update_check_result = dlg._last_result
+            self._refresh_update_notice_button()
+
     def _show_about_dialog(self) -> None:
         QMessageBox.about(
             self,
@@ -5250,6 +5380,9 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_done = True
 
+        if hasattr(self, "_auto_update_timer") and shiboken6.isValid(self._auto_update_timer):
+            self._auto_update_timer.stop()
+
         if hasattr(self, "_recalc_feedback_timer") and shiboken6.isValid(self._recalc_feedback_timer):
             self._recalc_feedback_timer.stop()
 
@@ -5287,6 +5420,19 @@ class MainWindow(QMainWindow):
             if shiboken6.isValid(self._export_worker) and self._export_worker.isRunning():
                 self._export_worker.wait(5000)
             self._export_worker = None
+
+        if self._update_check_worker is not None:
+            upd_worker = self._update_check_worker
+            self._update_check_worker = None
+            if shiboken6.isValid(upd_worker):
+                retire_update_worker(
+                    upd_worker,
+                    wait_ms=3000,
+                    disconnect_signals=(
+                        upd_worker.finished_result,
+                        upd_worker.failed,
+                    ),
+                )
 
     def closeEvent(self, event) -> None:
         self.shutdown_workers()

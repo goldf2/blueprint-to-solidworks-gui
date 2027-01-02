@@ -12,11 +12,34 @@ from typing import Optional
 
 from mfg_quote import CONFIG_DIR
 from mfg_quote.gui.styles import THEMES
+from mfg_quote.updater import (
+    DEFAULT_UPDATE_RELAY_URL,
+    VALID_UPDATE_SOURCES,
+    normalize_relay_url,
+)
 
 logger = logging.getLogger(__name__)
 
 UI_SETTINGS_FILENAME = "ui_settings.json"
 DEFAULT_THEME_ID = "dark_cad"
+
+
+def _sanitize_relay_url(raw: object) -> str:
+    if not isinstance(raw, str):
+        return DEFAULT_UPDATE_RELAY_URL
+    try:
+        return normalize_relay_url(raw)
+    except ValueError:
+        return DEFAULT_UPDATE_RELAY_URL
+
+
+def _sanitize_ignored_version(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 64 or any(ord(ch) < 32 for ch in cleaned):
+        return ""
+    return cleaned
 
 
 def _sanitize_active_db_path(raw: object) -> str:
@@ -42,6 +65,11 @@ class UiPrefs:
     show_log_drawer: bool = False
     sync_drawing_folder_docs: bool = True
     active_db_path: str = ""
+    update_source: str = "auto"
+    update_relay_url: str = DEFAULT_UPDATE_RELAY_URL
+    auto_check_updates: bool = True
+    include_prereleases: bool = False
+    ignored_update_version: str = ""
 
     def sanitized(self) -> "UiPrefs":
         theme = self.theme if (isinstance(self.theme, str) and self.theme in THEMES) else DEFAULT_THEME_ID
@@ -53,12 +81,26 @@ class UiPrefs:
             else True
         )
         db_path = _sanitize_active_db_path(self.active_db_path)
+        upd_src = (
+            self.update_source
+            if (isinstance(self.update_source, str) and self.update_source in VALID_UPDATE_SOURCES)
+            else "auto"
+        )
+        upd_relay = _sanitize_relay_url(self.update_relay_url)
+        auto_upd = self.auto_check_updates if isinstance(self.auto_check_updates, bool) else True
+        inc_pre = self.include_prereleases if isinstance(self.include_prereleases, bool) else False
+        ignored_ver = _sanitize_ignored_version(self.ignored_update_version)
         return UiPrefs(
             theme=theme,
             show_kpi_strip=show_kpi,
             show_log_drawer=show_log,
             sync_drawing_folder_docs=sync_docs,
             active_db_path=db_path,
+            update_source=upd_src,
+            update_relay_url=upd_relay,
+            auto_check_updates=auto_upd,
+            include_prereleases=inc_pre,
+            ignored_update_version=ignored_ver,
         )
 
 
@@ -98,12 +140,33 @@ def load_ui_prefs(config_dir: Optional[Path] = None) -> UiPrefs:
 
     db_path = _sanitize_active_db_path(data.get("active_db_path", ""))
 
+    raw_upd_src = data.get("update_source", "auto")
+    upd_src = (
+        raw_upd_src
+        if (isinstance(raw_upd_src, str) and raw_upd_src in VALID_UPDATE_SOURCES)
+        else "auto"
+    )
+    upd_relay = _sanitize_relay_url(data.get("update_relay_url", DEFAULT_UPDATE_RELAY_URL))
+
+    raw_auto_upd = data.get("auto_check_updates", True)
+    auto_upd = raw_auto_upd if isinstance(raw_auto_upd, bool) else True
+
+    raw_inc_pre = data.get("include_prereleases", False)
+    inc_pre = raw_inc_pre if isinstance(raw_inc_pre, bool) else False
+
+    ignored_ver = _sanitize_ignored_version(data.get("ignored_update_version", ""))
+
     return UiPrefs(
         theme=theme,
         show_kpi_strip=show_kpi,
         show_log_drawer=show_log,
         sync_drawing_folder_docs=sync_docs,
         active_db_path=db_path,
+        update_source=upd_src,
+        update_relay_url=upd_relay,
+        auto_check_updates=auto_upd,
+        include_prereleases=inc_pre,
+        ignored_update_version=ignored_ver,
     )
 
 
@@ -118,6 +181,11 @@ def save_ui_prefs(prefs: UiPrefs, config_dir: Optional[Path] = None) -> Optional
             "show_log_drawer": clean.show_log_drawer,
             "sync_drawing_folder_docs": clean.sync_drawing_folder_docs,
             "active_db_path": clean.active_db_path,
+            "update_source": clean.update_source,
+            "update_relay_url": clean.update_relay_url,
+            "auto_check_updates": clean.auto_check_updates,
+            "include_prereleases": clean.include_prereleases,
+            "ignored_update_version": clean.ignored_update_version,
         },
         ensure_ascii=False,
         indent=2,

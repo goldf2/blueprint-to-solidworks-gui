@@ -466,6 +466,10 @@ class TestPackagingAndHygiene(unittest.TestCase):
         targets = [
             REPO_ROOT / "quote_app",
             REPO_ROOT / "mfg_quote" / "__main__.py",
+            REPO_ROOT / "mfg_quote" / "updater.py",
+            REPO_ROOT / "mfg_quote" / "gui" / "update_dialog.py",
+            REPO_ROOT / "mfg_quote" / "gui" / "ui_prefs.py",
+            REPO_ROOT / "mfg_quote" / "gui" / "main_window.py",
             REPO_ROOT / ".github" / "workflows" / "release-quote-studio.yml",
             REPO_ROOT / "tests" / "test_quote_studio.py",
         ]
@@ -540,6 +544,608 @@ class TestPackagingAndHygiene(unittest.TestCase):
             "publish-release",
         ):
             self.assertIn(job_name, parsed["jobs"])
+
+
+class TestQuoteUpdater(unittest.TestCase):
+    def test_updater_and_dialog_isolation_zero_forbidden_imports(self) -> None:
+        code_updater = (
+            "import sys\n"
+            "import mfg_quote.updater\n"
+            "for mod in ('bp2sw', 'sw_server', 'sw_relay', 'PySide6'):\n"
+            "    assert mod not in sys.modules, f'{mod} loaded'\n"
+            "print('UPDATER_CLEAN')\n"
+        )
+        res1 = subprocess.run(
+            [sys.executable, "-c", code_updater],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + "\n" + res1.stdout)
+        self.assertEqual(res1.stdout.strip(), "UPDATER_CLEAN")
+
+        code_dialog = (
+            "import sys\n"
+            "import mfg_quote.gui.update_dialog\n"
+            "for mod in ('bp2sw', 'sw_server', 'sw_relay'):\n"
+            "    assert mod not in sys.modules, f'{mod} loaded'\n"
+            "print('DIALOG_CLEAN')\n"
+        )
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        res2 = subprocess.run(
+            [sys.executable, "-c", code_dialog],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr + "\n" + res2.stdout)
+        self.assertEqual(res2.stdout.strip(), "DIALOG_CLEAN")
+
+    def test_semver_comparison_with_tags_and_prereleases(self) -> None:
+        from mfg_quote.updater import compare_versions, is_newer_version, normalize_version
+
+        self.assertEqual(normalize_version("quote-studio-v2.6.0-rc.1"), "2.6.0-rc.1")
+        self.assertTrue(is_newer_version("quote-studio-v2.5.1", "2.5.0"))
+        self.assertFalse(is_newer_version("quote-studio-v2.5.0", "2.5.0"))
+        self.assertFalse(is_newer_version("quote-studio-v2.6.0-rc.1", "2.6.0"))
+        self.assertTrue(is_newer_version("quote-studio-v2.6.0", "2.6.0-rc.1"))
+        self.assertEqual(compare_versions("2.6.0-beta.1", "2.6.0-rc.1"), -1)
+        self.assertEqual(compare_versions("2.6.0-rc.2", "2.6.0-rc.10"), -1)
+
+    def test_dual_source_check_and_fallback(self) -> None:
+        import http.server
+        import threading
+        from mfg_quote.updater import check_for_updates
+
+        state = {"relay_status": 200, "relay_hits": 0, "github_hits": 0}
+        gh_payload = [
+            {
+                "tag_name": "sw-server-v9.9.9",
+                "name": "Other app",
+                "draft": False,
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": "MfgQuoteStudio-9.9.9-macos-arm64.zip",
+                        "browser_download_url": "http://127.0.0.1/other.zip",
+                        "size": 123,
+                    }
+                ],
+            },
+            {
+                "tag_name": "quote-studio-v2.7.0-rc.1",
+                "name": "RC1",
+                "draft": False,
+                "prerelease": True,
+                "body": "rc notes",
+                "html_url": "https://github.com/goldf2/blueprint-to-solidworks-gui/releases/tag/quote-studio-v2.7.0-rc.1",
+                "assets": [
+                    {
+                        "name": "MfgQuoteStudio-2.7.0-rc.1-macos-arm64.zip",
+                        "browser_download_url": "http://127.0.0.1/rc.zip",
+                        "size": 100,
+                    },
+                    {
+                        "name": "MfgQuoteStudio-2.7.0-rc.1-macos-arm64.zip.sha256",
+                        "browser_download_url": "http://127.0.0.1/rc.zip.sha256",
+                        "size": 80,
+                    },
+                ],
+            },
+            {
+                "tag_name": "quote-studio-v2.6.0",
+                "name": "Stable 2.6.0",
+                "draft": False,
+                "prerelease": False,
+                "body": "stable notes",
+                "html_url": "https://github.com/goldf2/blueprint-to-solidworks-gui/releases/tag/quote-studio-v2.6.0",
+                "assets": [
+                    {
+                        "name": "MfgQuoteStudio-2.6.0-macos-arm64.zip",
+                        "browser_download_url": "http://127.0.0.1/stable.zip",
+                        "size": 200,
+                    },
+                    {
+                        "name": "MfgQuoteStudio-2.6.0-macos-arm64.zip.sha256",
+                        "browser_download_url": "http://127.0.0.1/stable.zip.sha256",
+                        "size": 80,
+                    },
+                ],
+            },
+        ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/updates/v1/latest"):
+                    state["relay_hits"] += 1
+                    if state["relay_status"] != 200:
+                        self.send_response(state["relay_status"])
+                        self.end_headers()
+                        self.wfile.write(b"relay error")
+                        return
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "latest": {
+                                "version": "2.6.1",
+                                "tag_name": "quote-studio-v2.6.1",
+                                "asset_name": "MfgQuoteStudio-2.6.1-macos-arm64.zip",
+                                "download_url": "/updates/v1/download/2.6.1.zip",
+                                "github_download_url": "http://127.0.0.1/gh-2.6.1.zip",
+                                "sha256": "a" * 64,
+                                "asset_size": 321,
+                                "release_notes": "relay notes",
+                            },
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/github/releases"):
+                    state["github_hits"] += 1
+                    body = json.dumps(gh_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            relay_url = f"http://127.0.0.1:{port}"
+            gh_api = f"http://127.0.0.1:{port}/github/releases"
+
+            # 1. auto + relay healthy -> uses relay only
+            res_ok = check_for_updates(
+                "2.5.0",
+                source="auto",
+                relay_url=relay_url,
+                platform="macos-arm64",
+                github_api_override=gh_api,
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["has_update"])
+            self.assertEqual(res_ok["source_used"], "relay")
+            self.assertFalse(res_ok["fallback_used"])
+            self.assertEqual(res_ok["latest"].version, "2.6.1")
+            self.assertEqual(res_ok["latest"].download_url, f"{relay_url}/updates/v1/download/2.6.1.zip")
+            self.assertEqual(state["github_hits"], 0)
+
+            # 2. auto + relay down -> falls back to GitHub (stable only)
+            state["relay_status"] = 502
+            res_fb = check_for_updates(
+                "2.5.0",
+                source="auto",
+                relay_url=relay_url,
+                platform="macos-arm64",
+                include_prereleases=False,
+                github_api_override=gh_api,
+            )
+            self.assertTrue(res_fb["ok"])
+            self.assertTrue(res_fb["has_update"])
+            self.assertEqual(res_fb["source_used"], "github")
+            self.assertTrue(res_fb["fallback_used"])
+            self.assertEqual(res_fb["latest"].version, "2.6.0")
+
+            # 3. relay only + relay down -> fails without fallback
+            gh_before = state["github_hits"]
+            res_relay_fail = check_for_updates(
+                "2.5.0",
+                source="relay",
+                relay_url=relay_url,
+                platform="macos-arm64",
+                github_api_override=gh_api,
+            )
+            self.assertFalse(res_relay_fail["ok"])
+            self.assertFalse(res_relay_fail["fallback_used"])
+            self.assertEqual(state["github_hits"], gh_before)
+
+            # 4. github only -> skips relay and respects include_prereleases=True
+            relay_before = state["relay_hits"]
+            res_gh_pre = check_for_updates(
+                "2.5.0",
+                source="github",
+                relay_url=relay_url,
+                platform="macos-arm64",
+                include_prereleases=True,
+                github_api_override=gh_api,
+            )
+            self.assertTrue(res_gh_pre["ok"])
+            self.assertEqual(res_gh_pre["source_used"], "github")
+            self.assertFalse(res_gh_pre["fallback_used"])
+            self.assertEqual(state["relay_hits"], relay_before)
+            self.assertEqual(res_gh_pre["latest"].version, "2.7.0-rc.1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_download_fail_closed_sha256_and_fallback(self) -> None:
+        import hashlib
+        import http.server
+        import threading
+        from mfg_quote.updater import (
+            QuoteUpdateInfo,
+            UpdateVerificationError,
+            download_and_verify_update,
+        )
+
+        payload_bytes = b"PK\x03\x04valid-mfg-quote-payload"
+        good_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/fail":
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                if self.path == "/good.zip":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload_bytes)))
+                    self.end_headers()
+                    self.wfile.write(payload_bytes)
+                    return
+                if self.path == "/good.zip.sha256":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(f"{good_sha}  MfgQuoteStudio-2.6.0-macos-arm64.zip\n".encode("utf-8"))
+                    return
+                if self.path == "/bad.zip.sha256":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"not-a-valid-sha256\n")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            with tempfile.TemporaryDirectory() as tmp:
+                dest_dir = Path(tmp)
+
+                # Valid download with relay failure -> GitHub fallback + .sha256 file check
+                info_ok = QuoteUpdateInfo(
+                    version="2.6.0",
+                    tag_name="quote-studio-v2.6.0",
+                    name="2.6.0",
+                    published_at="",
+                    is_prerelease=False,
+                    release_notes="",
+                    html_url="",
+                    asset_name="MfgQuoteStudio-2.6.0-macos-arm64.zip",
+                    asset_size=len(payload_bytes),
+                    sha256="",
+                    download_url=f"{base}/fail",
+                    github_download_url=f"{base}/good.zip",
+                    sha256_url=f"{base}/good.zip.sha256",
+                    source_used="relay",
+                    platform="macos-arm64",
+                )
+                out_file = download_and_verify_update(info_ok, dest_dir, source="auto")
+                self.assertEqual(out_file.read_bytes(), payload_bytes)
+
+                # Mismatched SHA-256 -> fail closed and delete
+                info_mismatch = QuoteUpdateInfo(
+                    version="2.6.0",
+                    tag_name="quote-studio-v2.6.0",
+                    name="2.6.0",
+                    published_at="",
+                    is_prerelease=False,
+                    release_notes="",
+                    html_url="",
+                    asset_name="mismatch.zip",
+                    asset_size=len(payload_bytes),
+                    sha256="0" * 64,
+                    download_url=f"{base}/good.zip",
+                    github_download_url="",
+                    sha256_url="",
+                    source_used="relay",
+                    platform="macos-arm64",
+                )
+                with self.assertRaises(UpdateVerificationError):
+                    download_and_verify_update(info_mismatch, dest_dir, source="relay")
+                self.assertFalse((dest_dir / "mismatch.zip").exists())
+
+                # Missing SHA-256 -> fail closed and delete
+                info_missing_sha = QuoteUpdateInfo(
+                    version="2.6.0",
+                    tag_name="quote-studio-v2.6.0",
+                    name="2.6.0",
+                    published_at="",
+                    is_prerelease=False,
+                    release_notes="",
+                    html_url="",
+                    asset_name="nosha.zip",
+                    asset_size=len(payload_bytes),
+                    sha256="",
+                    download_url=f"{base}/good.zip",
+                    github_download_url="",
+                    sha256_url="",
+                    source_used="relay",
+                    platform="macos-arm64",
+                )
+                with self.assertRaises(UpdateVerificationError):
+                    download_and_verify_update(info_missing_sha, dest_dir, source="relay")
+                self.assertFalse((dest_dir / "nosha.zip").exists())
+
+                # Malformed remote .sha256 -> fail closed and delete
+                info_bad_sha = QuoteUpdateInfo(
+                    version="2.6.0",
+                    tag_name="quote-studio-v2.6.0",
+                    name="2.6.0",
+                    published_at="",
+                    is_prerelease=False,
+                    release_notes="",
+                    html_url="",
+                    asset_name="badsha.zip",
+                    asset_size=len(payload_bytes),
+                    sha256="",
+                    download_url=f"{base}/good.zip",
+                    github_download_url="",
+                    sha256_url=f"{base}/bad.zip.sha256",
+                    source_used="relay",
+                    platform="macos-arm64",
+                )
+                with self.assertRaises(UpdateVerificationError):
+                    download_and_verify_update(info_bad_sha, dest_dir, source="relay")
+                self.assertFalse((dest_dir / "badsha.zip").exists())
+
+                # No lingering temp .part files
+                leftover = list(dest_dir.glob(".mfg_quote_dl_*"))
+                self.assertEqual(leftover, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_zip_slip_and_symlink_escape_rejected(self) -> None:
+        import stat
+        import zipfile
+        from mfg_quote.updater import UpdateVerificationError, validate_zip_no_traversal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            for idx, bad_name in enumerate(("../evil.txt", "/etc/passwd", "C:\\Windows\\bad.dll")):
+                zp = root / f"bad_{idx}.zip"
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr(bad_name, b"boom")
+                with self.assertRaises(UpdateVerificationError):
+                    validate_zip_no_traversal(zp)
+
+            # Escaping symlink
+            sym_bad = root / "sym_bad.zip"
+            with zipfile.ZipFile(sym_bad, "w") as zf:
+                zi = zipfile.ZipInfo("app/Contents/bad_link")
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, "../../../etc/passwd")
+            with self.assertRaises(UpdateVerificationError):
+                validate_zip_no_traversal(sym_bad)
+
+            # Valid internal symlink (macOS framework layout)
+            sym_ok = root / "sym_ok.zip"
+            with zipfile.ZipFile(sym_ok, "w") as zf:
+                zf.writestr("App.app/Contents/Frameworks/Python.framework/Versions/A/Python", b"bin")
+                zi = zipfile.ZipInfo("App.app/Contents/Frameworks/Python.framework/Versions/Current")
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, "A")
+            validate_zip_no_traversal(sym_ok)
+
+    def test_macos_bundle_update_script_dry_run_on_temp_app(self) -> None:
+        import plistlib
+        import zipfile
+        from mfg_quote.updater import prepare_and_launch_macos_update
+
+        if sys.platform != "darwin":
+            self.skipTest("macOS ditto/plutil dry-run test runs on darwin only")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_app = root / "MfgQuoteStudio.app"
+            (target_app / "Contents" / "Resources").mkdir(parents=True)
+            (target_app / "Contents" / "Info.plist").write_bytes(
+                plistlib.dumps({"CFBundleIdentifier": "com.test.mfgquote", "CFBundleShortVersionString": "2.5.0"})
+            )
+            (target_app / "Contents" / "Resources" / "ver.txt").write_text("2.5.0", encoding="utf-8")
+
+            new_plist_bytes = plistlib.dumps(
+                {"CFBundleIdentifier": "com.test.mfgquote", "CFBundleShortVersionString": "2.6.0"}
+            )
+            zip_path = root / "MfgQuoteStudio-2.6.0-macos-arm64.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("MfgQuoteStudio.app/Contents/Info.plist", new_plist_bytes)
+                zf.writestr("MfgQuoteStudio.app/Contents/Resources/ver.txt", "2.6.0")
+
+            stage_dir = root / "stage"
+            script_path = prepare_and_launch_macos_update(
+                zip_path,
+                target_app_bundle=target_app,
+                host_pid=999999,
+                stage_dir=stage_dir,
+                launch=False,
+            )
+            raw_bytes = script_path.read_bytes()
+            self.assertNotIn(b"\r", raw_bytes)
+            self.assertEqual(script_path.stat().st_mode & 0o777, 0o700)
+            script_text = raw_bytes.decode("utf-8")
+            self.assertIn("/usr/bin/open", script_text)
+            self.assertIn("lsregister", script_text)
+            self.assertIn('"$LSREGISTER" -f "$TARGET_APP"', script_text)
+
+            # Execute syntax check and dry-run with /usr/bin/open replaced by true
+            syntax = subprocess.run(["/bin/bash", "-n", str(script_path)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+            dry_script = root / "dry_run_update.sh"
+            dry_script.write_text(
+                script_text.replace('/usr/bin/open "$TARGET_APP"', 'log "DRY_RUN_OPEN $TARGET_APP"'),
+                encoding="utf-8",
+                newline="\n",
+            )
+            run_res = subprocess.run(["/bin/bash", str(dry_script)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(run_res.returncode, 0, msg=run_res.stderr)
+            self.assertEqual((target_app / "Contents" / "Resources" / "ver.txt").read_text(encoding="utf-8"), "2.6.0")
+            self.assertFalse(stage_dir.exists())
+
+    def test_windows_ps1_generation_preserves_config_and_db(self) -> None:
+        import zipfile
+        from mfg_quote.updater import prepare_and_launch_windows_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zip_path = root / "MfgQuoteStudio-2.6.0-win64.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("MfgQuoteStudio/MfgQuoteStudio.exe", b"exe")
+                zf.writestr("MfgQuoteStudio/_internal/python312.dll", b"dll")
+                zf.writestr("MfgQuoteStudio/config/shop_rates.json", b"{}")
+
+            stage_dir = root / "win_stage"
+            ps1_path = prepare_and_launch_windows_update(
+                zip_path,
+                target_app_dir=Path(r"C:\Apps\MfgQuote's Studio"),
+                host_pid=12345,
+                stage_dir=stage_dir,
+                launch=False,
+            )
+            data = ps1_path.read_bytes()
+            self.assertTrue(data.startswith(b"\xef\xbb\xbf"), msg="Missing UTF-8 BOM")
+            body = data[3:]
+            self.assertNotIn(b"\n", body.replace(b"\r\n", b""), msg="Bare LF found in generated .ps1")
+            text = body.decode("utf-8")
+            self.assertIn("'/XD', 'config'", text)
+            self.assertIn("'mfg_quote.db*'", text)
+            self.assertIn("'/MIR'", text)
+            self.assertIn("MfgQuote''s Studio", text)
+            self.assertIn("Seeded missing default config", text)
+            self.assertIn("MfgQuoteStudio.exe", text)
+
+    def test_ui_prefs_update_fields_backward_compat(self) -> None:
+        from mfg_quote.gui.ui_prefs import UiPrefs, load_ui_prefs, save_ui_prefs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            # Legacy JSON without update fields
+            (cfg / "ui_settings.json").write_text(
+                json.dumps({"theme": "dark_cad", "show_kpi_strip": False}),
+                encoding="utf-8",
+            )
+            prefs = load_ui_prefs(cfg)
+            self.assertEqual(prefs.update_source, "auto")
+            self.assertEqual(prefs.update_relay_url, "https://sw.oaktechz.com")
+            self.assertTrue(prefs.auto_check_updates)
+            self.assertFalse(prefs.include_prereleases)
+            self.assertEqual(prefs.ignored_update_version, "")
+
+            # Save updated fields and reload
+            updated = UiPrefs(
+                theme="dark_cad",
+                update_source="github",
+                update_relay_url="https://custom.relay.example/",
+                auto_check_updates=False,
+                include_prereleases=True,
+                ignored_update_version="2.6.0-rc.1",
+            )
+            save_ui_prefs(updated, cfg)
+            reloaded = load_ui_prefs(cfg)
+            self.assertEqual(reloaded.update_source, "github")
+            self.assertEqual(reloaded.update_relay_url, "https://custom.relay.example")
+            self.assertFalse(reloaded.auto_check_updates)
+            self.assertTrue(reloaded.include_prereleases)
+            self.assertEqual(reloaded.ignored_update_version, "2.6.0-rc.1")
+
+    def test_main_window_help_menu_and_auto_check_guards(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from mfg_quote.gui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        with tempfile.TemporaryDirectory() as cfg_tmp:
+            win = MainWindow(config_dir=Path(cfg_tmp), auto_load_default=False, embedded=False)
+            try:
+                help_actions = []
+                for act in win.menuBar().actions():
+                    menu = act.menu()
+                    if menu and "帮助" in act.text():
+                        help_actions = menu.actions()
+                        break
+                self.assertIn(win.act_check_updates, help_actions)
+                self.assertFalse(win.btn_update_notice.isVisible())
+                self.assertFalse(win._auto_update_timer.isActive())
+                self.assertFalse(win._should_auto_check_updates())
+            finally:
+                win.close()
+
+            emb_win = MainWindow(config_dir=Path(cfg_tmp), auto_load_default=False, embedded=True)
+            try:
+                emb_help_actions = []
+                for act in emb_win.menuBar().actions():
+                    menu = act.menu()
+                    if menu and "帮助" in act.text():
+                        emb_help_actions = menu.actions()
+                        break
+                self.assertNotIn(emb_win.act_check_updates, emb_help_actions)
+                self.assertFalse(emb_win._auto_update_timer.isActive())
+                self.assertFalse(emb_win._should_auto_check_updates())
+            finally:
+                emb_win.close()
+
+    def test_retire_update_worker_retains_on_wait_timeout(self) -> None:
+        import threading
+        from PySide6.QtCore import QThread, Signal
+        from PySide6.QtWidgets import QApplication
+        from mfg_quote.gui.update_dialog import _RETAINED_WORKERS, retire_update_worker
+
+        app = QApplication.instance() or QApplication([])
+        gate = threading.Event()
+        received: list[str] = []
+
+        class SlowWorker(QThread):
+            payload = Signal(str)
+
+            def run(self) -> None:
+                gate.wait(5.0)
+                self.payload.emit("late")
+
+        worker = SlowWorker(None)
+        worker.payload.connect(received.append)
+        worker.start()
+        try:
+            self.assertIsNone(worker.parent())
+            # Force timeout while still running: must retain instead of destroying
+            retire_update_worker(
+                worker,
+                wait_ms=10,
+                disconnect_signals=(worker.payload,),
+            )
+            self.assertIn(worker, _RETAINED_WORKERS)
+        finally:
+            gate.set()
+            worker.wait(5000)
+
+        app.processEvents()
+        self.assertNotIn(worker, _RETAINED_WORKERS)
+        self.assertEqual(received, [])
 
 
 if __name__ == "__main__":

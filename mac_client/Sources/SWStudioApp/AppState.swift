@@ -62,6 +62,10 @@ final class AppState: ObservableObject {
 
     @Published var showRemoteSheet: Bool = false
     @Published var showSettingsSheet: Bool = false
+    @Published var showUpdateSheet: Bool = false
+    @Published var updateCheckResult: UpdateCheckResponse?
+    @Published var updateStatus: UpdateStatusResponse?
+    @Published var isCheckingUpdates: Bool = false
     @Published var bannerMessage: String?
     @Published var bannerIsError: Bool = false
 
@@ -78,6 +82,9 @@ final class AppState: ObservableObject {
     private var pollingTasks: [String: Task<Void, Never>] = [:]
     private var cloudLoginPollTask: Task<Void, Never>?
     private var cloudLoginAttemptID: UUID?
+    private var updatePollTask: Task<Void, Never>?
+    private var updatePollToken: UUID?
+    private var startupUpdateCheckTask: Task<Void, Never>?
     private var hasStarted = false
     private var bannerDismissTask: Task<Void, Never>?
 
@@ -100,6 +107,18 @@ final class AppState: ObservableObject {
 
     var isCloudLoggedIn: Bool {
         cloudStatus?.loggedIn == true
+    }
+
+    var hasAvailableUpdate: Bool {
+        updateCheckResult?.hasUpdate == true && !(updateCheckResult?.ignored == true)
+    }
+
+    func updateSourceLabel(_ source: String) -> String {
+        switch source.lowercased() {
+        case "relay": return "Con01 加速源"
+        case "github": return "GitHub Releases"
+        default: return source
+        }
     }
 
     var isCloudMode: Bool {
@@ -202,6 +221,17 @@ final class AppState: ObservableObject {
             let loadedConfig = try await newClient.getConfig()
             self.config = loadedConfig
 
+            startupUpdateCheckTask?.cancel()
+            startupUpdateCheckTask = nil
+            if loadedConfig.autoCheckUpdates {
+                startupUpdateCheckTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    await self.checkForUpdates(manual: false)
+                    self.startupUpdateCheckTask = nil
+                }
+            }
+
             await refreshCloudStatus()
             let hasDirectURL = !loadedConfig.swRemoteUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if isCloudLoggedIn {
@@ -233,6 +263,11 @@ final class AppState: ObservableObject {
 
     func shutdown() {
         bannerDismissTask?.cancel()
+        startupUpdateCheckTask?.cancel()
+        startupUpdateCheckTask = nil
+        updatePollToken = nil
+        updatePollTask?.cancel()
+        updatePollTask = nil
         cancelCloudLogin()
         for (_, task) in pollingTasks {
             task.cancel()
@@ -604,6 +639,193 @@ final class AppState: ObservableObject {
             return url
         }
         return nil
+    }
+
+    // MARK: - Auto Update
+
+    func checkForUpdates(manual: Bool = false) async {
+        guard let client else {
+            if manual {
+                showBanner("本地桥接服务尚未就绪", isError: true)
+            }
+            return
+        }
+        if isCheckingUpdates {
+            return
+        }
+        isCheckingUpdates = true
+        defer { isCheckingUpdates = false }
+
+        do {
+            let result = try await client.checkUpdates(ignoreSkipped: manual)
+            updateCheckResult = result
+
+            if let existing = updateStatus,
+               existing.status.lowercased() == "ready",
+               let latestVer = nonEmpty(result.latest?.version),
+               !existing.targetVersion.isEmpty,
+               existing.targetVersion != latestVer {
+                updateStatus = nil
+            }
+
+            if manual {
+                if !result.ok {
+                    showBanner(result.message.isEmpty ? "检查更新失败" : result.message, isError: true)
+                } else if result.hasUpdate && !result.ignored, let latest = result.latest {
+                    showBanner("发现新版本 \(displayVersion(latest.version))", isError: false)
+                } else {
+                    showBanner(result.message.isEmpty ? "当前已是最新版本" : result.message, isError: false)
+                }
+            }
+        } catch {
+            if manual {
+                showBanner("检查更新失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func startUpdateDownload() async {
+        guard let client else {
+            showBanner("本地桥接服务尚未就绪", isError: true)
+            return
+        }
+        updatePollTask?.cancel()
+        updatePollTask = nil
+        let token = UUID()
+        updatePollToken = token
+
+        do {
+            let initial = try await client.startUpdateDownload()
+            guard updatePollToken == token else { return }
+            updateStatus = initial
+            if initial.isTerminal {
+                updatePollToken = nil
+                return
+            }
+            updatePollTask = Task { [weak self] in
+                let maxConsecutiveErrors = 6
+                var consecutiveErrors = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.updatePollToken == token,
+                          let activeClient = self.client else {
+                        break
+                    }
+                    do {
+                        let status = try await activeClient.updateStatus()
+                        consecutiveErrors = 0
+                        guard !Task.isCancelled, self.updatePollToken == token else { break }
+                        self.updateStatus = status
+                        if status.isTerminal {
+                            if status.status.lowercased() == "error" {
+                                let detail = status.error.isEmpty ? "更新包下载或校验失败" : status.error
+                                self.showBanner(detail, isError: true)
+                            } else if status.status.lowercased() == "ready" {
+                                self.showBanner("更新包已下载并校验完成", isError: false)
+                            }
+                            break
+                        }
+                    } catch {
+                        guard !Task.isCancelled, self.updatePollToken == token else { break }
+                        consecutiveErrors += 1
+                        if consecutiveErrors >= maxConsecutiveErrors {
+                            self.showBanner("获取更新进度失败：\(error.localizedDescription)", isError: true)
+                            break
+                        }
+                    }
+                }
+                if let self, self.updatePollToken == token {
+                    self.updatePollTask = nil
+                    self.updatePollToken = nil
+                }
+            }
+        } catch {
+            guard updatePollToken == token else { return }
+            updatePollToken = nil
+            showBanner("启动更新下载失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func cancelUpdateDownload() async {
+        updatePollToken = nil
+        updatePollTask?.cancel()
+        updatePollTask = nil
+        guard let client else { return }
+        do {
+            let status = try await client.cancelUpdateDownload()
+            updateStatus = status
+        } catch {
+            showBanner("取消下载失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func ignoreLatestUpdate() async {
+        guard let latestVersion = nonEmpty(updateCheckResult?.latest?.version) else {
+            return
+        }
+        var updated = config
+        updated.ignoredUpdateVersion = latestVersion
+        if await saveConfig(updated) {
+            if let existing = updateCheckResult {
+                updateCheckResult = UpdateCheckResponse(
+                    ok: existing.ok,
+                    hasUpdate: existing.hasUpdate,
+                    ignored: true,
+                    currentVersion: existing.currentVersion,
+                    sourceUsed: existing.sourceUsed,
+                    fallbackUsed: existing.fallbackUsed,
+                    message: existing.message,
+                    latest: existing.latest
+                )
+            }
+            showBanner("已忽略版本 \(displayVersion(latestVersion))", isError: false)
+        }
+    }
+
+    func applyDownloadedUpdate() async {
+        guard let client else {
+            showBanner("本地桥接服务尚未就绪", isError: true)
+            return
+        }
+        let hostPid = Int(ProcessInfo.processInfo.processIdentifier)
+        let bundlePath = Bundle.main.bundlePath
+        let appBundlePath = bundlePath.hasSuffix(".app") ? bundlePath : ""
+        do {
+            let resp = try await client.applyUpdate(
+                hostPid: hostPid,
+                appBundlePath: appBundlePath,
+                hostExePath: ""
+            )
+            if resp.shouldQuit {
+                shutdown()
+                NSApp.terminate(nil)
+                return
+            }
+            if resp.mode == "manual" {
+                let msg: String
+                if !resp.stagedFile.isEmpty {
+                    msg = "已校验更新包已暂存至：\(resp.stagedFile)"
+                } else {
+                    msg = resp.message.isEmpty ? "请手动打开已校验的更新包完成安装。" : resp.message
+                }
+                showBanner(msg, isError: false, autoDismiss: false)
+            } else if !resp.message.isEmpty {
+                showBanner(resp.message, isError: false)
+            }
+        } catch {
+            showBanner("安装更新失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func displayVersion(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return trimmed
+        }
+        return "v\(trimmed)"
     }
 
     // MARK: - Task Actions

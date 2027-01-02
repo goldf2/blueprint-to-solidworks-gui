@@ -28,6 +28,9 @@
   - `CASDOOR_CLIENT_ID=1e2b09d2864bbd3b0f07`
   - `CASDOOR_CLIENT_SECRET=<从 Casdoor 管理页复制>`
   - `RELAY_ALLOW_DEV_LOGIN=false`
+  - `RELAY_GITHUB_REPO=goldf2/blueprint-to-solidworks-gui`
+  - `RELAY_GITHUB_TOKEN=<可选，用于提高 GitHub Releases API 速率限制，切勿写入日志或仓库>`
+  - `RELAY_UPDATE_CACHE_TTL_SEC=300`（范围 30..3600 秒）
 
 ## 3. 健康检查
 
@@ -39,7 +42,15 @@ curl -fsS https://sw.oaktechz.com/healthz
 
 期望返回包含 `"ok": true`、`"service": "sw-relay"`、`"casdoor_configured": true` 的 JSON。
 
-## 4. 安全说明
+## 4. 自动更新 feed 与代理接口（公开只读）
+
+- `GET /updates/v1/latest?app=sw-studio&platform=macos-arm64&include_prerelease=0`
+  - 支持应用：`sw-studio`（平台 `macos-arm64`、`win64`、`sw-server-win64`）、`quote-studio`（平台 `macos-arm64`、`win64`）。
+  - 基于 TTL 缓存查询 GitHub Releases，校验对应 `.sha256` 文件为 64 位小写十六进制，上游短暂故障时回退到过期缓存。
+- `GET /updates/v1/download?app=sw-studio&platform=macos-arm64&tag=sw-studio-v1.3.3-rc.4`
+  - 仅代理已通过缓存校验的 GitHub Release 资产 URL（含重定向主机白名单校验，防止 SSRF），上限 512 MB。
+
+## 5. 安全说明
 
 - 生产环境务必保持 `RELAY_ALLOW_DEV_LOGIN=false`。
 - `/auth/v1/dev-login` 即使启用也仅接受真实回环地址（`127.0.0.1` / `::1`）。

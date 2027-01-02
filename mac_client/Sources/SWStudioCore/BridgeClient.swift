@@ -161,6 +161,64 @@ public final class BridgeClient: Sendable {
         )
     }
 
+    public func checkUpdates(
+        source: String? = nil,
+        includePrereleases: Bool? = nil,
+        ignoreSkipped: Bool = false
+    ) async throws -> UpdateCheckResponse {
+        try await send(
+            path: "/local/updates/check",
+            method: "POST",
+            body: UpdateCheckRequest(
+                source: source,
+                includePrereleases: includePrereleases,
+                ignoreSkipped: ignoreSkipped
+            ),
+            timeoutOverride: 25
+        )
+    }
+
+    public func startUpdateDownload() async throws -> UpdateStatusResponse {
+        try await send(
+            path: "/local/updates/download",
+            method: "POST",
+            timeoutOverride: 20
+        )
+    }
+
+    public func updateStatus() async throws -> UpdateStatusResponse {
+        try await send(
+            path: "/local/updates/status",
+            method: "GET",
+            timeoutOverride: 15
+        )
+    }
+
+    public func cancelUpdateDownload() async throws -> UpdateStatusResponse {
+        try await send(
+            path: "/local/updates/cancel",
+            method: "POST",
+            timeoutOverride: 15
+        )
+    }
+
+    public func applyUpdate(
+        hostPid: Int,
+        appBundlePath: String = "",
+        hostExePath: String = ""
+    ) async throws -> UpdateApplyResponse {
+        try await send(
+            path: "/local/updates/apply",
+            method: "POST",
+            body: UpdateApplyRequest(
+                hostPid: hostPid,
+                appBundlePath: appBundlePath,
+                hostExePath: hostExePath
+            ),
+            timeoutOverride: 30
+        )
+    }
+
     public func scanWorkspace(paths: [String], recursive: Bool = true) async throws -> [TaskItem] {
         let resp: WorkspaceScanResponse = try await send(
             path: "/local/workspace/scan",

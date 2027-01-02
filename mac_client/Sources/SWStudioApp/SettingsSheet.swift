@@ -82,6 +82,24 @@ struct SettingsSheet: View {
                         step: 60
                     )
                 }
+
+                Section("软件更新") {
+                    Picker("更新源", selection: $draft.updateSource) {
+                        Text("自动（Con01 优先，失败回退 GitHub）").tag("auto")
+                        Text("仅 Con01 更新源").tag("relay")
+                        Text("仅 GitHub Releases").tag("github")
+                    }
+                    Toggle("启动时自动检查更新", isOn: $draft.autoCheckUpdates)
+                    Toggle("包含预发布版本", isOn: $draft.includePrereleases)
+                    Button("立即检查更新") {
+                        dismiss()
+                        DispatchQueue.main.async {
+                            appState.showUpdateSheet = true
+                            Task { await appState.checkForUpdates(manual: true) }
+                        }
+                    }
+                    .disabled(appState.isCheckingUpdates)
+                }
             }
             .formStyle(.grouped)
 
@@ -112,7 +130,7 @@ struct SettingsSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 560, height: 610)
+        .frame(width: 560, height: 680)
         .onAppear {
             draft = appState.config
             let modelLower = draft.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

@@ -5,6 +5,7 @@ import {
   cloudNodeDisplayName,
   DEFAULT_BRIDGE_CONFIG,
   formatCloudShareStatus,
+  formatUpdateSourceLabel,
   isTerminalJobStatus,
   resolveTaskStatusMeta,
   resolveTopNodePill,
@@ -295,5 +296,19 @@ describe("studio bridge contract", () => {
       label: "远程 SW 未连通",
       sharing: false,
     });
+  });
+
+  it("includes update config defaults and formats update source labels", () => {
+    expect(DEFAULT_BRIDGE_CONFIG.update_source).toBe("auto");
+    expect(DEFAULT_BRIDGE_CONFIG.auto_check_updates).toBe(true);
+    expect(DEFAULT_BRIDGE_CONFIG.include_prereleases).toBe(false);
+    expect(DEFAULT_BRIDGE_CONFIG.ignored_update_version).toBe("");
+
+    expect(formatUpdateSourceLabel("relay")).toBe("Con01 加速源");
+    expect(formatUpdateSourceLabel("RELAY")).toBe("Con01 加速源");
+    expect(formatUpdateSourceLabel("github")).toBe("GitHub Releases");
+    expect(formatUpdateSourceLabel(" GitHub ")).toBe("GitHub Releases");
+    expect(formatUpdateSourceLabel("custom")).toBe("custom");
+    expect(formatUpdateSourceLabel("")).toBe("未知来源");
   });
 });

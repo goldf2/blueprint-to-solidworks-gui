@@ -51,6 +51,14 @@ from bp2sw.sw_remote import (
     parse_pairing_payload,
     validate_remote_url,
 )
+from bp2sw.studio_updater import (
+    StudioUpdateInfo,
+    VALID_UPDATE_SOURCES,
+    check_studio_updates,
+    download_and_verify_update,
+    prepare_and_launch_macos_app_update,
+    prepare_and_launch_windows_installer_update,
+)
 from bp2sw.version import APP_VERSION
 from sw_server.relay_worker import (
     CloudRelayClient,
@@ -158,6 +166,8 @@ _BOOL_CONFIG_FIELDS: Tuple[str, ...] = (
     "sw_headless_mode",
     "sw_close_on_exit",
     "cloud_share_local_sw",
+    "auto_check_updates",
+    "include_prereleases",
 )
 
 _STR_CONFIG_FIELDS: Tuple[str, ...] = (
@@ -179,6 +189,8 @@ _STR_CONFIG_FIELDS: Tuple[str, ...] = (
     "openai_base_url",
     "agy_cli_path",
     "codex_cli_path",
+    "update_source",
+    "ignored_update_version",
 )
 
 
@@ -504,6 +516,10 @@ class StudioConfig:
     agy_cli_path: str = ""
     codex_cli_path: str = ""
     auto_qa_after_sw: bool = False
+    update_source: str = "auto"
+    auto_check_updates: bool = True
+    include_prereleases: bool = False
+    ignored_update_version: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -574,6 +590,11 @@ class StudioConfig:
 
         if data["model"]:
             data["model"] = normalize_model_setting(data["model"])
+
+        if data["update_source"] not in VALID_UPDATE_SOURCES:
+            raise ValueError(
+                f"不支持的 update_source: {data['update_source']!r}（可选: {VALID_UPDATE_SOURCES}）"
+            )
 
         return StudioConfig(**data)
 
@@ -864,6 +885,10 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, self._owner.cloud_list_nodes())
                 return
 
+            if path == "/local/updates/status":
+                self._send_json(200, self._owner.get_update_status())
+                return
+
             if path == "/local/file":
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 raw_paths = qs.get("path")
@@ -999,6 +1024,34 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, self._owner.cloud_set_share(body))
                     return
 
+                if path == "/local/updates/check":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.check_updates(body))
+                    return
+
+                if path == "/local/updates/download":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(202, self._owner.start_update_download(body))
+                    return
+
+                if path == "/local/updates/cancel":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.cancel_update_download())
+                    return
+
+                if path == "/local/updates/apply":
+                    body = self._read_json_body(optional=True)
+                    if body is None:
+                        return
+                    self._send_json(200, self._owner.apply_staged_update(body))
+                    return
+
                 if path == "/local/workspace/scan":
                     body = self._read_json_body()
                     if body is None:
@@ -1055,6 +1108,8 @@ def _make_handler_class() -> type[BaseHTTPRequestHandler]:
                     return
 
                 self._send_error_json(404, "接口不存在")
+            except _BridgeHttpError as exc:
+                self._send_error_json(exc.status_code, exc.message)
             except FileNotFoundError as exc:
                 self._send_error_json(404, str(exc))
             except ValueError as exc:
@@ -1107,6 +1162,21 @@ class StudioBridgeServer:
         self._http_thread: Optional[threading.Thread] = None
         self._share_worker: Optional[OutboundRelayWorker] = None
         self._running: bool = False
+        self._latest_update: Optional[StudioUpdateInfo] = None
+        self._update_cancel_event: Optional[threading.Event] = None
+        self._update_thread: Optional[threading.Thread] = None
+        self._update_stage_dir: Optional[Path] = None
+        self._update_status: Dict[str, Any] = {
+            "status": "idle",
+            "progress_pct": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "stage": "",
+            "error": "",
+            "target_version": "",
+            "can_auto_apply": False,
+            "staged_file": "",
+        }
 
     def start_in_background(self) -> Tuple[str, int, str]:
         with self._lock:
@@ -1143,11 +1213,16 @@ class StudioBridgeServer:
             self._httpd = None
             self._http_thread = None
             self._share_worker = None
+            update_cancel = self._update_cancel_event
+            update_thread = self._update_thread
             jobs = list(self._jobs.values())
             for job in jobs:
                 job.cancel_event.set()
                 if job.status == "queued":
                     job.status = "cancelled"
+
+        if update_cancel is not None:
+            update_cancel.set()
 
         if share_worker is not None:
             try:
@@ -1170,10 +1245,292 @@ class StudioBridgeServer:
         for job in jobs:
             if job.thread is not None and job.thread.is_alive():
                 job.thread.join(timeout=max(0.2, float(timeout) / max(1, len(jobs))))
+        if update_thread is not None and update_thread.is_alive():
+            update_thread.join(timeout=max(0.2, float(timeout)))
 
     def _get_config(self) -> StudioConfig:
         with self._lock:
             return dataclasses.replace(self._config)
+
+    def get_update_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._update_status)
+
+    @staticmethod
+    def _detect_macos_app_bundle(explicit_path: str = "") -> Optional[Path]:
+        raw = str(explicit_path or "").strip()
+        if raw:
+            cand = Path(raw)
+            if cand.is_dir() and cand.suffix == ".app":
+                return cand.resolve()
+            return None
+        try:
+            exe = Path(sys.executable).resolve()
+        except OSError:
+            return None
+        for parent in exe.parents:
+            if parent.suffix == ".app" and (parent / "Contents" / "Info.plist").is_file():
+                return parent
+        return None
+
+    def _compute_can_auto_apply(self, staged_file: str, app_bundle_path: str = "") -> bool:
+        if not staged_file or not os.path.isfile(staged_file):
+            return False
+        if sys.platform == "darwin":
+            bundle = self._detect_macos_app_bundle(app_bundle_path)
+            return bool(bundle is not None and os.access(str(bundle.parent), os.W_OK))
+        if sys.platform == "win32":
+            return staged_file.lower().endswith(".exe")
+        return False
+
+    def check_updates(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = body if isinstance(body, dict) else {}
+        cfg = self._get_config()
+        raw_source = payload.get("source", cfg.update_source)
+        if not isinstance(raw_source, str) or raw_source.strip().lower() not in VALID_UPDATE_SOURCES:
+            raise ValueError(
+                f"不支持的 update_source: {raw_source!r}（可选: {VALID_UPDATE_SOURCES}）"
+            )
+        source = raw_source.strip().lower()
+        if "include_prereleases" in payload:
+            raw_pre = payload["include_prereleases"]
+            if not isinstance(raw_pre, bool):
+                raise ValueError("include_prereleases 必须是布尔值")
+            include_pre = raw_pre
+        else:
+            include_pre = bool(cfg.include_prereleases)
+        ignore_skipped = bool(payload.get("ignore_skipped", False))
+
+        res = check_studio_updates(
+            APP_VERSION,
+            source=source,
+            relay_url=cfg.cloud_relay_url or DEFAULT_RELAY_URL,
+            include_prereleases=include_pre,
+        )
+        latest_dict = res.get("latest")
+        latest_version = ""
+        if isinstance(latest_dict, dict):
+            latest_version = str(latest_dict.get("version") or "").strip()
+            with self._lock:
+                self._latest_update = StudioUpdateInfo.from_dict(latest_dict)
+        else:
+            with self._lock:
+                self._latest_update = None
+        has_update = bool(res.get("has_update", False))
+        ignored = bool(
+            not ignore_skipped
+            and has_update
+            and latest_version
+            and cfg.ignored_update_version
+            and latest_version == cfg.ignored_update_version.strip()
+        )
+        return {
+            "ok": bool(res.get("ok", False)),
+            "has_update": has_update,
+            "ignored": ignored,
+            "current_version": str(res.get("current_version") or APP_VERSION),
+            "source_used": str(res.get("source_used") or source),
+            "fallback_used": bool(res.get("fallback_used", False)),
+            "message": str(res.get("message") or ""),
+            "latest": latest_dict,
+        }
+
+    def start_update_download(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = body if isinstance(body, dict) else {}
+        cfg = self._get_config()
+        raw_source = payload.get("source", cfg.update_source)
+        if not isinstance(raw_source, str) or raw_source.strip().lower() not in VALID_UPDATE_SOURCES:
+            raise ValueError(
+                f"不支持的 update_source: {raw_source!r}（可选: {VALID_UPDATE_SOURCES}）"
+            )
+        source = raw_source.strip().lower()
+
+        with self._lock:
+            cur_status = str(self._update_status.get("status") or "")
+            if cur_status in ("downloading", "verifying"):
+                raise _BridgeHttpError(409, "已有更新包正在下载或校验中")
+            if cur_status == "applying":
+                raise _BridgeHttpError(409, "更新安装脚本正在启动，请勿重复提交")
+            info = self._latest_update
+            if info is None:
+                raise ValueError("尚未检测到可用更新，请先调用 /local/updates/check")
+            prev_stage = self._update_stage_dir
+            prev_thread = self._update_thread
+            stage_dir = Path(tempfile.mkdtemp(prefix="sw_studio_dl_"))
+            cancel_event = threading.Event()
+            self._update_cancel_event = cancel_event
+            self._update_stage_dir = stage_dir
+            self._update_status = {
+                "status": "downloading",
+                "progress_pct": 0.0,
+                "downloaded_bytes": 0,
+                "total_bytes": int(info.asset_size or 0),
+                "stage": "downloading",
+                "error": "",
+                "target_version": info.version,
+                "can_auto_apply": False,
+                "staged_file": "",
+            }
+
+        if (
+            prev_stage is not None
+            and prev_stage != stage_dir
+            and (prev_thread is None or not prev_thread.is_alive())
+            and prev_stage.exists()
+        ):
+            shutil.rmtree(prev_stage, ignore_errors=True)
+
+        def _progress_cb(downloaded: int, total: int, stage: str) -> None:
+            pct = (float(downloaded) / float(total) * 100.0) if total > 0 else 0.0
+            pct = max(0.0, min(100.0, round(pct, 1)))
+            with self._lock:
+                if cancel_event.is_set() or self._update_cancel_event is not cancel_event:
+                    return
+                self._update_status["status"] = stage if stage in ("downloading", "verifying") else "downloading"
+                self._update_status["stage"] = stage
+                self._update_status["downloaded_bytes"] = int(downloaded)
+                self._update_status["total_bytes"] = int(total)
+                self._update_status["progress_pct"] = pct
+
+        def _worker() -> None:
+            try:
+                try:
+                    staged_path = download_and_verify_update(
+                        info,
+                        stage_dir,
+                        source=source,
+                        progress_cb=_progress_cb,
+                        cancel_event=cancel_event,
+                    )
+                except Exception as exc:
+                    with self._lock:
+                        if self._update_cancel_event is not cancel_event:
+                            return
+                        if cancel_event.is_set():
+                            self._update_status["status"] = "cancelled"
+                            self._update_status["error"] = "下载已取消"
+                        else:
+                            self._update_status["status"] = "error"
+                            self._update_status["error"] = str(exc)
+                        self._update_status["stage"] = ""
+                        self._update_status["can_auto_apply"] = False
+                        self._update_status["staged_file"] = ""
+                else:
+                    can_auto = self._compute_can_auto_apply(str(staged_path))
+                    with self._lock:
+                        if cancel_event.is_set() or self._update_cancel_event is not cancel_event:
+                            return
+                        self._update_status["status"] = "ready"
+                        self._update_status["stage"] = "ready"
+                        self._update_status["progress_pct"] = 100.0
+                        self._update_status["error"] = ""
+                        self._update_status["staged_file"] = str(staged_path)
+                        self._update_status["can_auto_apply"] = can_auto
+            finally:
+                with self._lock:
+                    is_superseded = self._update_stage_dir is not stage_dir
+                if is_superseded and stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+
+        thread = threading.Thread(target=_worker, name="StudioBridge-UpdateDL", daemon=True)
+        with self._lock:
+            self._update_thread = thread
+        thread.start()
+        return self.get_update_status()
+
+    def cancel_update_download(self) -> Dict[str, Any]:
+        with self._lock:
+            ev = self._update_cancel_event
+            if ev is not None:
+                ev.set()
+            if self._update_status.get("status") in ("downloading", "verifying"):
+                self._update_status["status"] = "cancelled"
+                self._update_status["stage"] = ""
+                self._update_status["error"] = "下载已取消"
+            return dict(self._update_status)
+
+    def apply_staged_update(self, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = body if isinstance(body, dict) else {}
+        with self._lock:
+            status = str(self._update_status.get("status") or "")
+            if status == "applying":
+                raise _BridgeHttpError(409, "更新安装脚本正在启动，请勿重复提交")
+            staged_str = str(self._update_status.get("staged_file") or "")
+            stage_dir = self._update_stage_dir
+            if status != "ready" or not staged_str:
+                raise ValueError("尚未有已校验完成的更新包可供安装")
+            self._update_status["status"] = "applying"
+            self._update_status["stage"] = "applying"
+
+        def _restore_ready() -> None:
+            with self._lock:
+                if self._update_status.get("status") == "applying":
+                    self._update_status["status"] = "ready"
+                    self._update_status["stage"] = "ready"
+
+        try:
+            staged_path = Path(staged_str)
+            if not staged_path.is_file():
+                raise FileNotFoundError(f"已暂存更新包不存在: {staged_path}")
+
+            raw_host_pid = payload.get("host_pid", 0)
+            host_pid = _safe_int(raw_host_pid, 0)
+            app_bundle_path = str(payload.get("app_bundle_path") or "").strip()
+            host_exe_path = str(payload.get("host_exe_path") or "").strip()
+
+            if sys.platform == "darwin":
+                bundle = self._detect_macos_app_bundle(app_bundle_path)
+                if bundle is not None and os.access(str(bundle.parent), os.W_OK):
+                    prepare_and_launch_macos_app_update(
+                        staged_path,
+                        target_app_bundle=bundle,
+                        host_pid=host_pid if host_pid > 0 else os.getpid(),
+                        bridge_pid=os.getpid(),
+                        stage_dir=stage_dir,
+                        launch=True,
+                    )
+                    return {
+                        "ok": True,
+                        "should_quit": True,
+                        "mode": "macos_app",
+                        "message": "更新脚本已启动，应用将自动重启并完成替换。",
+                    }
+                _restore_ready()
+                return {
+                    "ok": True,
+                    "should_quit": False,
+                    "mode": "manual",
+                    "staged_file": str(staged_path),
+                    "message": "当前为开发/未打包运行或目录不可写，请手动打开已校验的更新包完成安装。",
+                }
+
+            if sys.platform == "win32" and staged_path.suffix.lower() == ".exe":
+                prepare_and_launch_windows_installer_update(
+                    staged_path,
+                    host_pid=host_pid if host_pid > 0 else os.getpid(),
+                    bridge_pid=os.getpid(),
+                    relaunch_exe=host_exe_path,
+                    stage_dir=stage_dir,
+                    launch=True,
+                )
+                return {
+                    "ok": True,
+                    "should_quit": True,
+                    "mode": "windows_installer",
+                    "message": "静默安装程序已启动，应用即将退出并自动更新。",
+                }
+
+            _restore_ready()
+            return {
+                "ok": True,
+                "should_quit": False,
+                "mode": "manual",
+                "staged_file": str(staged_path),
+                "message": "请手动运行已校验的更新包完成安装。",
+            }
+        except Exception:
+            _restore_ready()
+            raise
 
     def get_config_dict(self) -> Dict[str, Any]:
         return self._get_config().to_dict()

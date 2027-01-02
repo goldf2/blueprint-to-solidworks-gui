@@ -1,16 +1,29 @@
 import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { bridgeApi } from "../api";
-import { AI_ENGINE_OPTIONS, type AIEngine, type BridgeConfig, type OutputLayout } from "../types";
+import {
+  AI_ENGINE_OPTIONS,
+  type AIEngine,
+  type BridgeConfig,
+  type OutputLayout,
+  type UpdateSource,
+} from "../types";
 
 interface SettingsModalProps {
   open: boolean;
   config: BridgeConfig;
   onClose: () => void;
   onSaved: (config: BridgeConfig) => void;
+  onCheckUpdates: () => void;
 }
 
-export function SettingsModal({ open, config, onClose, onSaved }: SettingsModalProps) {
+export function SettingsModal({
+  open,
+  config,
+  onClose,
+  onSaved,
+  onCheckUpdates,
+}: SettingsModalProps) {
   const [draft, setDraft] = useState<BridgeConfig>(config);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -43,6 +56,9 @@ export function SettingsModal({ open, config, onClose, onSaved }: SettingsModalP
         agy_cli_path: draft.agy_cli_path.trim(),
         codex_cli_path: draft.codex_cli_path.trim(),
         auto_qa_after_sw: draft.auto_qa_after_sw,
+        update_source: draft.update_source,
+        auto_check_updates: draft.auto_check_updates,
+        include_prereleases: draft.include_prereleases,
       });
       onSaved(saved);
       onClose();
@@ -237,6 +253,57 @@ export function SettingsModal({ open, config, onClose, onSaved }: SettingsModalP
                 </label>
               </div>
             ) : null}
+          </div>
+
+          <div className="form-section">
+            <div className="section-label">软件更新</div>
+            <label className="field-label">
+              <span>更新源</span>
+              <select
+                className="text-input"
+                value={draft.update_source}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, update_source: e.target.value as UpdateSource }))
+                }
+              >
+                <option value="auto">自动（优先 Con01 加速源，失败回退 GitHub）</option>
+                <option value="relay">仅 Con01 加速源</option>
+                <option value="github">仅 GitHub Releases</option>
+              </select>
+            </label>
+
+            <div className="checkbox-grid">
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={draft.auto_check_updates}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, auto_check_updates: e.target.checked }))
+                  }
+                />
+                <span>启动时自动检查更新</span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={draft.include_prereleases}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, include_prereleases: e.target.checked }))
+                  }
+                />
+                <span>接收预发布版本 (Pre-release)</span>
+              </label>
+            </div>
+
+            <div className="inline-action-row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={onCheckUpdates}
+              >
+                立即检查更新
+              </button>
+            </div>
           </div>
 
           {error ? <div className="form-error">{error}</div> : null}

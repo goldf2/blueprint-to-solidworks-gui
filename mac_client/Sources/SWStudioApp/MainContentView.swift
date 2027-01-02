@@ -63,6 +63,11 @@ struct MainContentView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                if appState.hasAvailableUpdate {
+                    UpdateAvailablePillButton()
+                        .help("点击查看更新详情并下载安装")
+                }
+
                 RemoteStatusPillButton()
                     .help("点击配置或测试远程 SolidWorks 建模节点")
 
@@ -82,11 +87,55 @@ struct MainContentView: View {
             SettingsSheet()
                 .environmentObject(appState)
         }
+        .sheet(isPresented: $appState.showUpdateSheet) {
+            UpdateSheet()
+                .environmentObject(appState)
+        }
         .overlay {
             if case .starting = appState.bridgeState {
                 BridgeStartupOverlay()
             }
         }
+    }
+}
+
+private struct UpdateAvailablePillButton: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        let rawVersion = appState.updateCheckResult?.latest?.version
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let versionLabel: String = {
+            guard !rawVersion.isEmpty else { return "" }
+            if rawVersion.hasPrefix("v") || rawVersion.hasPrefix("V") {
+                return rawVersion
+            }
+            return "v\(rawVersion)"
+        }()
+
+        Button {
+            appState.showUpdateSheet = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.blue)
+                Text(versionLabel.isEmpty ? "发现新版本" : "发现新版本 \(versionLabel)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(Color.blue.opacity(0.12))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.blue.opacity(0.45), lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 

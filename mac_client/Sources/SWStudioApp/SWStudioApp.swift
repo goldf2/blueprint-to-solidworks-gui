@@ -87,6 +87,11 @@ struct SWStudioApp: App {
 
                 Divider()
 
+                Button("检查更新...") {
+                    appState.showUpdateSheet = true
+                    Task { await appState.checkForUpdates(manual: true) }
+                }
+
                 Button("设置...") {
                     appState.showSettingsSheet = true
                 }

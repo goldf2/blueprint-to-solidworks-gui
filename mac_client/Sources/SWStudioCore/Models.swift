@@ -131,6 +131,10 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
     public var agyCliPath: String
     public var codexCliPath: String
     public var autoQaAfterSw: Bool
+    public var updateSource: String
+    public var autoCheckUpdates: Bool
+    public var includePrereleases: Bool
+    public var ignoredUpdateVersion: String
 
     // Intentionally omit cloud_access_token so saving unrelated settings
     // never overwrites or clears the token stored inside the local bridge.
@@ -158,6 +162,10 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         case agyCliPath = "agy_cli_path"
         case codexCliPath = "codex_cli_path"
         case autoQaAfterSw = "auto_qa_after_sw"
+        case updateSource = "update_source"
+        case autoCheckUpdates = "auto_check_updates"
+        case includePrereleases = "include_prereleases"
+        case ignoredUpdateVersion = "ignored_update_version"
     }
 
     public init(
@@ -183,7 +191,11 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         openaiBaseUrl: String = "",
         agyCliPath: String = "",
         codexCliPath: String = "",
-        autoQaAfterSw: Bool = true
+        autoQaAfterSw: Bool = true,
+        updateSource: String = "auto",
+        autoCheckUpdates: Bool = true,
+        includePrereleases: Bool = false,
+        ignoredUpdateVersion: String = ""
     ) {
         self.swExecutionMode = swExecutionMode
         self.swRemoteUrl = swRemoteUrl
@@ -208,6 +220,10 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         self.agyCliPath = agyCliPath
         self.codexCliPath = codexCliPath
         self.autoQaAfterSw = autoQaAfterSw
+        self.updateSource = updateSource
+        self.autoCheckUpdates = autoCheckUpdates
+        self.includePrereleases = includePrereleases
+        self.ignoredUpdateVersion = ignoredUpdateVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -235,6 +251,10 @@ public struct BridgeConfigDTO: Codable, Equatable, Sendable {
         agyCliPath = try c.decodeIfPresent(String.self, forKey: .agyCliPath) ?? ""
         codexCliPath = try c.decodeIfPresent(String.self, forKey: .codexCliPath) ?? ""
         autoQaAfterSw = try c.decodeIfPresent(Bool.self, forKey: .autoQaAfterSw) ?? true
+        updateSource = try c.decodeIfPresent(String.self, forKey: .updateSource) ?? "auto"
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        includePrereleases = try c.decodeIfPresent(Bool.self, forKey: .includePrereleases) ?? false
+        ignoredUpdateVersion = try c.decodeIfPresent(String.self, forKey: .ignoredUpdateVersion) ?? ""
     }
 }
 
@@ -985,7 +1005,288 @@ public struct JobStatusDTO: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Auto Update
+
+public struct UpdateReleaseDTO: Codable, Equatable, Sendable {
+    public let version: String
+    public let tagName: String
+    public let name: String
+    public let publishedAt: String
+    public let isPrerelease: Bool
+    public let releaseNotes: String
+    public let htmlUrl: String
+    public let assetName: String
+    public let assetSize: Int64
+    public let sha256: String
+    public let downloadUrl: String
+    public let githubDownloadUrl: String
+    public let sha256Url: String
+    public let app: String
+    public let platform: String
+    public let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case tagName = "tag_name"
+        case name
+        case publishedAt = "published_at"
+        case isPrerelease = "is_prerelease"
+        case releaseNotes = "release_notes"
+        case htmlUrl = "html_url"
+        case assetName = "asset_name"
+        case assetSize = "asset_size"
+        case sha256
+        case downloadUrl = "download_url"
+        case githubDownloadUrl = "github_download_url"
+        case sha256Url = "sha256_url"
+        case app
+        case platform
+        case source
+    }
+
+    public init(
+        version: String = "",
+        tagName: String = "",
+        name: String = "",
+        publishedAt: String = "",
+        isPrerelease: Bool = false,
+        releaseNotes: String = "",
+        htmlUrl: String = "",
+        assetName: String = "",
+        assetSize: Int64 = 0,
+        sha256: String = "",
+        downloadUrl: String = "",
+        githubDownloadUrl: String = "",
+        sha256Url: String = "",
+        app: String = "",
+        platform: String = "",
+        source: String = ""
+    ) {
+        self.version = version
+        self.tagName = tagName
+        self.name = name
+        self.publishedAt = publishedAt
+        self.isPrerelease = isPrerelease
+        self.releaseNotes = releaseNotes
+        self.htmlUrl = htmlUrl
+        self.assetName = assetName
+        self.assetSize = assetSize
+        self.sha256 = sha256
+        self.downloadUrl = downloadUrl
+        self.githubDownloadUrl = githubDownloadUrl
+        self.sha256Url = sha256Url
+        self.app = app
+        self.platform = platform
+        self.source = source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        tagName = try c.decodeIfPresent(String.self, forKey: .tagName) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        publishedAt = try c.decodeIfPresent(String.self, forKey: .publishedAt) ?? ""
+        isPrerelease = try c.decodeIfPresent(Bool.self, forKey: .isPrerelease) ?? false
+        releaseNotes = try c.decodeIfPresent(String.self, forKey: .releaseNotes) ?? ""
+        htmlUrl = try c.decodeIfPresent(String.self, forKey: .htmlUrl) ?? ""
+        assetName = try c.decodeIfPresent(String.self, forKey: .assetName) ?? ""
+        assetSize = try c.decodeIfPresent(Int64.self, forKey: .assetSize) ?? 0
+        sha256 = try c.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        downloadUrl = try c.decodeIfPresent(String.self, forKey: .downloadUrl) ?? ""
+        githubDownloadUrl = try c.decodeIfPresent(String.self, forKey: .githubDownloadUrl) ?? ""
+        sha256Url = try c.decodeIfPresent(String.self, forKey: .sha256Url) ?? ""
+        app = try c.decodeIfPresent(String.self, forKey: .app) ?? ""
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+    }
+}
+
+public struct UpdateCheckResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let hasUpdate: Bool
+    public let ignored: Bool
+    public let currentVersion: String
+    public let sourceUsed: String
+    public let fallbackUsed: Bool
+    public let message: String
+    public let latest: UpdateReleaseDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case hasUpdate = "has_update"
+        case ignored
+        case currentVersion = "current_version"
+        case sourceUsed = "source_used"
+        case fallbackUsed = "fallback_used"
+        case message
+        case latest
+    }
+
+    public init(
+        ok: Bool = false,
+        hasUpdate: Bool = false,
+        ignored: Bool = false,
+        currentVersion: String = "",
+        sourceUsed: String = "",
+        fallbackUsed: Bool = false,
+        message: String = "",
+        latest: UpdateReleaseDTO? = nil
+    ) {
+        self.ok = ok
+        self.hasUpdate = hasUpdate
+        self.ignored = ignored
+        self.currentVersion = currentVersion
+        self.sourceUsed = sourceUsed
+        self.fallbackUsed = fallbackUsed
+        self.message = message
+        self.latest = latest
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        hasUpdate = try c.decodeIfPresent(Bool.self, forKey: .hasUpdate) ?? false
+        ignored = try c.decodeIfPresent(Bool.self, forKey: .ignored) ?? false
+        currentVersion = try c.decodeIfPresent(String.self, forKey: .currentVersion) ?? ""
+        sourceUsed = try c.decodeIfPresent(String.self, forKey: .sourceUsed) ?? ""
+        fallbackUsed = try c.decodeIfPresent(Bool.self, forKey: .fallbackUsed) ?? false
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        latest = try c.decodeIfPresent(UpdateReleaseDTO.self, forKey: .latest)
+    }
+}
+
+public struct UpdateStatusResponse: Codable, Equatable, Sendable {
+    public let status: String
+    public let progressPct: Double
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64
+    public let stage: String
+    public let error: String
+    public let targetVersion: String
+    public let canAutoApply: Bool
+    public let stagedFile: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case progressPct = "progress_pct"
+        case downloadedBytes = "downloaded_bytes"
+        case totalBytes = "total_bytes"
+        case stage
+        case error
+        case targetVersion = "target_version"
+        case canAutoApply = "can_auto_apply"
+        case stagedFile = "staged_file"
+    }
+
+    public init(
+        status: String = "idle",
+        progressPct: Double = 0.0,
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64 = 0,
+        stage: String = "",
+        error: String = "",
+        targetVersion: String = "",
+        canAutoApply: Bool = false,
+        stagedFile: String = ""
+    ) {
+        self.status = status
+        self.progressPct = progressPct
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.stage = stage
+        self.error = error
+        self.targetVersion = targetVersion
+        self.canAutoApply = canAutoApply
+        self.stagedFile = stagedFile
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        progressPct = try c.decodeIfPresent(Double.self, forKey: .progressPct) ?? 0.0
+        downloadedBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadedBytes) ?? 0
+        totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        stage = try c.decodeIfPresent(String.self, forKey: .stage) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        targetVersion = try c.decodeIfPresent(String.self, forKey: .targetVersion) ?? ""
+        canAutoApply = try c.decodeIfPresent(Bool.self, forKey: .canAutoApply) ?? false
+        stagedFile = try c.decodeIfPresent(String.self, forKey: .stagedFile) ?? ""
+    }
+
+    public var isTerminal: Bool {
+        switch status.lowercased() {
+        case "ready", "error", "cancelled", "idle":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+public struct UpdateApplyResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let shouldQuit: Bool
+    public let mode: String
+    public let stagedFile: String
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case shouldQuit = "should_quit"
+        case mode
+        case stagedFile = "staged_file"
+        case message
+    }
+
+    public init(
+        ok: Bool = false,
+        shouldQuit: Bool = false,
+        mode: String = "",
+        stagedFile: String = "",
+        message: String = ""
+    ) {
+        self.ok = ok
+        self.shouldQuit = shouldQuit
+        self.mode = mode
+        self.stagedFile = stagedFile
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        shouldQuit = try c.decodeIfPresent(Bool.self, forKey: .shouldQuit) ?? false
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? ""
+        stagedFile = try c.decodeIfPresent(String.self, forKey: .stagedFile) ?? ""
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
 // MARK: - Request Payloads
+
+struct UpdateCheckRequest: Codable {
+    let source: String?
+    let includePrereleases: Bool?
+    let ignoreSkipped: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case source
+        case includePrereleases = "include_prereleases"
+        case ignoreSkipped = "ignore_skipped"
+    }
+}
+
+struct UpdateApplyRequest: Codable {
+    let hostPid: Int
+    let appBundlePath: String
+    let hostExePath: String
+
+    enum CodingKeys: String, CodingKey {
+        case hostPid = "host_pid"
+        case appBundlePath = "app_bundle_path"
+        case hostExePath = "host_exe_path"
+    }
+}
 
 struct RemotePairRequest: Codable {
     let pairing: String

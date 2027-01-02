@@ -9,6 +9,7 @@ import type {
   CloudSelectNodeResponse,
   CloudShareToggleResponse,
   CloudStatusResponse,
+  HostAppInfo,
   JobCancelResponse,
   JobEnqueueResponse,
   JobStatus,
@@ -17,6 +18,10 @@ import type {
   RemoteProbeResponse,
   RepairMode,
   TaskMutationResponse,
+  UpdateApplyResponse,
+  UpdateCheckResponse,
+  UpdateSource,
+  UpdateStatusResponse,
   WorkspaceScanResponse,
 } from "./types";
 
@@ -137,6 +142,14 @@ export async function openExternalUrl(url: string): Promise<void> {
   await invoke("open_external_url", { url });
 }
 
+export async function getHostAppInfo(): Promise<HostAppInfo> {
+  return invoke<HostAppInfo>("get_host_app_info");
+}
+
+export async function quitApp(): Promise<void> {
+  await invoke("quit_app");
+}
+
 export const bridgeApi = {
   health: () => bridgeRequest<LocalHealth>("GET", "/local/health"),
   getConfig: () => bridgeRequest<BridgeConfig>("GET", "/local/config"),
@@ -202,4 +215,19 @@ export const bridgeApi = {
     ),
   cancelJob: (jobId: string) =>
     bridgeRequest<JobCancelResponse>("POST", `/local/jobs/${encodeURIComponent(jobId)}/cancel`, {}),
+  checkUpdates: (payload?: {
+    source?: UpdateSource;
+    include_prereleases?: boolean;
+    ignore_skipped?: boolean;
+  }) => bridgeRequest<UpdateCheckResponse>("POST", "/local/updates/check", payload ?? {}),
+  startUpdateDownload: () =>
+    bridgeRequest<UpdateStatusResponse>("POST", "/local/updates/download", {}),
+  updateStatus: () => bridgeRequest<UpdateStatusResponse>("GET", "/local/updates/status"),
+  cancelUpdateDownload: () =>
+    bridgeRequest<UpdateStatusResponse>("POST", "/local/updates/cancel", {}),
+  applyUpdate: (payload?: {
+    host_pid?: number;
+    app_bundle_path?: string;
+    host_exe_path?: string;
+  }) => bridgeRequest<UpdateApplyResponse>("POST", "/local/updates/apply", payload ?? {}),
 };

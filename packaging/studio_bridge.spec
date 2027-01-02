@@ -11,6 +11,7 @@ datas = collect_data_files("ezdxf")
 
 hiddenimports = [
     "bp2sw.studio_bridge",
+    "bp2sw.studio_updater",
     "bp2sw.sidecar_store",
     "bp2sw.sw_remote",
     "bp2sw.sw_engine",

@@ -12,6 +12,7 @@ import {
   Box,
   FileText,
   Columns2,
+  ArrowUpCircle,
 } from "lucide-react";
 import {
   bridgeApi,
@@ -34,6 +35,7 @@ import {
   type RemoteProbeResponse,
   type RepairMode,
   type TaskItem,
+  type UpdateCheckResponse,
   type ViewportTab,
 } from "./types";
 import { TaskSidebar } from "./components/TaskSidebar";
@@ -43,6 +45,7 @@ import { DrawingPDFViewport } from "./components/DrawingPDFViewport";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { NodeModal } from "./components/NodeModal";
 import { SettingsModal } from "./components/SettingsModal";
+import { UpdateModal } from "./components/UpdateModal";
 
 const MAX_CONSECUTIVE_POLL_ERRORS = 6;
 const POLL_INTERVAL_MS = 700;
@@ -84,6 +87,8 @@ export function App() {
 
   const [nodeModalOpen, setNodeModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResponse | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [toast, setToast] = useState<string>("");
@@ -91,6 +96,7 @@ export function App() {
 
   const [activeJobs, setActiveJobs] = useState<Record<string, ActiveJob>>({});
   const pollTimersRef = useRef<Map<string, number>>(new Map());
+  const autoCheckTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   const appendLog = useCallback((line: string) => {
@@ -131,6 +137,10 @@ export function App() {
       mountedRef.current = false;
       timers.forEach((timerId) => window.clearTimeout(timerId));
       timers.clear();
+      if (autoCheckTimerRef.current !== null) {
+        window.clearTimeout(autoCheckTimerRef.current);
+        autoCheckTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -206,6 +216,25 @@ export function App() {
               // Silent initial local SW probe.
             });
         }
+        if (safeCfg.auto_check_updates) {
+          autoCheckTimerRef.current = window.setTimeout(() => {
+            autoCheckTimerRef.current = null;
+            if (cancelled || !mountedRef.current) return;
+            bridgeApi
+              .checkUpdates({
+                source: safeCfg.update_source,
+                include_prereleases: safeCfg.include_prereleases,
+              })
+              .then((res) => {
+                if (!cancelled && mountedRef.current) {
+                  setUpdateCheck(res);
+                }
+              })
+              .catch(() => {
+                // Silent non-blocking startup update check.
+              });
+          }, 3000);
+        }
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -217,6 +246,10 @@ export function App() {
     void bootstrap();
     return () => {
       cancelled = true;
+      if (autoCheckTimerRef.current !== null) {
+        window.clearTimeout(autoCheckTimerRef.current);
+        autoCheckTimerRef.current = null;
+      }
     };
   }, [appendLog, showToast]);
 
@@ -529,6 +562,22 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          {updateCheck?.ok &&
+          updateCheck.has_update &&
+          !updateCheck.ignored &&
+          updateCheck.latest?.version &&
+          updateCheck.latest.version !== config.ignored_update_version ? (
+            <button
+              type="button"
+              className="update-badge-btn"
+              onClick={() => setUpdateModalOpen(true)}
+              title="查看更新详情"
+            >
+              <ArrowUpCircle size={13} />
+              <span>发现新版 v{updateCheck.latest.version}</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             className="node-pill"
@@ -686,6 +735,20 @@ export function App() {
         config={config}
         onClose={() => setSettingsModalOpen(false)}
         onSaved={(next) => setConfig(sanitizeBridgeConfig(next))}
+        onCheckUpdates={() => {
+          setSettingsModalOpen(false);
+          setUpdateModalOpen(true);
+        }}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        currentVersion={health?.app_version ?? ""}
+        config={config}
+        initialCheck={updateCheck}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckUpdated={(res) => setUpdateCheck(res)}
+        onConfigUpdated={(next) => setConfig(sanitizeBridgeConfig(next))}
       />
     </div>
   );
