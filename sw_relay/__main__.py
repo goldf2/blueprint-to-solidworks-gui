@@ -13,7 +13,18 @@ from .config import load_config_from_env
 from .server import RelayHTTPServer
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     os.environ.setdefault("PYTHONUTF8", "1")
     logging.basicConfig(
         level=logging.INFO,

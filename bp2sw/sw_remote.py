@@ -1917,8 +1917,19 @@ def _interactive_relay_login(
     raise RuntimeError("Casdoor 登录超时，请重试。")
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def run_sw_server_cli(argv: List[str]) -> int:
     """CLI entrypoint for `--sw-server` headless remote SolidWorks modeling machine."""
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         prog="bp2sw --sw-server",
         description="启动局域网远程 SolidWorks 建模机 HTTP 服务及可选云端中继节点",

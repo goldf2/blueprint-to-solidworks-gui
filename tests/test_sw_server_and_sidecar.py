@@ -144,6 +144,8 @@ class TestStandaloneSWServer(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -154,6 +156,8 @@ class TestStandaloneSWServer(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -161,6 +165,22 @@ class TestStandaloneSWServer(unittest.TestCase):
         self.assertIn("--port", proc.stdout)
         self.assertIn("--headless", proc.stdout)
         self.assertIn("--parallel", proc.stdout)
+
+        cp1252_proc = subprocess.run(
+            [sys.executable, "-m", "sw_server", "--help"],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        self.assertEqual(cp1252_proc.returncode, 0, msg=cp1252_proc.stderr + cp1252_proc.stdout)
+        self.assertIn("--host", cp1252_proc.stdout)
+        self.assertIn("--port", cp1252_proc.stdout)
+        self.assertIn("--headless", cp1252_proc.stdout)
+        self.assertIn("--parallel", cp1252_proc.stdout)
 
     def test_abstract_relay_transport_contract(self) -> None:
         from sw_server import AbstractRelayTransport
@@ -279,6 +299,8 @@ class TestStandaloneSWServer(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertNotEqual(res.returncode, 0, msg=f"Expected failure for tag {bad_tag!r}")

@@ -349,6 +349,8 @@ class TestStudioBridge(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -369,6 +371,8 @@ class TestStudioBridge(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         self.assertNotEqual(proc.returncode, 0)
@@ -983,6 +987,8 @@ class TestStudioBridge(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         try:
             assert proc.stdout is not None
@@ -1750,10 +1756,25 @@ class TestStudioBridge(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
         self.assertNotIn("READY ", proc.stdout)
+
+        cp1252_proc = subprocess.run(
+            [sys.executable, "-m", "bp2sw.studio_bridge", "--help"],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        self.assertEqual(cp1252_proc.returncode, 0, msg=cp1252_proc.stderr + cp1252_proc.stdout)
+        self.assertNotIn("READY ", cp1252_proc.stdout)
 
     def _start_relay_server(
         self,

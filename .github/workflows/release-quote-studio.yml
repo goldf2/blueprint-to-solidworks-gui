@@ -303,6 +303,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
@@ -312,12 +313,12 @@ jobs:
           case "$VER" in
             *-*) IS_PRERELEASE="true" ;;
           esac
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_artifacts/* --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_artifacts/* --repo "$GH_REPO" --clobber
           else
             if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release create "$TAG" release_artifacts/* --title "MfgQuote Studio $TAG" --generate-notes --prerelease
+              gh release create "$TAG" release_artifacts/* --repo "$GH_REPO" --title "MfgQuote Studio $TAG" --generate-notes --prerelease
             else
-              gh release create "$TAG" release_artifacts/* --title "MfgQuote Studio $TAG" --generate-notes
+              gh release create "$TAG" release_artifacts/* --repo "$GH_REPO" --title "MfgQuote Studio $TAG" --generate-notes
             fi
           fi

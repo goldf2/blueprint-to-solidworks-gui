@@ -3319,7 +3319,18 @@ def _start_stdin_eof_watcher(shutdown_event: threading.Event) -> None:
     th.start()
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         prog="bp2sw.studio_bridge",
         description="启动零 Qt 本机无头 Studio HTTP Bridge 服务",
