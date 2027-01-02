@@ -3070,7 +3070,12 @@ class TestStudioBridgeIncrementB(unittest.TestCase):
         try:
             # 1. DXF non-raster render preserves statuses & spec and fills missing sha256.
             code, resp1 = _http_json(
-                base, "/local/tasks/preview", method="POST", token=tok, payload={"source_path": str(dxf_src)}
+                base,
+                "/local/tasks/preview",
+                method="POST",
+                token=tok,
+                payload={"source_path": str(dxf_src)},
+                timeout=60.0,
             )
             self.assertEqual(code, 200, msg=resp1)
             self.assertTrue(resp1["ok"])
@@ -3253,7 +3258,7 @@ class TestStudioBridgeIncrementB(unittest.TestCase):
 
                 # Fallback lookup: remove file from custom_out, place under default_out.
                 pdf_p = Path(job["task"]["pdf_path"])
-                rel_pdf = os.path.relpath(str(pdf_p), str(custom_out))
+                rel_pdf = os.path.relpath(str(pdf_p.resolve()), str(custom_out.resolve()))
                 fallback_pdf = default_out / rel_pdf
                 fallback_pdf.parent.mkdir(parents=True, exist_ok=True)
                 fallback_pdf.write_bytes(pdf_p.read_bytes())
