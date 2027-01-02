@@ -182,6 +182,26 @@ class TestStandaloneSWServer(unittest.TestCase):
         self.assertIn("--headless", cp1252_proc.stdout)
         self.assertIn("--parallel", cp1252_proc.stdout)
 
+    def test_sw_server_main_script_direct_execution_for_pyinstaller(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "sw_server" / "__main__.py"), "--help"],
+            cwd=str(REPO_ROOT),
+            env={
+                **os.environ,
+                "PYTHONPATH": str(REPO_ROOT),
+                "PYTHONIOENCODING": "cp1252",
+                "PYTHONUTF8": "0",
+            },
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("--host", proc.stdout)
+        self.assertIn("--port", proc.stdout)
+
     def test_abstract_relay_transport_contract(self) -> None:
         from sw_server import AbstractRelayTransport
 

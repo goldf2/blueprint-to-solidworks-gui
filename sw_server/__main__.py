@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 
-from .server import run_standalone_server_cli
+from sw_server.server import run_standalone_server_cli
 
 
 def _configure_utf8_stdio() -> None:
