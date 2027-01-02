@@ -9,6 +9,8 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .cad_ingest import ALL_SUPPORTED_EXTS, FORMAT_PRIORITY
 from .excel_tracker import guess_drawing_no_from_filename, normalize_drawing_no
+from .project_store import EXCLUDED_DIR_NAME
+from .sidecar_store import PREVIEW_DIR_NAME, SIDECAR_SUFFIX, is_companion_output_dir
 
 IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
     {
@@ -21,9 +23,15 @@ IGNORED_DIR_NAMES: FrozenSet[str] = frozenset(
         "__pycache__",
         "_cad_cache",
         "_previews",
+        PREVIEW_DIR_NAME.lower(),
         "_antigravity_bridge",
         "_backups",
         ".bp2sw_backups",
+        EXCLUDED_DIR_NAME.lower(),
+        "99_重复隔离区_quarantine",
+        "_重复隔离区_quarantine",
+        "99_回收站_trash",
+        "_回收站_trash",
     }
 )
 
@@ -91,6 +99,7 @@ _IGNORED_FILE_SUFFIXES: Tuple[str, ...] = (
     ".bp2sw.db-wal",
     ".bp2sw.db-shm",
     ".bp2sw.db-journal",
+    SIDECAR_SUFFIX,
 )
 
 
@@ -335,7 +344,7 @@ def scan_folders(folders: Sequence[str]) -> MultiFolderScanResult:
         for cur_dir, dirnames, filenames in os.walk(root):
             kept_dirs: List[str] = []
             for d in sorted(dirnames):
-                if is_ignored_dir_name(d):
+                if is_ignored_dir_name(d) or is_companion_output_dir(os.path.join(cur_dir, d)):
                     skipped_junk_dirs += 1
                 else:
                     kept_dirs.append(d)

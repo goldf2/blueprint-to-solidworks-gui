@@ -5,14 +5,32 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence
 
 from google import genai
 
 from .config import AppConfig
-from .image_utils import image_to_base64_png, save_part_region_crop
-from .schemas import BlueprintSpec, CustomScriptResponse, QAReport
+from .model_router import (
+    is_auto_model,
+    resolve_model_for_tier,
+    route_model_for_analyze,
+    route_model_for_script,
+)
+from .image_utils import compose_dual_3d_preview, image_to_base64_png, save_part_region_crop
+from .defect_patch import build_script_patch_prompt
+from .physics_validator import QA_CAD_SIMPLIFICATION_RULE
+from .schemas import (
+    BlueprintSpec,
+    CustomScriptResponse,
+    QAReport,
+    ScriptPatchResponse,
+    TokenUsageStats,
+    coerce_non_neg_float,
+    coerce_non_neg_int,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +60,17 @@ BLUEPRINT_SYSTEM_PROMPT = """你是一位精通中国机械制图国家标准（
    - `bushing_or_flange`：圆垫片、轴套、定位套、带螺孔法兰盘（支持 `chamfer_mm` 端面倒角、`bore_fillet_mm` 内孔圆角、`step_fillet_mm` 台阶根部圆角）。
    - `profile_tube`：方钢管、矩形钢管、圆管、槽钢定尺切割件（如 50×50×6 方管）。
    - `custom_script`：无法归入以上 5 类的异形机加件、带多方向特征的轴承座/支架/齿轮/焊接件。若选此项，必须在 `custom_geometry_summary` 中详尽列出每个视图的所有关键坐标、孔位、槽位和特征步骤。
+   - `non_part_drawing`：多零件装配图、布置图、电气原理图、气动/液压回路图、示意图等非单一加工零件图（无单件制造尺寸）。若选此项，请在 `non_part_reason` 中简明说明图纸类型与跳过原因，勿强行套用零件建模模板。
 6. **只填图纸上真实可见或可严格推算出的尺寸**，看不清的尺寸必须在 `warnings` 中明确指出，绝不编造。
 7. **繁体中文转写**：若原图零件名称、材料或技术要求使用繁体中文，请统一转写为简体中文输出。
+8. **完整 2D 工程图标注清单与视图规划（重要）**：
+   - 请务必输出 `drawing_annotations` 数组，完整列出原蓝图上的每一项关键标注（外形尺寸、孔径/孔数、螺纹、PCD 分度圆、倒角、圆角、槽宽/槽深、台阶长度、公差、粗糙度），力求与原蓝图标注总数一致，切勿遗漏；
+   - 每条标注含 `label`、`view`（`front`/`top`/`right`/`left`/`end`/`section_aa`）、`dim_type`（`linear`/`diameter`/`radius`/`thread`/`chamfer`/`angle`/`roughness`/`note`），以及可选的 `value_mm`、`tolerance`、`count_prefix`、`anchor_mm`、`notes`；
+   - 请同步输出 `drawing_views`（`need_top_view`、`need_side_view`、`need_section_aa`、`section_axis`、`section_offset_mm`），按零件内部孔槽与结构复杂度推荐最清晰的国标视图组合。
+   - 可选输出 `machining_features` 对象（如 `blank_type`、`gear_teeth`、`gear_module`、`hole_count`、`tapped_count`、`keyway`、`oil_groove`），在同一次识图中记录典型机加工特征（无则返回空或省略）。
 """
 
-CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin32）建模专家。
+CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2016–2026 Python COM（pywin32）建模专家。
 请根据给定的零件结构化规格，编写一段干净、可靠、可直接执行的 Python 代码，在已新建的空白中文 SolidWorks 零件文档 `doc` 中构建准确的 3D 实体。
 
 运行上下文已提供以下变量和辅助函数（不要重新 import 或新建/保存/关闭 doc）：
@@ -56,20 +80,28 @@ CUSTOM_SCRIPT_SYSTEM_PROMPT = """你是 SolidWorks 2025/2026 Python COM（pywin3
 - `fm`: `doc.FeatureManager`
 - `empty`: `VARIANT(VT_DISPATCH, None)`（已提供 `VARIANT`、`make_variant(vt, val)` 及 `VT_ARRAY`/`VT_DISPATCH`/`VT_R8`/`VT_I4`/`VT_BSTR`/`VT_BYREF` 常量，禁止引用 `win32com`/`pythoncom`）
 - `math`: Python 标准库 `math`
-- `unwrap(v)`: 安全读取 SW 2025/2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
+- `unwrap(v)`: 安全读取 SW 2016–2026 COM 属性/0参方法（例如 `unwrap(doc.EditRebuild3)`）
 - `select_plane(doc, ["前视基准面", "Front Plane"])`: 选中基准面（支持 `前视基准面`/`上视基准面`/`右视基准面`）
 - `find_last_sketch(doc)`: 获取特征树中最后一个草图名称
-- `extrude_boss(doc, sk_name, depth_mm, mid_plane=False)`: 拉伸凸台（单位 mm）
+- `extrude_boss(doc, sk_name, depth_mm, mid_plane=False)`: 拉伸凸台（单位 mm；`mid_plane=False` 沿草图法向 `+Normal` 拉伸）
 - `extrude_cut_through_all(doc, sk_name)`: 双向完全贯穿拉伸切除
-- `extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False)`: 给定深度拉伸切除（单位 mm）
+- `extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False, allow_auto_flip=True)`: 给定深度拉伸切除（单位 mm；SolidWorks 盲孔切除默认沿 `-Normal`，未切入实体时 `allow_auto_flip=True` 会自动翻转方向重试）
 - `revolve_boss(doc, sk_name, angle_deg=360.0)`: 绕草图中心线旋转凸台
 
-CRITICAL SolidWorks 2025/2026 COM 规则：
+CRITICAL SolidWorks 2016–2026 COM 规则：
+0. 跨版本兼容：避免使用仅 SW 2020+/2021+ 可用的 API（如 `CreateMassProperty2`、`SaveAs3`、`SetDisplayMode4`、`FeatureCut4`、`HoleWizard6`），优先使用已提供的辅助函数或 SW 2016+ 通用 API（如 `FeatureExtrusion2`、`FeatureCut3`、`FeatureRevolve2`、`InsertRefPlane`）。
 1. 所有草图绘制坐标单位均为 **米（mm / 1000.0）**！
 2. 严禁直接调用无参 COM 属性加括号（如 `doc.EditRebuild3()` 会报 `'bool' object is not callable`），必须用 `unwrap(doc.EditRebuild3)`！
 3. 草图绘制完必须调用 `sm.InsertSketch(True)` 退出草图，再调用 `extrude_boss` / `revolve_boss` / `extrude_cut_through_all`。
-4. 旋转特征必须在草图内用 `sm.CreateCenterLine(...)` 画一条中心线作为旋转轴，且轮廓严格位于中心线一侧不自交。
-5. 只输出纯 Python 代码到 `python_code` 字段，不要包含 markdown 代码块标记。
+4. **拉伸与切除方向陷阱**：`extrude_boss(..., mid_plane=False)` 沿草图法向 `+Normal` 拉伸，而 SolidWorks 盲孔切除（`FeatureCut3`）默认沿 `-Normal`（反方向）切除！对于通孔、通窗、贯穿开口请**优先使用 `extrude_cut_through_all`**；仅对盲孔/盲槽使用 `extrude_cut_blind`（已内置 `allow_auto_flip=True` 在未切入时自动翻转重试）。
+5. **基准面坐标系与禁止 SelectByRay**：严禁调用 `SelectByRay` 选任意实体面直接草绘孔或凸台（反向实体面局部坐标轴与标准基准面相反，极易把孔画到实体外空气中导致悬空）；统一在三大标准基准面或用 `fm.InsertRefPlane(8 / 264, dist_m, 0, 0, 0, 0)` 偏置标准基准面上草绘。三大标准基准面草图局部 `(u, v)` 与模型 `(X, Y, Z)` 精确对照：
+   - `前视基准面` (XY): `u = +X, v = +Y, +Normal = +Z`
+   - `上视基准面` (XZ): `u = +X, v = -Z, +Normal = +Y`（注意局部 `v` 轴指向模型 `-Z`！）
+   - `右视基准面` (YZ): `u = -Z, v = +Y, +Normal = +X`（注意局部 `u` 轴指向模型 `-Z`！）
+6. **钣金/薄板接缝防零厚度**：相邻折板/补强板与主壳交接处请重叠 `0.1~0.5mm` 或保证实体面重合，避免仅边线接触触发零厚度拉伸失败。
+7. 旋转特征必须在草图内用 `sm.CreateCenterLine(...)` 画一条中心线作为旋转轴，且轮廓严格位于中心线一侧不自交。
+8. 请同步在返回 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。
+9. 只输出纯 Python 代码到 `python_code` 字段，不要包含 markdown 代码块标记。
 """
 
 QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
@@ -77,12 +109,69 @@ QA_SYSTEM_PROMPT = """你是机械工程图与 3D CAD 质量审核专家。
 
 请逐项核对并给出客观的中文质量评审报告：
 1. 3D 主体几何造型与 2D 投影视图（孔数/孔位、键槽、带槽数、阶梯、倒角/圆角、穿透方向）是否与原图一致；
+   - **双角度 3D 必查**：若附带了双角度 3D 预览（正面主视角与背面视角），请务必**同时检查正面与背面两个 3D 视角**后再判定任何孔、止口、台阶或凹槽是否缺失，切勿因单视角遮挡而误判漏特征！
+   - 请对照高清原图逐项核对数值，避免因缩放失真误读原始蓝图数字。
 2. 关键尺寸、公差（如 H7、js9、±0.40）、螺纹规格、板厚是否准确且无遗漏；
 3. 视图排布、标注文字与视图标题之间是否存在明显遮挡/重叠；
 4. 标题栏（图号、名称、材料、重量、比例）和技术要求是否完整。
 
+分项评分与标注计数要求（务必同步填写）：
+- `geometry_3d_score` (0-100)：仅评判 3D 实体几何造型还原度（形状、孔槽、台阶、比例是否与原蓝图一致），不受 2D 漏标干扰；
+- `drawing_2d_score` (0-100)：仅评判 2D 国标工程图的视图完整性、尺寸标注覆盖度、公差/粗糙度、排版遮挡与标题栏；
+- `orig_dim_count`：估算原始蓝图上可见的标注总数（含尺寸、孔标、粗糙度、倒角）；
+- `gen_dim_count`：清点 SW 生成 2D 工程图上实际已标出的标注总数（重点核对是否存在大量漏标）；
+- `issues[].category`：每条缺陷必须归类为 `"geometry_3d"`（3D 几何缺陷）、`"drawing_2d"`（2D 工程图/标注缺陷）或 `"title_block"`（标题栏/技术要求缺陷）。
+
 若存在致命几何错误（如漏孔、尺寸数量级错误、槽数不对、3D 实体造型明显不符），`passed` 必须为 `false`，并在 `issues` 中给出明确、可执行的修复建议。
-"""
+""" + QA_CAD_SIMPLIFICATION_RULE + "\n"
+
+
+def _pick_usage_int(obj: object, *keys: str) -> int:
+    for key in keys:
+        raw = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+        coerced = coerce_non_neg_int(raw)
+        if coerced > 0:
+            return coerced
+    return 0
+
+
+def _extract_usage_from_interaction(
+    interaction: object,
+    *,
+    elapsed_sec: float,
+    model_name: str,
+) -> TokenUsageStats:
+    safe_elapsed = round(coerce_non_neg_float(elapsed_sec), 3)
+    usage_obj = getattr(interaction, "usage", None)
+    if usage_obj is None:
+        usage_obj = getattr(interaction, "usage_metadata", None)
+    if usage_obj is None:
+        return TokenUsageStats(
+            call_count=1,
+            duration_sec=safe_elapsed,
+            model_used=model_name,
+        )
+    return TokenUsageStats(
+        input_tokens=_pick_usage_int(usage_obj, "total_input_tokens", "input_tokens", "prompt_token_count"),
+        output_tokens=_pick_usage_int(
+            usage_obj,
+            "total_output_tokens",
+            "output_tokens",
+            "candidates_token_count",
+            "response_token_count",
+        ),
+        thinking_tokens=_pick_usage_int(usage_obj, "total_thought_tokens", "thinking_tokens", "thoughts_token_count"),
+        cache_read_tokens=_pick_usage_int(
+            usage_obj,
+            "total_cached_tokens",
+            "cache_read_tokens",
+            "cached_content_token_count",
+        ),
+        total_tokens=_pick_usage_int(usage_obj, "total_tokens", "total_token_count"),
+        call_count=1,
+        duration_sec=safe_elapsed,
+        model_used=model_name,
+    )
 
 
 class GeminiBlueprintAgent:
@@ -90,6 +179,28 @@ class GeminiBlueprintAgent:
 
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
+        self._usage_lock = threading.Lock()
+        self._accumulated_usage = TokenUsageStats()
+
+    @property
+    def last_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            return self._accumulated_usage.model_copy()
+
+    def consume_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            snap = self._accumulated_usage.model_copy()
+            self._accumulated_usage = TokenUsageStats()
+            return snap
+
+    def _record_interaction_usage(self, interaction: object, elapsed_sec: float, model_name: str) -> None:
+        call_usage = _extract_usage_from_interaction(
+            interaction,
+            elapsed_sec=elapsed_sec,
+            model_name=model_name,
+        )
+        with self._usage_lock:
+            self._accumulated_usage = self._accumulated_usage.merged(call_usage)
 
     def _build_client(self) -> genai.Client:
         api_key = self.cfg.resolve_api_key()
@@ -157,6 +268,23 @@ class GeminiBlueprintAgent:
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
         cleaned_feedback = (repair_feedback or "").strip()
 
+        raw_model = self.cfg.gemini_model
+        if is_auto_model(raw_model):
+            decision = route_model_for_analyze(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                image_path=image_path,
+                bom_hint=bom_hint,
+                vector_summary=str((bom_hint or {}).get("vector_summary") or ""),
+                repair_feedback=cleaned_feedback,
+                previous_spec=previous_spec,
+            )
+            effective_model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+
         def _call_once(rot_deg: int, stage: str) -> BlueprintSpec:
             if progress_cb:
                 progress_cb(stage)
@@ -219,8 +347,9 @@ class GeminiBlueprintAgent:
                         "resolution": self.cfg.media_resolution,
                     }
                 )
+            t0 = time.monotonic()
             interaction = client.interactions.create(
-                model=self.cfg.gemini_model,
+                model=effective_model,
                 system_instruction=BLUEPRINT_SYSTEM_PROMPT,
                 input=inputs,
                 response_format={
@@ -232,6 +361,7 @@ class GeminiBlueprintAgent:
                     "thinking_level": self.cfg.thinking_level,
                 },
             )
+            self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
             return BlueprintSpec.model_validate_json(interaction.output_text)
 
         first_stage = "Gemini根据自检/QA反馈重读修正蓝图尺寸中..." if cleaned_feedback else "Gemini读取蓝图尺寸中..."
@@ -282,10 +412,14 @@ class GeminiBlueprintAgent:
             else:
                 text_parts.append(
                     f"\n视觉QA复核修正要求：\n{previous_error}\n"
-                    "请结合上述视觉QA复核意见，生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。"
+                    "请结合上述视觉QA复核意见，生成在 SolidWorks 2016–2026 中准确建模的完整 Python 脚本。"
                 )
         else:
-            text_parts.append("\n请生成在 SolidWorks 2025/2026 中准确建模的完整 Python 脚本。")
+            text_parts.append(
+                "\n请生成在 SolidWorks 2016–2026 中准确建模的完整 Python 脚本，"
+                "并同步输出完整的 `drawing_annotations`（覆盖原蓝图全部尺寸/孔标/螺纹/倒角/圆角/PCD/公差）"
+                "与 `drawing_views`（视图与剖视规划）。"
+            )
 
         crop_pair = None
         if image_path and os.path.exists(image_path):
@@ -325,8 +459,26 @@ class GeminiBlueprintAgent:
                 }
             )
 
+        raw_model = self.cfg.gemini_model
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_error,
+                previous_code=previous_code,
+                image_path=image_path or "",
+            )
+            effective_model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+
+        t0 = time.monotonic()
         interaction = client.interactions.create(
-            model=self.cfg.gemini_model,
+            model=effective_model,
             system_instruction=CUSTOM_SCRIPT_SYSTEM_PROMPT,
             input=inputs,
             response_format={
@@ -336,7 +488,97 @@ class GeminiBlueprintAgent:
             },
             generation_config={"thinking_level": self.cfg.thinking_level},
         )
+        self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
         return CustomScriptResponse.model_validate_json(interaction.output_text)
+
+    def patch_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        base_script: str,
+        defect_instructions: str,
+        *,
+        overview_image_path: str = "",
+        crop_image_paths: Sequence[str] = (),
+        crop_labels: Sequence[str] = (),
+        source_dxf_path: str = "",
+        vector_summary: str = "",
+        previous_patch_error: str = "",
+        progress_cb=None,
+    ) -> ScriptPatchResponse:
+        """Generate a minimal incremental SolidWorks script patch using overview + defect crop images."""
+        if progress_cb:
+            progress_cb("生成局部增量补丁脚本中...")
+        client = self._build_client()
+
+        has_overview = False
+        used_labels: List[str] = []
+        img_blocks = []
+        if overview_image_path and os.path.isfile(overview_image_path):
+            ov_b64, ov_mime = image_to_base64_png(overview_image_path, rotation_cw_deg=0, max_side=1600)
+            img_blocks.append(
+                {
+                    "type": "image",
+                    "data": ov_b64,
+                    "mime_type": ov_mime,
+                    "resolution": self.cfg.media_resolution,
+                }
+            )
+            has_overview = True
+        for idx, cp in enumerate(crop_image_paths):
+            if cp and os.path.isfile(cp):
+                c_b64, c_mime = image_to_base64_png(cp, rotation_cw_deg=0, max_side=1200)
+                img_blocks.append(
+                    {
+                        "type": "image",
+                        "data": c_b64,
+                        "mime_type": c_mime,
+                        "resolution": "high",
+                    }
+                )
+                used_labels.append(crop_labels[idx] if idx < len(crop_labels) else f"局部图#{idx + 1}")
+
+        prompt_text = build_script_patch_prompt(
+            spec=spec,
+            base_script=base_script,
+            defect_instructions=defect_instructions,
+            has_overview=has_overview,
+            crop_labels=used_labels,
+            source_dxf_path=source_dxf_path,
+            vector_summary=vector_summary,
+            previous_patch_error=previous_patch_error,
+        )
+
+        raw_model = self.cfg.gemini_model
+        if is_auto_model(raw_model):
+            decision = route_model_for_script(
+                "gemini_api",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_patch_error or defect_instructions,
+                previous_code=base_script,
+                image_path=overview_image_path or "",
+            )
+            effective_model = decision.model
+            if progress_cb:
+                progress_cb(decision.summary_line())
+        else:
+            effective_model = raw_model
+
+        t0 = time.monotonic()
+        interaction = client.interactions.create(
+            model=effective_model,
+            system_instruction=CUSTOM_SCRIPT_SYSTEM_PROMPT,
+            input=[{"type": "text", "text": prompt_text}, *img_blocks],
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": ScriptPatchResponse.model_json_schema(),
+            },
+            generation_config={"thinking_level": self.cfg.thinking_level},
+        )
+        self._record_interaction_usage(interaction, time.monotonic() - t0, effective_model)
+        return ScriptPatchResponse.model_validate_json(interaction.output_text)
 
     def qa_compare_drawing(
         self,
@@ -347,18 +589,25 @@ class GeminiBlueprintAgent:
         progress_cb=None,
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
+        generated_3d_back_png_path: str = "",
+        qa_context: str = "",
     ) -> QAReport:
         """Visually compare the original scanned blueprint against the generated SolidWorks drawing and/or 3D preview."""
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
         has_drw = bool(generated_drw_png_path and os.path.isfile(generated_drw_png_path))
         has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
-        if has_drw and has_3d:
-            if os.path.normcase(os.path.abspath(generated_3d_png_path)) == os.path.normcase(
-                os.path.abspath(generated_drw_png_path)
+        norm_drw = os.path.normcase(os.path.abspath(generated_drw_png_path)) if has_drw else ""
+        if has_drw and has_3d and os.path.normcase(os.path.abspath(generated_3d_png_path)) == norm_drw:
+            has_3d = False
+        has_3d_back = bool(generated_3d_back_png_path and os.path.isfile(generated_3d_back_png_path))
+        if has_3d_back:
+            norm_back = os.path.normcase(os.path.abspath(generated_3d_back_png_path))
+            if (has_drw and norm_back == norm_drw) or (
+                has_3d and norm_back == os.path.normcase(os.path.abspath(generated_3d_png_path))
             ):
-                has_3d = False
-        if not has_drw and not has_3d:
+                has_3d_back = False
+        if not has_drw and not has_3d and not has_3d_back:
             raise FileNotFoundError("视觉 QA 缺少可用的 SolidWorks 生成预览图（工程图与 3D 预览均不存在）。")
 
         client = self._build_client()
@@ -385,23 +634,76 @@ class GeminiBlueprintAgent:
             img_descs.append(f"图片{idx}：SolidWorks 生成的新国标 2D 工程图")
             img_blocks.append({"type": "image", "data": gen_b64, "mime_type": gen_mime, "resolution": "high"})
             idx += 1
-        if has_3d:
-            p3d_b64, p3d_mime = image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000)
-            img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体等轴测预览图")
-            img_blocks.append({"type": "image", "data": p3d_b64, "mime_type": p3d_mime, "resolution": "high"})
+
+        tmp_dual_dir: Optional[str] = None
+        try:
+            if has_3d and has_3d_back:
+                tmp_dual_dir = tempfile.mkdtemp(prefix="bp2sw_gemdual_")
+                dual_path = str(Path(tmp_dual_dir) / "dual_3d.png")
+                try:
+                    compose_dual_3d_preview(generated_3d_png_path, generated_3d_back_png_path, dual_path)
+                    d_b64, d_mime = image_to_base64_png(dual_path, rotation_cw_deg=0, max_side=2400)
+                    img_descs.append(
+                        f"图片{idx}：SolidWorks 双角度 3D 实体预览图（左：主视角 | 右：背面视角，请同时检查正反两面特征）"
+                    )
+                    img_blocks.append({"type": "image", "data": d_b64, "mime_type": d_mime, "resolution": "high"})
+                    idx += 1
+                except Exception as exc:
+                    logger.debug("compose_dual_3d_preview failed in Gemini agent, sending separate 3D views: %s", exc)
+                    p3d_b64, p3d_mime = image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000)
+                    img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体主视角预览图")
+                    img_blocks.append({"type": "image", "data": p3d_b64, "mime_type": p3d_mime, "resolution": "high"})
+                    idx += 1
+                    b3d_b64, b3d_mime = image_to_base64_png(generated_3d_back_png_path, rotation_cw_deg=0, max_side=2000)
+                    img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体背面视角预览图")
+                    img_blocks.append({"type": "image", "data": b3d_b64, "mime_type": b3d_mime, "resolution": "high"})
+                    idx += 1
+            elif has_3d:
+                p3d_b64, p3d_mime = image_to_base64_png(generated_3d_png_path, rotation_cw_deg=0, max_side=2000)
+                img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体等轴测预览图")
+                img_blocks.append({"type": "image", "data": p3d_b64, "mime_type": p3d_mime, "resolution": "high"})
+                idx += 1
+            elif has_3d_back:
+                b3d_b64, b3d_mime = image_to_base64_png(generated_3d_back_png_path, rotation_cw_deg=0, max_side=2000)
+                img_descs.append(f"图片{idx}：SolidWorks 生成的 3D 实体背面等轴测预览图")
+                img_blocks.append({"type": "image", "data": b3d_b64, "mime_type": b3d_mime, "resolution": "high"})
+                idx += 1
+        finally:
+            if tmp_dual_dir:
+                try:
+                    for child in Path(tmp_dual_dir).iterdir():
+                        child.unlink(missing_ok=True)
+                    Path(tmp_dual_dir).rmdir()
+                except OSError:
+                    pass
 
         ctx = ""
         if spec:
             ctx = f"\n参考规格：图号 {spec.drawing_number}，名称 {spec.part_name}，材料 {spec.material}，重量 {spec.blueprint_weight_kg}kg。"
 
+        qa_ctx_block = f"\n{qa_context.strip()}" if (qa_context or "").strip() else ""
         prompt_text = (
-            "请对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
+            "请对比以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
             + "\n".join(f"- {d}" for d in img_descs)
             + ctx
+            + "\n审查要求：务必同时核对正反两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
+            "请直接在高清原图上确认尺寸数字，避免因缩放误读。"
+            "\n请分别填写 `geometry_3d_score`（仅评 3D 几何）、`drawing_2d_score`（仅评 2D 视图/标注/公差/标题栏）、"
+            "`orig_dim_count`（原蓝图标注总数估算）、`gen_dim_count`（生成工程图已标出总数），"
+            "并为每条 `issues` 注明 `category`（`geometry_3d` / `drawing_2d` / `title_block`）。"
+            "\n对于每条 `critical` 或 `warning` 缺陷，请同时填写："
+            "`defect_type`（`missing_feature` / `wrong_dimension` / `missing_annotation` / `layout_overlap`）、"
+            "`bbox_orig`（严格基于【图片1：扶正后完整原始蓝图】的 `[y1, x1, y2, x2]` 0-1000 归一化坐标，切勿使用裁剪放大图坐标），"
+            "以及 `bbox_gen`（SW 生成工程图中可见时的 `[y1, x1, y2, x2]` 0-1000 归一化坐标）。"
+            + qa_ctx_block
         )
 
+        qa_model = (self.cfg.qa_model or self.cfg.gemini_model).strip()
+        if is_auto_model(qa_model):
+            qa_model = resolve_model_for_tier("gemini_api", "fast")
+        t0 = time.monotonic()
         interaction = client.interactions.create(
-            model=self.cfg.qa_model or self.cfg.gemini_model,
+            model=qa_model,
             system_instruction=QA_SYSTEM_PROMPT,
             input=[{"type": "text", "text": prompt_text}, *img_blocks],
             response_format={
@@ -411,4 +713,5 @@ class GeminiBlueprintAgent:
             },
             generation_config={"thinking_level": "medium"},
         )
+        self._record_interaction_usage(interaction, time.monotonic() - t0, qa_model)
         return QAReport.model_validate_json(interaction.output_text)

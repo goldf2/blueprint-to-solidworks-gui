@@ -1,0 +1,867 @@
+{
+  "preset_name": "车间实务工种费率",
+  "material_prices": {
+    "Q235-A": 5.0,
+    "Q355B": 5.6,
+    "45": 5.8,
+    "40Cr": 7.5,
+    "42CrMo": 10.5,
+    "20CrMo": 10.8,
+    "Cr12MoV": 24.0,
+    "GCr15": 11.5,
+    "HT250": 8.5,
+    "QT450": 10.0,
+    "304": 18.5,
+    "6061": 24.0,
+    "H59": 52.0,
+    "tube": 5.5,
+    "welding_consumable": 14.0
+  },
+  "blank_allowance_ratios": {
+    "铸铁件": 1.25,
+    "钢件": 1.18,
+    "型材件": 1.05,
+    "焊接件": 1.0,
+    "pulley": 1.25,
+    "shaft_revolve": 1.28,
+    "plate": 1.12,
+    "housing": 1.3,
+    "cast_housing": 1.25,
+    "slide_guide": 1.22,
+    "cam_rocker": 1.25,
+    "gear": 1.3,
+    "tube": 1.05
+  },
+  "welding_consumable_ratio": 0.035,
+  "workcenters": {
+    "下料切割": {
+      "name": "下料切割",
+      "hourly_rate": 55.0,
+      "machine_count": 2,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "数控激光切割机 / 带锯床"
+    },
+    "车削": {
+      "name": "车削",
+      "hourly_rate": 50.0,
+      "machine_count": 3,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "数控车床 CK6150 / 普通车床 CA6140"
+    },
+    "铣削/CNC": {
+      "name": "铣削/CNC",
+      "hourly_rate": 65.0,
+      "machine_count": 3,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "立式加工中心 VMC850 / 万能铣床"
+    },
+    "大型龙门镗铣": {
+      "name": "大型龙门镗铣",
+      "hourly_rate": 120.0,
+      "machine_count": 1,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "数控龙门铣镗床 (2500×1800)"
+    },
+    "钻攻插槽": {
+      "name": "钻攻插槽",
+      "hourly_rate": 45.0,
+      "machine_count": 2,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "摇臂钻床 Z3050 / 插床 B5032"
+    },
+    "精密磨削": {
+      "name": "精密磨削",
+      "hourly_rate": 70.0,
+      "machine_count": 1,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "精密平面磨床 / 外圆磨床"
+    },
+    "铆焊": {
+      "name": "铆焊",
+      "hourly_rate": 55.0,
+      "machine_count": 2,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "CO2气体保护焊机 / 铆焊平台"
+    },
+    "装配调试": {
+      "name": "装配调试",
+      "hourly_rate": 50.0,
+      "machine_count": 2,
+      "daily_hours": 8.0,
+      "efficiency": 0.85,
+      "equipment_label": "钳工装配台 / 整机试车区"
+    }
+  },
+  "equipment_catalog": [
+    {
+      "code": "EQ-SAW",
+      "name": "金属带锯床 GZ4230",
+      "workcenter": "下料切割",
+      "hourly_rate": 35.0,
+      "notes": "棒料、型材、扁钢及厚坯定尺锯切下料",
+      "image_path": "assets/equipment/EQ-SAW.jpg"
+    },
+    {
+      "code": "EQ-LASER",
+      "name": "光纤激光切割机 3000W",
+      "workcenter": "下料切割",
+      "hourly_rate": 85.0,
+      "notes": "碳钢板外轮廓与通孔套料激光切割（t1~t16）",
+      "image_path": "assets/equipment/EQ-LASER.jpg"
+    },
+    {
+      "code": "EQ-BEND",
+      "name": "数控折弯机 WC67Y",
+      "workcenter": "下料切割",
+      "hourly_rate": 65.0,
+      "notes": "钣金及中厚板折弯成形与角度校核",
+      "image_path": "assets/equipment/EQ-BEND.jpg"
+    },
+    {
+      "code": "EQ-LATHE-MAN",
+      "name": "普通车床 CA6140",
+      "workcenter": "车削",
+      "hourly_rate": 45.0,
+      "notes": "垫片、短套、焊前坡口倒角及简单粗车修整",
+      "image_path": "assets/equipment/EQ-LATHE-MAN.jpg"
+    },
+    {
+      "code": "EQ-LATHE-CNC",
+      "name": "数控车床 CK6150",
+      "workcenter": "车削",
+      "hourly_rate": 60.0,
+      "notes": "V带轮、多台阶轴、曲盘、精密螺纹与基准孔车削",
+      "image_path": "assets/equipment/EQ-LATHE-CNC.jpg"
+    },
+    {
+      "code": "EQ-MILL-MAN",
+      "name": "万能升降台铣床 X6132",
+      "workcenter": "铣削/CNC",
+      "hourly_rate": 50.0,
+      "notes": "管件端面铣平、粗铣六面、键槽扁方及焊件轻修整",
+      "image_path": "assets/equipment/EQ-MILL-MAN.jpg"
+    },
+    {
+      "code": "EQ-VMC850",
+      "name": "立式加工中心 VMC850",
+      "workcenter": "铣削/CNC",
+      "hourly_rate": 75.0,
+      "notes": "多件联铣、斜面/轮廓/分度铣齿、轴承座精密镗铣",
+      "image_path": "assets/equipment/EQ-VMC850.jpg"
+    },
+    {
+      "code": "EQ-GANTRY",
+      "name": "数控龙门铣镗床 2500×1800",
+      "workcenter": "大型龙门镗铣",
+      "hourly_rate": 130.0,
+      "notes": "大型焊接主框架去应力后精铣基准面与导轨安装面",
+      "image_path": "assets/equipment/EQ-GANTRY.jpg"
+    },
+    {
+      "code": "EQ-DRILL",
+      "name": "摇臂钻床 Z3050",
+      "workcenter": "钻攻插槽",
+      "hourly_rate": 40.0,
+      "notes": "孔系钻削、锪平底沉孔、攻丝与合装配铰销孔",
+      "image_path": "assets/equipment/EQ-DRILL.jpg"
+    },
+    {
+      "code": "EQ-SLOTTER",
+      "name": "立式插床 B5032",
+      "workcenter": "钻攻插槽",
+      "hourly_rate": 45.0,
+      "notes": "皮带轮、曲盘及齿轮内孔键槽插削",
+      "image_path": "assets/equipment/EQ-SLOTTER.jpg"
+    },
+    {
+      "code": "EQ-GRIND-SURF",
+      "name": "精密平面磨床 M7130",
+      "workcenter": "精密磨削",
+      "hourly_rate": 65.0,
+      "notes": "导轨板、滑板头及平板类淬火后电磁吸盘联磨",
+      "image_path": "assets/equipment/EQ-GRIND-SURF.jpg"
+    },
+    {
+      "code": "EQ-GRIND-CYL",
+      "name": "万能外圆磨床 M1432",
+      "workcenter": "精密磨削",
+      "hourly_rate": 75.0,
+      "notes": "主轴配合轴颈、精密衬套与齿轮基准面热后精磨",
+      "image_path": "assets/equipment/EQ-GRIND-CYL.jpg"
+    },
+    {
+      "code": "EQ-WELD-CO2",
+      "name": "CO2气保焊机/铆焊平台",
+      "workcenter": "铆焊",
+      "hourly_rate": 55.0,
+      "notes": "焊接结构件工装组对点焊、CO2满焊、校形与清渣",
+      "image_path": "assets/equipment/EQ-WELD-CO2.jpg"
+    },
+    {
+      "code": "EQ-ASM",
+      "name": "钳工装配与试车工位",
+      "workcenter": "装配调试",
+      "hourly_rate": 50.0,
+      "notes": "整机机械总装、传动调试、电气接线与空载试车",
+      "image_path": "assets/equipment/EQ-ASM.jpg"
+    },
+    {
+      "code": "EQ-FLAME",
+      "name": "数控火焰/等离子切割机",
+      "workcenter": "下料切割",
+      "hourly_rate": 60.0,
+      "notes": "中厚碳钢板（t16~t80）外轮廓切割与焊前坡口下料",
+      "image_path": "assets/equipment/EQ-FLAME.jpg"
+    },
+    {
+      "code": "EQ-SHEAR",
+      "name": "液压剪板机 QC12Y",
+      "workcenter": "下料切割",
+      "hourly_rate": 45.0,
+      "notes": "薄板与中板直线条料批量剪裁下料（t1~t12）",
+      "image_path": "assets/equipment/EQ-SHEAR.jpg"
+    },
+    {
+      "code": "EQ-BORING",
+      "name": "卧式数显镗床 T611",
+      "workcenter": "铣削/CNC",
+      "hourly_rate": 95.0,
+      "notes": "箱体、轴承座与焊接支架大型精密同轴孔系精镗",
+      "image_path": "assets/equipment/EQ-BORING.jpg"
+    },
+    {
+      "code": "EQ-WEDM",
+      "name": "中走丝线切割 DK7740",
+      "workcenter": "钻攻插槽",
+      "hourly_rate": 50.0,
+      "notes": "淬火件异形孔、窄键槽、精密通槽及齿形线切割",
+      "image_path": "assets/equipment/EQ-WEDM.jpg"
+    },
+    {
+      "code": "EQ-TAP",
+      "name": "气动/电动攻丝机 M3-M24",
+      "workcenter": "钻攻插槽",
+      "hourly_rate": 35.0,
+      "notes": "多孔位工件 M3~M24 批量垂直攻丝与回丝清理",
+      "image_path": "assets/equipment/EQ-TAP.jpg"
+    },
+    {
+      "code": "EQ-TIG",
+      "name": "氩弧焊机 TIG-315",
+      "workcenter": "铆焊",
+      "hourly_rate": 65.0,
+      "notes": "不锈钢、薄壁件及精密焊缝氩弧打底与美观成形焊",
+      "image_path": "assets/equipment/EQ-TIG.jpg"
+    }
+  ],
+  "material_catalog": [
+    {
+      "code": "Q235-A",
+      "name": "Q235-A 碳素结构钢",
+      "category": "钢件",
+      "keywords": "Q235,Q235A,Q235B,A3",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 5.0,
+      "blank_ratio": 1.15,
+      "machinability_factor": 1.0,
+      "default_blank_form": "钢板/扁钢下料",
+      "default_pre_process": "激光切割/带锯定尺下料",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "常规碳钢切削参数；薄板注意校平与割渣清理，焊接件焊后需清理飞溅。",
+      "notes": "常用碳素钢板、扁钢、支架及一般结构焊接件"
+    },
+    {
+      "code": "Q355B",
+      "name": "Q355B 低合金高强钢",
+      "category": "钢件",
+      "keywords": "Q355,Q355B,Q345,Q345B,16Mn",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 5.6,
+      "blank_ratio": 1.15,
+      "machinability_factor": 1.08,
+      "default_blank_form": "中厚钢板下料",
+      "default_pre_process": "数控激光/火焰定尺下料",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "低合金高强钢切削抗力略高，厚板焊接前宜预热并注意焊后去应力。",
+      "notes": "重载机架、承力侧板与高强度焊接结构件"
+    },
+    {
+      "code": "45",
+      "name": "45# 优质碳素结构钢",
+      "category": "钢件",
+      "keywords": "45#,45钢,S45C,1045",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 5.8,
+      "blank_ratio": 1.2,
+      "machinability_factor": 1.05,
+      "default_blank_form": "圆钢/厚板毛坯",
+      "default_pre_process": "带锯定尺下料与粗加工留量",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "调质件遵循粗加工→热处理→精加工/磨削顺序，单边精磨留量 0.25~0.35mm。",
+      "notes": "传动轴、套筒、导轨板、紧固螺栓与调质机加件"
+    },
+    {
+      "code": "40Cr",
+      "name": "40Cr 合金结构钢",
+      "category": "钢件",
+      "keywords": "40Cr,40CR",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 7.5,
+      "blank_ratio": 1.22,
+      "machinability_factor": 1.15,
+      "default_blank_form": "圆钢/锻坯毛坯",
+      "default_pre_process": "带锯定尺下料（必要时正火软化）",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "合金调质钢切削韧性较高，宜选用涂层硬质合金刀片并充分乳化液冷却，热后精磨。",
+      "notes": "重载主轴、齿轮、滑板头与耐磨淬火件"
+    },
+    {
+      "code": "42CrMo",
+      "name": "42CrMo 合金调质钢",
+      "category": "钢件",
+      "keywords": "42CrMo,42CRMO,SCM440",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 10.5,
+      "blank_ratio": 1.25,
+      "machinability_factor": 1.22,
+      "default_blank_form": "锻坯/圆钢棒料",
+      "default_pre_process": "带锯下料与粗车/粗铣留精量",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "高强合金钢进给宜稳、切深适中，重切削防让刀；调质后精加工需控热变形。",
+      "notes": "高载荷传动轴、大模数齿轮与高强度精密紧固件"
+    },
+    {
+      "code": "20CrMo",
+      "name": "20CrMo 渗碳合金钢",
+      "category": "钢件",
+      "keywords": "20CrMo,20CRMO,20CrMnTi,SCM420",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 10.8,
+      "blank_ratio": 1.28,
+      "machinability_factor": 1.2,
+      "default_blank_form": "模锻件/圆钢锻坯",
+      "default_pre_process": "正火检验与粗车定位基准",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "渗碳钢齿坯/凸轮渗碳前留单边磨量 0.15~0.25mm，非渗碳区预留防渗余量或涂防渗层。",
+      "notes": "弧齿锥齿轮、蜗线斜齿轮、重载渗碳齿轮与凸轮件"
+    },
+    {
+      "code": "Cr12MoV",
+      "name": "Cr12MoV 冷作模具钢",
+      "category": "钢件",
+      "keywords": "Cr12MoV,CR12MOV,SKD11,D2,Cr12,模具钢",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 24.0,
+      "blank_ratio": 1.28,
+      "machinability_factor": 1.45,
+      "default_blank_form": "退火模块/锻件毛坯",
+      "default_pre_process": "球化退火料带锯下料与六面粗铣",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "冷镦机切刀/模具镶块常用料；淬火前完成钻攻/粗轮廓，热后采用线切割或精密磨削成形。",
+      "notes": "冷镦机切刀、模具镶块、高耐磨凸轮与重载导板"
+    },
+    {
+      "code": "GCr15",
+      "name": "GCr15 高碳铬轴承钢",
+      "category": "钢件",
+      "keywords": "GCr15,GCR15,SUJ2",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 11.5,
+      "blank_ratio": 1.25,
+      "machinability_factor": 1.3,
+      "default_blank_form": "球化退火圆钢/管坯",
+      "default_pre_process": "带锯定尺下料",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "高碳铬轴承钢淬火硬度高（60~62HRC），热后精加工仅安排精密磨削并防磨削烧伤。",
+      "notes": "高耐磨导柱、滚轮、精密衬套与耐磨轴套"
+    },
+    {
+      "code": "HT250",
+      "name": "HT250 灰铸铁毛坯",
+      "category": "铸铁件",
+      "keywords": "HT150,HT200,HT250,HT300,FC150,FC200,FC250,FC300,GA350,GG25,灰铸铁,铸铁",
+      "density_g_cm3": 7.25,
+      "price_per_kg": 8.5,
+      "blank_ratio": 1.25,
+      "machinability_factor": 0.92,
+      "default_blank_form": "砂型铸造毛坯",
+      "default_pre_process": "铸坯喷丸清砂、去飞边与时效去应力",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "灰铸铁断屑性能好，粗精加工分开并控制夹紧变形，非加工面喷涂防锈底漆。",
+      "notes": "V型皮带轮、刹车座、箱体、端盖等灰铸铁砂型铸造毛坯"
+    },
+    {
+      "code": "QT450",
+      "name": "QT450 球墨铸铁毛坯",
+      "category": "铸铁件",
+      "keywords": "QT400,QT450,QT500,QT600,FCD400,FCD450,FCD500,FCD600,FCD700,GGG50,球墨铸铁,球铁",
+      "density_g_cm3": 7.3,
+      "price_per_kg": 10.0,
+      "blank_ratio": 1.25,
+      "machinability_factor": 1.1,
+      "default_blank_form": "砂型铸造毛坯",
+      "default_pre_process": "铸坯清砂检验、去飞边与人工时效",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "球墨铸铁/FCD600 强度与韧性较高，切速较灰铁降低 15%~20%，大型滑板/箱体须分粗精铣与时效稳定。",
+      "notes": "高韧性主滑板、大齿轮、轴承座、曲柄与重载球铁铸造件"
+    },
+    {
+      "code": "304",
+      "name": "304 奥氏体不锈钢",
+      "category": "钢件",
+      "keywords": "304,SUS304,06Cr19Ni10,不锈钢",
+      "density_g_cm3": 7.93,
+      "price_per_kg": 18.5,
+      "blank_ratio": 1.18,
+      "machinability_factor": 1.35,
+      "default_blank_form": "不锈钢板/圆棒下料",
+      "default_pre_process": "激光切割/带锯下料与去毛刺",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "奥氏体不锈钢加工硬化严重、导热差，宜低切速、锋利正前角刀具、足量极压切削液防粘刀。",
+      "notes": "耐腐蚀护罩、洁净机构板件与不锈钢轴套"
+    },
+    {
+      "code": "6061",
+      "name": "6061-T6 工业铝合金",
+      "category": "有色金属",
+      "keywords": "6061,6061-T6,AL6061,铝合金,铝板",
+      "density_g_cm3": 2.7,
+      "price_per_kg": 24.0,
+      "blank_ratio": 1.2,
+      "machinability_factor": 0.72,
+      "default_blank_form": "铝板/铝棒定尺下料",
+      "default_pre_process": "精密锯切下料",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "铝合金高转速轻切深加工，采用铝用大前角立铣刀并防压伤与装夹回弹。",
+      "notes": "轻量化夹具板、气动安装块与精密CNC铝件"
+    },
+    {
+      "code": "H59",
+      "name": "H59 黄铜棒/板",
+      "category": "有色金属",
+      "keywords": "H59,H62,HPb59,黄铜,铜套",
+      "density_g_cm3": 8.4,
+      "price_per_kg": 52.0,
+      "blank_ratio": 1.25,
+      "machinability_factor": 0.78,
+      "default_blank_form": "黄铜棒/铜套管坯",
+      "default_pre_process": "带锯定尺下料",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "黄铜易切削、延展性好，精车/精镗采用锋利小圆弧刀尖控制毛刺与内孔圆度。",
+      "notes": "滑动轴承衬套、耐磨滑块、蜗轮与导电件"
+    },
+    {
+      "code": "tube",
+      "name": "方矩钢管/槽钢型材",
+      "category": "型材件",
+      "keywords": "方钢管,矩形钢管,槽钢,角钢,焊管,钢管,型材",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 5.5,
+      "blank_ratio": 1.05,
+      "machinability_factor": 1.0,
+      "default_blank_form": "型材定尺毛坯",
+      "default_pre_process": "型材带锯定尺锯切与去毛刺",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "方矩管/槽钢下料控制端面垂直度与总长公差，薄壁钻孔防塌边。",
+      "notes": "机架焊接方管、矩形管、槽钢及定尺型材"
+    },
+    {
+      "code": "welding_consumable",
+      "name": "焊接辅料(焊丝/保护气)",
+      "category": "焊接辅料",
+      "keywords": "焊丝,焊条,保护气,焊接辅料",
+      "density_g_cm3": 7.85,
+      "price_per_kg": 14.0,
+      "blank_ratio": 1.0,
+      "machinability_factor": 1.0,
+      "default_blank_form": "焊接辅料消耗",
+      "default_pre_process": "焊丝/保护气领料核验",
+      "default_heat_treatment": "",
+      "default_surface_finish": "",
+      "base_machining_notes": "仅用于焊接组合件辅料折算，不参与切削工时系数缩放。",
+      "notes": "焊接组合件焊丝、焊条与CO2/氩气保护耗材"
+    }
+  ],
+  "treatment_catalog": [
+    {
+      "code": "T235",
+      "name": "调质处理 T235 (HB220~250)",
+      "kind": "heat_treat",
+      "keywords": "T235",
+      "price_per_kg": 3.5,
+      "batch_min_rmb": 80.0,
+      "lead_days": 4.0,
+      "notes": "45/40Cr 轴套、轴承座及常规传动件整体调质"
+    },
+    {
+      "code": "T265",
+      "name": "高温调质 T265 (HB250~280)",
+      "kind": "heat_treat",
+      "keywords": "T265",
+      "price_per_kg": 3.8,
+      "batch_min_rmb": 80.0,
+      "lead_days": 4.0,
+      "notes": "45/40Cr 滑板头及高强度受力件调质处理"
+    },
+    {
+      "code": "42HRC",
+      "name": "淬火回火 42~45HRC",
+      "kind": "heat_treat",
+      "keywords": "42HRC,42~45HRC",
+      "price_per_kg": 6.5,
+      "batch_min_rmb": 80.0,
+      "lead_days": 4.0,
+      "notes": "齿轮、星轮与导轨板中等硬度耐磨淬火"
+    },
+    {
+      "code": "48HRC",
+      "name": "淬火回火 ≥48HRC",
+      "kind": "heat_treat",
+      "keywords": "48HRC,48~52HRC",
+      "price_per_kg": 7.5,
+      "batch_min_rmb": 80.0,
+      "lead_days": 4.0,
+      "notes": "40Cr 滑板头及高耐磨导向面整体淬火回火"
+    },
+    {
+      "code": "HF52HRC",
+      "name": "高频表面淬火 50~55HRC",
+      "kind": "heat_treat",
+      "keywords": "高频,表面淬火,高频淬火",
+      "price_per_kg": 5.5,
+      "batch_min_rmb": 100.0,
+      "lead_days": 3.0,
+      "notes": "轴颈、齿面与导轨工作面感应高频局部淬火"
+    },
+    {
+      "code": "CARB60",
+      "name": "渗碳淬火 58~62HRC",
+      "kind": "heat_treat",
+      "keywords": "渗碳,渗碳淬火,60HRC",
+      "price_per_kg": 9.5,
+      "batch_min_rmb": 150.0,
+      "lead_days": 5.0,
+      "notes": "20CrMnTi/20Cr 重载齿轮、凸轮与高耐磨销轴渗碳淬火"
+    },
+    {
+      "code": "去应力退火",
+      "name": "焊后去应力退火/时效",
+      "kind": "heat_treat",
+      "keywords": "去应力退火,去应力,退火,时效",
+      "price_per_kg": 2.2,
+      "batch_min_rmb": 80.0,
+      "lead_days": 2.0,
+      "notes": "大型焊接框架与动静滑板焊后消除残余应力"
+    },
+    {
+      "code": "发蓝",
+      "name": "碱性发蓝/发黑防锈",
+      "kind": "surface_treat",
+      "keywords": "发蓝,发黑",
+      "price_per_kg": 3.0,
+      "batch_min_rmb": 60.0,
+      "lead_days": 2.0,
+      "notes": "轴类、导轨、紧固件及精加工钢件发蓝防锈"
+    },
+    {
+      "code": "喷漆/防锈",
+      "name": "工业防锈底漆与面漆涂装",
+      "kind": "surface_treat",
+      "keywords": "喷漆/防锈,喷漆,涂装,防锈漆",
+      "price_per_kg": 2.0,
+      "batch_min_rmb": 60.0,
+      "lead_days": 2.0,
+      "notes": "焊接机架、护罩及大型结构件除锈打磨喷漆"
+    },
+    {
+      "code": "ZINC",
+      "name": "电镀白锌/彩锌",
+      "kind": "surface_treat",
+      "keywords": "镀锌,白锌,彩锌,蓝白锌",
+      "price_per_kg": 3.8,
+      "batch_min_rmb": 80.0,
+      "lead_days": 2.0,
+      "notes": "碳钢板件、支架与连接件防腐蚀电镀锌处理"
+    },
+    {
+      "code": "CHROME",
+      "name": "镀硬铬",
+      "kind": "surface_treat",
+      "keywords": "镀铬,硬铬,镀硬铬",
+      "price_per_kg": 12.0,
+      "batch_min_rmb": 150.0,
+      "lead_days": 3.0,
+      "notes": "液压活塞杆、精密导柱与高耐磨轴径镀硬铬"
+    },
+    {
+      "code": "POWDER",
+      "name": "静电喷塑",
+      "kind": "surface_treat",
+      "keywords": "喷塑,烤漆,粉末喷涂",
+      "price_per_kg": 3.2,
+      "batch_min_rmb": 100.0,
+      "lead_days": 2.0,
+      "notes": "钣金外罩、电控箱壳体与防护门静电粉末喷塑"
+    }
+  ],
+  "operation_presets": [
+    {
+      "code": "OP-SAW-CUT",
+      "name": "带锯定尺下料",
+      "step_type": "inhouse",
+      "workcenter": "下料切割",
+      "equipment_code": "EQ-SAW",
+      "default_setup_min": 10.0,
+      "default_run_min": 5.0,
+      "default_description": "按毛坯定尺长度在带锯床上锯切棒料/型材/扁钢，清理端面毛刺。"
+    },
+    {
+      "code": "OP-LASER-CUT",
+      "name": "激光切割下料",
+      "step_type": "inhouse",
+      "workcenter": "下料切割",
+      "equipment_code": "EQ-LASER",
+      "default_setup_min": 15.0,
+      "default_run_min": 12.0,
+      "default_description": "光纤激光套料切割碳钢板外轮廓及通孔，去割渣校平倒钝。"
+    },
+    {
+      "code": "OP-FLAME-CUT",
+      "name": "数控火焰/等离子切割",
+      "step_type": "inhouse",
+      "workcenter": "下料切割",
+      "equipment_code": "EQ-FLAME",
+      "default_setup_min": 15.0,
+      "default_run_min": 18.0,
+      "default_description": "中厚板数控火焰/等离子下料切割及焊前坡口处理，清渣打磨。"
+    },
+    {
+      "code": "OP-SHEAR-CUT",
+      "name": "剪板机直线剪料",
+      "step_type": "inhouse",
+      "workcenter": "下料切割",
+      "equipment_code": "EQ-SHEAR",
+      "default_setup_min": 10.0,
+      "default_run_min": 4.0,
+      "default_description": "液压剪板机按排料尺寸剪裁直条板料，校平并去除剪切毛刺。"
+    },
+    {
+      "code": "OP-BEND",
+      "name": "数控折弯成形",
+      "step_type": "inhouse",
+      "workcenter": "下料切割",
+      "equipment_code": "EQ-BEND",
+      "default_setup_min": 18.0,
+      "default_run_min": 12.0,
+      "default_description": "按展开图折弯线在数控折弯机上折弯成形，校验折弯角度与外形尺寸。"
+    },
+    {
+      "code": "OP-LATHE-MAN",
+      "name": "普通车床粗车/修整",
+      "step_type": "inhouse",
+      "workcenter": "车削",
+      "equipment_code": "EQ-LATHE-MAN",
+      "default_setup_min": 15.0,
+      "default_run_min": 15.0,
+      "default_description": "平端面、粗车外圆及内孔留精加工余量，车坡口倒角并去毛刺。"
+    },
+    {
+      "code": "OP-LATHE-CNC",
+      "name": "数控车床精车成形",
+      "step_type": "inhouse",
+      "workcenter": "车削",
+      "equipment_code": "EQ-LATHE-CNC",
+      "default_setup_min": 20.0,
+      "default_run_min": 25.0,
+      "default_description": "数控精车阶梯轴/盘套外圆、端面及基准配合孔至图纸公差与粗糙度。"
+    },
+    {
+      "code": "OP-LATHE-THREAD",
+      "name": "数控车削内外螺纹",
+      "step_type": "inhouse",
+      "workcenter": "车削",
+      "equipment_code": "EQ-LATHE-CNC",
+      "default_setup_min": 20.0,
+      "default_run_min": 15.0,
+      "default_description": "车削退刀槽与精密内外螺纹，用螺纹通止规检验合格。"
+    },
+    {
+      "code": "OP-MILL-MAN",
+      "name": "万能铣床粗铣/键槽",
+      "step_type": "inhouse",
+      "workcenter": "铣削/CNC",
+      "equipment_code": "EQ-MILL-MAN",
+      "default_setup_min": 20.0,
+      "default_run_min": 20.0,
+      "default_description": "万能铣床粗铣六面、端面、轴键槽或扳手扁方并倒钝去毛刺。"
+    },
+    {
+      "code": "OP-VMC-CNC",
+      "name": "加工中心CNC精铣",
+      "step_type": "inhouse",
+      "workcenter": "铣削/CNC",
+      "equipment_code": "EQ-VMC850",
+      "default_setup_min": 30.0,
+      "default_run_min": 35.0,
+      "default_description": "立式加工中心CNC精铣外形轮廓、斜面、台阶面及精密孔系。"
+    },
+    {
+      "code": "OP-BORE-H7",
+      "name": "卧式镗床精镗基准孔",
+      "step_type": "inhouse",
+      "workcenter": "铣削/CNC",
+      "equipment_code": "EQ-BORING",
+      "default_setup_min": 35.0,
+      "default_run_min": 45.0,
+      "default_description": "卧式数显镗床找正精镗轴承座/箱体 H7/J7 同轴基准孔系并复核同轴度。"
+    },
+    {
+      "code": "OP-GANTRY",
+      "name": "大型龙门镗铣基准面",
+      "step_type": "inhouse",
+      "workcenter": "大型龙门镗铣",
+      "equipment_code": "EQ-GANTRY",
+      "default_setup_min": 60.0,
+      "default_run_min": 120.0,
+      "default_description": "大型焊件或重型板件上龙门铣找正，精铣安装基准面与导轨面。"
+    },
+    {
+      "code": "OP-DRILL-TAP",
+      "name": "钻孔锪沉孔及攻丝",
+      "step_type": "inhouse",
+      "workcenter": "钻攻插槽",
+      "equipment_code": "EQ-DRILL",
+      "default_setup_min": 15.0,
+      "default_run_min": 12.0,
+      "default_description": "按图划线/钻模钻削通孔、锪平底沉孔并攻丝，锐边倒钝检验。"
+    },
+    {
+      "code": "OP-SLOT-KEY",
+      "name": "插床插削内孔键槽",
+      "step_type": "inhouse",
+      "workcenter": "钻攻插槽",
+      "equipment_code": "EQ-SLOTTER",
+      "default_setup_min": 15.0,
+      "default_run_min": 15.0,
+      "default_description": "立式插床找正内孔基准插削键槽，用键槽塞规复检对称度与宽度。"
+    },
+    {
+      "code": "OP-WEDM",
+      "name": "中走丝线切割精密型孔",
+      "step_type": "inhouse",
+      "workcenter": "钻攻插槽",
+      "equipment_code": "EQ-WEDM",
+      "default_setup_min": 20.0,
+      "default_run_min": 30.0,
+      "default_description": "穿丝找正，中走丝慢割精密异形孔、窄槽或淬火件键槽。"
+    },
+    {
+      "code": "OP-GRIND-SURF",
+      "name": "精密平面磨削",
+      "step_type": "inhouse",
+      "workcenter": "精密磨削",
+      "equipment_code": "EQ-GRIND-SURF",
+      "default_setup_min": 25.0,
+      "default_run_min": 25.0,
+      "default_description": "磁力吸盘装夹精磨工作平面与导向面至 Ra1.6 及平行度公差。"
+    },
+    {
+      "code": "OP-GRIND-CYL",
+      "name": "精密外圆/内圆磨削",
+      "step_type": "inhouse",
+      "workcenter": "精密磨削",
+      "equipment_code": "EQ-GRIND-CYL",
+      "default_setup_min": 25.0,
+      "default_run_min": 30.0,
+      "default_description": "两顶尖/芯轴装夹精磨精密配合轴颈或内孔至 Ra1.6，检同轴度。"
+    },
+    {
+      "code": "OP-WELD-FITUP",
+      "name": "铆焊工装组对点焊",
+      "step_type": "inhouse",
+      "workcenter": "铆焊",
+      "equipment_code": "EQ-WELD-CO2",
+      "default_setup_min": 30.0,
+      "default_run_min": 45.0,
+      "default_description": "清理坡口与油污，在焊接平台上按图工装定位点焊，复核对角线与外形尺寸。"
+    },
+    {
+      "code": "OP-WELD-CO2",
+      "name": "CO2气保焊满焊校形",
+      "step_type": "inhouse",
+      "workcenter": "铆焊",
+      "equipment_code": "EQ-WELD-CO2",
+      "default_setup_min": 20.0,
+      "default_run_min": 60.0,
+      "default_description": "分段对称施焊控制热变形，焊后机械/火焰校形并打磨焊渣飞溅。"
+    },
+    {
+      "code": "OP-SUB-HT",
+      "name": "外协热处理（调质/淬火/退火）",
+      "step_type": "subcontract_ht",
+      "workcenter": "外协热处理",
+      "equipment_code": null,
+      "default_setup_min": 0.0,
+      "default_run_min": 0.0,
+      "default_description": "外协热处理（调质 T235/T265、淬火 42/48HRC、高频/渗碳或去应力退火），检验硬度与变形量。"
+    },
+    {
+      "code": "OP-SUB-SF",
+      "name": "外协表面处理（发蓝/镀锌/喷涂）",
+      "step_type": "subcontract_sf",
+      "workcenter": "外协表面处理",
+      "equipment_code": null,
+      "default_setup_min": 0.0,
+      "default_run_min": 0.0,
+      "default_description": "成品除油除锈后外协发蓝、电镀锌、镀硬铬、喷塑或工业防锈涂装检验。"
+    }
+  ],
+  "heat_treat_rates": {
+    "T235": 3.5,
+    "T265": 3.8,
+    "42HRC": 6.5,
+    "48HRC": 7.5,
+    "HF52HRC": 5.5,
+    "CARB60": 9.5,
+    "去应力退火": 2.2
+  },
+  "heat_treat_batch_min_rmb": 80.0,
+  "surface_treat_rates": {
+    "发蓝": 3.0,
+    "喷漆/防锈": 2.0,
+    "ZINC": 3.8,
+    "CHROME": 12.0,
+    "POWDER": 3.2
+  },
+  "surface_treat_batch_min_rmb": 60.0,
+  "material_procurement_lead_days": 4.0,
+  "external_heat_treat_lead_days": 4.0,
+  "external_surface_treat_lead_days": 2.0,
+  "final_assembly_hours_per_set": 28.0,
+  "batch_sets": 1,
+  "overhead_pct": 10.0,
+  "profit_pct": 12.0,
+  "vat_pct": 13.0,
+  "include_vat": true
+}

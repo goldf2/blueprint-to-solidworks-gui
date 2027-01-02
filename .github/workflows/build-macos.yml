@@ -1,0 +1,138 @@
+name: Build macOS (Apple Silicon)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Target macOS architecture
+        required: false
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - x86_64
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    env:
+      BP2SW_MAC_ARCH: ${{ inputs.arch || 'arm64' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Syntax check and unit tests
+        run: |
+          python -m compileall -q main.py bp2sw mfg_quote tests
+          python -m unittest tests.test_macos_compat tests.test_sw_remote -q
+
+      - name: Verify release tag matches APP_VERSION
+        if: github.event_name == 'push'
+        run: |
+          python - <<'PY'
+          import os
+          from bp2sw.version import APP_VERSION
+
+          tag = os.environ.get("GITHUB_REF_NAME", "").strip()
+          tag_ver = tag.lstrip("vV")
+          if tag_ver != APP_VERSION:
+              raise SystemExit(
+                  f"Release tag '{tag}' does not match APP_VERSION '{APP_VERSION}'!"
+              )
+          print(f"Verified tag {tag} matches APP_VERSION={APP_VERSION}")
+          PY
+
+      - name: Build macOS .app bundle
+        run: |
+          pyinstaller --clean --noconfirm packaging/bp2sw_macos.spec
+
+      - name: Run frozen smoke check
+        run: |
+          APP_BIN="dist/Blueprint2SolidWorksStudio.app/Contents/MacOS/Blueprint2SolidWorksStudio"
+          SMOKE_OUT="$(mktemp)"
+          trap 'rm -f "$SMOKE_OUT"' EXIT
+          python - "$APP_BIN" "$SMOKE_OUT" <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          app_bin = sys.argv[1]
+          smoke_out = pathlib.Path(sys.argv[2])
+          res = subprocess.run([app_bin, "--smoke-check", str(smoke_out)], timeout=120, check=False)
+          if res.returncode != 0:
+              if smoke_out.exists():
+                  print(smoke_out.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+              raise SystemExit(res.returncode)
+          if not smoke_out.exists():
+              raise SystemExit("ERROR: --smoke-check did not write output file.")
+          text = smoke_out.read_text(encoding="utf-8", errors="replace")
+          print(text.strip())
+          if "SMOKE_OK" not in text:
+              raise SystemExit("ERROR: --smoke-check output missing SMOKE_OK.")
+          PY
+
+      - name: Package .app zip and SHA-256 checksum
+        id: package
+        run: |
+          APP_VERSION="$(python -c 'from bp2sw.version import APP_VERSION; print(APP_VERSION)')"
+          ARCH="${BP2SW_MAC_ARCH}"
+          ZIP_NAME="Blueprint2SolidWorksStudio-v${APP_VERSION}-macos-${ARCH}.zip"
+          SHA_NAME="${ZIP_NAME}.sha256"
+          rm -f "dist/${ZIP_NAME}" "dist/${SHA_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "dist/Blueprint2SolidWorksStudio.app" "dist/${ZIP_NAME}"
+          (
+            cd dist
+            shasum -a 256 "${ZIP_NAME}" > "${SHA_NAME}"
+          )
+          echo "zip_path=dist/${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=dist/${SHA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blueprint2SolidWorksStudio-macos-${{ env.BP2SW_MAC_ARCH }}
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.sha_path }}
+          if-no-files-found: error
+
+      - name: Upload assets to GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          ZIP_PATH="${{ steps.package.outputs.zip_path }}"
+          SHA_PATH="${{ steps.package.outputs.sha_path }}"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload --clobber "$TAG_NAME" "$ZIP_PATH" "$SHA_PATH"
+          else
+            CREATE_ARGS=("$TAG_NAME" "$ZIP_PATH" "$SHA_PATH" \
+              --title "Blueprint-to-SolidWorks Studio ${TAG_NAME}" \
+              --notes "macOS Apple Silicon release asset for ${TAG_NAME}.")
+            if [[ "$TAG_NAME" == *-* ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if ! gh release create "${CREATE_ARGS[@]}"; then
+              # Fall back if release.yml created the release concurrently.
+              gh release upload --clobber "$TAG_NAME" "$ZIP_PATH" "$SHA_PATH"
+            fi
+          fi

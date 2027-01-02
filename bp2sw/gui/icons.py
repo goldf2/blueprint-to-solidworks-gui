@@ -91,6 +91,12 @@ ICONS: Dict[str, str] = {
         '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/>'
         '<path d="M21 3v5h-5"/>'
     ),
+    "refresh": (
+        '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/>'
+        '<path d="M21 3v5h-5"/>'
+        '<path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/>'
+        '<path d="M8 16H3v5"/>'
+    ),
     "flip-180": (
         '<path d="m8 7 4-4 4 4"/>'
         '<path d="M12 3v18"/>'
@@ -101,6 +107,13 @@ ICONS: Dict[str, str] = {
         '<path d="M21 8V5a2 2 0 0 0-2-2h-3"/>'
         '<path d="M3 16v3a2 2 0 0 0 2 2h3"/>'
         '<path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'
+    ),
+    "crosshair": (
+        '<circle cx="12" cy="12" r="7"/>'
+        '<path d="M12 2v4"/>'
+        '<path d="M12 18v4"/>'
+        '<path d="M2 12h4"/>'
+        '<path d="M18 12h4"/>'
     ),
     "external-link": (
         '<path d="M14 4h6v6"/>'
@@ -160,6 +173,47 @@ ICONS: Dict[str, str] = {
     ),
     "folder-open": (
         '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>'
+    ),
+    "tag": (
+        '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/>'
+        '<circle cx="7.5" cy="7.5" r="1" fill="currentColor"/>'
+    ),
+    "ban": (
+        '<circle cx="12" cy="12" r="9"/>'
+        '<path d="m5.64 5.64 12.72 12.72"/>'
+    ),
+    "pause": (
+        '<rect x="6" y="4" width="4" height="16" rx="1"/>'
+        '<rect x="14" y="4" width="4" height="16" rx="1"/>'
+    ),
+    "play": (
+        '<polygon points="6 4 20 12 6 20 6 4"/>'
+    ),
+    "arrow-up": (
+        '<path d="M12 19V5"/>'
+        '<path d="m5 12 7-7 7 7"/>'
+    ),
+    "arrow-down": (
+        '<path d="M12 5v14"/>'
+        '<path d="m19 12-7 7-7-7"/>'
+    ),
+    "arrow-up-to-line": (
+        '<path d="M5 3h14"/>'
+        '<path d="m18 13-6-6-6 6"/>'
+        '<path d="M12 7v14"/>'
+    ),
+    "list-ordered": (
+        '<path d="M10 6h11"/>'
+        '<path d="M10 12h11"/>'
+        '<path d="M10 18h11"/>'
+        '<path d="M4 6h1v4"/>'
+        '<path d="M4 10h2"/>'
+        '<path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/>'
+    ),
+    "layers": (
+        '<polygon points="12 2 2 7 12 12 22 7 12 2"/>'
+        '<polyline points="2 12 12 17 22 12"/>'
+        '<polyline points="2 17 12 22 22 17"/>'
     ),
 }
 

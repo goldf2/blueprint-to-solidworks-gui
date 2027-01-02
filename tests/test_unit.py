@@ -603,7 +603,7 @@ class TestMainWindowUILayout(unittest.TestCase):
 
         expected_ai = sum(1 for t in self.win.tasks if t.image_path and os.path.exists(t.image_path))
         self.assertEqual(self.win.btn_analyze_batch.text(), f"1. 识图 ({expected_ai})")
-        self.assertEqual(self.win.btn_qa_batch.text(), "3. 视觉 QA (0)")
+        self.assertEqual(self.win.btn_qa_batch.text(), "3. 视觉质检 (0)")
 
         # Uncheck row 0 directly and verify itemChanged updates counts immediately
         self.win.tbl.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
@@ -1382,7 +1382,7 @@ class TestMainWindowUILayout(unittest.TestCase):
 
             ok_cell = self.win.tbl.item(0, 3)
             err_cell = self.win.tbl.item(0, 4)
-            diff_cell = self.win.tbl.item(0, 6)
+            diff_cell = self.win.tbl.item(0, 7)
             self.assertEqual(ok_cell.background().color().name().lower(), QColor(pal.badge_ok_bg).name().lower())
             self.assertEqual(ok_cell.foreground().color().name().lower(), QColor(pal.badge_ok_fg).name().lower())
             self.assertEqual(err_cell.background().color().name().lower(), QColor(pal.badge_err_bg).name().lower())
@@ -1401,12 +1401,15 @@ class TestMainWindowUILayout(unittest.TestCase):
     def test_zero_emoji_audit_across_gui_widgets(self):
         import re
         from PySide6.QtWidgets import QAbstractButton, QLabel, QListWidget, QMenu, QTabWidget, QTreeWidget
+        from bp2sw.dedup import find_duplicate_tasks
+        from bp2sw.gui.duplicate_dialog import DuplicateCheckDialog
         from bp2sw.gui.folder_import_dialog import MultiFolderImportDialog
         from bp2sw.gui.image_viewer import ImageViewerWidget
         from bp2sw.gui.main_window import (
             AntigravityBridgeDialog,
             ReconciliationReportDialog,
             RestoreBackupDialog,
+            TagEditDialog,
         )
         from bp2sw.gui.project_panel import ProjectExplorerPanel
         from bp2sw.gui.settings_dialog import SettingsDialog
@@ -1511,6 +1514,32 @@ class TestMainWindowUILayout(unittest.TestCase):
             [BackupInfo(self.tmp_dir / "demo_20261229_100000_000.db", "demo_20261229_100000_000.db", 4096, "2026-12-29 10:00:00.000")],
             parent=self.win,
         )
+        dlg_tags = TagEditDialog(task_count=3, initial_tags=["重点件"], parent=self.win)
+        dup_t1 = TaskRecord(
+            task_id="audit_dup_1",
+            drawing_number="P-01",
+            part_name="底板",
+            image_path=str(self.tmp_dir / "a" / "P-01.png"),
+            source_path=str(self.tmp_dir / "a" / "P-01.dwg"),
+            source_kind="dwg",
+            file_md5="a" * 32,
+        )
+        dup_t2 = TaskRecord(
+            task_id="audit_dup_2",
+            drawing_number="P-01",
+            part_name="底板副本",
+            image_path=str(self.tmp_dir / "b" / "P-01.png"),
+            source_path=str(self.tmp_dir / "b" / "P-01.png"),
+            source_kind="image",
+            file_md5="a" * 32,
+        )
+        dup_rep = find_duplicate_tasks([dup_t1, dup_t2])
+        dlg_dedup = DuplicateCheckDialog(
+            dup_rep,
+            {"audit_dup_1": dup_t1, "audit_dup_2": dup_t2},
+            parent=self.win,
+            palette=self.win._theme_palette,
+        )
         viewer = ImageViewerWidget(allow_rotate=True, empty_hint="Empty")
 
         try:
@@ -1524,6 +1553,8 @@ class TestMainWindowUILayout(unittest.TestCase):
                 ("ProjectExplorerPanel", panel_pkg),
                 ("ReconciliationReportDialog", dlg_reconcile),
                 ("RestoreBackupDialog", dlg_restore),
+                ("TagEditDialog", dlg_tags),
+                ("DuplicateCheckDialog", dlg_dedup),
                 ("ImageViewerWidget", viewer),
             ):
                 for kind, text in collect_texts(widget):
@@ -1533,6 +1564,8 @@ class TestMainWindowUILayout(unittest.TestCase):
                     )
         finally:
             viewer.close()
+            dlg_dedup.close()
+            dlg_tags.close()
             panel_pkg.close()
             dlg_wizard.close()
             sample_pkg.close()
@@ -1696,7 +1729,8 @@ class TestSolidWorksMultiVersionSupport(unittest.TestCase):
         self.assertEqual(solidworks_year_from_revision("32.0.0"), 2024)
         self.assertEqual(solidworks_year_from_revision("31.1.0"), 2023)
         self.assertEqual(solidworks_year_from_revision(" 34.1 "), 2026)
-        self.assertIsNone(solidworks_year_from_revision("24.0.0"))
+        self.assertEqual(solidworks_year_from_revision("24.0.0"), 2016)
+        self.assertIsNone(solidworks_year_from_revision("23.0.0"))
         self.assertIsNone(solidworks_year_from_revision("61.0.0"))
         self.assertIsNone(solidworks_year_from_revision("invalid"))
         self.assertIsNone(solidworks_year_from_revision(""))
@@ -2086,7 +2120,15 @@ class TestAgyAgentSelection(unittest.TestCase):
             calls = []
             prompts = {}
 
-            def fake_run_agy(prompt, schema_path, add_dirs, progress_cb=None, agent_name=None, cancel_event=None):
+            def fake_run_agy(
+                prompt,
+                schema_path,
+                add_dirs,
+                progress_cb=None,
+                agent_name=None,
+                cancel_event=None,
+                model_override=None,
+            ):
                 calls.append(agent_name)
                 if "custom_script_schema" in str(schema_path):
                     prompts["script"] = prompt
@@ -3175,13 +3217,13 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                     with patch.object(win.thread_pool, "clear", side_effect=lambda: stop_calls.append("tp_clear")), \
                          patch.object(
                              AntigravityCLIAgent,
-                             "cancel_all_running",
-                             side_effect=lambda: stop_calls.append("cancel_all_running"),
+                             "cancel_for_event",
+                             side_effect=lambda *_a, **_kw: stop_calls.append("cancel_for_event"),
                          ):
                         win._stop_queues()
                     self.assertTrue(ev_stop.is_set())
                     self.assertEqual(win._batch_cancel_events, [])
-                    self.assertEqual(stop_calls, ["tp_clear", "cancel_all_running"])
+                    self.assertEqual(stop_calls, ["tp_clear", "cancel_for_event"])
 
                     ev_close = threading.Event()
                     win._batch_cancel_events.append(ev_close)
@@ -3394,7 +3436,7 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                     self.assertFalse(win._active_runnables[0].autoDelete())
                     self.assertTrue(win.thread_pool.waitForDone(2000))
 
-                    with patch.object(AntigravityCLIAgent, "cancel_all_running") as mock_cancel:
+                    with patch.object(AntigravityCLIAgent, "cancel_for_event") as mock_cancel:
                         win._stop_queues()
                         mock_cancel.assert_called_once()
                     self.app.processEvents()
@@ -3405,7 +3447,7 @@ class TestWorkerCancelAndShutdownSafety(unittest.TestCase):
                     shiboken6.delete(r_deleted)
                     win._active_runnables.append(r_deleted)
                     with patch.object(win.thread_pool, "clear") as mock_clear, \
-                         patch.object(AntigravityCLIAgent, "cancel_all_running") as mock_cancel:
+                         patch.object(AntigravityCLIAgent, "cancel_for_event") as mock_cancel:
                         win._stop_queues()
                         mock_clear.assert_called_once()
                         mock_cancel.assert_called_once()
@@ -3733,9 +3775,9 @@ class TestOversizedScanAndQuotaGuards(unittest.TestCase):
                 stop_reasons = []
                 orig_stop = win._stop_queues
 
-                def spy_stop(reason=None):
+                def spy_stop(reason=None, preserve_quota_banner=False):
                     stop_reasons.append(reason)
-                    return orig_stop(reason=reason)
+                    return orig_stop(reason=reason, preserve_quota_banner=preserve_quota_banner)
 
                 with patch.object(win, "_stop_queues", side_effect=spy_stop), \
                      patch.object(AntigravityCLIAgent, "cancel_all_running"):
@@ -5953,7 +5995,7 @@ class TestHeadlessGUIAndWorker(unittest.TestCase):
                         win._on_sw_finished("h1", out, "")
                         mock_info.assert_not_called()
 
-                    self.assertIn("跳过自动视觉 QA", win.log_box.toPlainText())
+                    self.assertIn("跳过自动视觉质检", win.log_box.toPlainText())
                 finally:
                     win.bridge_timer.stop()
                     win.activity_timer.stop()
@@ -7371,7 +7413,10 @@ class TestHardeningRegressions(unittest.TestCase):
                 )
             self.assertEqual(src_mode, "source_ps1")
             src_ps1_txt = Path(src_script).read_text(encoding="utf-8-sig")
-            self.assertIn("Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') | Out-Null", src_ps1_txt)
+            self.assertIn(
+                "Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') -WorkingDirectory $dst | Out-Null",
+                src_ps1_txt,
+            )
 
     def test_folder_scanner_fallback_when_cad_group_unchecked(self):
         from bp2sw.folder_scanner import collect_selected_files, scan_folders
@@ -7629,10 +7674,12 @@ class TestHardeningRegressions(unittest.TestCase):
                         win._refresh_selection_and_pipeline_counts()
                         self.assertEqual(mock_get.call_count, 0)
 
-                    # 3) Batch _dispatch_sw saves state once
-                    with patch.object(win, "_save_state", wraps=win._save_state) as mock_save:
+                    # 3) Batch _dispatch_sw schedules non-blocking debounced state save once
+                    with patch.object(win, "_save_state", wraps=win._save_state) as mock_save, \
+                         patch.object(win, "_schedule_save_state", wraps=win._schedule_save_state) as mock_sched:
                         win._dispatch_sw([t1, t2])
-                        self.assertEqual(mock_save.call_count, 1)
+                        self.assertEqual(mock_save.call_count, 0)
+                        self.assertEqual(mock_sched.call_count, 1)
 
                     # 4) auto_qa_after_sw skipped silently in 3D-only mode without popup
                     win.cfg.auto_qa_after_sw = True
@@ -8433,6 +8480,7 @@ class TestProjectPackageAndReconciliation(unittest.TestCase):
                     tm.spec_json = self._sample_spec("M-09", "改版件").model_dump_json(indent=2)
                     tm.analyze_status = "完成"
                     win2._refresh_task_row(tm.task_id)
+                    win2._save_state()
                     # Clear tasks, modify image bytes, re-import -> MD5 changed!
                     win2.tasks.clear()
                     win2.task_map.clear()
@@ -10557,39 +10605,30 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
             self.assertIn("CL-100", an_prompt)
             self.assertIn("custom_script", an_prompt)
 
-            # 4-panel composite sheet: single read_file prompt, 2x2 PNG (2584x1936), add_dirs=[tmp]
+            # Multi-image-first QA: separate high-res images (orig, crop, drw, 3d) without composite sheet
             qa4_prompt, qa4_dirs, qa4_sheets = captured_calls[1]
-            self.assertEqual(len(qa4_sheets), 1)
-            self.assertEqual(qa4_sheets[0][1], (2584, 1936))
-            self.assertIn(qa4_sheets[0][0], qa4_prompt)
+            self.assertEqual(len(qa4_sheets), 0)
             self.assertIn("read_file", qa4_prompt)
             self.assertIn("finish", qa4_prompt)
-            self.assertIn("1. Original Full Blueprint", qa4_prompt)
-            self.assertIn("2. Original Part-Entity Zoom", qa4_prompt)
-            self.assertIn("3. SolidWorks Generated GB Drawing", qa4_prompt)
-            self.assertIn("4. SolidWorks 3D Model Preview", qa4_prompt)
-            self.assertNotIn(str(drw_img), qa4_prompt)
-            self.assertNotIn(str(p3d_img), qa4_prompt)
-            self.assertEqual(
-                [os.path.normcase(os.path.abspath(d)) for d in qa4_dirs],
-                [os.path.normcase(os.path.abspath(str(tmp_dir)))],
-            )
+            self.assertIn(str(crop_img), qa4_prompt)
+            self.assertIn(str(drw_img), qa4_prompt)
+            self.assertIn(str(p3d_img), qa4_prompt)
+            norm_qa4_dirs = [os.path.normcase(os.path.abspath(d)) for d in qa4_dirs]
+            for expected_d in (tmp_dir, dir_crop, dir_drw, dir_3d):
+                self.assertIn(os.path.normcase(os.path.abspath(str(expected_d))), norm_qa4_dirs)
 
-            # 3D-only + auto-crop: 3 panels (orig + auto-crop + 3D) -> 2x2 PNG (2584x1936), add_dirs=[tmp]
+            # 3D-only + auto-crop: multi-image-first (orig + auto-crop + 3D) without composite sheet
             qa3d_prompt, qa3d_dirs, qa3d_sheets = captured_calls[2]
-            self.assertEqual(len(qa3d_sheets), 1)
-            self.assertEqual(qa3d_sheets[0][1], (2584, 1936))
-            self.assertIn(qa3d_sheets[0][0], qa3d_prompt)
-            self.assertIn("4. SolidWorks 3D Model Preview", qa3d_prompt)
-            self.assertNotIn("3. SolidWorks Generated GB Drawing", qa3d_prompt)
-            self.assertEqual(
-                [os.path.normcase(os.path.abspath(d)) for d in qa3d_dirs],
-                [os.path.normcase(os.path.abspath(str(tmp_dir)))],
-            )
+            self.assertEqual(len(qa3d_sheets), 0)
+            self.assertIn(str(p3d_img), qa3d_prompt)
+            self.assertNotIn(str(drw_img), qa3d_prompt)
+            norm_qa3d_dirs = [os.path.normcase(os.path.abspath(d)) for d in qa3d_dirs]
+            self.assertIn(os.path.normcase(os.path.abspath(str(tmp_dir))), norm_qa3d_dirs)
+            self.assertIn(os.path.normcase(os.path.abspath(str(dir_3d))), norm_qa3d_dirs)
 
             self.assertEqual(list(tmp_dir.glob("*.png")), [])
 
-            # Cleanup on _run_agy failure after composite sheet creation
+            # Cleanup on _run_agy failure after temp image preparation
             with patch.object(agy_agent, "_run_agy", side_effect=RuntimeError("agy boom")):
                 with self.assertRaises(RuntimeError):
                     agy_agent.qa_compare_drawing(
@@ -10602,19 +10641,15 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
                     )
             self.assertEqual(list(tmp_dir.glob("*.png")), [])
 
-            # Graceful fallback to multi-path prompt when compose_qa_comparison_sheet raises (including partial write)
+            # Graceful fallback to composite sheet when multi-image prep fails
             fallback_calls = []
-
-            def partial_fail_sheet(**kwargs):
-                Path(kwargs["dst_path"]).write_bytes(b"partial-sheet")
-                raise RuntimeError("sheet compose boom")
 
             def fake_run_agy_fallback(prompt, schema_path, add_dirs, **_kw):
                 fallback_calls.append((prompt, list(add_dirs)))
                 return {"passed": True, "score": 91, "summary": "fallback ok", "issues": []}
 
             with self.assertLogs("bp2sw.antigravity_agent", level="DEBUG") as fb_log_cm:
-                with patch("bp2sw.antigravity_agent.compose_qa_comparison_sheet", side_effect=partial_fail_sheet), \
+                with patch("bp2sw.antigravity_agent.save_oriented_copy", side_effect=RuntimeError("multi prep boom")), \
                      patch.object(agy_agent, "_run_agy", side_effect=fake_run_agy_fallback):
                     fb_rep = agy_agent.qa_compare_drawing(
                         str(orig_img),
@@ -10625,15 +10660,15 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
                         part_crop_path=str(crop_img),
                     )
             self.assertTrue(fb_rep.passed)
-            self.assertIn("sheet compose boom", "\n".join(fb_log_cm.output))
+            self.assertIn("multi prep boom", "\n".join(fb_log_cm.output))
             fb_prompt, fb_dirs = fallback_calls[0]
-            self.assertIn(str(crop_img), fb_prompt)
-            self.assertIn(str(drw_img), fb_prompt)
-            self.assertIn(str(p3d_img), fb_prompt)
-            norm_fb_dirs = [os.path.normcase(os.path.abspath(d)) for d in fb_dirs]
-            self.assertEqual(len(norm_fb_dirs), len(set(norm_fb_dirs)))
-            for expected_d in (dir_crop, dir_drw, dir_3d):
-                self.assertIn(os.path.normcase(os.path.abspath(str(expected_d))), norm_fb_dirs)
+            self.assertIn("1. Original Full Blueprint", fb_prompt)
+            self.assertIn("3. SolidWorks Generated GB Drawing", fb_prompt)
+            self.assertIn("4. SolidWorks 3D Model Preview", fb_prompt)
+            self.assertEqual(
+                [os.path.normcase(os.path.abspath(d)) for d in fb_dirs],
+                [os.path.normcase(os.path.abspath(str(tmp_dir)))],
+            )
             self.assertEqual(list(tmp_dir.glob("*.png")), [])
 
             # Partial temp file cleanup when save_oriented_copy fails mid-write (including fallback path)
@@ -10648,7 +10683,7 @@ class TestAgentsClosedLoopAndMultiImageQA(unittest.TestCase):
                     "bp2sw.antigravity_agent.compose_qa_comparison_sheet",
                     side_effect=RuntimeError("force fallback"),
                 ):
-                    with self.assertRaises(OSError):
+                    with self.assertRaisesRegex(RuntimeError, "force fallback"):
                         agy_agent.qa_compare_drawing(str(orig_img), 0, str(drw_img))
                 with self.assertRaises(OSError):
                     agy_agent.generate_custom_sw_script(prev_spec, image_path=str(orig_img))
@@ -11229,7 +11264,7 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertIn("缺少2个Ø8孔", r_rep.repair_feedback)
                         self.assertEqual(r_rep.previous_script, "STALE_CUSTOM_SCRIPT")
                         self.assertTrue(r_rep.force_auto_build)
-                        self.assertIn("视觉QA第 1 轮未达标 (68分)", win.log_box.toPlainText())
+                        self.assertIn("视觉质检第 1 轮未达标 (68分)", win.log_box.toPlainText())
 
                         # 2) _on_ai_finished rebuilds automatically even with auto_build_sw_after_analyze=False
                         #    and clears stale custom_script because repaired spec is plate_with_holes
@@ -11261,13 +11296,13 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         win._run_single_sw()
                         self.assertEqual(t.qa_repair_round, 0)
 
-                        # 7) Stop queues cleans up in-flight QA repair state & resets 自愈纠错 status
+                        # 7) Stop queues cleans up in-flight QA repair state & restores prior QA status
                         win._on_qa_finished("t_cl", QAReport(passed=False, score=60, summary="偏小", issues=[]))
                         self.assertEqual(t.qa_repair_round, 1)
                         self.assertIn("t_cl", win._qa_repair_pending_build)
                         win._stop_queues()
                         self.assertEqual(win._qa_repair_pending_build, set())
-                        self.assertEqual(t.qa_status, "未质检")
+                        self.assertEqual(t.qa_status, "未通过(60)")
 
                         # 8) Manual _dispatch_analyze and _run_batch_sw reset qa_repair_round to 0
                         t.qa_repair_round = 2
@@ -11439,7 +11474,7 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertEqual(t.analyze_status, "完成")
                         self.assertEqual(t.qa_status, "未通过(64)")
                         self.assertNotIn("t_iso", win._qa_repair_pending_build)
-                        self.assertIn("[视觉QA自动纠错失败]", win.log_box.toPlainText())
+                        self.assertIn("[视觉质检自动纠错失败]", win.log_box.toPlainText())
 
                         # --- Regression 2: Overlapping manual runnable (force_auto_build=False) vs QA-repair runnable ---
                         t.qa_repair_round = 0
@@ -11495,7 +11530,8 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         win._batch_cancel_events.append(cancel_ev)
                         win._stop_queues()
                         self.assertTrue(win._queues_cancelled)
-                        self.assertTrue(AntigravityCLIAgent.is_cancelled())
+                        self.assertTrue(cancel_ev.is_set())
+                        self.assertTrue(win._project_cancel_event.is_set())
 
                         # Queued finished/failed signals delivered AFTER Stop must be ignored completely!
                         count_before = len(started_runnables)
@@ -11515,15 +11551,15 @@ class TestWorkersAndGuiClosedLoop(unittest.TestCase):
                         self.assertEqual(len(started_runnables), count_before)
                         self.assertEqual(len(win.sw_worker.build_calls), builds_before)
                         self.assertEqual(t.get_spec().category, "plate_with_holes")
-                        self.assertEqual(t.qa_status, "未质检")
-                        self.assertTrue(AntigravityCLIAgent.is_cancelled())
+                        self.assertEqual(t.qa_status, "未通过(66)")
+                        self.assertTrue(win._project_cancel_event.is_set())
 
                         # Even a direct _on_qa_finished while _queues_cancelled=True must NOT launch repair or reset cancel
                         t.qa_repair_round = 0
                         win._on_qa_finished("t_iso", QAReport(passed=False, score=52, summary="停后回调", issues=[]))
                         self.assertEqual(len(started_runnables), count_before)
                         self.assertEqual(t.qa_repair_round, 0)
-                        self.assertTrue(AntigravityCLIAgent.is_cancelled())
+                        self.assertTrue(win._project_cancel_event.is_set())
 
                         # With antigravity_cli + global cancel latch set (even if _queues_cancelled=False), no auto-repair
                         win.cfg.ai_engine = "antigravity_cli"
@@ -12606,7 +12642,7 @@ class TestFix3CustomScriptDrawingRefPlanesAndNotes(unittest.TestCase):
                  patch.object(eng2, "_hide_reference_planes", side_effect=lambda _d: order.append("hide")), \
                  patch.object(eng2, "_export_preview_png", side_effect=lambda *_a: order.append("preview_3d") or "p3d.png"):
                 eng2.build_part_and_drawing(spec)
-            self.assertEqual(order, ["hide", "save", "preview_3d"])
+            self.assertEqual(order, ["hide", "save", "preview_3d", "preview_3d"])
 
     def test_custom_script_non_revolved_revolved_trailing_zeros_and_corner_note_dedup(self):
         from types import SimpleNamespace
@@ -14116,6 +14152,8 @@ class TestWorkspaceUxUpgrade(unittest.TestCase):
                         "已完工 (1)",
                         "MD5 有变动 (1)",
                         "待复核 / 异常 (1)",
+                        "非零件图已跳过 (0)",
+                        "疑似重复图纸 (0)",
                     ],
                 )
                 sec_groups = panel.tree.topLevelItem(1)
@@ -14915,6 +14953,14646 @@ class TestWorkspaceUxUpgrade(unittest.TestCase):
                             win.close()
                             win.deleteLater()
                             _drain_qt_deletes(self.app)
+
+
+# ==============================================================================
+# Merged v1.2.0 + feat/parallel-sw-modeling Regression Test Suites
+# ==============================================================================
+
+
+class TestTokenUsageTracking(unittest.TestCase):
+    """Token usage stats, coercion, post-response preservation, effort/model routing, compact schema."""
+
+    def test_token_usage_stats_format_and_coercion(self):
+        from bp2sw.schemas import (
+            TokenUsageStats,
+            coerce_non_neg_float,
+            coerce_non_neg_int,
+            format_token_count,
+        )
+
+        for bad in (True, False, None, -5, float("nan"), float("inf"), float("-inf"), "abc", ""):
+            self.assertEqual(coerce_non_neg_int(bad), 0)
+            self.assertEqual(coerce_non_neg_float(bad), 0.0)
+        self.assertEqual(coerce_non_neg_int("42"), 42)
+        self.assertAlmostEqual(coerce_non_neg_float("3.14159"), 3.14159)
+        self.assertEqual(format_token_count(950), "950")
+        self.assertEqual(format_token_count(12400), "12.4k")
+        self.assertEqual(format_token_count(1250000), "1.25M")
+
+        u = TokenUsageStats(input_tokens=100, output_tokens=50, thinking_tokens=20, call_count=1, duration_sec=1.5, model_used="m1")
+        self.assertEqual(u.resolved_total(), 170)
+        tr = TaskRecord(
+            task_id="tok1",
+            image_path="a.png",
+            ai_input_tokens=True,  # type: ignore[arg-type]
+            ai_elapsed_sec="nan",  # type: ignore[arg-type]
+        )
+        self.assertEqual(tr.ai_input_tokens, 0)
+        self.assertEqual(tr.ai_elapsed_sec, 0.0)
+        tr.record_usage(u)
+        tr.record_usage(TokenUsageStats(input_tokens=10, output_tokens=5, call_count=1, duration_sec=0.5, model_used="m2"))
+        self.assertEqual(tr.ai_total_tokens, 185)
+        self.assertEqual(tr.ai_call_count, 2)
+        self.assertEqual(tr.ai_model_used, "m2")
+
+    def test_agy_cli_usage_extraction_and_error_preservation(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+
+        agent = AntigravityCLIAgent(AppConfig(agy_model="gemini-4-neon-medium"))
+        env_ok = json.dumps(
+            {
+                "status": "SUCCESS",
+                "duration_seconds": 4.2,
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 250,
+                    "thinking_tokens": 50,
+                    "cache_read_tokens": 300,
+                    "total_tokens": 1300,
+                },
+                "response": '{"drawing_number":"D-1"}',
+            }
+        )
+        payload, u = agent._extract_json_and_usage_from_cli_stdout(env_ok, model_name="gemini-4-neon-medium")
+        self.assertEqual(payload["drawing_number"], "D-1")
+        self.assertEqual(u.resolved_total(), 1300)
+        self.assertEqual(u.cache_read_tokens, 300)
+        self.assertAlmostEqual(u.duration_sec, 4.2)
+
+        env_empty = json.dumps(
+            {
+                "conversation_id": "c1",
+                "status": "SUCCESS",
+                "response": "",
+                "usage": {"input_tokens": 400, "output_tokens": 20, "total_tokens": 420},
+            }
+        )
+        with self.assertRaises(RuntimeError):
+            agent._extract_json_and_usage_from_cli_stdout(env_empty, record_on_error=True)
+        self.assertEqual(agent.consume_usage().resolved_total(), 420)
+        self.assertEqual(agent.last_usage.resolved_total(), 0)
+
+    def test_gemini_agent_records_usage_before_validation(self):
+        from bp2sw.gemini_agent import _extract_usage_from_interaction
+
+        class _FakeUsage:
+            total_input_tokens = 200
+            total_output_tokens = 80
+            total_thought_tokens = 30
+            total_cached_tokens = 40
+            total_tokens = 310
+
+        class _FakeInter:
+            usage = _FakeUsage()
+
+        u = _extract_usage_from_interaction(_FakeInter(), elapsed_sec=1.23, model_name="gemini-4-neon")
+        self.assertEqual(u.input_tokens, 200)
+        self.assertEqual(u.output_tokens, 80)
+        self.assertEqual(u.thinking_tokens, 30)
+        self.assertEqual(u.cache_read_tokens, 40)
+        self.assertEqual(u.total_tokens, 310)
+        self.assertAlmostEqual(u.duration_sec, 1.23)
+
+    def test_smart_effort_and_compact_schema_and_settings_persist(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.antigravity_agent import _model_has_effort_suffix, inline_json_schema
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        self.assertTrue(_model_has_effort_suffix("gemini-4-neon-medium"))
+        self.assertTrue(_model_has_effort_suffix("gemini-4-carbon (high)"))
+        self.assertFalse(_model_has_effort_suffix("gemini-4-neon"))
+        self.assertFalse(_model_has_effort_suffix(""))
+
+        inlined = inline_json_schema(
+            {
+                "type": "object",
+                "title": "Root",
+                "additionalProperties": False,
+                "properties": {"title": {"type": "string", "title": "FieldTitle"}},
+            }
+        )
+        self.assertNotIn("title", inlined)
+        self.assertNotIn("additionalProperties", inlined)
+        self.assertIn("title", inlined["properties"])
+        self.assertNotIn("title", inlined["properties"]["title"])
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = AppConfig(output_dir=td)
+                dlg = SettingsDialog(cfg)
+                try:
+                    self.assertFalse(dlg.chk_pregen_script.isChecked())
+                    dlg.chk_pregen_script.setChecked(True)
+                    dlg.cb_agy_script_model.setCurrentText("gemini-4-carbon-high")
+                    dlg.sp_sw_parallel_workers.setValue(3)
+                    dlg.chk_sw_prefetch.setChecked(False)
+                    dlg._on_accept()
+                    reloaded = AppConfig.load()
+                    self.assertTrue(reloaded.pregenerate_custom_script_on_analyze)
+                    self.assertEqual(reloaded.agy_script_model, "gemini-4-carbon-high")
+                    self.assertEqual(reloaded.sw_parallel_workers, 3)
+                    self.assertFalse(reloaded.sw_prefetch_custom_scripts)
+                finally:
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_deferred_custom_script_on_analyze_and_excel_token_columns(self):
+        import openpyxl
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.schemas import CustomScriptResponse, TokenUsageStats
+        from bp2sw.workers import GeminiAnalyzeRunnable
+
+        AntigravityCLIAgent.reset_cancel()
+        calls: List[str] = []
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                self._u = TokenUsageStats()
+
+            def analyze_blueprint(self, *_a, **_kw):
+                calls.append("analyze")
+                self._u = self._u.merged(TokenUsageStats(input_tokens=50, output_tokens=20, call_count=1, duration_sec=0.4, model_used="m-ana"))
+                return BlueprintSpec(drawing_number="CS-1", part_name="异形件", category="custom_script", confidence=0.9), 0
+
+            def generate_custom_sw_script(self, *_a, **_kw):
+                calls.append("script")
+                return CustomScriptResponse(explanation="ok", python_code="x=1")
+
+            def consume_usage(self):
+                s = self._u
+                self._u = TokenUsageStats()
+                return s
+
+        with tempfile.TemporaryDirectory() as td:
+            t = TaskRecord(task_id="def1", image_path=str(Path(td) / "CS-1.png"))
+            out_events: List[tuple] = []
+            err_events: List[tuple] = []
+            with patch("bp2sw.workers._make_agent", _FakeAgent):
+                r = GeminiAnalyzeRunnable(AppConfig(output_dir=td, pregenerate_custom_script_on_analyze=False, auto_spec_self_check_retries=0), t)
+                r.signals.finished.connect(lambda *args: out_events.append(args))
+                r.signals.failed.connect(lambda *args: err_events.append(args))
+                r.run()
+            self.assertEqual(err_events, [])
+            self.assertEqual(calls, ["analyze"])
+            self.assertEqual(out_events[0][4], "")
+            self.assertEqual(r.last_usage.resolved_total(), 70)
+
+            t.record_usage(r.last_usage)
+            xlsx = Path(td) / "prog.xlsx"
+            export_progress_excel([t], str(xlsx))
+            wb = openpyxl.load_workbook(xlsx)
+            try:
+                ws = wb["建模与出图进度表"]
+                ws2 = wb["统计汇总"]
+                self.assertEqual(ws.cell(1, 8).value, "视觉质检状态")
+                self.assertEqual(ws.cell(1, 18).value, "总Token")
+                self.assertEqual(ws.cell(2, 18).value, 70)
+                summary = {ws2.cell(r_i, 1).value: ws2.cell(r_i, 2).value for r_i in range(1, ws2.max_row + 1)}
+                self.assertEqual(summary["累计总 Token"], 70)
+            finally:
+                wb.close()
+
+    def test_headless_runner_tracks_token_usage(self):
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest
+        from bp2sw.schemas import TokenUsageStats
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                self._u = TokenUsageStats()
+
+            def analyze_blueprint(self, *_a, **_kw):
+                self._u = TokenUsageStats(input_tokens=120, output_tokens=30, call_count=1, duration_sec=0.5, model_used="hd-m")
+                return BlueprintSpec(drawing_number="HD-1", part_name="板", category="plate_with_holes", plate=PlateSpec(length_mm=50, width_mm=50, thickness_mm=5)), 0
+
+            def consume_usage(self):
+                s = self._u
+                self._u = TokenUsageStats()
+                return s
+
+        class _FakeEng:
+            def __init__(self, _cfg):
+                self.connected_version = "34.0"
+
+            def connect(self):
+                return True, "ok"
+
+            def build_part_and_drawing(self, _spec, **_kw):
+                from bp2sw.sw_engine import BuildOutput
+                return BuildOutput(part_path="", drawing_path="", pdf_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=0.1, features=[], log_lines=[])
+
+            def shutdown(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "HD-1.png"
+            img.write_bytes(b"png")
+            runner = HeadlessCADRunner(base_cfg=AppConfig(output_dir=td), engine_factory=_FakeEng, agent_factory=lambda c: _FakeAgent())
+            resp = runner.run_job(HeadlessJobRequest(mode="full_pipeline", input_files=[str(img)]))
+            self.assertEqual(resp.status, "ok")
+            self.assertEqual(resp.total_tokens, 150)
+            self.assertEqual(resp.results[0].token_usage.resolved_total(), 150)
+
+
+class TestDrawingNoAndAgentsLock(unittest.TestCase):
+    """Placeholder drawing number healing and thread-safe agent discovery."""
+
+    def test_placeholder_drawing_no_and_resolve_best(self):
+        from bp2sw.excel_tracker import is_placeholder_drawing_no, resolve_best_drawing_no
+
+        for ph in ("", "   ", "空白", "未标注", "未知", "cli_deadbeef.png", "render_0123abcd", "N/A", "-"):
+            self.assertTrue(is_placeholder_drawing_no(ph), ph)
+        self.assertFalse(is_placeholder_drawing_no("AB-102"))
+        self.assertEqual(resolve_best_drawing_no("cli_deadbeef.png", "OLD-01", "C:/x/NEW-02.dwg"), "OLD-01")
+        self.assertEqual(resolve_best_drawing_no("未标注", "", "C:/x/NEW-02.dwg"), "NEW-02")
+        self.assertEqual(resolve_best_drawing_no("PART-99", "OLD-01", "C:/x/NEW-02.dwg"), "PART-99")
+
+    def test_list_available_agents_serializes_concurrent_calls(self):
+        import concurrent.futures
+        import threading
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+
+        calls = 0
+        lock = threading.Lock()
+
+        def _fake_run(*_a, **_kw):
+            nonlocal calls
+            with lock:
+                calls += 1
+            time.sleep(0.05)
+
+            class _Res:
+                returncode = 0
+                stdout = "blueprint-reader\ndrawing-qa-critic\n"
+
+            return _Res()
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "agy.exe"
+            fake_exe.write_bytes(b"exe")
+            AntigravityCLIAgent._agents_cache.clear()
+            ag = AntigravityCLIAgent(AppConfig(agy_cli_path=str(fake_exe)))
+            with patch("bp2sw.antigravity_agent.subprocess.run", side_effect=_fake_run):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    results = list(ex.map(lambda _: ag.list_available_agents(), range(4)))
+            self.assertEqual(calls, 1)
+            for res in results:
+                self.assertEqual(res, ["blueprint-reader", "drawing-qa-critic"])
+
+
+class TestParallelSolidWorksPool(unittest.TestCase):
+    """Multi-instance SolidWorks pool, single-instance lock, safe close/save diagnostics, clamping."""
+
+    def test_config_clamping_and_single_instance_lock(self):
+        from main import acquire_single_instance_lock
+
+        c1 = AppConfig(sw_parallel_workers=99, sw_aux_recycle_every=True)  # type: ignore[arg-type]
+        self.assertEqual(c1.sw_parallel_workers, 4)
+        self.assertEqual(c1.sw_aux_recycle_every, 40)
+        c2 = AppConfig(sw_parallel_workers=1.7, sw_aux_recycle_every=-5)  # type: ignore[arg-type]
+        self.assertEqual(c2.sw_parallel_workers, 1)
+        self.assertEqual(c2.sw_aux_recycle_every, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "app.lock"
+            lk1, pid1 = acquire_single_instance_lock(lp)
+            self.assertIsNotNone(lk1)
+            self.assertIsNone(pid1)
+            lk2, pid2 = acquire_single_instance_lock(lp)
+            self.assertIsNone(lk2)
+            self.assertTrue(pid2 is None or pid2 > 0)
+            lk1.unlock()
+
+    def test_safe_close_doc_and_save_lock_hint_and_isolated_guard(self):
+        from bp2sw.sw_engine import SolidWorksEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = SolidWorksEngine(AppConfig(output_dir=td, sw_headless_mode=True, sw_suppress_dialogs=True))
+            closed: List[str] = []
+
+            class _FakeSW:
+                def CloseDoc(self, title):
+                    closed.append(title)
+
+            class _BrokenDoc:
+                def GetTitle(self):
+                    raise RuntimeError("COM dead")
+
+            eng.sw = _FakeSW()
+            eng._safe_close_doc(_BrokenDoc(), cached_title="Part1.SLDPRT")
+            self.assertEqual(closed, ["Part1.SLDPRT"])
+
+            target = Path(td) / "locked.pdf"
+            (Path(td) / "~$locked.pdf").write_bytes(b"lock")
+
+            class _LockDoc:
+                class Extension:
+                    @staticmethod
+                    def SaveAs3(_p, _v, _o, _e1, _e2, errs, _warns):
+                        errs.value = 16
+                        return False
+
+                @staticmethod
+                def SaveAs(_p):
+                    return 512
+
+            with self.assertRaises(RuntimeError) as ctx:
+                eng._save_doc_silent(_LockDoc(), str(target), label="PDF")
+            err_s = str(ctx.exception)
+            self.assertIn("(code=512)", err_s)
+            self.assertIn("SaveAs3 err=16", err_s)
+            self.assertIn("~$", err_s)
+
+            eng._isolated_spawn = True
+            eng.sw = None
+            with self.assertRaises(RuntimeError) as ctx_iso:
+                eng.ensure_connected()
+            self.assertIn("独立并发 SolidWorks 实例已断开", str(ctx_iso.exception))
+
+    def test_worker_pool_helpers_and_pid_guard_and_prefetch_skip(self):
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=2, sw_prefetch_custom_scripts=True)
+            w = SolidWorksQueueWorker(cfg)
+            self.assertEqual(w.active_build_task_ids(), set())
+            self.assertIsNone(w.active_build_task_id())
+            self.assertEqual(w.ready_worker_count(), 0)
+            self.assertFalse(w.is_busy_with_builds())
+            self.assertFalse(w.is_stopping())
+
+            # Pool status sequence ignores out-of-order updates
+            emitted: List[tuple] = []
+            w.sw_pool_status_changed.connect(lambda r, t, fb: emitted.append((r, t, fb)))
+            w._emit_pool_status((2, (2, 2, False)))
+            w._emit_pool_status((1, (1, 2, True)))
+            self.assertEqual(emitted, [(2, 2, False)])
+
+            # Prefetch skips rework_pending and non_part_drawing tasks
+            cs_json = BlueprintSpec(drawing_number="CS-1", part_name="异形", category="custom_script").model_dump_json()
+            np_json = BlueprintSpec(drawing_number="NP-1", part_name="装配", category="non_part_drawing").model_dump_json()
+            w.enqueue_build(TaskRecord(task_id="rw1", image_path="a.png", spec_json=cs_json, rework_pending=True))
+            w.enqueue_build(TaskRecord(task_id="np1", image_path="b.png", spec_json=np_json))
+            self.assertEqual(len(w._prefetch_inflight), 0)
+            w.clear_pending_builds()
+
+
+class TestOvernightStabilityAndRecovery(unittest.TestCase):
+    """Log cap, debounced save, async Excel export, and disk output reconciliation."""
+
+    def test_reconcile_tasks_with_disk_outputs_and_guards(self):
+        from bp2sw.excel_tracker import reconcile_tasks_with_disk_outputs
+        from bp2sw.schemas import SW_STATUS_SKIPPED
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(
+                output_dir=td,
+                export_sldprt=True,
+                export_step=False,
+                export_slddrw=True,
+                export_pdf=True,
+                export_dwg=False,
+            )
+            parts = cfg.resolve_parts_dir()
+            drws = cfg.resolve_drawings_dir()
+            parts.mkdir(parents=True, exist_ok=True)
+            drws.mkdir(parents=True, exist_ok=True)
+            (parts / "D-1_板.SLDPRT").write_bytes(b"prt")
+            (drws / "D-1_板.SLDDRW").write_bytes(b"drw")
+            (drws / "D-1_板.pdf").write_bytes(b"pdf")
+            # Incomplete (missing pdf)
+            (parts / "D-2_轴.SLDPRT").write_bytes(b"prt")
+            (drws / "D-2_轴.SLDDRW").write_bytes(b"drw")
+            # Locked
+            (parts / "D-3_套.SLDPRT").write_bytes(b"prt")
+            (drws / "D-3_套.SLDDRW").write_bytes(b"drw")
+            (drws / "D-3_套.pdf").write_bytes(b"pdf")
+            (drws / "~$D-3_套.pdf").write_bytes(b"lock")
+
+            t1 = TaskRecord(task_id="t1", drawing_number="D-1", part_name="板", image_path="a.png", sw_status="失败", notes="超时")
+            t2 = TaskRecord(task_id="t2", drawing_number="D-2", part_name="轴", image_path="b.png", sw_status="待建模")
+            t3 = TaskRecord(task_id="t3", drawing_number="D-3", part_name="套", image_path="c.png", sw_status="待建模")
+            t4 = TaskRecord(task_id="t4", drawing_number="D-1", part_name="板", image_path="d.png", sw_status=SW_STATUS_SKIPPED)
+            t5 = TaskRecord(task_id="t5", drawing_number="D-1", part_name="板", image_path="e.png", sw_status="待建模")
+            rec = reconcile_tasks_with_disk_outputs([t1, t2, t3, t4, t5], cfg, exclude_task_ids={"t5"})
+            self.assertEqual(rec, 1)
+            self.assertEqual(t1.sw_status, "完成")
+            self.assertIn("自动恢复", t1.notes)
+            self.assertEqual(t2.sw_status, "待建模")
+            self.assertEqual(t3.sw_status, "待建模")
+            self.assertEqual(t4.sw_status, SW_STATUS_SKIPPED)
+            self.assertEqual(t5.sw_status, "待建模")
+
+    def test_log_box_max_blocks_and_debounced_save(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                from PySide6.QtCore import Signal, QObject
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=td, auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    self.assertEqual(win.log_box.maximumBlockCount(), 3000)
+                    win._schedule_save_state()
+                    win._schedule_save_state()
+                    self.assertTrue(win._save_state_timer.isActive())
+                    self.assertTrue(win._state_dirty)
+                    win._save_state()
+                    self.assertFalse(win._state_dirty)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+
+class TestNonPartDrawingWorkflow(unittest.TestCase):
+    """Non-part drawing classification, skipping across physics/SW/worker/headless/excel/UI."""
+
+    def test_schema_physics_sw_worker_headless_and_themes(self):
+        import threading
+        from bp2sw.gui.styles import THEMES
+        from bp2sw.headless_runner import HeadlessCADRunner, HeadlessJobRequest, _aggregate_status, HeadlessTaskResult
+        from bp2sw.physics_validator import validate_blueprint_spec
+        from bp2sw.schemas import (
+            SW_STATUS_SKIPPED,
+            format_non_part_skip_reason,
+            is_non_part_spec,
+        )
+        from bp2sw.sw_engine import NonPartDrawingError, SolidWorksEngine
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        np_spec = BlueprintSpec(drawing_number="ASM-01", part_name="总装图", category="non_part_drawing", non_part_reason="多零件装配图")
+        self.assertTrue(is_non_part_spec(np_spec))
+        self.assertEqual(format_non_part_skip_reason(np_spec), "多零件装配图")
+        vr = validate_blueprint_spec(np_spec)
+        self.assertTrue(vr.ok)
+        self.assertIsNone(vr.estimated_mass_kg)
+        self.assertEqual(vr.warnings, [])
+
+        for tid, pal in THEMES.items():
+            self.assertTrue(bool(pal.badge_skip_bg) and bool(pal.badge_skip_fg), tid)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "no_create"
+            eng = SolidWorksEngine(AppConfig(output_dir=str(out_dir)))
+            with self.assertRaises(NonPartDrawingError):
+                eng.build_part_and_drawing(np_spec)
+            self.assertFalse(out_dir.exists())
+
+            # Headless skips SW construction when all specs are non-part
+            class _NoSW:
+                def __init__(self, _c):
+                    raise AssertionError("SW must not connect for all-non-part batch")
+
+            runner = HeadlessCADRunner(base_cfg=AppConfig(output_dir=td), engine_factory=_NoSW)
+            resp = runner.run_job(HeadlessJobRequest(mode="build_from_spec", spec_inline=np_spec))
+            self.assertEqual(resp.status, "ok")
+            self.assertEqual(resp.skipped, 1)
+            self.assertFalse(resp.sw_connected)
+
+            # Mixed status aggregation
+            self.assertEqual(
+                _aggregate_status([HeadlessTaskResult(task_id="a", status="skipped"), HeadlessTaskResult(task_id="b", status="failed")])[4],
+                "partial",
+            )
+
+            # Worker emits task_skipped without calling SW
+            w = SolidWorksQueueWorker(AppConfig(output_dir=td))
+            skipped_ev: List[tuple] = []
+            w.task_skipped.connect(lambda tid, r: skipped_ev.append((tid, r)))
+            t_np = TaskRecord(task_id="tnp", image_path="x.png", spec_json=np_spec.model_dump_json())
+            res = w._execute_build_task(object(), t_np, AppConfig(output_dir=td), 0, threading.Event(), worker_idx=0)
+            self.assertIsNone(res)
+            self.assertEqual(skipped_ev, [("tnp", "多零件装配图")])
+
+            # Excel skips reconcile & counts skipped in summary
+            t_np.sw_status = SW_STATUS_SKIPPED
+            t_np.qa_status = SW_STATUS_SKIPPED
+            xlsx = Path(td) / "np.xlsx"
+            export_progress_excel([t_np], str(xlsx))
+            import openpyxl
+            wb = openpyxl.load_workbook(xlsx)
+            try:
+                ws2 = wb["统计汇总"]
+                summary = {ws2.cell(r_i, 1).value: ws2.cell(r_i, 2).value for r_i in range(1, ws2.max_row + 1)}
+                self.assertEqual(summary["已跳过非零件图"], 1)
+            finally:
+                wb.close()
+
+
+class TestQARenameAndReworkWorkflow(unittest.TestCase):
+    """'通过' in '未通过' fix, 质检 labels, promote_spec_for_rework, manual pass/rework."""
+
+    def test_qa_helpers_and_excel_counts(self):
+        import openpyxl
+        from bp2sw.schemas import (
+            QAIssue,
+            QAReport,
+            format_qa_rework_feedback,
+            is_qa_failed,
+            is_qa_passed,
+            promote_spec_for_rework,
+        )
+
+        self.assertTrue(is_qa_passed("通过(92)"))
+        self.assertTrue(is_qa_passed("通过(人工)"))
+        self.assertFalse(is_qa_passed("未通过(52)"))
+        self.assertFalse(is_qa_passed("质检失败"))
+        self.assertTrue(is_qa_failed("未通过(52)"))
+        self.assertTrue(is_qa_failed("待返工"))
+        self.assertTrue(is_qa_failed("质检失败"))
+        self.assertFalse(is_qa_failed("通过(92)"))
+
+        pl = BlueprintSpec(drawing_number="P-1", part_name="板", category="plate_with_holes", plate=PlateSpec(length_mm=80, width_mm=40, thickness_mm=8))
+        rep = QAReport(passed=False, score=58, summary="漏孔", issues=[QAIssue(severity="critical", description="缺Ø6孔", suggested_fix="补孔")])
+        fb = format_qa_rework_feedback(rep)
+        self.assertIn("漏孔", fb)
+        self.assertIn("缺Ø6孔", fb)
+        prom = promote_spec_for_rework(pl, fb)
+        self.assertEqual(prom.category, "custom_script")
+        self.assertIn("plate", prom.custom_geometry_summary or "")
+
+        t_ok = TaskRecord(task_id="a", drawing_number="A", image_path="a.png", qa_status="通过(90)")
+        t_ng = TaskRecord(task_id="b", drawing_number="B", image_path="b.png", qa_status="未通过(52)")
+        with tempfile.TemporaryDirectory() as td:
+            xlsx = Path(td) / "qa.xlsx"
+            export_progress_excel([t_ok, t_ng], str(xlsx))
+            wb = openpyxl.load_workbook(xlsx)
+            try:
+                ws2 = wb["统计汇总"]
+                summary = {ws2.cell(r_i, 1).value: ws2.cell(r_i, 2).value for r_i in range(1, ws2.max_row + 1)}
+                self.assertEqual(summary["视觉质检通过"], 1)
+                self.assertEqual(summary["视觉质检未通过"], 1)
+            finally:
+                wb.close()
+
+    def test_sw_worker_rework_regenerates_script_with_feedback(self):
+        import threading
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        captured_err: List[str] = []
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def generate_custom_sw_script(self, _spec, **kw):
+                captured_err.append(kw.get("previous_error", ""))
+                return CustomScriptResponse(explanation="fix", python_code="fixed=1")
+
+            def consume_usage(self):
+                return None
+
+        class _FakeEngine:
+            def build_part_and_drawing(self, _spec, custom_script="", **_kw):
+                assert custom_script == "fixed=1"
+                return BuildOutput(part_path="", drawing_path="", pdf_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=0.5, features=[], log_lines=[])
+
+        with tempfile.TemporaryDirectory() as td:
+            cs_json = BlueprintSpec(drawing_number="RW-1", part_name="异形", category="custom_script").model_dump_json()
+            t = TaskRecord(
+                task_id="rw1",
+                image_path="a.png",
+                spec_json=cs_json,
+                custom_script="old=0",
+                rework_pending=True,
+                qa_last_issues="缺侧孔Ø8",
+            )
+            w = SolidWorksQueueWorker(AppConfig(output_dir=td, ai_engine="gemini_api", gemini_api_key="test-key"))
+            with patch("bp2sw.workers._make_agent", _FakeAgent):
+                err = w._execute_build_task(_FakeEngine(), t, w.cfg, 0, threading.Event(), worker_idx=0)
+            self.assertIsNone(err)
+            self.assertEqual(len(captured_err), 1)
+            self.assertIn("缺侧孔Ø8", captured_err[0])
+
+    def test_main_window_colors_stats_batch_check_and_manual_pass(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=td, auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    p = win._theme_palette
+                    self.assertEqual(win._style_for_status("未通过(52)")[0].name(), p.badge_err_bg.lower())
+                    self.assertEqual(win._style_for_status("通过(88)")[0].name(), p.badge_ok_bg.lower())
+                    self.assertEqual(win._style_for_status("待返工")[0].name(), p.badge_warn_bg.lower())
+                    self.assertEqual(win._style_for_status("已跳过")[0].name(), p.badge_skip_bg.lower())
+                    self.assertEqual(win._style_for_status("完成(非零件图)")[0].name(), p.badge_ok_bg.lower())
+
+                    t1 = TaskRecord(task_id="q1", drawing_number="Q-1", image_path="a.png", qa_status="未通过(50)", qa_last_issues="漏孔")
+                    t2 = TaskRecord(task_id="q2", drawing_number="Q-2", image_path="b.png", qa_status="通过(92)")
+                    win.tasks = [t1, t2]
+                    win.task_map = {"q1": t1, "q2": t2}
+                    win._rebuild_table()
+                    self.assertIn("1 通过 / 1 未过", win.lbl_stats.text())
+
+                    win._batch_check("qa_failed")
+                    self.assertEqual(win.tbl.item(0, 0).checkState(), Qt.CheckState.Checked)
+                    self.assertEqual(win.tbl.item(1, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    win.current_task_id = "q1"
+                    win._mark_qa_passed_manually()
+                    self.assertEqual(t1.qa_status, "通过(人工)")
+                    self.assertEqual(t1.qa_last_issues, "")
+                    self.assertFalse(t1.rework_pending)
+                    self.assertIn("[人工复核] 已手动标记通过。", t1.qa_summary)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_manual_rework_generates_custom_script_once_and_clears_on_quota_fail(self):
+        import threading
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        AntigravityCLIAgent.reset_cancel()
+        gen_calls: List[str] = []
+
+        class _FakeAgent:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def analyze_blueprint(self, *_a, **_kw):
+                return BlueprintSpec(drawing_number="RW-ONCE", part_name="异形", category="custom_script", confidence=0.95), 0
+
+            def generate_custom_sw_script(self, _spec, **kw):
+                gen_calls.append(kw.get("previous_error", ""))
+                return CustomScriptResponse(explanation="ok", python_code="repaired=1")
+
+            def consume_usage(self):
+                return None
+
+        class _FakeEngine:
+            def build_part_and_drawing(self, _spec, custom_script="", **_kw):
+                assert custom_script == "repaired=1"
+                return BuildOutput(part_path="", drawing_path="", pdf_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=0.5, features=[], log_lines=[])
+
+        class _CaptureSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+                self.queued: List[TaskRecord] = []
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+            def enqueue_build(self, task, **_kw):
+                self.queued.append(task.model_copy(deep=True))
+                return True
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            img = Path(td) / "RW-ONCE.png"
+            img.write_bytes(b"png")
+            cs_spec = BlueprintSpec(drawing_number="RW-ONCE", part_name="异形", category="custom_script", confidence=0.95)
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _CaptureSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None), \
+                 patch("bp2sw.workers._make_agent", _FakeAgent):
+                AppConfig(output_dir=td, auto_check_updates=False, ai_engine="gemini_api", gemini_api_key="test-key", auto_spec_self_check_retries=0).save()
+                win = mw_mod.MainWindow()
+                try:
+                    t = TaskRecord(
+                        task_id="rw_once",
+                        drawing_number="RW-ONCE",
+                        image_path=str(img),
+                        spec_json=cs_spec.model_dump_json(),
+                        custom_script="old=0",
+                        qa_status="未通过(55)",
+                        qa_last_issues="缺沉孔",
+                    )
+                    win.tasks = [t]
+                    win.task_map = {t.task_id: t}
+                    started_runs: List[object] = []
+                    with patch.object(win.thread_pool, "start", side_effect=lambda r: started_runs.append(r)):
+                        win._rework_tasks([t])
+                    self.assertTrue(t.rework_pending)
+                    self.assertEqual(len(started_runs), 1)
+                    # Run analyze runnable synchronously (its finished signal is already wired to win._handle_ai_finished)
+                    started_runs[0].run()
+                    self.assertEqual(len(gen_calls), 1)
+                    self.assertFalse(t.rework_pending)
+                    self.assertEqual(len(win.sw_worker.queued), 1)
+                    self.assertFalse(win.sw_worker.queued[0].rework_pending)
+                    # Execute queued build in SolidWorksQueueWorker -> must NOT call generate_custom_sw_script again!
+                    real_w = SolidWorksQueueWorker(win.cfg)
+                    err = real_w._execute_build_task(_FakeEngine(), win.sw_worker.queued[0], win.cfg, 0, threading.Event(), worker_idx=0)
+                    self.assertIsNone(err)
+                    self.assertEqual(len(gen_calls), 1)
+
+                    # Quota failure during rework pass must clear rework_pending immediately
+                    t.rework_pending = True
+                    t.qa_status = "自愈纠错(2)"
+                    win._qa_repair_pending_build.add(t.task_id)
+                    with patch.object(win, "_stop_queues", lambda **_kw: None):
+                        win._on_ai_failed(t.task_id, "Individual quota reached", is_qa_repair=True)
+                    self.assertFalse(t.rework_pending)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_restore_prior_complete_status_require_custom_script_modes(self):
+        from bp2sw.gui.main_window import _normalize_loaded_task_statuses, _restore_prior_complete_status_if_valid
+        from bp2sw.gui.project_panel import task_has_recoverable_completed_spec
+
+        cs_json = BlueprintSpec(drawing_number="DF-1", part_name="异形", category="custom_script").model_dump_json()
+        t_deferred = TaskRecord(task_id="d1", image_path="a.png", spec_json=cs_json, custom_script="", analyze_status="识图中...")
+        self.assertTrue(task_has_recoverable_completed_spec(t_deferred, require_custom_script=False))
+        self.assertFalse(task_has_recoverable_completed_spec(t_deferred, require_custom_script=True))
+        _normalize_loaded_task_statuses(t_deferred)
+        self.assertEqual(t_deferred.analyze_status, "完成")
+
+        t_quota = TaskRecord(
+            task_id="q1",
+            image_path="a.png",
+            spec_json=cs_json,
+            custom_script="",
+            analyze_status="失败",
+            notes="Individual quota reached",
+        )
+        self.assertFalse(_restore_prior_complete_status_if_valid(t_quota, require_custom_script=True))
+        _normalize_loaded_task_statuses(t_quota)
+        self.assertEqual(t_quota.analyze_status, "失败")
+
+    def test_persistence_flushed_and_isolated_across_package_switches_and_restore(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            standalone_dir = root / "standalone"
+            standalone_dir.mkdir()
+            pkg_a_dir = root / "PkgA.bp2sw"
+            pkg_b_dir = root / "PkgB.bp2sw"
+            cfg_path = root / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(standalone_dir), auto_check_updates=False, export_progress_xlsx=True).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # 1) Folder mode pending debounced save flushes before switching to PkgA
+                    t_f = TaskRecord(task_id="tf1", drawing_number="F-01", image_path="f.png")
+                    win.tasks = [t_f]
+                    win.task_map = {t_f.task_id: t_f}
+                    win._schedule_save_state()
+                    self.assertTrue(win._save_state_timer.isActive())
+                    win.create_project_package(pkg_a_dir, project_name="PkgA")
+                    saved_standalone = json.loads((standalone_dir / "bp2sw_project_state.json").read_text(encoding="utf-8"))
+                    self.assertEqual([x["drawing_number"] for x in saved_standalone], ["F-01"])
+
+                    # 2) PkgA pending async Excel export flushes to PkgA's xlsx when switching to PkgB
+                    t_a = TaskRecord(task_id="ta1", drawing_number="A-01", part_name="件A", image_path="a.png", sw_status="完成")
+                    win.tasks = [t_a]
+                    win.task_map = {t_a.task_id: t_a}
+                    win._schedule_excel_export()
+                    self.assertTrue(win._excel_export_timer.isActive())
+                    win.create_project_package(pkg_b_dir, project_name="PkgB")
+                    self.assertTrue((pkg_a_dir / "建模与出图进度表.xlsx").is_file())
+                    self.assertFalse((pkg_b_dir / "建模与出图进度表.xlsx").exists())
+
+                    # 3) Restore backup discards stale pending save/Excel instead of overwriting restored data
+                    t_old = TaskRecord(task_id="tb1", drawing_number="B-01", image_path="b.png")
+                    win.tasks = [t_old]
+                    win.task_map = {t_old.task_id: t_old}
+                    win._save_state()
+                    bk = win._active_package.create_backup(max_backups=5)
+                    t_stale = TaskRecord(task_id="tb2", drawing_number="B-STALE", image_path="s.png")
+                    win.tasks.append(t_stale)
+                    win.task_map[t_stale.task_id] = t_stale
+                    win._schedule_save_state()
+                    win._schedule_excel_export()
+                    win._flush_pending_persistence_before_switch(save_state=False, flush_excel=False)
+                    self.assertFalse(win._state_dirty)
+                    self.assertFalse(win._excel_dirty)
+                    self.assertIsNone(win._excel_pending_snapshot)
+                    self.assertTrue(bk.is_file())
+                    self.assertFalse((pkg_b_dir / "建模与出图进度表.xlsx").exists())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+
+class TestV130Stage1HeadlessCore(unittest.TestCase):
+    """Stage 1 headless contracts: config watchdog/autoskip, schemas tags/groups/non-part, project_store migration, agy tree kill."""
+
+    def test_app_config_timeout_and_auto_skip_normalization_and_roundtrip(self):
+        from bp2sw import config as cfg_mod
+
+        self.assertEqual(AppConfig().sw_task_timeout_sec, 240)
+        self.assertTrue(AppConfig().auto_skip_non_part_by_filename)
+
+        self.assertEqual(AppConfig(sw_task_timeout_sec=0).sw_task_timeout_sec, 0)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=-10).sw_task_timeout_sec, 0)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=15).sw_task_timeout_sec, 60)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=59).sw_task_timeout_sec, 60)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=60).sw_task_timeout_sec, 60)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=900).sw_task_timeout_sec, 900)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=1800).sw_task_timeout_sec, 1800)
+        self.assertEqual(AppConfig(sw_task_timeout_sec=9999).sw_task_timeout_sec, 1800)
+        self.assertEqual(AppConfig(sw_task_timeout_sec="bad").sw_task_timeout_sec, 240)  # type: ignore[arg-type]
+        self.assertEqual(AppConfig(sw_task_timeout_sec=True).sw_task_timeout_sec, 240)  # type: ignore[arg-type]
+        self.assertEqual(AppConfig(sw_task_timeout_sec=120.5).sw_task_timeout_sec, 240)  # type: ignore[arg-type]
+        self.assertFalse(AppConfig(auto_skip_non_part_by_filename=0).auto_skip_non_part_by_filename)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                AppConfig(
+                    output_dir=td,
+                    sw_task_timeout_sec=420,
+                    auto_skip_non_part_by_filename=False,
+                ).save()
+                loaded = AppConfig.load()
+                self.assertEqual(loaded.sw_task_timeout_sec, 420)
+                self.assertFalse(loaded.auto_skip_non_part_by_filename)
+
+    def test_detect_non_part_filename_positive_and_negative_cases(self):
+        from bp2sw.schemas import detect_non_part_filename
+
+        positives = [
+            "M100-00_总装图.png",
+            "00-总装配图.dwg",
+            "减速机装配图.pdf",
+            "主轴箱部装图.jpg",
+            "输送机组件图.png",
+            "设备总图.dwg",
+            "零件明细表.pdf",
+            "M100_BOM表.png",
+            "machine_bom清单_v2.jpg",
+            "整机物料清单.pdf",
+            "控制柜电气原理图.dwg",
+            "主电路图.png",
+            "气动气路图.pdf",
+            "液压原理图.dwg",
+            "润滑油路图.jpg",
+            "端子接线图.png",
+            "传动箱爆炸图.png",
+            "设备外形布置图.dwg",
+            "厂房地基图.pdf",
+            "发货装箱单.png",
+            "气动系统原理图.png",
+            "管路布置图.dwg",
+        ]
+        for fname in positives:
+            matched, reason = detect_non_part_filename(f"C:\\drawings\\零件\\{fname}")
+            self.assertTrue(matched, f"Expected non-part match for {fname}")
+            self.assertTrue(bool(reason.strip()), f"Expected reason for {fname}")
+
+        negatives = [
+            "装配定位销.png",
+            "总成底座.dwg",
+            "油路块.pdf",
+            "气路接头.png",
+            "底板.jpg",
+            "接线盒.dwg",
+            "接线柱.png",
+            "爆炸螺栓.png",
+            "P-1001_V型皮带轮.dwg",
+            "主轴_45钢.png",
+            # Directory name contains 总装图, but filename itself is a machined shaft!
+            r"D:\设备总装图\主轴_P-101.png",
+            "",
+        ]
+        for path in negatives:
+            matched, reason = detect_non_part_filename(path)
+            self.assertFalse(matched, f"Unexpected false positive for {path}: {reason}")
+            self.assertEqual(reason, "")
+
+    def test_task_record_custom_group_tags_manual_non_part_and_helpers(self):
+        from bp2sw.schemas import PRESET_DOCUMENT_TAGS, is_task_non_part
+
+        self.assertEqual(
+            PRESET_DOCUMENT_TAGS,
+            ("重点件", "外购件", "标准件", "委外加工", "已审核", "加急", "待确认"),
+        )
+        raw_tags = [" 重点件 ", "", "外购件", "重点件"] + [f"T{i}" for i in range(25)]
+        t = TaskRecord(
+            task_id="tg1",
+            image_path="a.png",
+            source_group="机架",
+            custom_group="  传动核心  ",
+            tags=raw_tags,
+            manual_non_part=True,
+        )
+        self.assertEqual(t.custom_group, "传动核心")
+        self.assertEqual(t.effective_group(), "传动核心")
+        self.assertEqual(len(t.tags), 20)
+        self.assertEqual(t.tags[:3], ["重点件", "外购件", "T0"])
+        self.assertTrue(is_task_non_part(t))
+
+        t2 = TaskRecord(task_id="tg2", image_path="b.png", source_group="机架", custom_group="")
+        self.assertEqual(t2.effective_group(), "机架")
+        self.assertFalse(is_task_non_part(t2))
+
+        t_np_spec = TaskRecord(
+            task_id="tg3",
+            image_path="c.png",
+            spec_json=BlueprintSpec(
+                drawing_number="ASM-9", part_name="总装图", category="non_part_drawing"
+            ).model_dump_json(),
+        )
+        self.assertTrue(is_task_non_part(t_np_spec))
+
+        # Deserializing legacy string/JSON tags gracefully
+        t_str_tags = TaskRecord.model_validate(
+            {"task_id": "tg4", "image_path": "d.png", "tags": "重点件，加急, 重点件"}
+        )
+        self.assertEqual(t_str_tags.tags, ["重点件", "加急"])
+
+    def test_project_store_sqlite_and_manifest_roundtrip_and_v120_migration(self):
+        import sqlite3
+        from bp2sw.project_store import (
+            EquipmentProjectPackage,
+            PROJECT_DB_NAME,
+            load_folder_manifest,
+            reconcile_imported_tasks,
+            save_folder_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img1 = root / "P-101.png"
+            img2 = root / "P-102.png"
+            img1.write_bytes(b"fake-png-1")
+            img2.write_bytes(b"fake-png-2")
+
+            spec1 = BlueprintSpec(
+                drawing_number="P-101",
+                part_name="挡板",
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=100, width_mm=80, thickness_mm=10),
+            ).model_dump_json()
+
+            # 1) Create a genuine legacy v1.2.0 SQLite DB WITHOUT custom_group/tags/manual_non_part columns
+            legacy_pkg_dir = root / "LegacyV120.bp2sw"
+            legacy_pkg_dir.mkdir(parents=True)
+            legacy_db = legacy_pkg_dir / PROJECT_DB_NAME
+            conn = sqlite3.connect(str(legacy_db))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE drawings (
+                        task_id TEXT PRIMARY KEY,
+                        position INTEGER NOT NULL DEFAULT 0,
+                        drawing_number TEXT DEFAULT '',
+                        part_name TEXT DEFAULT '',
+                        material TEXT DEFAULT '',
+                        source_group TEXT DEFAULT '',
+                        original_filename TEXT DEFAULT '',
+                        source_rel_path TEXT DEFAULT '',
+                        image_rel_path TEXT DEFAULT '',
+                        dxf_rel_path TEXT DEFAULT '',
+                        spec_rel_path TEXT DEFAULT '',
+                        part_rel_path TEXT DEFAULT '',
+                        step_rel_path TEXT DEFAULT '',
+                        drawing_rel_path TEXT DEFAULT '',
+                        pdf_rel_path TEXT DEFAULT '',
+                        dwg_rel_path TEXT DEFAULT '',
+                        preview_3d_rel_path TEXT DEFAULT '',
+                        preview_drw_rel_path TEXT DEFAULT '',
+                        file_md5 TEXT DEFAULT '',
+                        file_size INTEGER DEFAULT 0,
+                        mtime_ns INTEGER DEFAULT 0,
+                        md5_state TEXT DEFAULT '',
+                        previous_md5 TEXT DEFAULT '',
+                        previous_spec_json TEXT DEFAULT '',
+                        previous_custom_script TEXT DEFAULT '',
+                        record_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE folder_snapshots (
+                        folder_key TEXT PRIMARY KEY,
+                        folder_path TEXT NOT NULL,
+                        bom_path TEXT DEFAULT '',
+                        files_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute("INSERT INTO project_meta(key, value) VALUES ('schema_version', '1')")
+                conn.execute(
+                    "INSERT INTO drawings(task_id, position, drawing_number, part_name, record_json, updated_at) "
+                    "VALUES ('leg1', 0, 'P-101', '挡板', ?, '2026-01-01T00:00:00+00:00')",
+                    (json.dumps({"task_id": "leg1", "drawing_number": "P-101", "part_name": "挡板", "image_path": ""}),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Opening legacy DB migrates schema cleanly & preserves existing rows
+            with EquipmentProjectPackage(legacy_pkg_dir, create_if_missing=False, auto_backup_on_open=False, decorate=False) as pkg:
+                cols = {
+                    str(r[1])
+                    for r in pkg._conn.execute("PRAGMA table_info(drawings)").fetchall()
+                }
+                self.assertTrue({"custom_group", "tags", "manual_non_part"}.issubset(cols))
+                loaded_legacy = pkg.load_tasks(reingest_missing_previews=False)
+                self.assertEqual(len(loaded_legacy), 1)
+                self.assertEqual(loaded_legacy[0].custom_group, "")
+                self.assertEqual(loaded_legacy[0].tags, [])
+                self.assertFalse(loaded_legacy[0].manual_non_part)
+
+                # Save updated task with custom_group, tags, manual_non_part and verify DB columns + reload
+                loaded_legacy[0].custom_group = "机加工重点"
+                loaded_legacy[0].tags = ["重点件", "加急"]
+                loaded_legacy[0].manual_non_part = True
+                pkg.save_tasks(loaded_legacy)
+
+                row = pkg._conn.execute(
+                    "SELECT custom_group, tags, manual_non_part FROM drawings WHERE task_id = 'leg1'"
+                ).fetchone()
+                self.assertEqual(row["custom_group"], "机加工重点")
+                self.assertEqual(json.loads(row["tags"]), ["重点件", "加急"])
+                self.assertEqual(row["manual_non_part"], 1)
+
+            with EquipmentProjectPackage(legacy_pkg_dir, create_if_missing=False, auto_backup_on_open=False, decorate=False) as pkg2:
+                reloaded = pkg2.load_tasks(reingest_missing_previews=False)
+                self.assertEqual(reloaded[0].custom_group, "机加工重点")
+                self.assertEqual(reloaded[0].tags, ["重点件", "加急"])
+                self.assertTrue(reloaded[0].manual_non_part)
+
+            # 2) Folder manifest `.bp2sw_folder.json` round-trip & reconciliation preservation (exact + modified)
+            t1 = TaskRecord(
+                task_id="m1",
+                drawing_number="P-101",
+                part_name="挡板",
+                image_path=str(img1),
+                source_path=str(img1),
+                spec_json=spec1,
+                custom_group="核心组件",
+                tags=["重点件", "已审核"],
+                manual_non_part=False,
+            )
+            t2 = TaskRecord(
+                task_id="m2",
+                drawing_number="P-102",
+                part_name="总装图",
+                image_path=str(img2),
+                source_path=str(img2),
+                spec_json=spec1,
+                custom_group="资料类",
+                tags=["待确认"],
+                manual_non_part=True,
+            )
+            ok, err = save_folder_manifest(root, [t1, t2])
+            self.assertTrue(ok, err)
+            manifest = load_folder_manifest(root)
+            self.assertIsNotNone(manifest)
+            self.assertEqual(manifest["files"]["P-101.png"]["custom_group"], "核心组件")
+            self.assertEqual(manifest["files"]["P-101.png"]["tags"], ["重点件", "已审核"])
+            self.assertFalse(manifest["files"]["P-101.png"]["manual_non_part"])
+            self.assertTrue(manifest["files"]["P-102.png"]["manual_non_part"])
+
+            # Reconcile exact hit (img1 unchanged) + modified file (img2 content changed)
+            img2.write_bytes(b"fake-png-2-modified-bytes")
+            inc1 = TaskRecord(task_id="inc1", drawing_number="P-101", image_path=str(img1), source_path=str(img1))
+            inc2 = TaskRecord(task_id="inc2", drawing_number="P-102", image_path=str(img2), source_path=str(img2))
+            rep = reconcile_imported_tasks([inc1, inc2], scanned_dirs=[str(root)])
+            self.assertEqual(len(rep.exact_hits), 1)
+            self.assertEqual(len(rep.modified_files), 1)
+            self.assertEqual(inc1.custom_group, "核心组件")
+            self.assertEqual(inc1.tags, ["重点件", "已审核"])
+            self.assertFalse(inc1.manual_non_part)
+            self.assertEqual(inc2.custom_group, "资料类")
+            self.assertEqual(inc2.tags, ["待确认"])
+            self.assertTrue(inc2.manual_non_part)
+
+    def test_antigravity_kill_process_tree_on_windows_timeout_and_cancel(self):
+        import subprocess
+        import threading
+        import bp2sw.antigravity_agent as agy_mod
+
+        AntigravityCLIAgent.reset_cancel()
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 43210
+        fake_proc.poll.return_value = None
+
+        with patch.object(agy_mod.os, "name", "nt"), \
+             patch("bp2sw.antigravity_agent.subprocess.run") as mock_run:
+            agy_mod._kill_process_tree(fake_proc)
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args[0][0]
+            self.assertEqual(cmd, ["taskkill", "/PID", "43210", "/T", "/F"])
+            self.assertEqual(mock_run.call_args[1]["timeout"], 5)
+            fake_proc.kill.assert_called_once()
+
+        # Verify _run_agy invokes _kill_process_tree on TimeoutExpired and cancellation
+        with tempfile.TemporaryDirectory() as td:
+            schema = Path(td) / "schema.json"
+            schema.write_text("{}", encoding="utf-8")
+            agent = AntigravityCLIAgent(AppConfig(output_dir=td))
+
+            def _timeout_proc():
+                p = MagicMock()
+                p.pid = 55501
+                p.poll.return_value = None
+                p.communicate.side_effect = [subprocess.TimeoutExpired(cmd="agy", timeout=10), ("", "")]
+                return p
+
+            with patch.object(agent, "resolve_cli", return_value=r"C:\fake\agy.exe"), \
+                 patch.object(agent, "ensure_server_started"), \
+                 patch.object(agent, "_spawn_stagger_s", 0.0), \
+                 patch.object(agent, "_sleep_interruptible", return_value=True), \
+                 patch("bp2sw.antigravity_agent.subprocess.Popen", side_effect=[_timeout_proc(), _timeout_proc()]), \
+                 patch("bp2sw.antigravity_agent._kill_process_tree") as mock_kill_tree:
+                with self.assertRaisesRegex(RuntimeError, "agy CLI 调用超时"):
+                    agent._run_agy("hi", schema, [td])
+                self.assertEqual(mock_kill_tree.call_count, 2)
+
+            # Cancellation right after spawn kills process tree
+            cancel_ev = threading.Event()
+            p_cancel = MagicMock()
+            p_cancel.pid = 55502
+            p_cancel.poll.return_value = None
+            p_cancel.communicate.return_value = ("", "")
+
+            def _popen_then_cancel(*_a, **_kw):
+                cancel_ev.set()
+                return p_cancel
+
+            with patch.object(agent, "resolve_cli", return_value=r"C:\fake\agy.exe"), \
+                 patch.object(agent, "ensure_server_started"), \
+                 patch.object(agent, "_spawn_stagger_s", 0.0), \
+                 patch("bp2sw.antigravity_agent.subprocess.Popen", side_effect=_popen_then_cancel), \
+                 patch("bp2sw.antigravity_agent._kill_process_tree") as mock_kill_tree:
+                with self.assertRaisesRegex(RuntimeError, "任务已被用户取消"):
+                    agent._run_agy("hi", schema, [td], cancel_event=cancel_ev)
+                mock_kill_tree.assert_called_once_with(p_cancel)
+
+
+class TestV130Stage1WatchdogAndSettings(unittest.TestCase):
+    """Per-task SW anti-hang watchdog (owned recycle, 2-consecutive trip, attached warn-only) and SettingsDialog."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _sample_plate_task(self, tid: str, dno: str) -> TaskRecord:
+        spec = BlueprintSpec(
+            drawing_number=dno,
+            part_name="挡板",
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=100, width_mm=80, thickness_mm=10),
+        )
+        return TaskRecord(
+            task_id=tid,
+            drawing_number=dno,
+            part_name="挡板",
+            image_path=f"{dno}.png",
+            spec_json=spec.model_dump_json(),
+        )
+
+    def test_watchdog_kills_owned_aux_recycles_after_one_timeout_and_trips_on_two_consecutive(self):
+        import threading
+        import time as _time
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw import workers as w_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=2, sw_task_timeout_sec=60)
+            worker = w_mod.SolidWorksQueueWorker(cfg)
+            worker._watchdog_poll_interval = 0.02
+            worker._watchdog_timeout_override = 0.06
+            worker._claimed_sw_pids[0] = 1000
+
+            terminated_procs: List[Tuple[int, float]] = []
+            spawn_counter = [0]
+            built_tasks: List[str] = []
+            failed_ev: List[Tuple[str, str]] = []
+            finished_ev: List[str] = []
+            log_ev: List[Tuple[str, str]] = []
+            all_done = threading.Event()
+
+            worker.task_failed.connect(lambda tid, msg: failed_ev.append((tid, msg)))
+            worker.task_finished.connect(lambda tid, _out, _scr: finished_ev.append(tid))
+            worker.task_log.connect(lambda tid, msg: log_ev.append((tid, msg)))
+
+            class _FakeAuxEngine:
+                def __init__(self, _cfg, manage_com=False):
+                    self.cfg = _cfg
+                    self.sw = object()
+                    self._owns_sw_process = True
+                    self.connected_pid = None
+                    self._spawned_proc = None
+                    self._killed_ev = threading.Event()
+                    self.alive = True
+
+                def connect(self, avoid_pids=None, cancel_event=None, keep_minimized_visible=False):
+                    spawn_counter[0] += 1
+                    pid = 2000 + spawn_counter[0]
+                    self.connected_pid = pid
+                    self._spawned_proc = MagicMock(pid=pid)
+                    self._owns_sw_process = True
+                    return True, f"Aux PID={pid}"
+
+                def _is_sw_alive(self, _app):
+                    return self.alive
+
+                def _terminate_spawned_proc(self, proc, grace_s: float = 5.0):
+                    terminated_procs.append((proc.pid, grace_s))
+                    self.alive = False
+                    self._killed_ev.set()
+
+                def build_part_and_drawing(self, spec, **_kw):
+                    built_tasks.append(spec.drawing_number)
+                    if spec.drawing_number in ("BAD-1", "BAD-2", "BAD-3"):
+                        self._killed_ev.wait(timeout=2.0)
+                        raise RuntimeError("COM server terminated by watchdog")
+                    return BuildOutput(
+                        part_path="ok.SLDPRT",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.0,
+                        features=["Boss"],
+                        log_lines=[],
+                    )
+
+                def shutdown(self, close_owned_sw=None):
+                    self.sw = None
+
+            worker.enqueue_build(self._sample_plate_task("t_bad1", "BAD-1"))
+            worker.enqueue_build(self._sample_plate_task("t_good", "GOOD-1"))
+            worker.enqueue_build(self._sample_plate_task("t_bad2", "BAD-2"))
+            worker.enqueue_build(self._sample_plate_task("t_bad3", "BAD-3"))
+            worker._primary_connected = True
+
+            with patch.object(w_mod, "_instantiate_sw_engine", side_effect=lambda c, manage_com=False: _FakeAuxEngine(c, manage_com=manage_com)):
+                worker._ensure_watchdog_started()
+                aux_th = threading.Thread(target=worker._run_aux_worker, args=(1,), daemon=True)
+                aux_th.start()
+                aux_th.join(timeout=5.0)
+                worker.shutdown(timeout_ms=2000)
+
+            self.app.processEvents()
+            self.assertFalse(aux_th.is_alive())
+            # BAD-1 timed out -> recycled -> GOOD-1 ran on SAME lane & reset streak -> BAD-2 timed out -> recycled -> BAD-3 timed out -> lane tripped!
+            self.assertEqual(built_tasks, ["BAD-1", "GOOD-1", "BAD-2", "BAD-3"])
+            self.assertEqual(finished_ev, ["t_good"])
+            self.assertEqual([tid for tid, _ in failed_ev], ["t_bad1", "t_bad2", "t_bad3"])
+            for _tid, msg in failed_ev:
+                self.assertIn("SolidWorks 建模超时", msg)
+            # Only owned child PIDs (2001, 2002, 2003) were terminated, NEVER primary PID 1000!
+            killed_pids = [p for p, _g in terminated_procs]
+            self.assertEqual(killed_pids, [2001, 2002, 2003])
+            self.assertNotIn(1000, killed_pids)
+            self.assertIn(1, worker._tripped_aux_workers)
+            self.assertTrue(any("[防卡死看门狗]" in msg for _tid, msg in log_ev))
+
+    def test_watchdog_never_kills_attached_user_sw_and_warns_once(self):
+        import threading
+        import time as _time
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw import workers as w_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=1)
+            worker = w_mod.SolidWorksQueueWorker(cfg)
+            worker._watchdog_poll_interval = 0.02
+            worker._watchdog_timeout_override = 0.05
+
+            logs: List[Tuple[str, str]] = []
+            worker.task_log.connect(lambda tid, msg: logs.append((tid, msg)))
+
+            class _AttachedUserEngine:
+                def __init__(self):
+                    self.cfg = cfg
+                    self.sw = object()
+                    self._owns_sw_process = False
+                    self.connected_pid = 8888
+                    self._spawned_proc = None
+                    self.terminate_called = False
+
+                def _terminate_spawned_proc(self, *_a, **_kw):
+                    self.terminate_called = True
+
+                def build_part_and_drawing(self, _spec, **_kw):
+                    _time.sleep(0.16)
+                    return BuildOutput(
+                        part_path="user.SLDPRT",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.2,
+                        features=["Boss"],
+                        log_lines=[],
+                    )
+
+            eng = _AttachedUserEngine()
+            t = self._sample_plate_task("u1", "USER-01")
+            with patch("bp2sw.workers.subprocess.run") as mock_sub_run:
+                err = worker._execute_build_task(eng, t, cfg, 0, threading.Event(), worker_idx=0)
+                worker.shutdown(timeout_ms=2000)
+                mock_sub_run.assert_not_called()
+
+            self.app.processEvents()
+            self.assertIsNone(err)
+            self.assertFalse(eng.terminate_called)
+            warn_logs = [m for _tid, m in logs if "[超时告警]" in m and "不会强制关闭" in m]
+            self.assertEqual(len(warn_logs), 1)
+
+    def test_watchdog_late_return_after_timeout_fails_and_owned_primary_recycles(self):
+        import threading
+        import time as _time
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw import workers as w_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=1)
+            worker = w_mod.SolidWorksQueueWorker(cfg)
+            worker._watchdog_poll_interval = 0.02
+            worker._watchdog_timeout_override = 0.05
+
+            failed_ev: List[Tuple[str, str]] = []
+            finished_ev: List[str] = []
+            worker.task_failed.connect(lambda tid, msg: failed_ev.append((tid, msg)))
+            worker.task_finished.connect(lambda tid, _out, _scr: finished_ev.append(tid))
+
+            killed_pids: List[int] = []
+            spawn_seq = [0]
+
+            class _OwnedPrimaryEngine:
+                def __init__(self, _cfg, manage_com=False):
+                    self.cfg = _cfg
+                    self.sw = object()
+                    self._owns_sw_process = True
+                    self.connected_pid = None
+                    self._spawned_proc = None
+                    self._killed_ev = threading.Event()
+
+                def connect(self, **_kw):
+                    spawn_seq[0] += 1
+                    pid = 3000 + spawn_seq[0]
+                    self.connected_pid = pid
+                    self._spawned_proc = MagicMock(pid=pid)
+                    self._owns_sw_process = True
+                    return True, f"Primary PID={pid}"
+
+                def _terminate_spawned_proc(self, proc, grace_s: float = 5.0):
+                    killed_pids.append(proc.pid)
+                    self._killed_ev.set()
+
+                def build_part_and_drawing(self, spec, **_kw):
+                    if spec.drawing_number == "LATE-1":
+                        self._killed_ev.wait(timeout=2.0)
+                        # Simulate late normal return after watchdog kill
+                        return BuildOutput(
+                            part_path="late.SLDPRT",
+                            drawing_path="",
+                            pdf_path="",
+                            preview_3d_path="",
+                            preview_drw_path="",
+                            calculated_mass_kg=1.0,
+                            features=["Boss"],
+                            log_lines=[],
+                        )
+                    return BuildOutput(
+                        part_path="ok.SLDPRT",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.0,
+                        features=["Boss"],
+                        log_lines=[],
+                    )
+
+                def shutdown(self, close_owned_sw=None):
+                    self.sw = None
+
+            with patch.object(w_mod, "_instantiate_sw_engine", side_effect=lambda c, manage_com=False: _OwnedPrimaryEngine(c, manage_com=manage_com)):
+                worker.start()
+                worker.enqueue_build(self._sample_plate_task("p_late", "LATE-1"))
+                worker.enqueue_build(self._sample_plate_task("p_ok", "OK-2"))
+                deadline = _time.monotonic() + 5.0
+                while _time.monotonic() < deadline and ("p_ok" not in finished_ev):
+                    self.app.processEvents()
+                    _time.sleep(0.02)
+                worker.shutdown(timeout_ms=2000)
+
+            self.app.processEvents()
+            self.assertEqual(finished_ev, ["p_ok"])
+            self.assertEqual(len(failed_ev), 1)
+            self.assertEqual(failed_ev[0][0], "p_late")
+            self.assertIn("SolidWorks 建模超时", failed_ev[0][1])
+            self.assertIn(3001, killed_pids)
+            self.assertGreaterEqual(spawn_seq[0], 2)
+
+    def test_primary_timeout_reconnect_avoids_live_aux_pid_serializes_lock_and_refuses_collision(self):
+        import threading
+        import time as _time
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw import workers as w_mod
+
+        # Case 1: Live aux PID 7777 present during owned primary timeout ->
+        # primary holds _aux_launch_lock, passes avoid_pids={7777}, reconnects to fresh PID 3002,
+        # and aux worker waiting on _aux_launch_lock never observes missing primary PID or disables aux pool.
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=2, sw_headless_mode=False)
+            worker = w_mod.SolidWorksQueueWorker(cfg)
+            worker._watchdog_poll_interval = 0.02
+            worker._watchdog_timeout_override = 0.05
+
+            reconn_avoid_seen: List[Optional[Set[int]]] = []
+            reconn_started = threading.Event()
+            allow_reconn_finish = threading.Event()
+            aux_checked_primary = threading.Event()
+            aux_saw_primary_present: List[bool] = []
+            finished_ev: List[str] = []
+            spawn_seq = [0]
+
+            worker.task_finished.connect(lambda tid, _out, _scr: finished_ev.append(tid))
+
+            class _PrimaryEngine:
+                def __init__(self, c, manage_com=False):
+                    self.cfg = c
+                    self.sw = object()
+                    self._owns_sw_process = True
+                    self.connected_pid = None
+                    self._spawned_proc = None
+                    self._killed_ev = threading.Event()
+
+                def connect(self, avoid_pids=None, cancel_event=None, keep_minimized_visible=None):
+                    spawn_seq[0] += 1
+                    idx = spawn_seq[0]
+                    if idx == 2:
+                        reconn_avoid_seen.append(set(avoid_pids) if avoid_pids is not None else None)
+                        reconn_started.set()
+                        allow_reconn_finish.wait(timeout=3.0)
+                    pid = 3000 + idx
+                    self.connected_pid = pid
+                    self._spawned_proc = MagicMock(pid=pid)
+                    self._owns_sw_process = True
+                    return True, f"Primary PID={pid}"
+
+                def _terminate_spawned_proc(self, proc, grace_s: float = 5.0):
+                    self._killed_ev.set()
+
+                def build_part_and_drawing(self, spec, **_kw):
+                    if spec.drawing_number == "HANG-P":
+                        self._killed_ev.wait(timeout=2.0)
+                        raise RuntimeError("watchdog killed primary")
+                    return BuildOutput(
+                        part_path="ok.SLDPRT",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.0,
+                        features=["Boss"],
+                        log_lines=[],
+                    )
+
+                def shutdown(self, close_owned_sw=None):
+                    self.sw = None
+
+            aux_acquired_before_release: List[bool] = []
+
+            def _sim_aux_launch_probe():
+                reconn_started.wait(timeout=3.0)
+                # Release primary reconnect on a delayed timer while this thread immediately blocks on _aux_launch_lock
+                threading.Timer(0.06, allow_reconn_finish.set).start()
+                with worker._aux_launch_lock:
+                    aux_acquired_before_release.append(not allow_reconn_finish.is_set())
+                    with worker._cond:
+                        aux_saw_primary_present.append(0 in worker._claimed_sw_pids)
+                aux_checked_primary.set()
+
+            with patch.object(w_mod, "_instantiate_sw_engine", side_effect=lambda c, manage_com=False: _PrimaryEngine(c, manage_com=manage_com)), \
+                 patch.object(worker, "_ensure_aux_workers_locked", lambda: None):
+                worker._claimed_sw_pids[1] = 7777
+                worker.start()
+                probe_th = threading.Thread(target=_sim_aux_launch_probe, daemon=True)
+                probe_th.start()
+                worker.enqueue_build(self._sample_plate_task("hp1", "HANG-P"))
+                worker.enqueue_build(self._sample_plate_task("okp2", "OK-P2"))
+                deadline = _time.monotonic() + 5.0
+                while _time.monotonic() < deadline and ("okp2" not in finished_ev or not aux_checked_primary.is_set()):
+                    self.app.processEvents()
+                    _time.sleep(0.02)
+                worker.shutdown(timeout_ms=2000)
+                probe_th.join(timeout=2.0)
+
+            self.assertEqual(reconn_avoid_seen, [{7777}])
+            self.assertEqual(aux_acquired_before_release, [False])
+            self.assertEqual(aux_saw_primary_present, [True])
+            self.assertFalse(worker._aux_disabled_until_config_change)
+            self.assertEqual(finished_ev, ["okp2"])
+
+        # Case 2: Defense-in-depth collision guard — if reconnect still returns live aux PID 7777,
+        # primary refuses to register 7777, detaches with close_owned_sw=False (never killing aux), and emits disconnected.
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(output_dir=td, sw_parallel_workers=2, sw_headless_mode=False)
+            worker = w_mod.SolidWorksQueueWorker(cfg)
+            worker._watchdog_poll_interval = 0.02
+            worker._watchdog_timeout_override = 0.05
+
+            conn_events: List[Tuple[bool, str]] = []
+            shutdown_flags: List[Optional[bool]] = []
+            reconn_done = threading.Event()
+            spawn_seq2 = [0]
+
+            def _on_conn(ok: bool, msg: str):
+                conn_events.append((ok, msg))
+                if not ok and "7777" in msg:
+                    reconn_done.set()
+
+            worker.sw_connection_changed.connect(_on_conn)
+
+            class _CollidingPrimaryEngine:
+                def __init__(self, c, manage_com=False):
+                    self.cfg = c
+                    self.sw = object()
+                    self._owns_sw_process = True
+                    self.connected_pid = None
+                    self._spawned_proc = None
+                    self._killed_ev = threading.Event()
+
+                def connect(self, avoid_pids=None, cancel_event=None, keep_minimized_visible=None):
+                    spawn_seq2[0] += 1
+                    if spawn_seq2[0] == 1:
+                        self.connected_pid = 3101
+                        self._spawned_proc = MagicMock(pid=3101)
+                        return True, "Primary PID=3101"
+                    # Misbehaving COM returns live aux worker PID 7777!
+                    self.connected_pid = 7777
+                    self._owns_sw_process = True
+                    return True, "Attached PID=7777"
+
+                def _terminate_spawned_proc(self, proc, grace_s: float = 5.0):
+                    self._killed_ev.set()
+
+                def build_part_and_drawing(self, _spec, **_kw):
+                    self._killed_ev.wait(timeout=2.0)
+                    raise RuntimeError("watchdog killed primary")
+
+                def shutdown(self, close_owned_sw=None):
+                    shutdown_flags.append(close_owned_sw)
+                    self.sw = None
+
+            with patch.object(w_mod, "_instantiate_sw_engine", side_effect=lambda c, manage_com=False: _CollidingPrimaryEngine(c, manage_com=manage_com)), \
+                 patch.object(worker, "_ensure_aux_workers_locked", lambda: None):
+                worker._claimed_sw_pids[1] = 7777
+                worker.start()
+                worker.enqueue_build(self._sample_plate_task("hc1", "HANG-COLLIDE"))
+                deadline = _time.monotonic() + 5.0
+                while _time.monotonic() < deadline and not reconn_done.is_set():
+                    self.app.processEvents()
+                    _time.sleep(0.02)
+                self.assertNotIn(0, worker._claimed_sw_pids)
+                self.assertEqual(worker._claimed_sw_pids.get(1), 7777)
+                worker.shutdown(timeout_ms=2000)
+
+            self.app.processEvents()
+            self.assertTrue(any((not ok) and ("7777" in msg) for ok, msg in conn_events))
+            # 1st shutdown: hung primary (close_owned_sw=True); 2nd shutdown: colliding engine detached with close_owned_sw=False!
+            self.assertIn(False, shutdown_flags)
+
+    def test_settings_dialog_watchdog_timeout_auto_skip_and_parallel_tooltip(self):
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = AppConfig(
+                    output_dir=td,
+                    sw_task_timeout_sec=240,
+                    auto_skip_non_part_by_filename=True,
+                )
+                dlg = SettingsDialog(cfg)
+                try:
+                    self.assertEqual(dlg.sp_sw_task_timeout.value(), 240)
+                    self.assertTrue(dlg.chk_auto_skip_non_part.isChecked())
+                    tt = dlg.sp_sw_parallel_workers.toolTip()
+                    self.assertIn("SLDWORKS.exe /r", tt)
+                    self.assertIn("无头", tt)
+
+                    # Set 0 (disabled) and uncheck auto-skip
+                    dlg.sp_sw_task_timeout.setValue(0)
+                    dlg.chk_auto_skip_non_part.setChecked(False)
+                    dlg._on_accept()
+                    self.assertEqual(cfg.sw_task_timeout_sec, 0)
+                    self.assertFalse(cfg.auto_skip_non_part_by_filename)
+
+                    # Non-zero < 60 normalizes cleanly to 60 on accept
+                    dlg.sp_sw_task_timeout.setValue(25)
+                    dlg._on_accept()
+                    self.assertEqual(cfg.sw_task_timeout_sec, 60)
+
+                    # Normal value persists
+                    dlg.sp_sw_task_timeout.setValue(360)
+                    dlg.chk_auto_skip_non_part.setChecked(True)
+                    dlg._on_accept()
+                    reloaded = AppConfig.load()
+                    self.assertEqual(reloaded.sw_task_timeout_sec, 360)
+                    self.assertTrue(reloaded.auto_skip_non_part_by_filename)
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+
+
+class TestV130Stage1AsyncLazyPreviews(unittest.TestCase):
+    """Upgrade 1: ImageViewerWidget async decode, thread-safe LRU cache, gen cancel, sync compat, and MainWindow lazy per-tab previews."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _save_png(self, path: Path, size=(120, 80), color=(40, 120, 200)) -> Path:
+        from PIL import Image
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", size, color).save(path, format="PNG")
+        return path
+
+    def test_image_viewer_async_lru_cache_generation_cancel_and_sync_compat(self):
+        import threading
+        import time as _time
+        from PIL import Image
+        import bp2sw.gui.image_viewer as iv_mod
+        from bp2sw.gui.image_viewer import ImageViewerWidget
+
+        ImageViewerWidget.clear_preview_cache()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img1 = self._save_png(root / "one.png", (120, 80), (200, 50, 50))
+            img2 = self._save_png(root / "two.png", (160, 100), (50, 200, 50))
+            viewer = ImageViewerWidget(allow_rotate=True, empty_hint="EMPTY_HINT")
+            try:
+                # 1) Empty/missing path clears immediately with no background work
+                viewer.set_image_async("", 0)
+                self.assertTrue(viewer.pixmap_item.pixmap().isNull())
+                self.assertEqual(viewer.lbl_info.text(), "EMPTY_HINT")
+
+                # 2) Cache miss -> shows loading hint, decodes async with max_side=2400, caches QImage
+                call_log: List[Tuple[str, int, int]] = []
+                orig_loader = iv_mod.load_oriented_pil_image
+
+                def _tracking_loader(path: str, rot: int = 0, max_side: int = 2400):
+                    call_log.append((path, rot, max_side))
+                    return orig_loader(path, rot, max_side=max_side)
+
+                with patch.object(iv_mod, "load_oriented_pil_image", side_effect=_tracking_loader):
+                    viewer.set_image_async(str(img1), rotation_deg=0)
+                    self.assertEqual(viewer.lbl_info.text(), "加载预览中...")
+                    self.assertTrue(ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000))
+                    self.app.processEvents()
+
+                    self.assertFalse(viewer.pixmap_item.pixmap().isNull())
+                    self.assertEqual(viewer.pixmap_item.pixmap().width(), 120)
+                    self.assertIn("one.png", viewer.lbl_info.text())
+                    self.assertEqual(len(call_log), 1)
+                    self.assertEqual(call_log[0][2], 2400)
+
+                    # 3) Cache hit -> applies synchronously in 0ms without calling loader or showing loading flash
+                    viewer.set_image_async(str(img1), rotation_deg=0)
+                    self.assertNotEqual(viewer.lbl_info.text(), "加载预览中...")
+                    self.assertIn("one.png", viewer.lbl_info.text())
+                    self.assertEqual(len(call_log), 1)
+
+                # 4) Monotonic generation cancellation: stale slow load for img1 (rot 90) ignored when img2 completes
+                gate = threading.Event()
+                started_slow = threading.Event()
+
+                def _slow_then_fast(path: str, rot: int = 0, max_side: int = 2400):
+                    if path == str(img1) and rot == 90:
+                        started_slow.set()
+                        gate.wait(timeout=2.0)
+                        return Image.new("RGB", (80, 120), (255, 0, 0))
+                    return Image.new("RGB", (160, 100), (0, 255, 0))
+
+                with patch.object(iv_mod, "load_oriented_pil_image", side_effect=_slow_then_fast):
+                    viewer.set_image_async(str(img1), rotation_deg=90)
+                    self.assertTrue(started_slow.wait(timeout=2.0))
+                    viewer.set_image_async(str(img2), rotation_deg=0)
+                    # Wait for img2 to finish while img1 is still blocked
+                    deadline = _time.monotonic() + 2.0
+                    while _time.monotonic() < deadline and "two.png" not in viewer.lbl_info.text():
+                        self.app.processEvents()
+                        _time.sleep(0.01)
+                    self.assertIn("two.png", viewer.lbl_info.text())
+                    # Release stale slow load and verify it does NOT overwrite img2!
+                    gate.set()
+                    self.assertTrue(ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000))
+                    self.app.processEvents()
+                    self.assertIn("two.png", viewer.lbl_info.text())
+                    self.assertEqual(viewer.pixmap_item.pixmap().width(), 160)
+
+                # 5) Decode error handled cleanly (clears loading state, shows error, no crash)
+                with patch.object(iv_mod, "load_oriented_pil_image", side_effect=OSError("corrupt scan")):
+                    viewer.set_image_async(str(img1), rotation_deg=180)
+                    self.assertTrue(ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000))
+                    self.app.processEvents()
+                    self.assertTrue(viewer.pixmap_item.pixmap().isNull())
+                    self.assertIn("加载失败", viewer.lbl_info.text())
+
+                # 6) Synchronous set_image backward compatibility (max_side=4096) & bumps _load_gen
+                prev_gen = viewer._load_gen
+                with patch.object(
+                    iv_mod,
+                    "load_oriented_pil_image",
+                    return_value=Image.new("RGB", (100, 60)),
+                ) as mock_sync:
+                    viewer.set_image(str(img1), rotation_deg=90)
+                    mock_sync.assert_called_once_with(str(img1), 90, max_side=4096)
+                    self.assertGreater(viewer._load_gen, prev_gen)
+            finally:
+                ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000)
+                viewer.close()
+                viewer.deleteLater()
+
+    def test_lru_cache_eviction_at_24_entries(self):
+        from PySide6.QtGui import QImage
+        import bp2sw.gui.image_viewer as iv_mod
+        from bp2sw.gui.image_viewer import ImageViewerWidget
+
+        ImageViewerWidget.clear_preview_cache()
+        for i in range(30):
+            key = (f"c:\\fake\\img_{i}.png", i + 1, 100, 0, 2400)
+            iv_mod._cache_put(key, QImage(10, 10, QImage.Format.Format_RGB888))
+        self.assertEqual(ImageViewerWidget.preview_cache_size(), 24)
+        self.assertIsNone(iv_mod._cache_get(("c:\\fake\\img_0.png", 1, 100, 0, 2400)))
+        self.assertIsNotNone(iv_mod._cache_get(("c:\\fake\\img_29.png", 30, 100, 0, 2400)))
+
+    def test_mainwindow_lazy_per_tab_preview_loading_and_tab_switch(self):
+        import time as _time
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.gui.image_viewer import ImageViewerWidget
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        ImageViewerWidget.clear_preview_cache()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            p_orig = self._save_png(root / "orig.png", (100, 80), (200, 100, 100))
+            p_3d = self._save_png(root / "p3d.png", (110, 90), (100, 200, 100))
+            p_drw = self._save_png(root / "drw.png", (120, 100), (100, 100, 200))
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(root), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    t = TaskRecord(
+                        task_id="lz1",
+                        drawing_number="LZ-01",
+                        part_name="支架",
+                        image_path=str(p_orig),
+                        preview_3d_path=str(p_3d),
+                        preview_drw_path=str(p_drw),
+                    )
+                    win.tasks = [t]
+                    win.task_map = {t.task_id: t}
+                    win._rebuild_table()
+
+                    async_calls: List[Tuple[str, str, int]] = []
+                    sync_calls: List[str] = []
+
+                    def _spy_async(viewer_name, orig_fn):
+                        def _wrapped(path: str, rotation_deg: int = 0, max_side: int = 2400):
+                            async_calls.append((viewer_name, path, rotation_deg))
+                            return orig_fn(path, rotation_deg, max_side=max_side)
+                        return _wrapped
+
+                    with patch.object(win.viewer_orig, "set_image", side_effect=lambda *a, **kw: sync_calls.append("orig")), \
+                         patch.object(win.viewer_3d, "set_image", side_effect=lambda *a, **kw: sync_calls.append("3d")), \
+                         patch.object(win.viewer_drw, "set_image", side_effect=lambda *a, **kw: sync_calls.append("drw")), \
+                         patch.object(win.viewer_cmp_left, "set_image", side_effect=lambda *a, **kw: sync_calls.append("cmp_l")), \
+                         patch.object(win.viewer_cmp_right, "set_image", side_effect=lambda *a, **kw: sync_calls.append("cmp_r")), \
+                         patch.object(win.viewer_orig, "set_image_async", side_effect=_spy_async("orig", win.viewer_orig.set_image_async)), \
+                         patch.object(win.viewer_3d, "set_image_async", side_effect=_spy_async("3d", win.viewer_3d.set_image_async)), \
+                         patch.object(win.viewer_drw, "set_image_async", side_effect=_spy_async("drw", win.viewer_drw.set_image_async)), \
+                         patch.object(win.viewer_cmp_left, "set_image_async", side_effect=_spy_async("cmp_l", win.viewer_cmp_left.set_image_async)), \
+                         patch.object(win.viewer_cmp_right, "set_image_async", side_effect=_spy_async("cmp_r", win.viewer_cmp_right.set_image_async)):
+
+                        win.center_tabs.setCurrentIndex(0)
+                        win._show_task_details(t)
+                        # Zero synchronous set_image calls!
+                        self.assertEqual(sync_calls, [])
+                        # Flush debounce timer and verify ONLY active tab 0 (viewer_orig) decoded
+                        win._flush_active_tab_preview()
+                        ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000)
+                        self.app.processEvents()
+                        self.assertEqual([c[0] for c in async_calls], ["orig"])
+
+                        # Switch to tab 1 (3D) -> loads ONLY viewer_3d via set_image_async
+                        win.center_tabs.setCurrentIndex(1)
+                        ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000)
+                        self.app.processEvents()
+                        self.assertEqual([c[0] for c in async_calls], ["orig", "3d"])
+
+                        # Switch to tab 3 (Compare) -> loads BOTH viewer_cmp_left & viewer_cmp_right via set_image_async
+                        win.center_tabs.setCurrentIndex(3)
+                        ImageViewerWidget.shutdown_preview_pool(timeout_ms=2000)
+                        self.app.processEvents()
+                        self.assertEqual([c[0] for c in async_calls], ["orig", "3d", "cmp_l", "cmp_r"])
+                        self.assertEqual(sync_calls, [])
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+
+class TestV130Stage1MultiSelectGroupingTagsAndSelection(unittest.TestCase):
+    """Upgrades 3 & 4: ExtendedSelection, Space check toggle, custom groups, TagEditDialog, non-part manual/auto-skip, ProjectPanel filters, rich _batch_check."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_fake_sw_cls(self):
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+                self.enqueued: List[str] = []
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def enqueue_build(self, task, **_kw):
+                self.enqueued.append(task.task_id)
+                return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+        return _FakeSW
+
+    def _save_png(self, path: Path, color=(120, 140, 160)) -> Path:
+        from PIL import Image
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (60, 40), color).save(path, format="PNG")
+        return path
+
+    def _sample_spec_json(self, dno: str, name: str = "挡板") -> str:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=8),
+        ).model_dump_json()
+
+    def test_project_panel_non_part_effective_group_and_tags_filtering(self):
+        from bp2sw.gui.project_panel import ProjectExplorerPanel, task_matches_panel_filter
+
+        t_part = TaskRecord(
+            task_id="p1",
+            drawing_number="P-01",
+            image_path="p1.png",
+            source_group="原分组A",
+            custom_group="核心组件",
+            tags=["重点件", "加急"],
+        )
+        t_np_manual = TaskRecord(
+            task_id="p2",
+            drawing_number="ASM-01",
+            image_path="asm.png",
+            source_group="原分组B",
+            tags=["待确认"],
+            manual_non_part=True,
+            analyze_status="已跳过(非零件图)",
+            sw_status="已跳过",
+            qa_status="已跳过",
+        )
+        t_np_spec = TaskRecord(
+            task_id="p3",
+            drawing_number="EL-01",
+            image_path="el.png",
+            spec_json=BlueprintSpec(
+                drawing_number="EL-01", part_name="电气原理图", category="non_part_drawing"
+            ).model_dump_json(),
+            analyze_status="完成(非零件图)",
+            sw_status="已跳过",
+        )
+
+        # Direct filter function checks
+        self.assertFalse(task_matches_panel_filter(t_part, "status", "non_part"))
+        self.assertTrue(task_matches_panel_filter(t_np_manual, "status", "non_part"))
+        self.assertTrue(task_matches_panel_filter(t_np_spec, "status", "non_part"))
+        self.assertFalse(task_matches_panel_filter(t_np_manual, "status", "todo_ai"))
+        self.assertFalse(task_matches_panel_filter(t_np_manual, "status", "todo_sw"))
+        self.assertTrue(task_matches_panel_filter(t_part, "group", "核心组件"))
+        self.assertFalse(task_matches_panel_filter(t_part, "group", "原分组A"))
+        self.assertTrue(task_matches_panel_filter(t_part, "tag", "重点件"))
+        self.assertFalse(task_matches_panel_filter(t_part, "tag", "待确认"))
+        self.assertTrue(task_matches_panel_filter(t_np_manual, "tag", "待确认"))
+
+        panel = ProjectExplorerPanel()
+        try:
+            filters: List[Tuple[str, str]] = []
+            panel.filter_changed.connect(lambda k, v: filters.append((k, v)))
+            panel.refresh_state(
+                active_package=None,
+                tasks=[t_part, t_np_manual, t_np_spec],
+                recent_packages=[],
+                output_dir="",
+                active_filter=("all", ""),
+            )
+            sec_smart = panel.tree.topLevelItem(0)
+            smart_texts = [sec_smart.child(i).text(0) for i in range(sec_smart.childCount())]
+            self.assertIn("非零件图已跳过 (2)", smart_texts)
+
+            sec_groups = panel.tree.topLevelItem(1)
+            self.assertEqual(sec_groups.text(0), "来源分组 / 自定义分组")
+            grp_texts = [sec_groups.child(i).text(0) for i in range(sec_groups.childCount())]
+            self.assertIn("核心组件 (1)", grp_texts)
+            self.assertIn("原分组B (1)", grp_texts)
+            self.assertIn("未分组原图 (1)", grp_texts)
+
+            # Section 2 (index 2) is DEVONthink-style tag section because tags exist
+            self.assertEqual(panel.tree.topLevelItemCount(), 3)
+            sec_tags = panel.tree.topLevelItem(2)
+            self.assertEqual(sec_tags.text(0), "文档标记 / 标签")
+            tag_texts = [sec_tags.child(i).text(0) for i in range(sec_tags.childCount())]
+            self.assertEqual(tag_texts, ["加急 (1)", "待确认 (1)", "重点件 (1)"])
+
+            # Clicking a tag item emits ("tag", tag_name)
+            panel.tree.setCurrentItem(sec_tags.child(2))
+            self.app.processEvents()
+            self.assertEqual(filters[-1], ("tag", "重点件"))
+        finally:
+            panel.close()
+            panel.deleteLater()
+
+    def test_tag_edit_dialog_modes_and_mainwindow_multiselect_space_group_tags_remove(self):
+        from PySide6.QtCore import QItemSelectionModel, Qt
+        from PySide6.QtWidgets import QAbstractItemView, QMessageBox
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.gui.main_window import TagEditDialog
+
+        # 1) TagEditDialog append / replace / clear logic
+        dlg = TagEditDialog(task_count=2, initial_tags=["重点件"])
+        try:
+            self.assertTrue(dlg.preset_checks["重点件"].isChecked())
+            dlg.preset_checks["加急"].setChecked(True)
+            dlg.ed_custom_tags.setText("首件验证，A类件, 加急")
+            self.assertEqual(dlg.selected_mode(), "append")
+            self.assertEqual(dlg.selected_tags(), ["重点件", "加急", "首件验证", "A类件"])
+            self.assertEqual(
+                TagEditDialog.apply_tags_to_list(["外购件", "重点件"], dlg.selected_tags(), "append"),
+                ["外购件", "重点件", "加急", "首件验证", "A类件"],
+            )
+            self.assertEqual(
+                TagEditDialog.apply_tags_to_list(["外购件"], dlg.selected_tags(), "replace"),
+                ["重点件", "加急", "首件验证", "A类件"],
+            )
+            self.assertEqual(
+                TagEditDialog.apply_tags_to_list(["外购件", "重点件"], dlg.selected_tags(), "clear"),
+                [],
+            )
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # 2) MainWindow ExtendedSelection, Space toggle, batch group/tags, batch remove preserving remaining check states
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(root), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    self.assertEqual(
+                        win.tbl.selectionMode(),
+                        QAbstractItemView.SelectionMode.ExtendedSelection,
+                    )
+                    tasks = [
+                        TaskRecord(task_id=f"ms{i}", drawing_number=f"MS-0{i}", part_name=f"件{i}", image_path="")
+                        for i in range(4)
+                    ]
+                    win.tasks = tasks
+                    win.task_map = {t.task_id: t for t in tasks}
+                    win._rebuild_table()
+
+                    # Highlight rows 0 and 2 (Ctrl-style multi-select)
+                    sm = win.tbl.selectionModel()
+                    sm.clearSelection()
+                    sm.select(win.tbl.model().index(0, 0), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                    sm.select(win.tbl.model().index(2, 0), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                    self.assertEqual([t.task_id for t in win._get_selected_visible_tasks()], ["ms0", "ms2"])
+
+                    # Space toggles checked -> unchecked for highlighted rows only (both were Checked -> both Unchecked)
+                    win._toggle_selected_rows_check()
+                    self.assertEqual(win.tbl.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(1, 0).checkState(), Qt.CheckState.Checked)
+                    self.assertEqual(win.tbl.item(2, 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(3, 0).checkState(), Qt.CheckState.Checked)
+
+                    # Space again toggles both back to Checked
+                    win._toggle_selected_rows_check()
+                    self.assertEqual(win.tbl.item(0, 0).checkState(), Qt.CheckState.Checked)
+                    self.assertEqual(win.tbl.item(2, 0).checkState(), Qt.CheckState.Checked)
+
+                    # Batch custom group & tags (append / replace / clear)
+                    win._set_tasks_custom_group(win._get_selected_visible_tasks(), "主传动")
+                    win._apply_tasks_tags(win._get_selected_visible_tasks(), ["重点件", "加急"], mode="append")
+                    self.assertEqual(tasks[0].custom_group, "主传动")
+                    self.assertEqual(tasks[2].custom_group, "主传动")
+                    self.assertEqual(tasks[1].custom_group, "")
+                    self.assertEqual(tasks[0].tags, ["重点件", "加急"])
+                    self.assertIn("[主传动]", win.tbl.item(0, 8).text())
+                    self.assertIn("#重点件", win.tbl.item(0, 8).text())
+
+                    # Right inspector shows group, tags, and quick buttons
+                    win._show_task_details(tasks[0])
+                    self.assertIn("主传动", win.lbl_summary.text())
+                    self.assertIn("重点件", win.lbl_summary.text())
+                    self.assertTrue(win.btn_quick_group.isEnabled())
+                    self.assertTrue(win.btn_quick_tags.isEnabled())
+
+                    # Uncheck row 1, keep row 3 checked, then batch-remove highlighted rows 0 and 2
+                    win.tbl.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+                    win.tbl.item(3, 0).setCheckState(Qt.CheckState.Checked)
+                    with patch.object(mw_mod.QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as mock_q:
+                        win._remove_selected_task()
+                        mock_q.assert_called_once()
+                    self.assertEqual([t.task_id for t in win.tasks], ["ms1", "ms3"])
+                    self.assertEqual(win.tbl.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(1, 0).checkState(), Qt.CheckState.Checked)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_filename_auto_skip_on_import_manual_toggle_and_batch_skip_guards(self):
+        from PySide6.QtCore import Qt
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            img_part = self._save_png(root / "in" / "装配定位销.png")
+            img_asm = self._save_png(root / "in" / "M100_总装图.png")
+            drw_preview = self._save_png(root / "pre" / "drw.png")
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(
+                    output_dir=str(root / "out"),
+                    auto_check_updates=False,
+                    auto_skip_non_part_by_filename=True,
+                ).save()
+                win = mw_mod.MainWindow()
+                try:
+                    win._add_image_paths([str(img_part), str(img_asm)])
+                    self.app.processEvents()
+                    self.assertEqual(len(win.tasks), 2)
+                    t_part = next(t for t in win.tasks if "装配定位销" in t.source_path)
+                    t_asm = next(t for t in win.tasks if "总装图" in t.source_path)
+
+                    # Genuine part NOT skipped and checked by default
+                    self.assertFalse(t_part.manual_non_part)
+                    self.assertEqual(t_part.analyze_status, "待识图")
+                    r_part = win._find_task_row(t_part.task_id)
+                    self.assertEqual(win.tbl.item(r_part, 0).checkState(), Qt.CheckState.Checked)
+
+                    # Assembly drawing auto-skipped and unchecked by default
+                    self.assertTrue(t_asm.manual_non_part)
+                    self.assertEqual(t_asm.analyze_status, "已跳过(非零件图)")
+                    self.assertEqual(t_asm.sw_status, "已跳过")
+                    self.assertEqual(t_asm.qa_status, "已跳过")
+                    self.assertIn("总装图", t_asm.notes)
+                    r_asm = win._find_task_row(t_asm.task_id)
+                    self.assertEqual(win.tbl.item(r_asm, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    # Even if checked manually, batch AI / SW / QA skip manual non-part tasks
+                    t_asm.spec_json = self._sample_spec_json("ASM-1", "总装图")
+                    t_asm.preview_drw_path = str(drw_preview)
+                    t_part.spec_json = self._sample_spec_json("P-1", "装配定位销")
+                    t_part.preview_drw_path = str(drw_preview)
+                    win._rebuild_table()
+                    win._batch_check("all")
+
+                    # Pipeline counts exclude manual non-part task
+                    self.assertEqual(win.btn_analyze_batch.text(), "1. 识图 (1)")
+                    self.assertEqual(win.btn_sw_batch.text(), "2. SW建模出图 (1)")
+                    self.assertEqual(win.btn_qa_batch.text(), "3. 视觉质检 (1)")
+
+                    # Dispatch guards skip manual non-part in AI, SW, QA
+                    dispatched_ai: List[str] = []
+                    dispatched_qa: List[str] = []
+                    with patch.object(win, "_check_engine_ready", return_value=True), \
+                         patch.object(win.thread_pool, "start", side_effect=lambda r: (
+                             dispatched_ai.append(r.task.task_id) if isinstance(r, mw_mod.GeminiAnalyzeRunnable) else dispatched_qa.append(r.task.task_id)
+                         )):
+                        win._dispatch_analyze([t_part, t_asm])
+                        win._dispatch_sw([t_part, t_asm])
+                        win._dispatch_qa([t_part, t_asm])
+                    self.assertEqual(dispatched_ai, [t_part.task_id])
+                    self.assertEqual(win.sw_worker.enqueued, [t_part.task_id])
+                    self.assertEqual(dispatched_qa, [t_part.task_id])
+                    # Finding 1 regression: _dispatch_sw MUST preserve 已跳过 on manual_non_part=True even with valid part spec!
+                    self.assertEqual(t_asm.sw_status, "已跳过")
+                    self.assertEqual(t_asm.qa_status, "已跳过")
+
+                    # Finding 1 regression: _normalize_loaded_task_statuses MUST preserve 已跳过 on reload!
+                    mw_mod._normalize_loaded_task_statuses(t_asm)
+                    self.assertEqual(t_asm.sw_status, "已跳过")
+                    self.assertEqual(t_asm.qa_status, "已跳过")
+
+                    # Finding 1 regression: late _on_ai_finished when auto_build_sw_after_analyze=True MUST NOT enqueue manual_non_part!
+                    win.cfg.auto_build_sw_after_analyze = True
+                    prev_sw_len = len(win.sw_worker.enqueued)
+                    val_res = mw_mod.validate_blueprint_spec(t_asm.get_spec())
+                    win._on_ai_finished(t_asm.task_id, t_asm.spec_json, 0, val_res, "")
+                    self.assertEqual(len(win.sw_worker.enqueued), prev_sw_len)
+                    self.assertEqual(t_asm.sw_status, "已跳过")
+                    self.assertEqual(t_asm.qa_status, "已跳过")
+                    win.cfg.auto_build_sw_after_analyze = False
+
+                    # Restore manual non-part back to part cleanly
+                    win._set_tasks_manual_non_part([t_asm], False)
+                    self.assertFalse(t_asm.manual_non_part)
+                    self.assertNotIn("跳过", t_asm.analyze_status)
+                    self.assertEqual(t_asm.sw_status, "待建模")
+                    self.assertEqual(t_asm.qa_status, "未质检")
+
+                    # When auto_skip_non_part_by_filename=False, importing another non-part filename does NOT auto-skip
+                    win.cfg.auto_skip_non_part_by_filename = False
+                    img_bom = self._save_png(root / "in" / "M200_明细表.png", color=(25, 75, 195))
+                    win._add_image_paths([str(img_bom)])
+                    t_bom = next(t for t in win.tasks if "明细表" in t.source_path)
+                    self.assertFalse(t_bom.manual_non_part)
+                    self.assertEqual(t_bom.analyze_status, "待识图")
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_non_raster_import_reconcile_cached_spec_precedence_over_filename_rule(self):
+        from PySide6.QtCore import Qt
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import save_folder_manifest
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            in_dir = root / "cad_in"
+            in_dir.mkdir(parents=True)
+            dwg_cached_part = in_dir / "M100_总图.dwg"
+            dwg_cached_part.write_bytes(b"dwg-bytes-part-1")
+            dwg_cached_np = in_dir / "M200_总图.dwg"
+            dwg_cached_np.write_bytes(b"dwg-bytes-nonpart-2")
+            dwg_brand_new_np = in_dir / "M300_总装图.dwg"
+            dwg_brand_new_np.write_bytes(b"dwg-bytes-new-3")
+            ren_png = self._save_png(root / "cache" / "ren.png", color=(40, 80, 120))
+
+            # Pre-seed .bp2sw_folder.json:
+            # (a) M100_总图.dwg has an exact MD5 cached genuine part spec (manual_non_part=False)
+            # (b) M200_总图.dwg has an exact MD5 cached entry with manual_non_part=True
+            seed_part = TaskRecord(
+                task_id="seed_p",
+                drawing_number="M100",
+                part_name="箱体",
+                image_path=str(ren_png),
+                source_path=str(dwg_cached_part),
+                source_kind="dwg",
+                spec_json=self._sample_spec_json("M100", "箱体"),
+                manual_non_part=False,
+            )
+            seed_np = TaskRecord(
+                task_id="seed_np",
+                drawing_number="M200",
+                part_name="总图",
+                image_path=str(ren_png),
+                source_path=str(dwg_cached_np),
+                source_kind="dwg",
+                spec_json=self._sample_spec_json("M200", "总图"),
+                manual_non_part=True,
+                analyze_status="已跳过(非零件图)",
+                sw_status="已跳过",
+                qa_status="已跳过",
+            )
+            ok, err = save_folder_manifest(in_dir, [seed_part, seed_np])
+            self.assertTrue(ok, err)
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(
+                    output_dir=str(root / "out"),
+                    auto_check_updates=False,
+                    auto_skip_non_part_by_filename=True,
+                ).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # Simulate async ImportIngestWorker delivering non-raster tasks via _on_import_item_ready
+                    win._import_worker = MagicMock()
+                    win._import_worker.is_cancelled.return_value = False
+                    t_a = TaskRecord(
+                        task_id="nr_a",
+                        drawing_number="M100",
+                        image_path=str(ren_png),
+                        source_path=str(dwg_cached_part),
+                        source_kind="dwg",
+                    )
+                    t_b = TaskRecord(
+                        task_id="nr_b",
+                        drawing_number="M200",
+                        image_path=str(ren_png),
+                        source_path=str(dwg_cached_np),
+                        source_kind="dwg",
+                    )
+                    t_c = TaskRecord(
+                        task_id="nr_c",
+                        drawing_number="M300",
+                        image_path=str(ren_png),
+                        source_path=str(dwg_brand_new_np),
+                        source_kind="dwg",
+                    )
+                    for item in (t_a, t_b, t_c):
+                        win._on_import_item_ready(item)
+
+                    # Simulate intermediate table rebuild during large batch (unchecking speculatively skipped rows!)
+                    win._rebuild_table()
+                    self.assertEqual(win.tbl.item(win._find_task_row("nr_a"), 0).checkState(), Qt.CheckState.Unchecked)
+
+                    # Now batch finishes and runs MD5 reconciliation
+                    win._reconcile_and_commit_imported_tasks(
+                        [t_a, t_b, t_c],
+                        scanned_dirs=[str(in_dir)],
+                        already_in_tasks=True,
+                    )
+
+                    # (a) Exact cached part spec overrides filename guess & restores Checked state!
+                    self.assertFalse(t_a.manual_non_part)
+                    self.assertEqual(t_a.analyze_status, "已缓存(MD5)")
+                    self.assertEqual(t_a.sw_status, "待建模")
+                    self.assertEqual(t_a.qa_status, "未质检")
+                    self.assertEqual(win.tbl.item(win._find_task_row("nr_a"), 0).checkState(), Qt.CheckState.Checked)
+
+                    # (b) Cached manual_non_part=True remains skipped & Unchecked!
+                    self.assertTrue(t_b.manual_non_part)
+                    self.assertEqual(t_b.sw_status, "已跳过")
+                    self.assertEqual(t_b.qa_status, "已跳过")
+                    self.assertEqual(win.tbl.item(win._find_task_row("nr_b"), 0).checkState(), Qt.CheckState.Unchecked)
+
+                    # (c) Brand-new non-raster matching non-part filename remains skipped & Unchecked!
+                    self.assertTrue(t_c.manual_non_part)
+                    self.assertEqual(t_c.analyze_status, "已跳过(非零件图)")
+                    self.assertEqual(t_c.sw_status, "已跳过")
+                    self.assertEqual(t_c.qa_status, "已跳过")
+                    self.assertEqual(win.tbl.item(win._find_task_row("nr_c"), 0).checkState(), Qt.CheckState.Unchecked)
+                finally:
+                    win._import_worker = None
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_rich_categorized_batch_check_modes_and_hidden_row_preservation(self):
+        from PySide6.QtCore import QItemSelectionModel, Qt
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            part_file = root / "done.SLDPRT"
+            part_file.write_bytes(b"sw")
+            spec_ok = self._sample_spec_json("P-OK", "支架")
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(root), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    t_ai_todo = TaskRecord(task_id="c_ai_todo", drawing_number="V-1", image_path=str(root / "1.png"), analyze_status="待识图", sw_status="待建模", qa_status="未质检")
+                    t_ai_review = TaskRecord(task_id="c_ai_rev", drawing_number="V-2", image_path=str(root / "2.png"), spec_json=spec_ok, md5_state="modified", analyze_status="待复核(MD5变化)", sw_status="待建模", qa_status="未质检")
+                    t_ai_fail = TaskRecord(task_id="c_ai_fail", drawing_number="V-3", image_path=str(root / "3.png"), analyze_status="失败", sw_status="待建模", qa_status="未质检")
+                    t_sw_todo = TaskRecord(task_id="c_sw_todo", drawing_number="V-4", image_path=str(root / "4.png"), spec_json=spec_ok, analyze_status="完成", sw_status="待建模", qa_status="未质检")
+                    t_sw_fail = TaskRecord(task_id="c_sw_fail", drawing_number="V-5", image_path=str(root / "5.png"), spec_json=spec_ok, analyze_status="完成", sw_status="失败", qa_status="未质检")
+                    t_qa_todo = TaskRecord(task_id="c_qa_todo", drawing_number="V-6", image_path=str(root / "6.png"), spec_json=spec_ok, analyze_status="完成", sw_status="完成", part_path=str(part_file), qa_status="未质检")
+                    t_qa_pass = TaskRecord(task_id="c_qa_pass", drawing_number="V-7", image_path=str(root / "7.png"), spec_json=spec_ok, analyze_status="完成", sw_status="完成", part_path=str(part_file), qa_status="通过(95)")
+                    t_qa_fail = TaskRecord(task_id="c_qa_fail", drawing_number="V-8", image_path=str(root / "8.png"), spec_json=spec_ok, analyze_status="完成", sw_status="完成", part_path=str(part_file), qa_status="未通过(55)")
+                    t_non_part = TaskRecord(task_id="c_np", drawing_number="V-9", image_path=str(root / "9.png"), manual_non_part=True, analyze_status="已跳过(非零件图)", sw_status="已跳过", qa_status="已跳过")
+                    t_hidden = TaskRecord(task_id="c_hid", drawing_number="HIDDEN-99", image_path=str(root / "h.png"), analyze_status="待识图", sw_status="待建模", qa_status="未质检")
+
+                    all_tasks = [t_ai_todo, t_ai_review, t_ai_fail, t_sw_todo, t_sw_fail, t_qa_todo, t_qa_pass, t_qa_fail, t_non_part, t_hidden]
+                    win.tasks = all_tasks
+                    win.task_map = {t.task_id: t for t in all_tasks}
+                    win._rebuild_table()
+
+                    # Keep hidden row explicitly Unchecked, then filter to "V-" so t_hidden is hidden!
+                    hid_row = win._find_task_row("c_hid")
+                    win.tbl.item(hid_row, 0).setCheckState(Qt.CheckState.Unchecked)
+                    win.ed_search.setText("V-")
+                    self.app.processEvents()
+                    self.assertTrue(win.tbl.isRowHidden(hid_row))
+
+                    def _checked_visible_ids() -> List[str]:
+                        return [t.task_id for t in win._get_checked_tasks()]
+
+                    win._batch_check("all")
+                    self.assertEqual(len(_checked_visible_ids()), 9)
+                    # Hidden row must stay Untouched (Unchecked)!
+                    self.assertEqual(win.tbl.item(hid_row, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    win._batch_check("none")
+                    self.assertEqual(_checked_visible_ids(), [])
+
+                    win._batch_check("ai_todo")
+                    self.assertEqual(_checked_visible_ids(), ["c_ai_todo", "c_ai_rev", "c_ai_fail"])
+
+                    # Invert flips visible rows only, hidden row still Untouched!
+                    win._batch_check("invert")
+                    self.assertEqual(_checked_visible_ids(), ["c_sw_todo", "c_sw_fail", "c_qa_todo", "c_qa_pass", "c_qa_fail", "c_np"])
+                    self.assertEqual(win.tbl.item(hid_row, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    win._batch_check("ai_done")
+                    self.assertEqual(_checked_visible_ids(), ["c_sw_todo", "c_sw_fail", "c_qa_todo", "c_qa_pass", "c_qa_fail"])
+
+                    win._batch_check("ai_review")
+                    self.assertEqual(_checked_visible_ids(), ["c_ai_rev"])
+
+                    win._batch_check("ai_failed")
+                    self.assertEqual(_checked_visible_ids(), ["c_ai_fail"])
+
+                    win._batch_check("non_part")
+                    self.assertEqual(_checked_visible_ids(), ["c_np"])
+
+                    win._batch_check("sw_todo")
+                    self.assertEqual(_checked_visible_ids(), ["c_ai_rev", "c_sw_todo", "c_sw_fail"])
+
+                    win._batch_check("sw_done")
+                    self.assertEqual(_checked_visible_ids(), ["c_qa_todo", "c_qa_pass", "c_qa_fail"])
+
+                    win._batch_check("sw_failed")
+                    self.assertEqual(_checked_visible_ids(), ["c_sw_fail"])
+
+                    win._batch_check("qa_todo")
+                    self.assertEqual(_checked_visible_ids(), ["c_qa_todo"])
+
+                    win._batch_check("qa_passed")
+                    self.assertEqual(_checked_visible_ids(), ["c_qa_pass"])
+
+                    win._batch_check("qa_failed")
+                    self.assertEqual(_checked_visible_ids(), ["c_qa_fail"])
+
+                    win._batch_check("failed_qa")
+                    self.assertEqual(_checked_visible_ids(), ["c_qa_fail"])
+
+                    win._batch_check("todo")
+                    self.assertEqual(_checked_visible_ids(), ["c_ai_todo", "c_ai_rev", "c_ai_fail", "c_sw_todo", "c_sw_fail"])
+
+                    # Highlighted mode checks ONLY highlighted visible rows
+                    sm = win.tbl.selectionModel()
+                    sm.clearSelection()
+                    sm.select(win.tbl.model().index(1, 0), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                    sm.select(win.tbl.model().index(6, 0), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                    win._batch_check("highlighted")
+                    self.assertEqual(_checked_visible_ids(), ["c_ai_rev", "c_qa_pass"])
+                    self.assertEqual(win.tbl.item(hid_row, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    # Verify selection menu AND top 任务(&T) menu both have all 3 submenus cleanly wired
+                    sel_menu = win.btn_select_menu.menu()
+                    submenu_titles = [a.text() for a in sel_menu.actions() if a.menu() is not None]
+                    self.assertEqual(submenu_titles, ["按识图情况", "按 SW 建模情况", "按质检 (QA) 情况"])
+                    task_menu_act = next(a for a in win.menuBar().actions() if a.text() == "任务(&T)")
+                    task_submenus = [a.text() for a in task_menu_act.menu().actions() if a.menu() is not None]
+                    self.assertEqual(task_submenus, ["按识图情况", "按 SW 建模情况", "按质检 (QA) 情况"])
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+
+class TestDrawingDeduplicationCore(unittest.TestCase):
+    """Part A headless tests: bp2sw.dedup ranking, 3-tier grouping, multi-tier invariants, spec reuse."""
+
+    def _plate_spec_json(self, dno: str = "P-1001", name: str = "挡板") -> str:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=120, width_mm=80, thickness_mm=10),
+        ).model_dump_json()
+
+    def _custom_spec_json(self, dno: str = "C-2001", name: str = "异形支架") -> str:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            category="custom_script",
+            custom_geometry_summary="带加强筋的异形支架",
+        ).model_dump_json()
+
+    def test_dedup_module_is_strictly_headless_no_qt_imports(self):
+        import ast
+        import subprocess
+
+        dedup_path = PROJECT_ROOT / "bp2sw" / "dedup.py"
+        self.assertTrue(dedup_path.is_file(), "bp2sw/dedup.py must exist")
+        tree = ast.parse(dedup_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name.startswith(("PySide6", "shiboken6", "bp2sw.gui")),
+                        f"Forbidden import in dedup.py: {alias.name}",
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                self.assertFalse(
+                    mod.startswith(("PySide6", "shiboken6", "bp2sw.gui")) or mod == "gui",
+                    f"Forbidden from-import in dedup.py: {mod}",
+                )
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; import bp2sw.dedup as d; "
+                    "assert 'PySide6' not in sys.modules; "
+                    "assert 'shiboken6' not in sys.modules; "
+                    "assert not any(m.startswith('bp2sw.gui') for m in sys.modules); "
+                    "print('OK')"
+                ),
+            ],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_pick_canonical_task_full_priority_order_and_empty_error(self):
+        from bp2sw.dedup import pick_canonical_task
+
+        with self.assertRaises(ValueError):
+            pick_canonical_task([])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sw_part = root / "done.SLDPRT"
+            sw_part.write_bytes(b"sldprt")
+            missing_part = str(root / "missing.SLDPRT")
+            valid_spec = self._plate_spec_json("P-100", "法兰")
+            unreadable_spec = self._plate_spec_json("UNREADABLE_01", "模糊图")
+            custom_spec = self._custom_spec_json("C-100", "支架")
+
+            t_sw_qa = TaskRecord(
+                task_id="sw_qa",
+                image_path=str(root / "a.png"),
+                sw_status="完成",
+                part_path=str(sw_part),
+                qa_status="通过(96)",
+            )
+            t_sw_only = TaskRecord(
+                task_id="sw_only",
+                image_path=str(root / "b.png"),
+                sw_status="完成",
+                part_path=str(sw_part),
+                qa_status="未通过(50)",
+            )
+            t_sw_missing = TaskRecord(
+                task_id="sw_missing",
+                image_path=str(root / "c.png"),
+                sw_status="完成",
+                part_path=missing_part,
+                qa_status="通过(95)",
+                spec_json=valid_spec,
+            )
+            t_spec_plate = TaskRecord(
+                task_id="spec_plate",
+                image_path=str(root / "d.png"),
+                spec_json=valid_spec,
+                source_kind="image",
+            )
+            t_spec_custom_ok = TaskRecord(
+                task_id="spec_custom_ok",
+                image_path=str(root / "e.png"),
+                spec_json=custom_spec,
+                custom_script="doc.SketchManager.InsertSketch(True)",
+                source_kind="image",
+            )
+            t_spec_custom_empty = TaskRecord(
+                task_id="spec_custom_empty",
+                image_path=str(root / "f.png"),
+                source_path=str(root / "f.dwg"),
+                source_kind="dwg",
+                spec_json=custom_spec,
+                custom_script="   ",
+            )
+            t_unreadable_dwg = TaskRecord(
+                task_id="unreadable_dwg",
+                image_path=str(root / "g.png"),
+                source_path=str(root / "g.dwg"),
+                source_kind="dwg",
+                spec_json=unreadable_spec,
+            )
+            t_dxf_fallback = TaskRecord(
+                task_id="dxf_fallback",
+                image_path=str(root / "h.png"),
+                source_path=str(root / "h.dxf"),
+                source_kind="image",
+            )
+            t_pdf = TaskRecord(
+                task_id="pdf_src",
+                image_path=str(root / "i.png"),
+                source_path=str(root / "i.pdf"),
+                source_kind="pdf",
+            )
+            t_dwfx = TaskRecord(
+                task_id="dwfx_src",
+                image_path=str(root / "i2.png"),
+                source_path=str(root / "i2.dwfx"),
+                source_kind="",
+            )
+            t_wmf = TaskRecord(
+                task_id="wmf_src",
+                image_path=str(root / "j.png"),
+                source_path=str(root / "j.wmf"),
+                source_kind="wmf",
+            )
+            t_img_meta2 = TaskRecord(
+                task_id="img_meta2",
+                image_path=str(root / "k.png"),
+                part_name="挡板",
+                bom_weight_kg=1.25,
+            )
+            t_img_meta1 = TaskRecord(
+                task_id="img_meta1",
+                image_path=str(root / "l.png"),
+                part_name="挡板",
+            )
+            t_img_meta0_a = TaskRecord(task_id="img_meta0_a", image_path=str(root / "m.png"))
+            t_img_meta0_b = TaskRecord(task_id="img_meta0_b", image_path=str(root / "n.png"))
+
+            # 1) SW+QA > SW only
+            self.assertEqual(pick_canonical_task([t_sw_only, t_sw_qa]).task_id, "sw_qa")
+            # 2) SW on disk > missing SW artifact even if missing one has QA text & valid spec
+            self.assertEqual(pick_canonical_task([t_sw_missing, t_sw_only]).task_id, "sw_only")
+            # 3) Valid spec > DWG with UNREADABLE or custom_script missing code
+            self.assertEqual(pick_canonical_task([t_unreadable_dwg, t_spec_plate]).task_id, "spec_plate")
+            self.assertEqual(pick_canonical_task([t_spec_custom_empty, t_spec_custom_ok]).task_id, "spec_custom_ok")
+            # 4) Source precision: dwg/dxf(4) > pdf/dwf/dwfx(3) > wmf/emf(2) > image(1)
+            self.assertEqual(pick_canonical_task([t_pdf, t_dxf_fallback]).task_id, "dxf_fallback")
+            self.assertEqual(pick_canonical_task([t_wmf, t_dwfx]).task_id, "dwfx_src")
+            self.assertEqual(pick_canonical_task([t_img_meta2, t_wmf]).task_id, "wmf_src")
+            # 5) Metadata completeness: 2 > 1 > 0
+            self.assertEqual(pick_canonical_task([t_img_meta1, t_img_meta2]).task_id, "img_meta2")
+            self.assertEqual(pick_canonical_task([t_img_meta0_a, t_img_meta1]).task_id, "img_meta1")
+            # 6) Earlier input index breaks ties deterministically
+            self.assertEqual(pick_canonical_task([t_img_meta0_a, t_img_meta0_b]).task_id, "img_meta0_a")
+            self.assertEqual(pick_canonical_task([t_img_meta0_b, t_img_meta0_a]).task_id, "img_meta0_b")
+
+    def test_find_duplicate_tasks_three_tiers_exclusions_and_no_double_counting(self):
+        import re
+        from bp2sw.dedup import find_duplicate_tasks
+
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+
+        empty_rep = find_duplicate_tasks([])
+        self.assertEqual(empty_rep.groups, [])
+        self.assertEqual(empty_rep.total_duplicate_copies, 0)
+        self.assertEqual(empty_rep.summary_line(), "未发现疑似重复图纸")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            md5_a = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+            # Multi-tier chain: A1 & A2 share exact MD5 (PNG), while B (DWG) shares drawing_no 42202-1 with A1!
+            t_a1 = TaskRecord(
+                task_id="a1",
+                drawing_number="42202/01",
+                image_path=str(root / "dir1" / "42202_01.png"),
+                source_path=str(root / "dir1" / "42202_01.png"),
+                source_kind="image",
+                file_md5=md5_a.upper(),
+                part_name="底板",
+            )
+            t_a2 = TaskRecord(
+                task_id="a2",
+                drawing_number="42202/01",
+                image_path=str(root / "dir2" / "42202_01.png"),
+                source_path=str(root / "dir2" / "42202_01.png"),
+                source_kind="image",
+                file_md5=md5_a,
+            )
+            t_b = TaskRecord(
+                task_id="b1",
+                drawing_number="42202-1",
+                image_path=str(root / "cad" / "42202-1.png"),
+                source_path=str(root / "cad" / "42202-1.dwg"),
+                source_kind="dwg",
+                file_md5="99998888777766665555444433332222",
+            )
+
+            # Tier 2 ignored placeholders & short tokens (must NOT group!)
+            ignored_dnos = [
+                "UNREADABLE",
+                "UNREADABLE_02",
+                "demo",
+                "UNKNOWN",
+                "PART",
+                "sheet",
+                "A3",
+                "A4",
+                "DWG",
+                "DXF",
+                "PDF",
+                "NONE",
+                "NULL",
+                "X",
+                "未注",
+                "cli_abcd1234",
+            ]
+            placeholder_tasks: List[TaskRecord] = []
+            for idx, tok in enumerate(ignored_dnos):
+                placeholder_tasks.append(
+                    TaskRecord(
+                        task_id=f"ph_{idx}_1",
+                        drawing_number=tok,
+                        image_path=str(root / f"uniq_a_{idx}.png"),
+                        source_path=str(root / f"uniq_a_{idx}.png"),
+                        file_md5="short123",  # < 16 chars, ignored by Tier 1
+                    )
+                )
+                placeholder_tasks.append(
+                    TaskRecord(
+                        task_id=f"ph_{idx}_2",
+                        drawing_number=tok.lower(),
+                        image_path=str(root / f"uniq_b_{idx}.png"),
+                        source_path=str(root / f"uniq_b_{idx}.png"),
+                        file_md5="short123",
+                    )
+                )
+
+            # Tier 3 same filename across distinct paths (valid)
+            t_fn_1 = TaskRecord(
+                task_id="fn1",
+                drawing_number="",
+                image_path=str(root / "f1" / "Bracket_Plate_09.png"),
+                source_path=str(root / "f1" / "Bracket_Plate_09.png"),
+                source_kind="image",
+            )
+            t_fn_2 = TaskRecord(
+                task_id="fn2",
+                drawing_number="",
+                image_path=str(root / "f2" / "bracket_plate_09.png"),
+                source_path=str(root / "f2" / "bracket_plate_09.pdf"),
+                source_kind="pdf",
+            )
+
+            # Tier 3 exclusions: generic stems, short stems (<3), and identical path
+            t_gen_1 = TaskRecord(task_id="g1", image_path=str(root / "d1" / "scan.png"), source_path=str(root / "d1" / "scan.png"))
+            t_gen_2 = TaskRecord(task_id="g2", image_path=str(root / "d2" / "SCAN.png"), source_path=str(root / "d2" / "SCAN.png"))
+            t_short_1 = TaskRecord(task_id="s1", image_path=str(root / "d1" / "ab.png"), source_path=str(root / "d1" / "ab.png"))
+            t_short_2 = TaskRecord(task_id="s2", image_path=str(root / "d2" / "ab.png"), source_path=str(root / "d2" / "ab.png"))
+            same_p = str(root / "same" / "ValveBody_01.png")
+            t_samep_1 = TaskRecord(task_id="sp1", image_path=same_p, source_path=same_p)
+            t_samep_2 = TaskRecord(task_id="sp2", image_path=same_p, source_path=same_p)
+
+            all_tasks = [
+                t_a1,
+                t_a2,
+                t_b,
+                *placeholder_tasks,
+                t_fn_1,
+                t_fn_2,
+                t_gen_1,
+                t_gen_2,
+                t_short_1,
+                t_short_2,
+                t_samep_1,
+                t_samep_2,
+            ]
+            rep = find_duplicate_tasks(all_tasks)
+
+            self.assertEqual(rep.exact_group_count, 1)
+            self.assertEqual(rep.drawing_no_group_count, 1)
+            self.assertEqual(rep.filename_group_count, 1)
+            self.assertEqual(len(rep.groups), 3)
+
+            g_md5 = next(g for g in rep.groups if g.match_tier == "exact_md5")
+            g_dno = next(g for g in rep.groups if g.match_tier == "same_drawing_no")
+            g_fn = next(g for g in rep.groups if g.match_tier == "same_filename")
+
+            # Tier 1: a1 beats a2 (has part_name), duplicate=[a2]
+            self.assertEqual(g_md5.canonical_task_id, "a1")
+            self.assertEqual(g_md5.duplicate_task_ids, ["a2"])
+            # Tier 2: only canonical a1 participates with b1 (NOT a2!); b1 (dwg) beats a1 (png)
+            self.assertEqual(g_dno.canonical_task_id, "b1")
+            self.assertEqual(g_dno.duplicate_task_ids, ["a1"])
+            self.assertNotIn("a2", g_dno.member_task_ids)
+            # Tier 3: pdf beats png
+            self.assertEqual(g_fn.canonical_task_id, "fn2")
+            self.assertEqual(g_fn.duplicate_task_ids, ["fn1"])
+
+            # Strict non-double-counting invariant!
+            flat_dups = [tid for g in rep.groups for tid in g.duplicate_task_ids]
+            self.assertEqual(len(flat_dups), len(set(flat_dups)))
+            self.assertEqual(set(flat_dups), rep.duplicate_task_ids)
+            self.assertEqual(rep.total_duplicate_copies, 3)
+            self.assertEqual(rep.all_involved_task_ids, {"a1", "a2", "b1", "fn1", "fn2"})
+
+            summary = rep.summary_line()
+            self.assertIsNone(emoji_re.search(summary))
+            self.assertIn("3", summary)
+
+    def test_reuse_canonical_spec_on_duplicate_preserves_immutables_and_validates(self):
+        from bp2sw.dedup import reuse_canonical_spec_on_duplicate
+        from bp2sw.gui.project_panel import task_is_analyzed_complete
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sw_part = root / "master.SLDPRT"
+            sw_part.write_bytes(b"sw")
+            valid_spec = self._plate_spec_json("P-900", "支撑板")
+            unreadable_spec = self._plate_spec_json("UNREADABLE_9", "无法识读")
+
+            dup = TaskRecord(
+                task_id="dup_1",
+                drawing_number="",
+                part_name="原名称保留",
+                material="",
+                image_path=str(root / "dup.png"),
+                source_path=str(root / "dup.dwg"),
+                file_md5="11112222333344445555666677778888",
+                source_group="子组A",
+                custom_group="自定义B",
+                md5_state="modified",
+                analyze_status="待复核(MD5变化)",
+                tags=["重点件"],
+            )
+
+            # Invalid/empty/UNREADABLE master -> returns False without mutating dup
+            master_empty = TaskRecord(task_id="m_empty", image_path=str(root / "m0.png"))
+            self.assertFalse(reuse_canonical_spec_on_duplicate(master_empty, dup))
+            self.assertEqual(dup.spec_json, "")
+            self.assertEqual(dup.tags, ["重点件"])
+
+            master_unread = TaskRecord(
+                task_id="m_unread",
+                image_path=str(root / "m1.png"),
+                spec_json=unreadable_spec,
+            )
+            self.assertFalse(reuse_canonical_spec_on_duplicate(master_unread, dup))
+            self.assertEqual(dup.spec_json, "")
+
+            # Valid master with completed SW artifact on disk -> returns True
+            master_ok = TaskRecord(
+                task_id="m_ok",
+                drawing_number="P-900",
+                part_name="支撑板",
+                material="Q235-A",
+                image_path=str(root / "m_ok.png"),
+                source_path=str(root / "master_src.dwg"),
+                spec_json=valid_spec,
+                custom_script="# script",
+                calculated_mass_kg=2.34,
+                mass_diff_pct=1.2,
+                sw_status="完成",
+                part_path=str(sw_part),
+            )
+            self.assertTrue(reuse_canonical_spec_on_duplicate(master_ok, dup))
+            self.assertEqual(dup.spec_json, valid_spec)
+            self.assertEqual(dup.custom_script, "# script")
+            self.assertEqual(dup.drawing_number, "P-900")  # copied because blank
+            self.assertEqual(dup.part_name, "原名称保留")  # preserved because non-blank
+            self.assertEqual(dup.material, "Q235-A")  # copied because blank
+            self.assertEqual(dup.calculated_mass_kg, 2.34)
+            self.assertEqual(dup.mass_diff_pct, 1.2)
+            # Immutables untouched
+            self.assertEqual(dup.task_id, "dup_1")
+            self.assertEqual(dup.source_path, str(root / "dup.dwg"))
+            self.assertEqual(dup.image_path, str(root / "dup.png"))
+            self.assertEqual(dup.file_md5, "11112222333344445555666677778888")
+            self.assertEqual(dup.source_group, "子组A")
+            self.assertEqual(dup.custom_group, "自定义B")
+            # Status, md5_state, tags, notes
+            self.assertEqual(dup.analyze_status, "完成(复用主本)")
+            self.assertEqual(dup.md5_state, "exact")
+            self.assertTrue(task_is_analyzed_complete(dup))
+            self.assertEqual(dup.tags, ["重点件", "重复图纸"])
+            self.assertIn("P-900", dup.notes)
+            self.assertIn("master_src.dwg", dup.notes)
+            self.assertIn("3D", dup.notes)
+
+
+class TestDrawingDeduplicationGuiAndIntegration(unittest.TestCase):
+    """Part A GUI & MainWindow tests: DuplicateCheckDialog, ProjectExplorerPanel, MainWindow actions & import hints."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_fake_sw_cls(self, active_ids_ref=None):
+        active_set = active_ids_ref if active_ids_ref is not None else set()
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def enqueue_build(self, _task, **_kw): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return bool(active_set)
+            def is_busy_with_builds(self): return bool(active_set)
+            def active_build_task_id(self): return next(iter(active_set), None)
+            def active_build_task_ids(self): return set(active_set)
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        return _FakeSW
+
+    def _sample_spec_json(self, dno: str, name: str = "挡板") -> str:
+        return BlueprintSpec(
+            drawing_number=dno,
+            part_name=name,
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=8),
+        ).model_dump_json()
+
+    def test_duplicate_dialog_rendering_zero_emoji_canonical_promotion_and_actions(self):
+        import re
+        from PySide6.QtWidgets import QAbstractButton, QDialog, QLabel
+        from bp2sw.dedup import find_duplicate_tasks
+        from bp2sw.gui.duplicate_dialog import DuplicateCheckDialog
+
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            md5 = "abcdef0123456789abcdef0123456789"
+            t1 = TaskRecord(
+                task_id="d1",
+                drawing_number="P-01",
+                part_name="底板",
+                image_path=str(root / "a" / "P-01.png"),
+                source_path=str(root / "a" / "P-01.dwg"),
+                source_kind="dwg",
+                file_md5=md5,
+                analyze_status="完成",
+                sw_status="待建模",
+                qa_status="未质检",
+            )
+            t2 = TaskRecord(
+                task_id="d2",
+                drawing_number="P-01",
+                part_name="底板副本",
+                image_path=str(root / "b" / "P-01.png"),
+                source_path=str(root / "b" / "P-01.png"),
+                source_kind="image",
+                file_md5=md5,
+                analyze_status="待识图",
+                sw_status="待建模",
+                qa_status="未质检",
+            )
+            report = find_duplicate_tasks([t1, t2])
+            task_map = {"d1": t1, "d2": t2}
+
+            dlg = DuplicateCheckDialog(report, task_map)
+            try:
+                self.assertEqual(dlg.lbl_summary.text(), report.summary_line())
+                self.assertEqual(dlg.selected_action, "")
+                self.assertEqual(dlg.tree.topLevelItemCount(), 1)
+                grp_item = dlg.tree.topLevelItem(0)
+                self.assertEqual(grp_item.childCount(), 2)
+                self.assertEqual(grp_item.child(0).text(0), "主本 (保留)")
+                self.assertEqual(grp_item.child(1).text(0), "重复副本")
+                self.assertFalse(dlg.btn_set_canonical.isEnabled())
+
+                # Zero emoji check across labels, buttons, headers, cells, tooltips, context menu
+                for lbl in dlg.findChildren(QLabel):
+                    self.assertIsNone(emoji_re.search(lbl.text()))
+                for btn in dlg.findChildren(QAbstractButton):
+                    self.assertIsNone(emoji_re.search(btn.text()))
+                    self.assertIsNone(emoji_re.search(btn.toolTip()))
+                hdr = dlg.tree.headerItem()
+                for c in range(dlg.tree.columnCount()):
+                    self.assertIsNone(emoji_re.search(hdr.text(c)))
+                for r_idx in range(grp_item.childCount()):
+                    child = grp_item.child(r_idx)
+                    for c in range(dlg.tree.columnCount()):
+                        self.assertIsNone(emoji_re.search(child.text(c)))
+                        self.assertIsNone(emoji_re.search(child.toolTip(c)))
+
+                # Select duplicate row -> button enabled -> promote via button
+                dlg.tree.setCurrentItem(grp_item.child(1))
+                self.app.processEvents()
+                self.assertTrue(dlg.btn_set_canonical.isEnabled())
+                dlg.btn_set_canonical.click()
+                self.app.processEvents()
+
+                resolved = dlg.resolved_groups()
+                self.assertEqual(resolved[0].canonical_task_id, "d2")
+                self.assertEqual(resolved[0].duplicate_task_ids, ["d1"])
+                grp_after = dlg.tree.topLevelItem(0)
+                self.assertEqual(grp_after.child(0).text(0), "主本 (保留)")
+                self.assertEqual(grp_after.child(0).text(3), "底板副本")
+                self.assertEqual(grp_after.child(1).text(0), "重复副本")
+
+                # Promote back via right-click context menu helper
+                menu = dlg._build_item_context_menu(grp_after.child(1))
+                self.assertIsNotNone(menu)
+                menu_texts = [a.text() for a in menu.actions()]
+                self.assertIn("设为本组主本", menu_texts)
+                for txt in menu_texts:
+                    self.assertIsNone(emoji_re.search(txt))
+                promote_act = next(a for a in menu.actions() if a.text() == "设为本组主本")
+                promote_act.trigger()
+                self.app.processEvents()
+
+                resolved2 = dlg.resolved_groups()
+                self.assertEqual(resolved2[0].canonical_task_id, "d1")
+                self.assertEqual(resolved2[0].duplicate_task_ids, ["d2"])
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+                _drain_qt_deletes(self.app)
+
+            # Verify all 4 action buttons + Close
+            for btn_attr, expected_action, expected_code in (
+                ("btn_reuse_and_uncheck", "reuse_and_uncheck", QDialog.DialogCode.Accepted),
+                ("btn_uncheck_and_tag", "uncheck_and_tag", QDialog.DialogCode.Accepted),
+                ("btn_remove_duplicates", "remove_duplicates", QDialog.DialogCode.Accepted),
+                ("btn_filter_in_main", "filter_in_main", QDialog.DialogCode.Accepted),
+                ("btn_close", "", QDialog.DialogCode.Rejected),
+            ):
+                d_act = DuplicateCheckDialog(report, task_map)
+                try:
+                    getattr(d_act, btn_attr).click()
+                    self.app.processEvents()
+                    self.assertEqual(d_act.selected_action, expected_action)
+                    self.assertEqual(d_act.result(), expected_code)
+                finally:
+                    d_act.close()
+                    d_act.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_project_panel_duplicate_smart_view_and_filter(self):
+        from bp2sw.gui.project_panel import ProjectExplorerPanel, task_matches_panel_filter
+
+        t1 = TaskRecord(task_id="dp1", drawing_number="D-01", image_path="d1.png")
+        t2 = TaskRecord(task_id="dp2", drawing_number="D-01", image_path="d2.png")
+        t3 = TaskRecord(task_id="uniq", drawing_number="U-99", image_path="u.png")
+        dup_ids = {"dp1", "dp2"}
+
+        self.assertTrue(task_matches_panel_filter(t1, "status", "duplicate", duplicate_task_ids=dup_ids))
+        self.assertTrue(task_matches_panel_filter(t2, "status", "duplicate", duplicate_task_ids=dup_ids))
+        self.assertFalse(task_matches_panel_filter(t3, "status", "duplicate", duplicate_task_ids=dup_ids))
+        self.assertFalse(task_matches_panel_filter(t1, "status", "duplicate", duplicate_task_ids=None))
+
+        panel = ProjectExplorerPanel()
+        emitted = []
+        panel.filter_changed.connect(lambda k, v: emitted.append((k, v)))
+        try:
+            panel.refresh_state(
+                active_package=None,
+                tasks=[t1, t2, t3],
+                recent_packages=[],
+                output_dir="",
+                duplicate_task_ids=dup_ids,
+            )
+            sec_smart = panel.tree.topLevelItem(0)
+            smart_texts = [sec_smart.child(i).text(0) for i in range(sec_smart.childCount())]
+            self.assertIn("疑似重复图纸 (2)", smart_texts)
+            dup_item = next(
+                sec_smart.child(i)
+                for i in range(sec_smart.childCount())
+                if sec_smart.child(i).text(0).startswith("疑似重复图纸")
+            )
+            panel.tree.setCurrentItem(dup_item)
+            self.app.processEvents()
+            self.assertEqual(emitted[-1], ("status", "duplicate"))
+        finally:
+            panel.close()
+            panel.deleteLater()
+            _drain_qt_deletes(self.app)
+
+    def test_main_window_dedup_menus_batch_check_actions_active_guard_and_import_hint(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QDialog, QMessageBox
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            active_sw_ids: set[str] = set()
+
+            f_b = root / "cad" / "42202-1.dwg"
+            f_a1 = root / "dir1" / "42202_01.png"
+            f_a2 = root / "dir2" / "42202_01.png"
+            f_no_spec_m = root / "ns1" / "NoSpecPart.png"
+            f_no_spec_d = root / "ns2" / "NoSpecPart.png"
+            f_uniq = root / "uniq" / "UniquePart.png"
+            for idx, fp in enumerate((f_b, f_a1, f_a2, f_no_spec_m, f_no_spec_d, f_uniq)):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                if fp in (f_a1, f_a2):
+                    fp.write_bytes(b"identical-md5-drawing-bytes")
+                else:
+                    fp.write_bytes(f"unique-drawing-bytes-{idx}-{fp.name}".encode("utf-8"))
+
+            spec_b = self._sample_spec_json("42202-1", "机架底板")
+            md5_a = "11223344556677889900aabbccddeeff"
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls(active_sw_ids)), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(root), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # 1) Verify menu actions exist in 工具(&L), 项目包, and 选择 menus
+                    tools_act = next(a for a in win.menuBar().actions() if a.text() == "工具(&L)")
+                    tools_texts = [a.text() for a in tools_act.menu().actions()]
+                    self.assertIn("图纸查重与去重...", tools_texts)
+
+                    pkg_texts = [a.text() for a in win.project_menu.actions()]
+                    self.assertIn("图纸查重与去重...", pkg_texts)
+
+                    sel_texts = [a.text() for a in win.btn_select_menu.menu().actions()]
+                    self.assertIn("仅选重复副本", sel_texts)
+
+                    # 2) Empty duplicate dialog shows info QMessageBox
+                    with patch.object(QMessageBox, "information") as mock_info:
+                        win._open_duplicate_check_dialog()
+                        mock_info.assert_called_once()
+                        self.assertIn("未发现疑似重复图纸", mock_info.call_args.args[2])
+
+                    # Populate multi-tier chain (B -> A1 -> A2) + no-spec filename pair + unique task
+                    t_b = TaskRecord(
+                        task_id="tb",
+                        drawing_number="42202-1",
+                        part_name="机架底板",
+                        material="Q235-A",
+                        image_path=str(f_b),
+                        source_path=str(f_b),
+                        source_kind="dwg",
+                        file_md5="ffeeddccbbaa00998877665544332211",
+                        spec_json=spec_b,
+                        analyze_status="完成",
+                    )
+                    t_a1 = TaskRecord(
+                        task_id="ta1",
+                        drawing_number="42202/01",
+                        image_path=str(f_a1),
+                        source_path=str(f_a1),
+                        source_kind="image",
+                        file_md5=md5_a,
+                        part_name="旧底板",
+                    )
+                    t_a2 = TaskRecord(
+                        task_id="ta2",
+                        drawing_number="42202/01",
+                        image_path=str(f_a2),
+                        source_path=str(f_a2),
+                        source_kind="image",
+                        file_md5=md5_a,
+                    )
+                    t_ns_m = TaskRecord(
+                        task_id="nsm",
+                        drawing_number="",
+                        image_path=str(f_no_spec_m),
+                        source_path=str(f_no_spec_m),
+                    )
+                    t_ns_d = TaskRecord(
+                        task_id="nsd",
+                        drawing_number="",
+                        image_path=str(f_no_spec_d),
+                        source_path=str(f_no_spec_d),
+                    )
+                    t_uniq = TaskRecord(
+                        task_id="tu",
+                        drawing_number="U-777",
+                        image_path=str(f_uniq),
+                        source_path=str(f_uniq),
+                    )
+                    win.tasks = [t_b, t_a1, t_a2, t_ns_m, t_ns_d, t_uniq]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    win._rebuild_table()
+
+                    # 3) _batch_check("duplicates") checks visible duplicate copies only & preserves hidden rows
+                    row_nsd = win._find_task_row("nsd")
+                    win.tbl.item(row_nsd, 0).setCheckState(Qt.CheckState.Unchecked)
+                    win.ed_search.setText("42202")
+                    self.app.processEvents()
+                    self.assertTrue(win.tbl.isRowHidden(row_nsd))
+                    win._batch_check("duplicates")
+                    checked_vis = [t.task_id for t in win._get_checked_tasks()]
+                    self.assertEqual(set(checked_vis), {"ta1", "ta2"})
+                    self.assertEqual(win.tbl.item(row_nsd, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    # Re-check canonical master tb & hidden duplicate nsd before reuse_and_uncheck!
+                    win.tbl.item(win._find_task_row("tb"), 0).setCheckState(Qt.CheckState.Checked)
+                    win.tbl.item(row_nsd, 0).setCheckState(Qt.CheckState.Checked)
+                    # Prime stale spec cache for ta1/ta2 to verify cache invalidation
+                    self.assertFalse(win._has_valid_spec(t_a1))
+                    self.assertFalse(win._has_valid_spec(t_a2))
+
+                    # 4) Action: reuse_and_uncheck (multi-tier chain B -> A1 -> A2 + hidden nsd tagged & unchecked)
+                    def _fake_dialog_factory(action_name: str):
+                        class _StubDlg:
+                            def __init__(self, report, _task_map, parent=None, palette=None):
+                                self._groups = list(report.groups)
+                                self.selected_action = action_name
+                            def exec(self):
+                                return QDialog.DialogCode.Accepted
+                            def resolved_groups(self):
+                                return list(self._groups)
+                        return _StubDlg
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("reuse_and_uncheck")):
+                        win._open_duplicate_check_dialog()
+
+                    # Multi-tier propagation succeeded: B -> A1 -> A2!
+                    self.assertEqual(t_a1.spec_json, spec_b)
+                    self.assertEqual(t_a2.spec_json, spec_b)
+                    self.assertEqual(t_a1.analyze_status, "完成(复用主本)")
+                    self.assertEqual(t_a2.analyze_status, "完成(复用主本)")
+                    self.assertTrue(win._has_valid_spec(t_a1))
+                    self.assertTrue(win._has_valid_spec(t_a2))
+                    self.assertIn("重复图纸", t_a1.tags)
+                    self.assertIn("重复图纸", t_a2.tags)
+                    # No-spec duplicate still gets tagged and unchecked even while hidden!
+                    self.assertIn("重复图纸", t_ns_d.tags)
+                    self.assertEqual(win.tbl.item(win._find_task_row("ta1"), 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(win._find_task_row("ta2"), 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(win._find_task_row("nsd"), 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(win._find_task_row("tb"), 0).checkState(), Qt.CheckState.Checked)
+
+                    # 5) Action: filter_in_main
+                    win.ed_search.setText("")
+                    self.app.processEvents()
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("filter_in_main")):
+                        win._open_duplicate_check_dialog()
+                    self.assertEqual(win._panel_filter_kind, "status")
+                    self.assertEqual(win._panel_filter_value, "duplicate")
+                    self.assertTrue(win.tbl.isRowHidden(win._find_task_row("tu")))
+                    self.assertFalse(win.tbl.isRowHidden(win._find_task_row("tb")))
+                    self.assertFalse(win.tbl.isRowHidden(win._find_task_row("ta2")))
+
+                    # 6) Action: uncheck_and_tag (re-check ta2 & nsd first, verify uncheck + deduplicated tag)
+                    win._panel_filter_kind, win._panel_filter_value = "all", ""
+                    win._apply_table_filter()
+                    win.tbl.item(win._find_task_row("ta2"), 0).setCheckState(Qt.CheckState.Checked)
+                    win.tbl.item(win._find_task_row("nsd"), 0).setCheckState(Qt.CheckState.Checked)
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("uncheck_and_tag")):
+                        win._open_duplicate_check_dialog()
+                    self.assertEqual(win.tbl.item(win._find_task_row("ta2"), 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(win._find_task_row("nsd"), 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(t_a2.tags.count("重复图纸"), 1)
+
+                    # 7) Action: remove_duplicates with active-job guard + cache cleanup + zero disk deletion
+                    # Mark ta1 as active via status AND nsd as active via sw_worker.active_build_task_ids()
+                    t_a1.analyze_status = "识图中"
+                    active_sw_ids.add("nsd")
+                    win._pending_reanalyze_snapshots["ta2"] = {"x": 1}
+                    win._qa_repair_pending_build.add("ta2")
+                    win._default_unchecked_task_ids.add("ta2")
+                    win._auto_filename_skipped_ids.add("ta2")
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("remove_duplicates")):
+                        win._open_duplicate_check_dialog()
+
+                    # ta2 removed & caches cleaned; active ta1 & nsd preserved!
+                    self.assertNotIn("ta2", win.task_map)
+                    self.assertIn("ta1", win.task_map)
+                    self.assertIn("nsd", win.task_map)
+                    self.assertIn("tb", win.task_map)
+                    self.assertNotIn("ta2", win._spec_valid_cache)
+                    self.assertNotIn("ta2", win._pending_reanalyze_snapshots)
+                    self.assertNotIn("ta2", win._qa_repair_pending_build)
+                    self.assertNotIn("ta2", win._default_unchecked_task_ids)
+                    self.assertNotIn("ta2", win._auto_filename_skipped_ids)
+                    # Disk files MUST remain untouched!
+                    for fp in (f_b, f_a1, f_a2, f_no_spec_m, f_no_spec_d, f_uniq):
+                        self.assertTrue(fp.is_file(), f"Disk file must never be deleted: {fp}")
+                    self.assertIn("跳过", win.log_box.toPlainText())
+
+                    # 8) Non-blocking duplicate log hint in _reconcile_and_commit_imported_tasks
+                    win.log_box.clear()
+                    f_imp_dup = root / "imp" / "42202_imp.png"
+                    f_imp_dup.parent.mkdir(parents=True, exist_ok=True)
+                    f_imp_dup.write_bytes(b"imp-dup")
+                    t_imp_dup = TaskRecord(
+                        task_id="imp_dup",
+                        drawing_number="42202-1",
+                        image_path=str(f_imp_dup),
+                        source_path=str(f_imp_dup),
+                    )
+                    win._reconcile_and_commit_imported_tasks(
+                        [t_imp_dup],
+                        scanned_dirs=[str(f_imp_dup.parent)],
+                    )
+                    log_after_dup = win.log_box.toPlainText()
+                    self.assertIn("[图纸查重]", log_after_dup)
+                    self.assertIn("疑似重复图纸", log_after_dup)
+
+                    # Importing an unrelated unique task must NOT trigger duplicate hint
+                    win.log_box.clear()
+                    f_imp_uniq = root / "imp2" / "BrandNewUnique99.png"
+                    f_imp_uniq.parent.mkdir(parents=True, exist_ok=True)
+                    f_imp_uniq.write_bytes(b"brand-new-unique")
+                    t_imp_uniq = TaskRecord(
+                        task_id="imp_uniq",
+                        drawing_number="ZZ-9999",
+                        image_path=str(f_imp_uniq),
+                        source_path=str(f_imp_uniq),
+                    )
+                    win._reconcile_and_commit_imported_tasks(
+                        [t_imp_uniq],
+                        scanned_dirs=[str(f_imp_uniq.parent)],
+                    )
+                    self.assertNotIn("[图纸查重]", win.log_box.toPlainText())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_dedup_actions_refresh_right_detail_panel_on_unchanged_row_selection(self):
+        from PySide6.QtWidgets import QDialog
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            f_dup = root / "dup_row0.png"
+            f_master = root / "master_row1.dwg"
+            f_dup.write_bytes(b"dup-row-0-bytes")
+            f_master.write_bytes(b"master-row-1-bytes")
+
+            spec_master = self._sample_spec_json("MASTER-99", "保留主件")
+            spec_old_dup = self._sample_spec_json("OLD-DUP-00", "旧副本件")
+
+            def _fake_dialog_factory(action_name: str):
+                class _StubDlg:
+                    def __init__(self, report, _task_map, parent=None, palette=None):
+                        self._groups = list(report.groups)
+                        self.selected_action = action_name
+                    def exec(self):
+                        return QDialog.DialogCode.Accepted
+                    def resolved_groups(self):
+                        return list(self._groups)
+                return _StubDlg
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(root), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # (a) Selected duplicate at row 0 -> uncheck_and_tag and reuse_and_uncheck refresh right panel
+                    t_dup = TaskRecord(
+                        task_id="dup_row0",
+                        drawing_number="MASTER-99",
+                        part_name="待复用副本",
+                        image_path=str(f_dup),
+                        source_path=str(f_dup),
+                        source_kind="image",
+                    )
+                    t_master = TaskRecord(
+                        task_id="master_row1",
+                        drawing_number="MASTER-99",
+                        part_name="保留主件",
+                        image_path=str(f_master),
+                        source_path=str(f_master),
+                        source_kind="dwg",
+                        spec_json=spec_master,
+                        analyze_status="完成",
+                    )
+                    win.tasks = [t_dup, t_master]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    win._rebuild_table()
+
+                    # Select row 0 (t_dup)
+                    win.tbl.selectRow(0)
+                    self.app.processEvents()
+                    self.assertEqual(win.current_task_id, "dup_row0")
+                    self.assertEqual(win.ed_spec_json.toPlainText().strip(), "")
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("uncheck_and_tag")):
+                        win._open_duplicate_check_dialog()
+                    self.assertIn("重复图纸", win.lbl_summary.text())
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("reuse_and_uncheck")):
+                        win._open_duplicate_check_dialog()
+                    self.assertEqual(win.current_task_id, "dup_row0")
+                    self.assertIn("MASTER-99", win.ed_spec_json.toPlainText())
+                    self.assertIn("保留主件", win.ed_spec_json.toPlainText())
+                    self.assertIn("plate_with_holes", win.lbl_summary.text())
+                    self.assertIn("已复用主本", win.lbl_summary.text())
+
+                    # (b) Selected duplicate at row 0 removed -> surviving master shifts into row 0 and refreshes panel
+                    t_dup.spec_json = spec_old_dup
+                    t_dup.part_name = "旧副本件"
+                    win._show_task_details(t_dup)
+                    self.assertIn("OLD-DUP-00", win.ed_spec_json.toPlainText())
+                    self.assertIn("旧副本件", win.lbl_summary.text())
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _fake_dialog_factory("remove_duplicates")):
+                        win._open_duplicate_check_dialog()
+
+                    self.assertEqual(win.current_task_id, "master_row1")
+                    self.assertIn("MASTER-99", win.lbl_summary.text())
+                    self.assertIn("保留主件", win.lbl_summary.text())
+                    self.assertNotIn("旧副本件", win.lbl_summary.text())
+                    self.assertIn("MASTER-99", win.ed_spec_json.toPlainText())
+                    self.assertNotIn("OLD-DUP-00", win.ed_spec_json.toPlainText())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+
+class TestOpenAIAndCodexConfigAndQuota(unittest.TestCase):
+    """Part B: AppConfig OpenAI/Codex fields, URL/key resolution, quota markers, and Qt-free imports."""
+
+    def test_config_engines_models_and_defaults(self):
+        from bp2sw.config import (
+            AI_ENGINES,
+            AVAILABLE_CODEX_MODELS,
+            AVAILABLE_OPENAI_MODELS,
+        )
+
+        self.assertIn("openai_api", AI_ENGINES)
+        self.assertIn("codex_cli", AI_ENGINES)
+        self.assertEqual(AI_ENGINES["openai_api"], "OpenAI / GPT 兼容 API (官方/中转/本地)")
+        self.assertEqual(AI_ENGINES["codex_cli"], "Codex CLI 自动并发 (ChatGPT 订阅·免 Key)")
+        self.assertEqual(
+            AVAILABLE_OPENAI_MODELS,
+            ["auto", "gpt-5.4", "gpt-5.2", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"],
+        )
+        self.assertEqual(
+            AVAILABLE_CODEX_MODELS,
+            ["auto", "", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2", "o4-mini"],
+        )
+
+        cfg = AppConfig()
+        self.assertEqual(cfg.openai_api_key, "")
+        self.assertEqual(cfg.openai_base_url, "https://api.openai.com/v1")
+        self.assertEqual(cfg.openai_model, "gpt-5.4")
+        self.assertEqual(cfg.openai_script_model, "")
+        self.assertEqual(cfg.openai_qa_model, "")
+        self.assertEqual(cfg.codex_cli_path, "codex")
+        self.assertEqual(cfg.codex_model, "")
+        self.assertEqual(cfg.codex_script_model, "")
+        self.assertEqual(cfg.codex_qa_model, "")
+
+    def test_config_backward_compatible_load(self):
+        import bp2sw.config as cfg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "legacy_cfg.json"
+            cfg_path.write_text(
+                json.dumps({"ai_engine": "gemini_api", "gemini_model": "gemini-4-neon"}),
+                encoding="utf-8",
+            )
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                loaded = AppConfig.load()
+            self.assertEqual(loaded.ai_engine, "gemini_api")
+            self.assertEqual(loaded.openai_base_url, "https://api.openai.com/v1")
+            self.assertEqual(loaded.openai_model, "gpt-5.4")
+            self.assertEqual(loaded.codex_cli_path, "codex")
+
+    def test_resolve_openai_api_key_priority_and_env_fallback(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "  sk-env-key-123  "}, clear=False):
+            cfg_blank = AppConfig(openai_api_key="   ")
+            self.assertEqual(cfg_blank.resolve_openai_api_key(), "sk-env-key-123")
+            cfg_explicit = AppConfig(openai_api_key="  sk-cfg-key-456  ")
+            self.assertEqual(cfg_explicit.resolve_openai_api_key(), "sk-cfg-key-456")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+            self.assertEqual(AppConfig(openai_api_key="").resolve_openai_api_key(), "")
+
+    def test_resolve_openai_base_url_and_local_detection(self):
+        self.assertEqual(
+            AppConfig(openai_base_url="   ").resolve_openai_base_url(),
+            "https://api.openai.com/v1",
+        )
+        self.assertEqual(
+            AppConfig(openai_base_url="  https://relay.example.com/v1///  ").resolve_openai_base_url(),
+            "https://relay.example.com/v1",
+        )
+        self.assertEqual(
+            AppConfig(openai_base_url="http://[::1]:11434/v1/").resolve_openai_base_url(),
+            "http://[::1]:11434/v1",
+        )
+
+        for bad_url in (
+            "ftp://example.com/v1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https:///",
+            "localhost:11434/v1",
+            "http://localhost:badport/v1",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_url}"):
+                AppConfig(openai_base_url=bad_url).resolve_openai_base_url()
+            self.assertFalse(AppConfig(openai_base_url=bad_url).is_local_openai_base_url())
+
+        for local_url in (
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:8000/v1/",
+            "http://127.0.0.1:8080/v1",
+            "https://[::1]:8443/v1",
+        ):
+            self.assertTrue(
+                AppConfig(openai_base_url=local_url).is_local_openai_base_url(),
+                f"Expected local=True for {local_url}",
+            )
+
+        for remote_url in (
+            "",
+            "https://api.openai.com/v1",
+            "http://192.168.1.100:8000/v1",
+            "https://localhost.example.com/v1",
+        ):
+            self.assertFalse(
+                AppConfig(openai_base_url=remote_url).is_local_openai_base_url(),
+                f"Expected local=False for {remote_url}",
+            )
+
+    def test_quota_exhausted_markers_include_openai_codes(self):
+        from bp2sw.antigravity_agent import is_quota_exhausted_error
+
+        self.assertTrue(is_quota_exhausted_error("Error: insufficient_quota on account"))
+        self.assertTrue(is_quota_exhausted_error("HTTP 429: RATE_LIMIT_EXCEEDED"))
+        self.assertFalse(is_quota_exhausted_error("normal validation error"))
+
+    def test_headless_qt_free_imports_in_subprocess(self):
+        import subprocess
+
+        code = (
+            "import sys; "
+            "import bp2sw.config, bp2sw.dedup, bp2sw.openai_agent; "
+            "assert 'PySide6' not in sys.modules, 'PySide6 imported!'; "
+            "assert 'shiboken6' not in sys.modules, 'shiboken6 imported!'; "
+            "print('OK')"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
+        self.assertIn("OK", res.stdout)
+
+
+def _make_sample_png(path: Path, size=(600, 420), draw_border: bool = False) -> Path:
+    from PIL import Image, ImageDraw
+
+    im = Image.new("RGB", size, (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    if draw_border:
+        w, h = size
+        draw.rectangle([12, 12, w - 12, h - 12], outline=(20, 20, 20), width=3)
+        draw.rectangle([int(w * 0.52), int(h * 0.72), w - 12, h - 12], outline=(20, 20, 20), width=2)
+        draw.line([int(w * 0.52), int(h * 0.84), w - 12, int(h * 0.84)], fill=(20, 20, 20), width=2)
+        draw.rectangle([int(w * 0.18), int(h * 0.22), int(w * 0.56), int(h * 0.58)], outline=(10, 10, 10), width=4)
+    else:
+        draw.rectangle([40, 40, size[0] - 40, size[1] - 40], outline=(20, 20, 20), width=3)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(path, format="PNG")
+    return path
+
+
+def _sample_plate_spec_dict(rotation_needed_deg: int = 0) -> dict:
+    return {
+        "rotation_needed_deg": rotation_needed_deg,
+        "drawing_number": "GPT-1001",
+        "part_name": "测试垫板",
+        "material": "Q235-A",
+        "category": "plate_with_holes",
+        "confidence": 0.94,
+        "plate": {
+            "length_mm": 120.0,
+            "width_mm": 80.0,
+            "thickness_mm": 10.0,
+            "origin_mode": "bottom_left",
+            "holes": [{"x_mm": 60.0, "y_mm": 40.0, "diameter_mm": 12.0, "through_all": True}],
+        },
+    }
+
+
+class TestOpenAICompatibleAgent(unittest.TestCase):
+    """Part B: OpenAICompatibleAgent multimodal API, usage, fallbacks, proxy, cancel, and security."""
+
+    @staticmethod
+    def _make_mock_response(status_code: int, payload: object, text_override: Optional[str] = None):
+        resp = MagicMock()
+        resp.status_code = status_code
+        if text_override is not None:
+            resp.text = text_override
+        elif isinstance(payload, (dict, list)):
+            resp.text = json.dumps(payload, ensure_ascii=False)
+        else:
+            resp.text = str(payload)
+        if isinstance(payload, (dict, list)):
+            resp.json.return_value = payload
+        else:
+            resp.json.side_effect = json.JSONDecodeError("bad", resp.text, 0)
+        return resp
+
+    def test_analyze_blueprint_dual_images_upright_retry_and_usage(self):
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png", draw_border=True)
+            crop_p = _make_sample_png(Path(td) / "bp_crop.png", size=(300, 220))
+
+            resp1 = self._make_mock_response(
+                200,
+                {
+                    "id": "chatcmpl-1",
+                    "choices": [{"message": {"content": json.dumps(_sample_plate_spec_dict(90), ensure_ascii=False)}}],
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "completion_tokens": 250,
+                        "total_tokens": 1250,
+                        "prompt_tokens_details": {"cached_tokens": 120},
+                        "completion_tokens_details": {"reasoning_tokens": 40},
+                    },
+                },
+            )
+            resp2 = self._make_mock_response(
+                200,
+                {
+                    "id": "chatcmpl-2",
+                    "choices": [{"message": {"content": json.dumps(_sample_plate_spec_dict(0), ensure_ascii=False)}}],
+                    "usage": {
+                        "prompt_tokens": 900,
+                        "completion_tokens": 200,
+                        "total_tokens": 1100,
+                        "prompt_tokens_details": {"cached_tokens": 80},
+                        "completion_tokens_details": {"reasoning_tokens": 30},
+                    },
+                },
+            )
+
+            posted_calls = []
+
+            class _FakeClient:
+                def __init__(self, **kwargs):
+                    self.init_kwargs = kwargs
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    posted_calls.append((url, headers, json))
+                    return resp1 if len(posted_calls) == 1 else resp2
+
+            cfg = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-test-analyze-key",
+                openai_base_url="https://api.openai.com/v1/",
+                openai_model="gpt-5.4",
+                output_dir=td,
+            )
+            agent = oai_mod.OpenAICompatibleAgent(cfg)
+            stages = []
+            with patch.object(oai_mod.httpx, "Client", _FakeClient):
+                spec, final_rot = agent.analyze_blueprint(
+                    str(img_p),
+                    current_rotation_deg=0,
+                    bom_hint={"drawing_number": "GPT-1001", "part_crop_path": str(crop_p)},
+                    auto_retry_upright=True,
+                    progress_cb=stages.append,
+                )
+
+            self.assertEqual(final_rot, 90)
+            self.assertEqual(spec.rotation_needed_deg, 0)
+            self.assertEqual(spec.drawing_number, "GPT-1001")
+            self.assertEqual(len(posted_calls), 2)
+            url0, hdr0, body0 = posted_calls[0]
+            self.assertEqual(url0, "https://api.openai.com/v1/chat/completions")
+            self.assertEqual(hdr0["Authorization"], "Bearer sk-test-analyze-key")
+            self.assertEqual(body0["model"], "gpt-5.4")
+            self.assertEqual(body0["response_format"], {"type": "json_object"})
+            user_blocks = body0["messages"][1]["content"]
+            img_blocks = [b for b in user_blocks if b.get("type") == "image_url"]
+            self.assertEqual(len(img_blocks), 2)
+            self.assertTrue(img_blocks[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+            self.assertEqual(img_blocks[0]["image_url"]["detail"], "high")
+            self.assertTrue(any("自动扶正90°" in s for s in stages))
+
+            u_snap = agent.last_usage
+            self.assertEqual(u_snap.input_tokens, 1900)
+            self.assertEqual(u_snap.output_tokens, 450)
+            self.assertEqual(u_snap.thinking_tokens, 70)
+            self.assertEqual(u_snap.cache_read_tokens, 200)
+            self.assertEqual(u_snap.total_tokens, 2350)
+            self.assertEqual(u_snap.call_count, 2)
+            self.assertEqual(u_snap.model_used, "gpt-5.4")
+
+            drained = agent.drain_usage()
+            self.assertEqual(drained.total_tokens, 2350)
+            self.assertEqual(agent.last_usage.total_tokens, 0)
+            self.assertEqual(agent.consume_usage().total_tokens, 0)
+
+    def test_generate_custom_script_model_routing_and_qa_sheet_and_fallback(self):
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_p = _make_sample_png(Path(td) / "orig.png")
+            drw_p = _make_sample_png(Path(td) / "drw.png")
+            p3d_p = _make_sample_png(Path(td) / "p3d.png")
+            spec = BlueprintSpec.model_validate(_sample_plate_spec_dict(0))
+
+            posted_bodies = []
+
+            def _make_client_cls(resp_payload):
+                resp = self._make_mock_response(
+                    200,
+                    {
+                        "choices": [{"message": {"content": json.dumps(resp_payload, ensure_ascii=False)}}],
+                        "usage": {"prompt_tokens": 300, "completion_tokens": 100, "total_tokens": 400},
+                    },
+                )
+
+                class _FakeClient:
+                    def __init__(self, **_kw):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def post(self, url, headers=None, json=None):
+                        posted_bodies.append((url, json))
+                        return resp
+
+                return _FakeClient
+
+            cfg = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-route-key",
+                openai_model="gpt-5.4",
+                openai_script_model="gpt-5.2",
+                openai_qa_model="gpt-4.1-mini",
+                output_dir=td,
+            )
+            agent = oai_mod.OpenAICompatibleAgent(cfg)
+
+            with patch.object(
+                oai_mod.httpx,
+                "Client",
+                _make_client_cls({"explanation": "拉伸垫板", "python_code": "pass"}),
+            ):
+                script_resp = agent.generate_custom_sw_script(
+                    spec,
+                    image_path=str(orig_p),
+                    previous_error="err",
+                    previous_code="old",
+                )
+            self.assertEqual(script_resp.python_code, "pass")
+            self.assertEqual(posted_bodies[-1][1]["model"], "gpt-5.2")
+            self.assertEqual(agent.consume_usage().model_used, "gpt-5.2")
+
+            # QA prefers separate high-res images (orig + crop + drw + 3d)
+            with patch.object(
+                oai_mod.httpx,
+                "Client",
+                _make_client_cls({"passed": True, "score": 95, "summary": "一致", "issues": []}),
+            ):
+                qa_rep = agent.qa_compare_drawing(
+                    str(orig_p),
+                    0,
+                    str(drw_p),
+                    spec=spec,
+                    generated_3d_png_path=str(p3d_p),
+                )
+            self.assertTrue(qa_rep.passed)
+            self.assertEqual(qa_rep.score, 95)
+            self.assertEqual(posted_bodies[-1][1]["model"], "gpt-4.1-mini")
+            qa_imgs = [b for b in posted_bodies[-1][1]["messages"][1]["content"] if b.get("type") == "image_url"]
+            self.assertGreaterEqual(len(qa_imgs), 3)
+
+            # QA fallback to single composite sheet when multi-image prep fails
+            with patch.object(oai_mod, "image_to_base64_png", side_effect=[RuntimeError("multi fail"), ("b64", "image/png")]), \
+                 patch.object(
+                     oai_mod.httpx,
+                     "Client",
+                     _make_client_cls({"passed": False, "score": 70, "summary": "漏孔", "issues": []}),
+                 ):
+                qa_fb = agent.qa_compare_drawing(
+                    str(orig_p),
+                    0,
+                    str(drw_p),
+                    spec=spec,
+                    generated_3d_png_path=str(p3d_p),
+                )
+            self.assertFalse(qa_fb.passed)
+            fb_imgs = [b for b in posted_bodies[-1][1]["messages"][1]["content"] if b.get("type") == "image_url"]
+            self.assertEqual(len(fb_imgs), 1)
+
+            # Missing both drw and 3d raises FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                agent.qa_compare_drawing(str(orig_p), 0, str(Path(td) / "missing_drw.png"), spec=spec)
+
+    def test_endpoint_dedup_response_format_400_retry_and_quota_429(self):
+        import bp2sw.openai_agent as oai_mod
+        from bp2sw.antigravity_agent import is_quota_exhausted_error
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png")
+            calls = []
+            resp_400 = self._make_mock_response(
+                400,
+                {"error": {"message": "Invalid parameter: response_format json_object is not supported"}},
+            )
+            resp_200 = self._make_mock_response(
+                200,
+                {
+                    "choices": [{"message": {"content": json.dumps(_sample_plate_spec_dict(0), ensure_ascii=False)}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                },
+            )
+
+            class _RetryClient:
+                def __init__(self, **_kw):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    calls.append((url, dict(json or {})))
+                    return resp_400 if len(calls) == 1 else resp_200
+
+            cfg = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-relay-key",
+                openai_base_url="https://relay.example.com/v1/chat/completions/",
+                output_dir=td,
+            )
+            agent = oai_mod.OpenAICompatibleAgent(cfg)
+            with patch.object(oai_mod.httpx, "Client", _RetryClient):
+                spec, _rot = agent.analyze_blueprint(str(img_p), auto_retry_upright=False)
+
+            self.assertEqual(spec.drawing_number, "GPT-1001")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], "https://relay.example.com/v1/chat/completions")
+            self.assertIn("response_format", calls[0][1])
+            self.assertNotIn("response_format", calls[1][1])
+
+            # HTTP 400 unrelated to response_format must NOT retry
+            bad_model_calls = []
+            resp_400_other = self._make_mock_response(
+                400,
+                {"error": {"message": "Unknown model 'bad-model'"}},
+            )
+
+            class _NoRetry400Client:
+                def __init__(self, **_kw):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    bad_model_calls.append(url)
+                    return resp_400_other
+
+            with patch.object(oai_mod.httpx, "Client", _NoRetry400Client):
+                with self.assertRaises(RuntimeError) as ctx_other:
+                    agent.analyze_blueprint(str(img_p), auto_retry_upright=False)
+            self.assertEqual(len(bad_model_calls), 1)
+            self.assertIn("400", str(ctx_other.exception))
+
+            # HTTP 429 / insufficient_quota and rate_limit_exceeded
+            for err_code in ("insufficient_quota", "rate_limit_exceeded"):
+                resp_429 = self._make_mock_response(
+                    429,
+                    {"error": {"message": f"Quota error: {err_code}", "code": err_code}},
+                )
+
+                class _QuotaClient:
+                    def __init__(self, **_kw):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def post(self, url, headers=None, json=None):
+                        return resp_429
+
+                with patch.object(oai_mod.httpx, "Client", _QuotaClient):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        agent.analyze_blueprint(str(img_p), auto_retry_upright=False)
+                self.assertTrue(is_quota_exhausted_error(str(ctx.exception)))
+
+    def test_local_endpoint_bypasses_proxy_and_allows_empty_key_and_socksio_error(self):
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png")
+            seen_client_kwargs = []
+            seen_headers = []
+            resp_ok = self._make_mock_response(
+                200,
+                {
+                    "choices": [{"message": {"content": json.dumps(_sample_plate_spec_dict(0), ensure_ascii=False)}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                },
+            )
+
+            class _InspectClient:
+                def __init__(self, **kwargs):
+                    seen_client_kwargs.append(kwargs)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    seen_headers.append(dict(headers or {}))
+                    return resp_ok
+
+            cfg_local = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="",
+                openai_base_url="http://localhost:11434/v1",
+                http_proxy="127.0.0.1:7890",
+                output_dir=td,
+            )
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "", "HTTPS_PROXY": "http://proxy.corp:8080"}, clear=False), \
+                 patch.object(oai_mod.httpx, "Client", _InspectClient):
+                spec, _ = oai_mod.OpenAICompatibleAgent(cfg_local).analyze_blueprint(
+                    str(img_p), auto_retry_upright=False
+                )
+            self.assertEqual(spec.drawing_number, "GPT-1001")
+            self.assertIsNone(seen_client_kwargs[-1]["proxy"])
+            self.assertFalse(seen_client_kwargs[-1]["trust_env"])
+            self.assertNotIn("Authorization", seen_headers[-1])
+
+            # Remote URL normalizes bare host:port proxy & blank openai_model falls back to gpt-5.4
+            cfg_remote_proxy = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-rem",
+                openai_base_url="https://api.openai.com/v1",
+                openai_model="",
+                http_proxy="127.0.0.1:7890",
+                output_dir=td,
+            )
+            with patch.object(oai_mod.httpx, "Client", _InspectClient):
+                ag_def = oai_mod.OpenAICompatibleAgent(cfg_remote_proxy)
+                ag_def.analyze_blueprint(str(img_p), auto_retry_upright=False)
+            self.assertEqual(seen_client_kwargs[-1]["proxy"], "http://127.0.0.1:7890")
+            self.assertFalse(seen_client_kwargs[-1]["trust_env"])
+            self.assertEqual(ag_def.last_usage.model_used, "gpt-5.4")
+
+            # Remote URL with blank cfg.http_proxy falls back to env var HTTPS_PROXY
+            cfg_env_proxy = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-rem",
+                openai_base_url="https://api.openai.com/v1",
+                http_proxy="",
+                output_dir=td,
+            )
+            with patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:10808"}, clear=False), \
+                 patch.object(oai_mod.httpx, "Client", _InspectClient):
+                oai_mod.OpenAICompatibleAgent(cfg_env_proxy).analyze_blueprint(
+                    str(img_p), auto_retry_upright=False
+                )
+            self.assertEqual(seen_client_kwargs[-1]["proxy"], "socks5h://127.0.0.1:10808")
+
+            # Missing socksio ImportError -> clear actionable RuntimeError
+            cfg_socks = AppConfig(
+                ai_engine="openai_api",
+                openai_api_key="sk-rem",
+                openai_base_url="https://api.openai.com/v1",
+                http_proxy="socks5://127.0.0.1:1080",
+                output_dir=td,
+            )
+            with patch.object(
+                oai_mod.httpx,
+                "Client",
+                side_effect=ImportError("Using SOCKS proxy, but the 'socksio' package is not installed."),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    oai_mod.OpenAICompatibleAgent(cfg_socks).analyze_blueprint(
+                        str(img_p), auto_retry_upright=False
+                    )
+            self.assertIn("socksio", str(ctx.exception).lower())
+
+    def test_security_redacts_api_key_and_honors_cancel_event(self):
+        import threading
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png")
+            secret_key = "sk-ultra-secret-do-not-leak-987654"
+
+            # Remote without key raises ValueError
+            with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+                cfg_nokey = AppConfig(ai_engine="openai_api", openai_api_key="", output_dir=td)
+                with self.assertRaises(ValueError):
+                    oai_mod.OpenAICompatibleAgent(cfg_nokey).analyze_blueprint(str(img_p))
+
+            # Echoed key in HTTP 401 response body is redacted
+            resp_401 = self._make_mock_response(
+                401,
+                {"error": {"message": f"Invalid key {secret_key} in Authorization: Bearer {secret_key}"}},
+            )
+
+            class _ErrClient:
+                def __init__(self, **_kw):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    return resp_401
+
+            cfg = AppConfig(ai_engine="openai_api", openai_api_key=secret_key, output_dir=td)
+            with patch.object(oai_mod.httpx, "Client", _ErrClient):
+                with self.assertRaises(RuntimeError) as ctx:
+                    oai_mod.OpenAICompatibleAgent(cfg).analyze_blueprint(str(img_p), auto_retry_upright=False)
+            self.assertNotIn(secret_key, str(ctx.exception))
+
+            # Transport error echoing secret is redacted
+            class _ExcClient:
+                def __init__(self, **_kw):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    raise RuntimeError(f"Connection failed with Bearer {secret_key}")
+
+            with patch.object(oai_mod.httpx, "Client", _ExcClient):
+                with self.assertRaises(RuntimeError) as ctx2:
+                    oai_mod.OpenAICompatibleAgent(cfg).analyze_blueprint(str(img_p), auto_retry_upright=False)
+            self.assertNotIn(secret_key, str(ctx2.exception))
+
+            # Pre-set cancel_event prevents network call
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            with patch.object(oai_mod.httpx, "Client") as mock_cli:
+                with self.assertRaises(RuntimeError) as ctx3:
+                    oai_mod.OpenAICompatibleAgent(cfg).analyze_blueprint(
+                        str(img_p), cancel_event=cancel_ev
+                    )
+            self.assertIn("取消", str(ctx3.exception))
+            mock_cli.assert_not_called()
+
+
+class TestCodexCLIAgent(unittest.TestCase):
+    """Part B: CodexCLIAgent binary resolution, argv/stdin, NDJSON parsing, timeout, and cancel."""
+
+    def setUp(self):
+        import bp2sw.openai_agent as oai_mod
+
+        oai_mod.CodexCLIAgent.reset_cancel()
+
+    def tearDown(self):
+        import bp2sw.openai_agent as oai_mod
+
+        oai_mod.CodexCLIAgent.reset_cancel()
+
+    def test_resolve_codex_binary_search_order(self):
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            explicit_exe = root / "custom_codex.exe"
+            explicit_exe.write_bytes(b"mz")
+            self.assertEqual(
+                oai_mod.CodexCLIAgent.resolve_codex_binary(str(explicit_exe)),
+                str(explicit_exe),
+            )
+
+            # shutil.which(configured)
+            with patch.object(oai_mod.shutil, "which", side_effect=lambda name: r"C:\bin\mycodex.cmd" if name == "mycodex" else None):
+                self.assertEqual(oai_mod.CodexCLIAgent.resolve_codex_binary("mycodex"), r"C:\bin\mycodex.cmd")
+
+            # shutil.which("codex") then "codex.cmd"
+            with patch.object(oai_mod.shutil, "which", side_effect=lambda name: r"C:\bin\codex.cmd" if name == "codex.cmd" else None):
+                self.assertEqual(oai_mod.CodexCLIAgent.resolve_codex_binary("nonexistent_bin"), r"C:\bin\codex.cmd")
+
+            # %APPDATA%\npm\codex.cmd fallback
+            npm_dir = root / "appdata" / "npm"
+            npm_dir.mkdir(parents=True, exist_ok=True)
+            npm_codex = npm_dir / "codex.cmd"
+            npm_codex.write_text("@echo off\n", encoding="utf-8")
+            with patch.object(oai_mod.shutil, "which", return_value=None), \
+                 patch.dict(os.environ, {"APPDATA": str(root / "appdata")}, clear=False):
+                self.assertEqual(oai_mod.CodexCLIAgent.resolve_codex_binary("codex"), str(npm_codex))
+
+            # Missing everywhere -> None
+            with patch.object(oai_mod.shutil, "which", return_value=None), \
+                 patch.dict(os.environ, {"APPDATA": str(root / "empty_appdata")}, clear=False), \
+                 patch.object(Path, "home", return_value=root / "empty_home"):
+                self.assertIsNone(oai_mod.CodexCLIAgent.resolve_codex_binary("codex"))
+
+    def test_codex_exec_argv_stdin_outfile_ndjson_usage_and_methods(self):
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png", draw_border=True)
+            crop_p = _make_sample_png(Path(td) / "bp_crop.png", size=(280, 200))
+            drw_p = _make_sample_png(Path(td) / "drw.png")
+            fake_bin = Path(td) / "codex.cmd"
+            fake_bin.write_text("@echo off\n", encoding="utf-8")
+
+            invocations = []
+            plan = [
+                # 1) analyze pass 1 -> rotation_needed_deg=90 (via -o file)
+                ("outfile", _sample_plate_spec_dict(90), {"input_tokens": 800, "cached_input_tokens": 150, "output_tokens": 200, "reasoning_tokens": 50, "total_tokens": 1000}),
+                # 2) analyze pass 2 -> upright (via stdout NDJSON fallback, -o empty!)
+                ("stdout", _sample_plate_spec_dict(0), {"input_tokens": 700, "cache_read_tokens": 50, "output_tokens": 180, "thinking_tokens": 20, "total_tokens": 880}),
+                # 3) generate_custom_sw_script
+                ("outfile", {"explanation": "建模", "python_code": "x = 1"}, {"input_tokens": 400, "output_tokens": 120, "total_tokens": 520}),
+                # 4) qa_compare_drawing
+                ("outfile", {"passed": True, "score": 92, "summary": "合格", "issues": []}, {"input_tokens": 500, "output_tokens": 90, "total_tokens": 590}),
+            ]
+
+            def _fake_popen(cmd, **kwargs):
+                mode, payload, usage_d = plan[len(invocations)]
+                out_idx = cmd.index("-o")
+                cwd_p = Path(kwargs.get("cwd") or td)
+                out_path = cwd_p / cmd[out_idx + 1]
+
+                proc = MagicMock()
+                proc.pid = 42000 + len(invocations)
+                proc.returncode = 0
+                proc.poll.return_value = 0
+
+                def _communicate(input=None, timeout=None):
+                    invocations.append({"cmd": list(cmd), "stdin": input, "timeout": timeout})
+                    ndjson_lines = [
+                        json.dumps({"type": "thread.started", "thread_id": "t1"}),
+                        json.dumps({"type": "turn.completed", "usage": usage_d}),
+                    ]
+                    if mode == "outfile":
+                        out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                    else:
+                        out_path.write_text("", encoding="utf-8")
+                        ndjson_lines.insert(
+                            1,
+                            json.dumps(
+                                {
+                                    "type": "item.completed",
+                                    "item": {
+                                        "type": "agent_message",
+                                        "text": json.dumps(payload, ensure_ascii=False),
+                                    },
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    return ("\n".join(ndjson_lines) + "\n", "")
+
+                proc.communicate.side_effect = _communicate
+                return proc
+
+            cfg = AppConfig(
+                ai_engine="codex_cli",
+                codex_cli_path=str(fake_bin),
+                codex_model="gpt-5.4",
+                codex_script_model="gpt-5.3-codex",
+                codex_qa_model="o4-mini",
+                output_dir=td,
+            )
+            agent = oai_mod.CodexCLIAgent(cfg)
+            ok, msg = agent.is_available()
+            self.assertTrue(ok)
+            self.assertEqual(msg, str(fake_bin))
+
+            with patch.object(oai_mod.subprocess, "Popen", side_effect=_fake_popen):
+                spec, rot = agent.analyze_blueprint(
+                    str(img_p),
+                    bom_hint={"part_crop_path": str(crop_p)},
+                    auto_retry_upright=True,
+                )
+                u_an = agent.drain_usage()
+                script_resp = agent.generate_custom_sw_script(spec, image_path=str(img_p))
+                u_scr = agent.consume_usage()
+                qa_rep = agent.qa_compare_drawing(str(img_p), rot, str(drw_p), spec=spec)
+                u_qa = agent.drain_usage()
+
+            self.assertEqual(rot, 90)
+            self.assertEqual(spec.rotation_needed_deg, 0)
+            self.assertEqual(script_resp.python_code, "x = 1")
+            self.assertTrue(qa_rep.passed)
+            self.assertEqual(qa_rep.score, 92)
+
+            # Verify exact argv structure and stdin prompt
+            cmd0 = invocations[0]["cmd"]
+            self.assertEqual(
+                cmd0[:8],
+                [str(fake_bin), "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--json", "-o", cmd0[7]],
+            )
+            self.assertEqual(cmd0[-1], "-")
+            self.assertEqual(cmd0.count("--image"), 2)
+            m_idx0 = cmd0.index("-m")
+            self.assertEqual(cmd0[m_idx0 + 1], "gpt-5.4")
+            self.assertIn("drawing_number", invocations[0]["stdin"] or "")
+            self.assertIn("SolidWorks", invocations[0]["stdin"] or "")
+
+            # Model routing checks for script & qa (multi-image-first sends >=2 images)
+            cmd2 = invocations[2]["cmd"]
+            self.assertEqual(cmd2[cmd2.index("-m") + 1], "gpt-5.3-codex")
+            cmd3 = invocations[3]["cmd"]
+            self.assertEqual(cmd3[cmd3.index("-m") + 1], "o4-mini")
+            self.assertGreaterEqual(cmd3.count("--image"), 2)
+
+            # Usage merged cleanly across upright retry
+            self.assertEqual(u_an.input_tokens, 1500)
+            self.assertEqual(u_an.output_tokens, 380)
+            self.assertEqual(u_an.cache_read_tokens, 200)
+            self.assertEqual(u_an.thinking_tokens, 70)
+            self.assertEqual(u_an.total_tokens, 1880)
+            self.assertEqual(u_an.call_count, 2)
+            self.assertEqual(u_scr.model_used, "gpt-5.3-codex")
+            self.assertEqual(u_qa.model_used, "o4-mini")
+
+            # Blank codex_model omits `-m`, QA multi-image fallback & FileNotFoundError
+            blank_cmds = []
+
+            def _fake_popen_blank(cmd, **kwargs):
+                cwd_p = Path(kwargs.get("cwd") or td)
+                out_path = cwd_p / cmd[cmd.index("-o") + 1]
+                proc = MagicMock()
+                proc.pid = 43001
+                proc.returncode = 0
+                proc.poll.return_value = 0
+
+                def _comm(input=None, timeout=None):
+                    blank_cmds.append(list(cmd))
+                    out_path.write_text(
+                        json.dumps({"passed": True, "score": 88, "summary": "ok", "issues": []}),
+                        encoding="utf-8",
+                    )
+                    return ("", "")
+
+                proc.communicate.side_effect = _comm
+                return proc
+
+            cfg_blank_m = AppConfig(
+                ai_engine="codex_cli",
+                codex_cli_path=str(fake_bin),
+                codex_model="",
+                output_dir=td,
+            )
+            ag_blank = oai_mod.CodexCLIAgent(cfg_blank_m)
+            with patch.object(oai_mod, "compose_qa_comparison_sheet", side_effect=RuntimeError("no compose")), \
+                 patch.object(oai_mod.subprocess, "Popen", side_effect=_fake_popen_blank):
+                rep_fb = ag_blank.qa_compare_drawing(str(img_p), 0, str(drw_p), spec=spec)
+            self.assertTrue(rep_fb.passed)
+            self.assertNotIn("-m", blank_cmds[-1])
+            self.assertGreaterEqual(blank_cmds[-1].count("--image"), 2)
+
+            with self.assertRaises(FileNotFoundError):
+                ag_blank.qa_compare_drawing(str(img_p), 0, str(Path(td) / "no_drw.png"), spec=spec)
+
+    def test_codex_timeout_and_cancel_kill_process_tree(self):
+        import subprocess
+        import threading
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png")
+            fake_bin = Path(td) / "codex.cmd"
+            fake_bin.write_text("@echo off\n", encoding="utf-8")
+
+            proc_mock = MagicMock()
+            proc_mock.pid = 55123
+            proc_mock.poll.return_value = None
+            proc_mock.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["codex"], timeout=30),
+                ("", ""),
+            ]
+
+            cfg = AppConfig(
+                ai_engine="codex_cli",
+                codex_cli_path=str(fake_bin),
+                codex_model="",
+                timeout_ms=30000,
+                output_dir=td,
+            )
+            agent = oai_mod.CodexCLIAgent(cfg)
+
+            with patch.object(oai_mod.subprocess, "Popen", return_value=proc_mock), \
+                 patch.object(oai_mod, "_kill_process_tree") as mock_kill:
+                with self.assertRaises(RuntimeError) as ctx:
+                    agent.analyze_blueprint(str(img_p), auto_retry_upright=False)
+            self.assertIn("超时", str(ctx.exception))
+            mock_kill.assert_called_once_with(proc_mock)
+
+            # Global cancel_all_running kills registered procs and toggles is_cancelled()
+            active_p = MagicMock()
+            active_p.pid = 55999
+            with oai_mod.CodexCLIAgent._proc_lock:
+                oai_mod.CodexCLIAgent._active_procs.add(active_p)
+            with patch.object(oai_mod, "_kill_process_tree") as mock_kill2:
+                oai_mod.CodexCLIAgent.cancel_all_running()
+            mock_kill2.assert_called_once_with(active_p)
+            self.assertTrue(oai_mod.CodexCLIAgent.is_cancelled())
+
+            with self.assertRaises(RuntimeError):
+                agent.analyze_blueprint(str(img_p))
+
+            # ignore_global_cancel=True still respects per-task cancel_event
+            ev = threading.Event()
+            ev.set()
+            agent_ign = oai_mod.CodexCLIAgent(cfg, ignore_global_cancel=True)
+            with self.assertRaises(RuntimeError):
+                agent_ign.analyze_blueprint(str(img_p), cancel_event=ev)
+
+            oai_mod.CodexCLIAgent.reset_cancel()
+            self.assertFalse(oai_mod.CodexCLIAgent.is_cancelled())
+
+    def test_codex_cmd_injection_safe_staging_model_validation_and_stdin_separator(self):
+        import bp2sw.openai_agent as oai_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            weird_dir = root / "R&D,Rev1"
+            weird_dir.mkdir(parents=True, exist_ok=True)
+            orig_p = _make_sample_png(weird_dir / "orig&part,1.png")
+            drw_p = _make_sample_png(weird_dir / "P1&whoami&2.png")
+            p3d_p = _make_sample_png(weird_dir / "P3D&calc,1.png")
+            fake_bin = root / "codex.cmd"
+            fake_bin.write_text("@echo off\n", encoding="utf-8")
+            spec = BlueprintSpec.model_validate(_sample_plate_spec_dict(0))
+
+            # 1) Malicious codex_model rejected BEFORE spawning Popen
+            for bad_model in (
+                'gpt-5" & echo PWNED',
+                "gpt-5;whoami",
+                "gpt-5 | dir",
+                "--evil-flag",
+                "model with spaces",
+                "model%PATH%",
+            ):
+                cfg_bad = AppConfig(
+                    ai_engine="codex_cli",
+                    codex_cli_path=str(fake_bin),
+                    codex_model=bad_model,
+                    output_dir=td,
+                )
+                with patch.object(oai_mod.subprocess, "Popen") as mock_popen:
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for model {bad_model!r}"):
+                        oai_mod.CodexCLIAgent(cfg_bad).analyze_blueprint(str(orig_p), auto_retry_upright=False)
+                mock_popen.assert_not_called()
+
+            # 2) QA multi-image fallback with & and , in preview paths stages safe relative copies under work_dir
+            #    AND default codex_model="" cleanly separates variadic --image from stdin sentinel "-"
+            captured = []
+
+            def _fake_popen_capture(cmd, **kwargs):
+                cwd_p = Path(kwargs["cwd"])
+                out_arg = cmd[cmd.index("-o") + 1]
+                out_path = cwd_p / out_arg
+                # Verify every --image file exists under cwd_p during execution
+                img_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--image"]
+                img_exists = [(arg, (cwd_p / arg).is_file()) for arg in img_args]
+                captured.append({"cmd": list(cmd), "cwd": cwd_p, "out_arg": out_arg, "img_args": img_args, "img_exists": img_exists})
+
+                proc = MagicMock()
+                proc.pid = 48000 + len(captured)
+                proc.returncode = 0
+                proc.poll.return_value = 0
+
+                def _comm(input=None, timeout=None):
+                    out_path.write_text(
+                        json.dumps({"passed": True, "score": 91, "summary": "safe", "issues": []}),
+                        encoding="utf-8",
+                    )
+                    return ("", "")
+
+                proc.communicate.side_effect = _comm
+                return proc
+
+            cfg_default = AppConfig(
+                ai_engine="codex_cli",
+                codex_cli_path=str(fake_bin),
+                codex_model="",
+                output_dir=td,
+            )
+            ag = oai_mod.CodexCLIAgent(cfg_default)
+            with patch.object(oai_mod, "compose_qa_comparison_sheet", side_effect=RuntimeError("force fallback")), \
+                 patch.object(oai_mod.subprocess, "Popen", side_effect=_fake_popen_capture):
+                rep = ag.qa_compare_drawing(
+                    str(orig_p),
+                    0,
+                    str(drw_p),
+                    spec=spec,
+                    generated_3d_png_path=str(p3d_p),
+                )
+            self.assertTrue(rep.passed)
+            c0 = captured[-1]
+            self.assertEqual(c0["out_arg"], "codex_output.txt")
+            self.assertGreaterEqual(len(c0["img_args"]), 3)
+            self.assertIn("qa_drw.png", c0["img_args"])
+            self.assertIn("qa_3d.png", c0["img_args"])
+            for arg, exists in c0["img_exists"]:
+                self.assertTrue(exists, f"Staged image {arg} must exist in work_dir")
+                self.assertFalse(os.path.isabs(arg), f"Expected relative safe filename, got {arg!r}")
+                for bad_ch in ("&", ",", "%", "^", '"', "\\", "/", " "):
+                    self.assertNotIn(bad_ch, arg)
+
+            # Critical #2: with default codex_model="" and multiple --image args, "-" MUST NOT immediately follow --image
+            cmd_qa = c0["cmd"]
+            self.assertEqual(cmd_qa[-2:], ["--", "-"])
+
+            # 3) Direct _run_codex with external path containing & and , stages a safe relative copy inside work_dir
+            ext_work = root / "direct_work"
+            ext_work.mkdir(parents=True, exist_ok=True)
+            with patch.object(oai_mod.subprocess, "Popen", side_effect=_fake_popen_capture):
+                ag._run_codex(
+                    prompt="test",
+                    image_paths=[str(drw_p), str(p3d_p)],
+                    model_name="",
+                    work_dir=ext_work,
+                )
+            c1 = captured[-1]
+            self.assertEqual(len(c1["img_args"]), 2)
+            for arg, exists in c1["img_exists"]:
+                self.assertTrue(exists)
+                self.assertFalse(os.path.isabs(arg))
+                for bad_ch in ("&", ",", "%", "^", '"', "\\", "/", " "):
+                    self.assertNotIn(bad_ch, arg)
+            self.assertEqual(c1["cmd"][-2:], ["--", "-"])
+
+
+class TestOpenAIAndCodexAppWiringAndGui(unittest.TestCase):
+    """Part B: workers, headless_runner, SettingsDialog, and MainWindow wiring for OpenAI & Codex."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def tearDown(self):
+        import bp2sw.antigravity_agent as agy_mod
+        import bp2sw.openai_agent as oai_mod
+
+        agy_mod.AntigravityCLIAgent.reset_cancel()
+        oai_mod.CodexCLIAgent.reset_cancel()
+
+    def test_workers_factory_can_use_drain_and_cancel_forwarding(self):
+        import threading
+        import bp2sw.openai_agent as oai_mod
+        import bp2sw.workers as w_mod
+        from bp2sw.schemas import TokenUsageStats
+
+        cfg_oai = AppConfig(ai_engine="openai_api", openai_api_key="sk-w")
+        ag_oai = w_mod._make_agent(cfg_oai, ignore_global_cancel=True)
+        self.assertIsInstance(ag_oai, oai_mod.OpenAICompatibleAgent)
+        self.assertTrue(ag_oai._ignore_global_cancel)
+        self.assertTrue(w_mod._can_use_ai_script(cfg_oai))
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+            self.assertFalse(w_mod._can_use_ai_script(AppConfig(ai_engine="openai_api", openai_api_key="")))
+            self.assertTrue(
+                w_mod._can_use_ai_script(
+                    AppConfig(
+                        ai_engine="openai_api",
+                        openai_api_key="",
+                        openai_base_url="http://127.0.0.1:11434/v1",
+                    )
+                )
+            )
+            # Invalid openai_base_url fails closed EVEN when a valid API key is present
+            self.assertFalse(
+                w_mod._can_use_ai_script(
+                    AppConfig(
+                        ai_engine="openai_api",
+                        openai_api_key="sk-valid-key",
+                        openai_base_url="ftp://bad.example.com/v1",
+                    )
+                )
+            )
+            self.assertFalse(
+                w_mod._can_use_ai_script(
+                    AppConfig(
+                        ai_engine="openai_api",
+                        openai_api_key="",
+                        openai_base_url="localhost:11434/v1",
+                    )
+                )
+            )
+
+        cfg_cdx = AppConfig(ai_engine="codex_cli")
+        ag_cdx = w_mod._make_agent(cfg_cdx, ignore_global_cancel=True)
+        self.assertIsInstance(ag_cdx, oai_mod.CodexCLIAgent)
+        self.assertTrue(ag_cdx._ignore_global_cancel)
+        with patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=r"C:\npm\codex.cmd"):
+            self.assertTrue(w_mod._can_use_ai_script(cfg_cdx))
+        with patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=None):
+            self.assertFalse(w_mod._can_use_ai_script(cfg_cdx))
+
+        # _drain_usage supports drain_usage-only agents
+        class _DrainOnly:
+            def drain_usage(self):
+                return TokenUsageStats(input_tokens=11, output_tokens=22, total_tokens=33, call_count=1)
+
+        self.assertEqual(w_mod._drain_usage(_DrainOnly()).total_tokens, 33)
+
+        # Runnable _is_cancelled checks CodexCLIAgent.is_cancelled()
+        dummy_task = TaskRecord(task_id="t1", image_path="x.png")
+        r_an = w_mod.GeminiAnalyzeRunnable(cfg_cdx, dummy_task)
+        r_qa = w_mod.GeminiQARunnable(cfg_cdx, dummy_task)
+        self.assertFalse(r_an._is_cancelled())
+        self.assertFalse(r_qa._is_cancelled())
+        oai_mod.CodexCLIAgent.cancel_all_running()
+        self.assertTrue(r_an._is_cancelled())
+        self.assertTrue(r_qa._is_cancelled())
+        oai_mod.CodexCLIAgent.reset_cancel()
+
+        # Verify cancel_event forwarding to OpenAICompatibleAgent & CodexCLIAgent in runnables
+        with tempfile.TemporaryDirectory() as td:
+            img_p = _make_sample_png(Path(td) / "bp.png")
+            drw_p = _make_sample_png(Path(td) / "drw.png")
+            spec_obj = BlueprintSpec.model_validate(_sample_plate_spec_dict(0))
+            ev = threading.Event()
+            seen_events = []
+
+            for engine_name, cls_ref in (
+                ("openai_api", oai_mod.OpenAICompatibleAgent),
+                ("codex_cli", oai_mod.CodexCLIAgent),
+            ):
+                seen_events.clear()
+                t_rec = TaskRecord(
+                    task_id=f"t_{engine_name}",
+                    image_path=str(img_p),
+                    preview_drw_path=str(drw_p),
+                    spec_json=spec_obj.model_dump_json(),
+                )
+                cfg_e = AppConfig(ai_engine=engine_name, openai_api_key="sk-x", output_dir=td)
+                with patch.object(
+                    cls_ref,
+                    "analyze_blueprint",
+                    side_effect=lambda *a, **kw: (seen_events.append(kw.get("cancel_event")), (spec_obj, 0))[1],
+                ):
+                    w_mod.GeminiAnalyzeRunnable(cfg_e, t_rec, cancel_event=ev).run()
+                self.assertEqual(seen_events, [ev])
+
+                seen_events.clear()
+                with patch.object(
+                    cls_ref,
+                    "qa_compare_drawing",
+                    side_effect=lambda *a, **kw: (
+                        seen_events.append(kw.get("cancel_event")),
+                        QAReport(passed=True, score=90, summary="ok"),
+                    )[1],
+                ):
+                    w_mod.GeminiQARunnable(cfg_e, t_rec, cancel_event=ev).run()
+                self.assertEqual(seen_events, [ev])
+
+    def test_headless_runner_factory_and_drain_usage(self):
+        import bp2sw.headless_runner as hr_mod
+        import bp2sw.openai_agent as oai_mod
+
+        ag_oai = hr_mod.HeadlessCADRunner._default_agent_factory(AppConfig(ai_engine="openai_api"))
+        ag_cdx = hr_mod.HeadlessCADRunner._default_agent_factory(AppConfig(ai_engine="codex_cli"))
+        self.assertIsInstance(ag_oai, oai_mod.OpenAICompatibleAgent)
+        self.assertIsInstance(ag_cdx, oai_mod.CodexCLIAgent)
+
+        with self.assertRaises(ValueError) as ctx:
+            hr_mod.HeadlessCADRunner._default_agent_factory(AppConfig(ai_engine="antigravity_bridge"))
+        err_msg = str(ctx.exception)
+        for eng in ("antigravity_cli", "gemini_api", "openai_api", "codex_cli"):
+            self.assertIn(eng, err_msg)
+
+    def test_settings_dialog_visibility_toggling_and_persistence(self):
+        import bp2sw.config as cfg_mod
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = AppConfig(ai_engine="antigravity_cli", output_dir=td)
+                dlg = SettingsDialog(cfg)
+                try:
+                    self.assertEqual(dlg.tabs.count(), 3)
+                    # Initially hidden when engine is antigravity_cli
+                    self.assertTrue(dlg.grp_openai.isHidden())
+                    self.assertTrue(dlg.grp_codex.isHidden())
+
+                    # Switch to openai_api
+                    dlg.cb_engine.setCurrentIndex(dlg._engine_keys.index("openai_api"))
+                    self.app.processEvents()
+                    self.assertFalse(dlg.grp_openai.isHidden())
+                    self.assertTrue(dlg.grp_codex.isHidden())
+
+                    # Fill OpenAI & Codex fields, switch to codex_cli
+                    dlg.ed_openai_api_key.setText("  sk-persisted-123  ")
+                    dlg.ed_openai_base_url.setText("  https://relay.example.com/v1  ")
+                    dlg.cb_openai_model.setCurrentText("gpt-5.2")
+                    dlg.cb_openai_script_model.setCurrentText("gpt-4.1")
+                    dlg.cb_openai_qa_model.setCurrentText("gpt-4.1-mini")
+
+                    dlg.cb_engine.setCurrentIndex(dlg._engine_keys.index("codex_cli"))
+                    self.app.processEvents()
+                    self.assertTrue(dlg.grp_openai.isHidden())
+                    self.assertFalse(dlg.grp_codex.isHidden())
+
+                    dlg.ed_codex_cli_path.setText(r"  C:\npm\codex.cmd  ")
+                    dlg.cb_codex_model.setCurrentText("gpt-5.4")
+                    dlg.cb_codex_script_model.setCurrentText("gpt-5.3-codex")
+                    dlg.cb_codex_qa_model.setCurrentText("o4-mini")
+
+                    dlg._on_accept()
+                finally:
+                    dlg.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                reloaded = AppConfig.load()
+                self.assertEqual(reloaded.ai_engine, "codex_cli")
+                self.assertEqual(reloaded.openai_api_key, "sk-persisted-123")
+                self.assertEqual(reloaded.openai_base_url, "https://relay.example.com/v1")
+                self.assertEqual(reloaded.openai_model, "gpt-5.2")
+                self.assertEqual(reloaded.openai_script_model, "gpt-4.1")
+                self.assertEqual(reloaded.openai_qa_model, "gpt-4.1-mini")
+                self.assertEqual(reloaded.codex_cli_path, r"C:\npm\codex.cmd")
+                self.assertEqual(reloaded.codex_model, "gpt-5.4")
+                self.assertEqual(reloaded.codex_script_model, "gpt-5.3-codex")
+                self.assertEqual(reloaded.codex_qa_model, "o4-mini")
+
+                # Blank fields fall back to safe defaults on accept
+                dlg2 = SettingsDialog(reloaded)
+                try:
+                    dlg2.ed_openai_base_url.setText("   ")
+                    dlg2.cb_openai_model.setCurrentText("   ")
+                    dlg2.ed_codex_cli_path.setText("   ")
+                    dlg2._on_accept()
+                finally:
+                    dlg2.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                reloaded2 = AppConfig.load()
+                self.assertEqual(reloaded2.openai_base_url, "https://api.openai.com/v1")
+                self.assertEqual(reloaded2.openai_model, "gpt-5.4")
+                self.assertEqual(reloaded2.codex_cli_path, "codex")
+
+                # Invalid openai_base_url rejected in SettingsDialog._on_accept() without saving
+                from PySide6.QtWidgets import QMessageBox
+
+                dlg_bad = SettingsDialog(AppConfig(ai_engine="openai_api", output_dir=td))
+                try:
+                    dlg_bad.tabs.setCurrentIndex(2)
+                    dlg_bad.ed_openai_base_url.setText("localhost:11434/v1")
+                    with patch.object(QMessageBox, "warning") as mock_warn_url:
+                        dlg_bad._on_accept()
+                    mock_warn_url.assert_called_once()
+                    self.assertEqual(dlg_bad.tabs.currentIndex(), 0)
+                    self.assertEqual(AppConfig.load().openai_base_url, "https://api.openai.com/v1")
+                finally:
+                    dlg_bad.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_main_window_engine_routing_readiness_qa_repair_and_cancel_hooks(self):
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtWidgets import QMessageBox
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        import bp2sw.openai_agent as oai_mod
+
+        class _FakeSWWorker(QObject):
+            sw_connection_changed = Signal(bool, str)
+            sw_pool_status_changed = Signal(int, int, bool)
+            task_started = Signal(str)
+            task_log = Signal(str, str)
+            task_usage = Signal(str, object)
+            task_finished = Signal(str, object, str)
+            task_skipped = Signal(str, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, cfg):
+                super().__init__()
+                self.cfg = cfg
+                self.updated_cfgs = []
+
+            def start(self):
+                pass
+
+            def update_config(self, cfg):
+                self.cfg = cfg
+                self.updated_cfgs.append(cfg)
+
+            def enqueue_check_connection(self):
+                return True
+
+            def enqueue_build(self, task, *, high_priority=False):
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+            def is_building(self):
+                return False
+
+            def is_busy_with_builds(self):
+                return False
+
+            def active_build_task_id(self):
+                return None
+
+            def active_build_task_ids(self):
+                return set()
+
+            def pending_build_count(self):
+                return 0
+
+            def is_stopping(self):
+                return False
+
+            def shutdown(self, timeout_ms=4000):
+                return True
+
+        self.assertEqual(mw_mod.ENGINE_SHORT_LABELS["openai_api"], "OpenAI / GPT API")
+        self.assertEqual(mw_mod.ENGINE_SHORT_LABELS["codex_cli"], "Codex CLI")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            img_p = _make_sample_png(root / "part.png")
+            drw_p = _make_sample_png(root / "part_drw.png")
+            spec_obj = BlueprintSpec.model_validate(_sample_plate_spec_dict(0))
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(
+                    output_dir=str(root / "out"),
+                    auto_check_updates=False,
+                    auto_qa_after_sw=True,
+                    auto_qa_repair_rounds=2,
+                    qa_pass_score_threshold=85,
+                ).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # 1) Engine switch updates sw_worker config
+                    win.cb_engine_bar.setCurrentIndex(win._engine_keys.index("openai_api"))
+                    self.app.processEvents()
+                    self.assertEqual(win.cfg.ai_engine, "openai_api")
+                    self.assertTrue(win.sw_worker.updated_cfgs)
+                    self.assertEqual(win.sw_worker.updated_cfgs[-1].ai_engine, "openai_api")
+
+                    # 2) _check_engine_ready for openai_api (key, local, missing, interactive settings prompt)
+                    with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+                        win.cfg.openai_api_key = ""
+                        win.cfg.openai_base_url = "https://api.openai.com/v1"
+                        self.assertFalse(win._check_engine_ready(interactive=False))
+
+                        def _fill_key_in_settings(tab_index: int = 0):
+                            self.assertEqual(tab_index, 0)
+                            win.cfg.openai_api_key = "sk-filled-interactive"
+
+                        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                             patch.object(win, "_open_settings", side_effect=_fill_key_in_settings) as mock_open_set:
+                            self.assertTrue(win._check_engine_ready(interactive=True))
+                            mock_open_set.assert_called_once_with(tab_index=0)
+
+                        win.cfg.openai_api_key = ""
+                        win.cfg.openai_base_url = "http://localhost:11434/v1"
+                        self.assertTrue(win._check_engine_ready(interactive=False))
+
+                        win.cfg.openai_base_url = "https://api.openai.com/v1"
+                        win.cfg.openai_api_key = "sk-ready"
+                        self.assertTrue(win._check_engine_ready(interactive=False))
+
+                        # Invalid openai_base_url fails closed BOTH with blank key AND with valid key
+                        win.cfg.openai_api_key = ""
+                        win.cfg.openai_base_url = "localhost:11434/v1"
+                        self.assertFalse(win._check_engine_ready(interactive=False))
+                        with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn_url, \
+                             patch.object(QMessageBox, "question") as mock_q_key:
+                            self.assertFalse(win._check_engine_ready(interactive=True))
+                            mock_warn_url.assert_called_once()
+                            mock_q_key.assert_not_called()
+
+                        win.cfg.openai_api_key = "sk-valid-but-bad-url"
+                        win.cfg.openai_base_url = "ftp://bad.example.com/v1"
+                        self.assertFalse(win._check_engine_ready(interactive=False))
+
+                        def _fix_url_in_settings(tab_index: int = 0):
+                            self.assertEqual(tab_index, 0)
+                            win.cfg.openai_base_url = "https://api.openai.com/v1"
+
+                        with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes), \
+                             patch.object(win, "_open_settings", side_effect=_fix_url_in_settings) as mock_open_fix:
+                            self.assertTrue(win._check_engine_ready(interactive=True))
+                            mock_open_fix.assert_called_once_with(tab_index=0)
+
+                    # 3) _check_engine_ready for codex_cli
+                    win.cfg.ai_engine = "codex_cli"
+                    with patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=r"C:\npm\codex.cmd"):
+                        self.assertTrue(win._check_engine_ready(interactive=False))
+                    with patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=None), \
+                         patch.object(QMessageBox, "warning") as mock_warn:
+                        self.assertFalse(win._check_engine_ready(interactive=True))
+                        mock_warn.assert_called_once()
+
+                    # 4) Closed-loop QA repair triggers for BOTH openai_api and codex_cli
+                    for eng in ("openai_api", "codex_cli"):
+                        t_qa = TaskRecord(
+                            task_id=f"qa_{eng}",
+                            drawing_number="GPT-1001",
+                            image_path=str(img_p),
+                            source_path=str(img_p),
+                            preview_drw_path=str(drw_p),
+                            spec_json=spec_obj.model_dump_json(),
+                            analyze_status="完成",
+                            sw_status="完成",
+                        )
+                        win.tasks = [t_qa]
+                        win.task_map = {t_qa.task_id: t_qa}
+                        win._rebuild_table()
+                        win.cfg.ai_engine = eng
+                        win.cfg.openai_api_key = "sk-ready"
+                        bad_report = QAReport(passed=False, score=60, summary="漏孔")
+                        with patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=r"C:\npm\codex.cmd"), \
+                             patch.object(win, "_dispatch_qa_repair_analyze") as mock_rep:
+                            win._on_qa_finished(t_qa.task_id, bad_report)
+                            mock_rep.assert_called_once()
+
+                    # CodexCLIAgent.is_cancelled() blocks closed-loop QA repair for codex_cli
+                    t_c = win.tasks[0]
+                    t_c.qa_repair_round = 0
+                    win.cfg.ai_engine = "codex_cli"
+                    oai_mod.CodexCLIAgent.cancel_all_running()
+                    with patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=r"C:\npm\codex.cmd"), \
+                         patch.object(win, "_dispatch_qa_repair_analyze") as mock_rep_skip:
+                        win._on_qa_finished(t_c.task_id, QAReport(passed=False, score=50, summary="差"))
+                        mock_rep_skip.assert_not_called()
+                    oai_mod.CodexCLIAgent.reset_cancel()
+
+                    # 5) _stop_queues cancels per-project event; _dispatch_analyze / _run_single_sw wire CodexCLIAgent reset
+                    with patch.object(oai_mod.CodexCLIAgent, "cancel_for_event") as mock_cancel_ev:
+                        win._stop_queues()
+                        mock_cancel_ev.assert_called_once()
+
+                    with patch.object(oai_mod.CodexCLIAgent, "reset_cancel") as mock_reset, \
+                         patch.object(oai_mod.CodexCLIAgent, "resolve_codex_binary", return_value=r"C:\npm\codex.cmd"), \
+                         patch.object(win.thread_pool, "start"):
+                        win._dispatch_analyze([t_c])
+                        mock_reset.assert_called_once()
+
+                    win.current_task_id = t_c.task_id
+                    with patch.object(oai_mod.CodexCLIAgent, "reset_cancel") as mock_reset_sw:
+                        win._run_single_sw()
+                        mock_reset_sw.assert_called_once()
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    with patch.object(oai_mod.CodexCLIAgent, "cancel_all_running") as mock_close_cancel:
+                        win.close()
+                        mock_close_cancel.assert_called_once()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+
+class TestV130Stage3QuoteBridgeAndConfig(unittest.TestCase):
+    """Stage 3 headless tests: bp2sw.quote_bridge, frozen config seeding, and Qt-free audit."""
+
+    def test_task_records_to_part_items_skips_non_parts_and_weight_precedence(self):
+        from bp2sw.quote_bridge import task_records_to_part_items
+        from bp2sw.schemas import BlueprintSpec, PlateSpec, TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = root / "P-01.png"
+            img.write_bytes(b"png-stub")
+            prt = root / "P-01.SLDPRT"
+            prt.write_bytes(b"sldprt-stub")
+
+            non_part_spec = BlueprintSpec(
+                drawing_number="ASM-00",
+                part_name="总装配图",
+                material="",
+                category="non_part_drawing",
+                non_part_reason="总装配图",
+            )
+            plate_spec = BlueprintSpec(
+                drawing_number="D-SPEC",
+                part_name="支架底板",
+                material="Q235-A",
+                blueprint_weight_kg=1.25,
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=120.0, width_mm=80.0, thickness_mm=8.0),
+            )
+
+            bom_data = {
+                "P-03": {
+                    "drawing_number": "P-03",
+                    "part_name": "BOM底座",
+                    "material": "45",
+                    "qty": "3件",
+                    "weight_kg": 2.4,
+                },
+            }
+
+            tasks = [
+                # Skipped: manual_non_part
+                TaskRecord(
+                    task_id="skip_manual",
+                    drawing_number="SKIP-1",
+                    image_path=str(img),
+                    manual_non_part=True,
+                ),
+                # Skipped: non_part_drawing spec
+                TaskRecord(
+                    task_id="skip_spec",
+                    drawing_number="ASM-00",
+                    image_path=str(img),
+                    spec_json=non_part_spec.model_dump_json(),
+                ),
+                # Priority 1: SW 3D calculated_mass_kg
+                TaskRecord(
+                    task_id="t1",
+                    drawing_number="P-01",
+                    part_name="端板",
+                    material="Q235-A",
+                    bom_qty="2",
+                    bom_weight_kg=2.0,
+                    calculated_mass_kg=1.85,
+                    image_path=str(img),
+                    part_path=str(prt),
+                    custom_group="机架组",
+                    tags=["重点件", "已审核"],
+                    spec_json=plate_spec.model_dump_json(),
+                ),
+                # Priority 2: task.bom_weight_kg (with NaN calculated_mass_kg rejected)
+                TaskRecord(
+                    task_id="t2",
+                    drawing_number="P-02",
+                    part_name="垫板",
+                    material="Q235-A",
+                    bom_qty="4.0",
+                    bom_weight_kg=3.1,
+                    calculated_mass_kg=float("nan"),
+                    image_path=str(root / "missing.png"),
+                    spec_json=plate_spec.model_dump_json(),
+                ),
+                # Priority 3: bom_data dict weight + qty + name + material
+                TaskRecord(
+                    task_id="t3",
+                    drawing_number="P-03",
+                    image_path="",
+                ),
+                # Priority 4: spec.blueprint_weight_kg + duplicate drawing_no safe_id disambiguation
+                TaskRecord(
+                    task_id="t4",
+                    drawing_number="P-03",
+                    part_name="标题栏件",
+                    bom_qty="0",
+                    image_path="",
+                    spec_json=plate_spec.model_dump_json(),
+                ),
+                # Priority 5: no weight at all
+                TaskRecord(
+                    task_id="t5",
+                    drawing_number="",
+                    source_path=str(root / "FALLBACK-05.dxf"),
+                    image_path="",
+                    bom_qty="invalid",
+                ),
+            ]
+
+            parts_default = task_records_to_part_items(tasks, bom_data=bom_data)
+            self.assertEqual(len(parts_default), 4)
+            parts = task_records_to_part_items(tasks, bom_data=bom_data, include_unanalyzed=True)
+            self.assertEqual(len(parts), 5)
+
+            p1, p2, p3, p4, p5 = parts
+            self.assertEqual(p1.drawing_no, "P-01")
+            self.assertEqual(p1.qty, 2)
+            self.assertAlmostEqual(p1.verified_weight_kg or 0.0, 1.85, places=4)
+            self.assertAlmostEqual(p1.effective_weight_kg, 1.85, places=4)
+            self.assertEqual(p1.weight_source, "SW 3D实测质量")
+            self.assertTrue(p1.has_3d_model)
+            self.assertEqual(p1.blueprint_path, str(img))
+            self.assertEqual(p1.upright_image, str(img))
+            self.assertEqual(p1.module_group, "机架组")
+            self.assertEqual(p1.module, "机架组")
+            self.assertEqual(p1.tags, ["重点件", "已审核"])
+            self.assertEqual(p1.spec_category, "plate_with_holes")
+            self.assertIn("SW 3D实测质量", p1.verification_notes)
+
+            self.assertIsNone(p2.verified_weight_kg)
+            self.assertAlmostEqual(p2.nominal_weight_kg, 3.1, places=4)
+            self.assertEqual(p2.weight_source, "BOM清单单重")
+            self.assertEqual(p2.qty, 4)
+            self.assertIsNone(p2.blueprint_path)
+            self.assertFalse(p2.has_3d_model)
+
+            self.assertEqual(p3.name, "BOM底座")
+            self.assertEqual(p3.material, "45")
+            self.assertEqual(p3.qty, 3)
+            self.assertAlmostEqual(p3.nominal_weight_kg, 2.4, places=4)
+            self.assertEqual(p3.weight_source, "BOM清单单重")
+
+            # Duplicate drawing_no gets distinct drawing_no + safe_id while still matching BOM
+            self.assertEqual(p3.drawing_no, "P-03")
+            self.assertEqual(p4.drawing_no, "P-03#2")
+            self.assertNotEqual(p3.safe_id, p4.safe_id)
+            self.assertIn("原图号重复已区分: P-03", p4.verification_notes)
+            self.assertEqual(p4.qty, 3)  # BOM qty fallback when task.bom_qty=="0"
+            self.assertAlmostEqual(p4.nominal_weight_kg, 2.4, places=4)
+
+            # Pure spec.blueprint_weight_kg priority (no BOM match)
+            p_spec_only = task_records_to_part_items(
+                [
+                    TaskRecord(
+                        task_id="tspec",
+                        drawing_number="SPEC-ONLY",
+                        image_path="",
+                        spec_json=plate_spec.model_dump_json(),
+                    )
+                ]
+            )[0]
+            self.assertAlmostEqual(p_spec_only.nominal_weight_kg, 1.25, places=4)
+            self.assertEqual(p_spec_only.weight_source, "图纸标题栏单重")
+
+            self.assertEqual(p5.drawing_no, "FALLBACK-05")
+            self.assertEqual(p5.material, "Q235-A")
+            self.assertEqual(p5.qty, 1)
+            self.assertEqual(p5.effective_weight_kg, 0.0)
+            self.assertEqual(p5.weight_source, "未提供单重")
+
+    def test_extract_treatments_from_spec_explicit_none_and_clause_negation(self):
+        from bp2sw.quote_bridge import _extract_treatments_from_spec
+        from bp2sw.schemas import BlueprintSpec, PlateSpec
+
+        def _make_spec(ht: str, notes: List[str]) -> BlueprintSpec:
+            return BlueprintSpec(
+                drawing_number="TR-01",
+                part_name="端板",
+                material="45",
+                heat_treatment=ht,
+                technical_notes=notes,
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=100.0, width_mm=80.0, thickness_mm=10.0),
+            )
+
+        # 1. Explicit "无" suppresses notes fallback for both HT and SF
+        ht, sf, exp_ht, exp_sf = _extract_treatments_from_spec(
+            _make_spec("无", ["建议必要时调质处理", "喷漆防锈", "轴颈高频淬火", "镀锌"])
+        )
+        self.assertEqual(ht, "")
+        self.assertEqual(sf, "")
+        self.assertTrue(exp_ht)
+        self.assertTrue(exp_sf)
+
+        # 2. Channel-specific exemptions honor one channel while keeping the other
+        ht2, sf2, _, _ = _extract_treatments_from_spec(
+            _make_spec("无热处理，发蓝", ["必要时调质处理"])
+        )
+        self.assertEqual(ht2, "")
+        self.assertEqual(sf2, "发蓝")
+
+        ht3, sf3, _, _ = _extract_treatments_from_spec(
+            _make_spec("调质 T235，无表面处理", ["发蓝防锈", "喷塑"])
+        )
+        self.assertEqual(ht3, "T235")
+        self.assertEqual(sf3, "")
+
+        # 3. Negated extra-treatment clauses in notes must NOT trigger false treatments
+        ht4, sf4, _, _ = _extract_treatments_from_spec(
+            _make_spec("", ["无需镀锌", "不喷塑", "无高频淬火", "免渗碳", "禁止镀硬铬"])
+        )
+        self.assertEqual(ht4, "")
+        self.assertEqual(sf4, "")
+
+        # 4. Positive extra treatments with trailing defect-negation clauses MUST still match
+        ht5, sf5, _, _ = _extract_treatments_from_spec(
+            _make_spec("", ["高频淬火无裂纹", "表面镀锌后不得起泡"])
+        )
+        self.assertEqual(ht5, "HF52HRC")
+        self.assertEqual(sf5, "镀锌")
+
+    def test_task_records_to_part_items_all_six_spec_categories_and_engine_analysis(self):
+        from bp2sw.quote_bridge import task_records_to_part_items
+        from bp2sw.schemas import (
+            BlueprintSpec,
+            BushingOrFlangeSpec,
+            HoleSpec,
+            PlateSpec,
+            ProfileTubeSpec,
+            ShaftEndHolePatternSpec,
+            ShaftOrBoltSpec,
+            ShaftRadialHoleSpec,
+            ShaftStepSpec,
+            ShaftWrenchFlatSpec,
+            SlotSpec,
+            TaskRecord,
+            VPulleySpec,
+        )
+        from mfg_quote.engine import analyze_project
+        from mfg_quote.models import ShopRatesConfig
+
+        specs = [
+            (
+                "PL-01",
+                1.8,
+                BlueprintSpec(
+                    drawing_number="PL-01",
+                    part_name="安装底板",
+                    material="Q235-A",
+                    blueprint_weight_kg=1.8,
+                    default_roughness="Ra6.3",
+                    heat_treatment="喷漆/防锈",
+                    technical_notes=["未注倒角C1", "平面度0.05"],
+                    category="plate_with_holes",
+                    plate=PlateSpec(
+                        length_mm=200.0,
+                        width_mm=120.0,
+                        thickness_mm=10.0,
+                        holes=[
+                            HoleSpec(x_mm=20, y_mm=20, diameter_mm=8.5, label="4×M10"),
+                            HoleSpec(x_mm=180, y_mm=100, diameter_mm=11.0, label="沉孔Ø18"),
+                        ],
+                        slots=[SlotSpec(x1_mm=60, y1_mm=60, x2_mm=100, y2_mm=60, width_mm=12.0)],
+                    ),
+                ),
+            ),
+            (
+                "SH-02",
+                0.95,
+                BlueprintSpec(
+                    drawing_number="SH-02",
+                    part_name="传动主轴",
+                    material="45",
+                    blueprint_weight_kg=0.95,
+                    default_roughness="Ra1.6",
+                    heat_treatment="热处理 T235，发蓝",
+                    technical_notes=["同轴度0.02", "锐边倒钝"],
+                    category="shaft_or_bolt",
+                    shaft_or_bolt=ShaftOrBoltSpec(
+                        total_length_mm=180.0,
+                        steps=[
+                            ShaftStepSpec(length_mm=40.0, diameter_mm=20.0, is_threaded=True, thread_spec="M20"),
+                            ShaftStepSpec(length_mm=100.0, diameter_mm=30.0, tolerance="h6"),
+                            ShaftStepSpec(length_mm=40.0, diameter_mm=25.0),
+                        ],
+                        wrench_flats=[ShaftWrenchFlatSpec(x_start_mm=50.0, x_end_mm=70.0, across_flats_mm=24.0)],
+                        end_bolt_holes=[ShaftEndHolePatternSpec(end="right", count=1, diameter_mm=6.8, thread_spec="M8")],
+                        radial_holes=[ShaftRadialHoleSpec(x_mm=120.0, diameter_mm=5.0)],
+                    ),
+                ),
+            ),
+            (
+                "VP-03",
+                3.4,
+                BlueprintSpec(
+                    drawing_number="VP-03",
+                    part_name="双槽皮带轮",
+                    material="HT250",
+                    blueprint_weight_kg=3.4,
+                    default_roughness="Ra6.3",
+                    technical_notes=["铸件不得有气孔砂眼"],
+                    category="v_pulley",
+                    v_pulley=VPulleySpec(
+                        total_width_mm=56.0,
+                        rim_width_mm=44.0,
+                        outer_diameter_mm=160.0,
+                        pitch_diameter_mm=150.0,
+                        root_diameter_mm=124.0,
+                        hub_diameter_mm=62.0,
+                        bore_diameter_mm=28.0,
+                        bore_tolerance="H7",
+                        groove_count=2,
+                        keyway_width_mm=8.0,
+                        keyway_width_tol="js9",
+                        keyway_total_height_mm=31.3,
+                    ),
+                ),
+            ),
+            (
+                "BF-04",
+                0.75,
+                BlueprintSpec(
+                    drawing_number="BF-04",
+                    part_name="定位法兰套",
+                    material="45",
+                    blueprint_weight_kg=0.75,
+                    default_roughness="Ra3.2",
+                    category="bushing_or_flange",
+                    bushing_or_flange=BushingOrFlangeSpec(
+                        outer_diameter_mm=68.0,
+                        bore_diameter_mm=32.0,
+                        total_length_mm=42.0,
+                        bolt_circle_diameter_mm=52.0,
+                        bolt_hole_count=4,
+                        bolt_hole_diameter_mm=6.6,
+                    ),
+                ),
+            ),
+            (
+                "WS-05",
+                0.08,
+                BlueprintSpec(
+                    drawing_number="WS-05",
+                    part_name="垫片",
+                    material="Q235-A",
+                    blueprint_weight_kg=0.08,
+                    category="bushing_or_flange",
+                    bushing_or_flange=BushingOrFlangeSpec(
+                        outer_diameter_mm=32.0,
+                        bore_diameter_mm=12.0,
+                        total_length_mm=5.0,
+                    ),
+                ),
+            ),
+            (
+                "TB-06",
+                5.6,
+                BlueprintSpec(
+                    drawing_number="TB-06",
+                    part_name="方管立柱",
+                    material="方钢管50×50×5/Q235-A",
+                    blueprint_weight_kg=5.6,
+                    category="profile_tube",
+                    profile_tube=ProfileTubeSpec(
+                        profile_type="square_tube",
+                        width_mm=50.0,
+                        height_mm=50.0,
+                        wall_thickness_mm=5.0,
+                        length_mm=800.0,
+                        holes=[HoleSpec(x_mm=100, y_mm=25, diameter_mm=11.0)],
+                    ),
+                ),
+            ),
+            (
+                "CS-07",
+                2.2,
+                BlueprintSpec(
+                    drawing_number="CS-07",
+                    part_name="异形轴承座",
+                    material="40Cr",
+                    blueprint_weight_kg=2.2,
+                    heat_treatment="调质 T265",
+                    category="custom_script",
+                    custom_geometry_summary="带加强筋与同轴轴承孔Ø42H7的异形支架座",
+                ),
+            ),
+        ]
+
+        tasks = [
+            TaskRecord(
+                task_id=f"task_{dno}",
+                drawing_number=dno,
+                part_name=sp.part_name,
+                material=sp.material,
+                bom_qty="2",
+                calculated_mass_kg=wt,
+                image_path="",
+                spec_json=sp.model_dump_json(),
+            )
+            for dno, wt, sp in specs
+        ]
+
+        parts = task_records_to_part_items(tasks)
+        self.assertEqual(len(parts), 7)
+        by_dno = {p.drawing_no: p for p in parts}
+
+        self.assertEqual(by_dno["PL-01"].part_type, "plate")
+        self.assertEqual(by_dno["PL-01"].geometry_dims["length_mm"], 200.0)
+        self.assertEqual(by_dno["PL-01"].geometry_dims["slot_count"], 1.0)
+        self.assertEqual(by_dno["PL-01"].geometry_dims["hole_count"], 2.0)
+        self.assertEqual(by_dno["PL-01"].surface_finish, "喷漆/防锈")
+
+        self.assertEqual(by_dno["SH-02"].part_type, "shaft_revolve")
+        self.assertEqual(by_dno["SH-02"].geometry_dims["outer_d"], 30.0)
+        self.assertEqual(by_dno["SH-02"].geometry_dims["total_length"], 180.0)
+        self.assertEqual(by_dno["SH-02"].geometry_dims["threaded"], 1.0)
+        self.assertEqual(by_dno["SH-02"].geometry_dims["keyway"], 1.0)
+        self.assertEqual(by_dno["SH-02"].heat_treatment, "T235")
+        self.assertEqual(by_dno["SH-02"].surface_finish, "发蓝")
+        self.assertEqual(by_dno["SH-02"].roughness, "Ra1.6")
+        self.assertTrue(by_dno["SH-02"].explicit_heat_treat_in_json)
+        self.assertTrue(by_dno["SH-02"].explicit_surface_treat_in_json)
+
+        self.assertEqual(by_dno["VP-03"].part_type, "pulley")
+        self.assertEqual(by_dno["VP-03"].category, "铸铁件")
+        self.assertEqual(by_dno["VP-03"].geometry_dims["groove_count"], 2.0)
+        self.assertEqual(by_dno["VP-03"].geometry_dims["rim_width"], 44.0)
+        self.assertEqual(by_dno["VP-03"].geometry_dims["bore_d"], 28.0)
+
+        self.assertEqual(by_dno["BF-04"].part_type, "shaft_revolve")
+        self.assertEqual(by_dno["BF-04"].part_subtype, "bushing_ring")
+        self.assertEqual(by_dno["WS-05"].part_type, "shaft_revolve")
+        self.assertEqual(by_dno["WS-05"].part_subtype, "washer_disc")
+
+        self.assertEqual(by_dno["TB-06"].part_type, "tube")
+        self.assertEqual(by_dno["TB-06"].category, "型材件")
+        self.assertEqual(by_dno["TB-06"].geometry_dims["wall_thickness_mm"], 5.0)
+
+        self.assertEqual(by_dno["CS-07"].part_type, "housing")
+        self.assertEqual(by_dno["CS-07"].heat_treatment, "T265")
+        self.assertIn("加强筋", by_dno["CS-07"].features_summary)
+
+        rates = ShopRatesConfig.workshop_standard_rates()
+        res = analyze_project(parts, [], rates, project_name="Stage3桥接测试")
+        self.assertEqual(res.total_part_types, 7)
+        self.assertGreater(res.self_made_cost, 0.0)
+        self.assertGreater(res.grand_total_quote, res.self_made_cost)
+        self.assertGreater(res.total_hours, 0.0)
+        for p in res.parts:
+            self.assertGreater(len(p.process_steps), 0, f"Empty route for {p.drawing_no}")
+            self.assertGreater(p.batch_cost, 0.0, f"Zero cost for {p.drawing_no}")
+            self.assertGreater(p.blank_weight_kg, 0.0, f"Zero blank weight for {p.drawing_no}")
+        sh_res = next(p for p in res.parts if p.drawing_no == "SH-02")
+        self.assertTrue(any(s.step_type == "subcontract_ht" for s in sh_res.process_steps))
+        self.assertTrue(any(s.step_type == "subcontract_sf" for s in sh_res.process_steps))
+
+    def test_resolve_quote_workspace_dir_package_vs_folder(self):
+        from bp2sw.quote_bridge import resolve_quote_workspace_dir
+
+        pkg_dir = resolve_quote_workspace_dir(
+            active_package_root=Path("C:/Projects/LineA.bp2sw"),
+            output_dir="C:/Output/Fallback",
+        )
+        self.assertEqual(pkg_dir, Path("C:/Projects/LineA.bp2sw/04_工艺与报价_Cost"))
+
+        folder_dir = resolve_quote_workspace_dir(
+            active_package_root=None,
+            output_dir="C:/Output/Fallback",
+        )
+        self.assertEqual(folder_dir, Path("C:/Output/Fallback/04_工艺与报价_Cost"))
+
+        blank_pkg_dir = resolve_quote_workspace_dir(
+            active_package_root="   ",
+            output_dir="C:/Output/Fallback",
+        )
+        self.assertEqual(blank_pkg_dir, Path("C:/Output/Fallback/04_工艺与报价_Cost"))
+
+    def test_headless_qt_free_imports_quote_bridge_and_mfg_quote(self):
+        import subprocess
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        probe = (
+            "import sys; "
+            "import bp2sw.quote_bridge; "
+            "import mfg_quote.engine, mfg_quote.models, mfg_quote.ingestor, "
+            "mfg_quote.exporters, mfg_quote.database, mfg_quote.scheduler; "
+            "assert 'PySide6' not in sys.modules, 'PySide6 imported!'; "
+            "assert 'shiboken6' not in sys.modules, 'shiboken6 imported!'; "
+            "print('HEADLESS_STAGE3_OK')"
+        )
+        cp = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(cp.returncode, 0, msg=f"stderr={cp.stderr}\nstdout={cp.stdout}")
+        self.assertIn("HEADLESS_STAGE3_OK", cp.stdout)
+
+    def test_ensure_writable_config_dir_frozen_seeding_preserves_user_edits(self):
+        import mfg_quote
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            res_root = root / "meipass"
+            bundled_cfg = res_root / "config"
+            bundled_cfg.mkdir(parents=True)
+            cfg_names = (
+                "equipment_catalog.json",
+                "material_catalog.json",
+                "operation_presets.json",
+                "shop_rates.json",
+                "treatment_catalog.json",
+            )
+            for name in cfg_names:
+                (bundled_cfg / name).write_text(f'{{"bundled": "{name}"}}', encoding="utf-8")
+
+            target_dir = root / "writable_cfg"
+            target_dir.mkdir(parents=True)
+            custom_content = '{"custom_user_rate": 999}'
+            (target_dir / "shop_rates.json").write_text(custom_content, encoding="utf-8")
+
+            returned = mfg_quote.ensure_writable_config_dir(
+                target_dir,
+                resource_root=res_root,
+                is_frozen=True,
+            )
+            self.assertEqual(returned, target_dir)
+            for name in cfg_names:
+                self.assertTrue((target_dir / name).is_file(), f"Missing seeded config: {name}")
+            # Existing customized file must NEVER be overwritten
+            self.assertEqual((target_dir / "shop_rates.json").read_text(encoding="utf-8"), custom_content)
+            # Missing files must be seeded from bundled defaults
+            self.assertEqual(
+                (target_dir / "equipment_catalog.json").read_text(encoding="utf-8"),
+                '{"bundled": "equipment_catalog.json"}',
+            )
+
+
+class TestV130Stage3EmbeddedQuoteWorkbench(unittest.TestCase):
+    """Stage 3 GUI integration tests: zero-emoji audit, lazy Tab 1, live sync, persistence, themes, shutdown."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    @staticmethod
+    def _make_fake_sw_cls():
+        from PySide6.QtCore import QObject, Signal
+
+        class _FakeSW(QObject):
+            sw_connection_changed = Signal(bool, str)
+            sw_pool_status_changed = Signal(int, int, bool)
+            task_started = Signal(str, str)
+            task_log = Signal(str, str)
+            task_usage = Signal(str, object)
+            task_finished = Signal(str, object)
+            task_skipped = Signal(str, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, cfg, parent=None):
+                super().__init__(parent)
+                self.cfg = cfg
+
+            def start(self):
+                pass
+
+            def update_config(self, cfg):
+                self.cfg = cfg
+
+            def enqueue_check_connection(self):
+                pass
+
+            def shutdown(self, timeout_ms=4000):
+                return True
+
+            def isRunning(self):
+                return False
+
+            def has_active_or_queued_tasks(self):
+                return False
+
+            def cancel_pending(self):
+                return 0
+
+        return _FakeSW
+
+    def test_zero_emoji_audit_mfg_quote_gui_source_and_embedded_widgets(self):
+        import re
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import QAbstractButton, QLabel, QTableWidget, QTabWidget
+        from mfg_quote.gui.main_window import MainWindow as QuoteMainWindow
+
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+
+        gui_root = Path(__file__).resolve().parent.parent / "mfg_quote" / "gui"
+        for py_file in sorted(gui_root.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8")
+            m = emoji_re.search(text)
+            if m is not None:
+                self.fail(f"Emoji {m.group(0)!r} found in {py_file}")
+
+        with tempfile.TemporaryDirectory() as td:
+            wb = QuoteMainWindow(config_dir=Path(td), auto_load_default=False, embedded=True)
+            try:
+                self.app.processEvents()
+                for lbl in wb.findChildren(QLabel):
+                    self.assertIsNone(emoji_re.search(lbl.text()), f"Emoji in label: {lbl.text()!r}")
+                    self.assertIsNone(emoji_re.search(lbl.toolTip()), f"Emoji in label tooltip: {lbl.toolTip()!r}")
+                for btn in wb.findChildren(QAbstractButton):
+                    self.assertIsNone(emoji_re.search(btn.text()), f"Emoji in button: {btn.text()!r}")
+                    self.assertIsNone(emoji_re.search(btn.toolTip()), f"Emoji in button tooltip: {btn.toolTip()!r}")
+                for tw in wb.findChildren(QTabWidget):
+                    for i in range(tw.count()):
+                        self.assertIsNone(emoji_re.search(tw.tabText(i)), f"Emoji in tab: {tw.tabText(i)!r}")
+                for tbl in wb.findChildren(QTableWidget):
+                    for c in range(tbl.columnCount()):
+                        hi = tbl.horizontalHeaderItem(c)
+                        if hi is not None:
+                            self.assertIsNone(emoji_re.search(hi.text()), f"Emoji in header: {hi.text()!r}")
+                for act in wb.findChildren(QAction):
+                    self.assertIsNone(emoji_re.search(act.text()), f"Emoji in action: {act.text()!r}")
+            finally:
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                _drain_qt_deletes(self.app)
+
+    def test_mainwindow_dual_workspace_lazy_sync_persistence_themes_and_shutdown(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QAction
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.config import AppConfig
+        from bp2sw.gui.styles import THEME_ORDER, get_theme_qss
+        from bp2sw.project_store import EquipmentProjectPackage
+        from bp2sw.schemas import (
+            BlueprintSpec,
+            PlateSpec,
+            ShaftOrBoltSpec,
+            ShaftStepSpec,
+            TaskRecord,
+            VPulleySpec,
+        )
+        import mfg_quote
+        from mfg_quote.models import PartReviewOverride
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "bp2sw_cfg.json"
+            quote_cfg_dir = root / "quote_config"
+            quote_cfg_dir.mkdir()
+            pkg_root = root / "DemoMachine.bp2sw"
+            pkg = EquipmentProjectPackage(pkg_root, create_if_missing=True, decorate=False)
+            pkg.close()
+
+            spec_plate = BlueprintSpec(
+                drawing_number="DM-01",
+                part_name="基座底板",
+                material="Q235-A",
+                blueprint_weight_kg=3.2,
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=300.0, width_mm=180.0, thickness_mm=12.0),
+            )
+            spec_pulley = BlueprintSpec(
+                drawing_number="DM-02",
+                part_name="传动带轮",
+                material="HT250",
+                blueprint_weight_kg=2.6,
+                category="v_pulley",
+                v_pulley=VPulleySpec(
+                    total_width_mm=48.0,
+                    rim_width_mm=38.0,
+                    outer_diameter_mm=140.0,
+                    pitch_diameter_mm=130.0,
+                    root_diameter_mm=108.0,
+                    hub_diameter_mm=56.0,
+                    bore_diameter_mm=24.0,
+                    groove_count=2,
+                    keyway_width_mm=8.0,
+                    keyway_total_height_mm=27.3,
+                ),
+            )
+            spec_shaft = BlueprintSpec(
+                drawing_number="DM-03",
+                part_name="从动轴",
+                material="45",
+                blueprint_weight_kg=1.4,
+                heat_treatment="调质 T235，发蓝",
+                category="shaft_or_bolt",
+                shaft_or_bolt=ShaftOrBoltSpec(
+                    total_length_mm=160.0,
+                    steps=[ShaftStepSpec(length_mm=160.0, diameter_mm=28.0)],
+                ),
+            )
+
+            def _make_sample_tasks() -> List[TaskRecord]:
+                return [
+                    TaskRecord(
+                        task_id="t_p1",
+                        drawing_number="DM-01",
+                        part_name="基座底板",
+                        material="Q235-A",
+                        bom_qty="2",
+                        calculated_mass_kg=3.25,
+                        image_path="",
+                        spec_json=spec_plate.model_dump_json(),
+                        analyze_status="完成",
+                    ),
+                    TaskRecord(
+                        task_id="t_p2",
+                        drawing_number="DM-02",
+                        part_name="传动带轮",
+                        material="HT250",
+                        bom_qty="1",
+                        bom_weight_kg=2.6,
+                        image_path="",
+                        spec_json=spec_pulley.model_dump_json(),
+                        analyze_status="完成",
+                    ),
+                    TaskRecord(
+                        task_id="t_p3",
+                        drawing_number="DM-03",
+                        part_name="从动轴",
+                        material="45",
+                        bom_qty="2",
+                        image_path="",
+                        spec_json=spec_shaft.model_dump_json(),
+                        analyze_status="完成",
+                    ),
+                    TaskRecord(
+                        task_id="t_skip",
+                        drawing_number="ASM-99",
+                        part_name="总装图",
+                        image_path="",
+                        manual_non_part=True,
+                    ),
+                ]
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mfg_quote, "CONFIG_DIR", quote_cfg_dir), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                AppConfig(
+                    output_dir=str(pkg_root),
+                    active_package_path=str(pkg_root),
+                    auto_check_updates=False,
+                ).save()
+
+                # --- Session 1: Lazy init -> Tab switch -> Sync -> Edit review -> Save -> Themes -> Shutdown ---
+                win1 = mw_mod.MainWindow()
+                try:
+                    self.app.processEvents()
+
+                    # 1. Lazy instantiation & top-level tabs / menu invariants
+                    self.assertIsNone(win1.quote_workbench)
+                    self.assertEqual(win1.workspace_tabs.count(), 2)
+                    self.assertEqual(win1.workspace_tabs.tabText(0), "1. 蓝图识图与 SW 生成")
+                    self.assertEqual(win1.workspace_tabs.tabText(1), "2. 制造工艺与成本报价")
+                    self.assertEqual(
+                        [a.text() for a in win1.menuBar().actions()],
+                        ["文件(&F)", "任务(&T)", "视图(&V)", "工具(&L)", "帮助(&H)"],
+                    )
+                    tools_act = next(a for a in win1.menuBar().actions() if a.text() == "工具(&L)")
+                    tools_texts = [a.text() for a in tools_act.menu().actions()]
+                    self.assertIn("切换到蓝图转 SW 工作台", tools_texts)
+                    self.assertIn("切换到制造工艺与成本报价", tools_texts)
+                    self.assertEqual(win1.act_switch_sw_tab.shortcut().toString(), "Ctrl+1")
+                    self.assertEqual(win1.act_switch_quote_tab.shortcut().toString(), "Ctrl+2")
+
+                    # Load 3 part tasks + 1 non-part task
+                    win1.tasks = _make_sample_tasks()
+                    win1.task_map = {t.task_id: t for t in win1.tasks}
+                    win1._rebuild_table(refresh_fs=False)
+                    self.assertIn("(3)", win1.btn_sync_to_quote.text())
+                    self.assertIn("DemoMachine.bp2sw", win1.lbl_quote_sync_status.text())
+
+                    # 2. Switch to Tab 1 via Ctrl+2 action -> lazy creation (process-only default, auto-sync OFF)
+                    self.assertFalse(win1.chk_auto_sync_quote.isChecked())
+                    win1.chk_auto_sync_quote.setChecked(True)
+                    win1.act_switch_quote_tab.trigger()
+                    self.app.processEvents()
+                    self.assertEqual(win1.workspace_tabs.currentIndex(), 1)
+                    wb1 = win1.quote_workbench
+                    self.assertIsNotNone(wb1)
+                    assert wb1 is not None
+                    self.assertFalse(wb1.menuBar().isVisible())
+                    self.assertTrue(wb1._embedded)
+                    self.assertTrue(wb1._external_mode)
+
+                    # Verify embedded shortcut isolation (no global collisions with bp2sw)
+                    colliding = {"ctrl+q", "ctrl+,", "ctrl+o", "ctrl+e", "ctrl+n", "ctrl+b"}
+                    for act in wb1.findChildren(QAction):
+                        seq = act.shortcut().toString().strip().lower()
+                        self.assertNotIn(seq, colliding)
+                        if seq:
+                            self.assertEqual(
+                                act.shortcutContext(),
+                                Qt.ShortcutContext.WidgetWithChildrenShortcut,
+                            )
+                    for attr_name in (
+                        "act_load_z25",
+                        "act_open_bom",
+                        "act_project_library",
+                        "act_save_reviews",
+                        "act_exp_master",
+                        "act_exit",
+                        "act_review_confirm_next",
+                        "act_preset_center",
+                        "act_recalc",
+                    ):
+                        act_obj = getattr(wb1, attr_name)
+                        self.assertEqual(
+                            act_obj.shortcutContext(),
+                            Qt.ShortcutContext.WidgetWithChildrenShortcut,
+                        )
+                        self.assertNotIn(
+                            act_obj.shortcut().toString().strip().lower(),
+                            colliding,
+                        )
+
+                    # Verify synced analysis result (3 part tasks, non-part skipped, cost > 0, steps populated)
+                    self.assertIsNone(wb1.blueprints_dir)
+                    self.assertIsNotNone(wb1.result)
+                    assert wb1.result is not None
+                    self.assertEqual(wb1.result.total_part_types, 3)
+                    self.assertGreater(wb1.result.grand_total_quote, 0.0)
+                    self.assertGreater(wb1.result.self_made_cost, 0.0)
+                    for part in wb1.result.parts:
+                        self.assertGreater(len(part.process_steps), 0)
+                    self.assertEqual(wb1.export_dir.resolve(), (pkg_root / "04_工艺与报价_Cost").resolve())
+
+                    # 3. Switch back to Tab 0 via Ctrl+1 action
+                    win1.act_switch_sw_tab.trigger()
+                    self.app.processEvents()
+                    self.assertEqual(win1.workspace_tabs.currentIndex(), 0)
+
+                    # 4. Theme propagation across all 4 themes without clobbering host QApplication stylesheet
+                    for tid in THEME_ORDER:
+                        win1._apply_theme(tid, save=False)
+                        self.app.processEvents()
+                        self.assertEqual(self.app.styleSheet(), get_theme_qss(tid))
+                        self.assertEqual(wb1._theme_palette.id, tid)
+                        self.assertTrue(bool(wb1.styleSheet()))
+
+                    # 5. Apply a review override and save -> persisted under 04_工艺与报价_Cost without Z25 leak
+                    ov = PartReviewOverride(
+                        review_status="已复审",
+                        reviewer_note="工艺已由总工核定",
+                        blank_weight_override_kg=5.5,
+                    )
+                    wb1._on_part_override_updated("DM-01", ov)
+                    wb1.save_all_reviews_and_rates()
+                    self.assertTrue((pkg_root / "04_工艺与报价_Cost" / "part_reviews.json").is_file())
+                    self.assertEqual(wb1.result.reviewed_part_count, 1)
+                    self.assertIsNone(wb1.blueprints_dir)
+                    manifest_path = pkg_root / "04_工艺与报价_Cost" / "_工艺文档" / "project_manifest.json"
+                    self.assertTrue(manifest_path.is_file())
+                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    self.assertEqual(manifest_data.get("blueprints_dir"), "")
+                    proj_rec = wb1.db.get_project_by_key(wb1.project_key)
+                    self.assertIsNotNone(proj_rec)
+                    assert proj_rec is not None
+                    self.assertEqual(proj_rec.blueprints_dir, "")
+
+                    # Verify clean closeEvent calls shutdown_workers()
+                    with patch.object(wb1, "shutdown_workers", wraps=wb1.shutdown_workers) as spy_shut:
+                        win1.bridge_timer.stop()
+                        win1.activity_timer.stop()
+                        win1.close()
+                        spy_shut.assert_called_once()
+                    # Idempotent repeat call must not raise
+                    wb1.shutdown_workers()
+                finally:
+                    win1.bridge_timer.stop()
+                    win1.activity_timer.stop()
+                    if not win1._closing:
+                        win1.close()
+                    win1.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                # --- Session 2: New MainWindow reloads same .bp2sw package & preserves saved review overrides ---
+                win2 = mw_mod.MainWindow()
+                try:
+                    self.app.processEvents()
+                    win2.tasks = _make_sample_tasks()
+                    win2.task_map = {t.task_id: t for t in win2.tasks}
+                    win2._rebuild_table(refresh_fs=False)
+
+                    res2 = win2.sync_tasks_to_quote_workspace()
+                    self.assertIsNotNone(res2)
+                    assert res2 is not None
+                    dm01 = next(p for p in res2.parts if p.drawing_no == "DM-01")
+                    self.assertEqual(dm01.review_status, "已复审")
+                    self.assertEqual(dm01.reviewer_note, "工艺已由总工核定")
+                    self.assertTrue(dm01.blank_weight_overridden)
+                    self.assertAlmostEqual(dm01.blank_weight_kg, 5.5, places=3)
+
+                    # Re-syncing empty tasks handles empty state gracefully without crashing
+                    win2.tasks = []
+                    win2.task_map = {}
+                    res_empty = win2.sync_tasks_to_quote_workspace()
+                    self.assertIsNotNone(res_empty)
+                    assert res_empty is not None
+                    self.assertEqual(res_empty.total_part_types, 0)
+                finally:
+                    win2.bridge_timer.stop()
+                    win2.activity_timer.stop()
+                    win2.close()
+                    win2.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_rework_r1_duplicate_dno_cross_project_dirty_save_reset_no_resurrect_and_no_z25_leak(self):
+        import sqlite3
+        from bp2sw.quote_bridge import task_records_to_part_items
+        from bp2sw.schemas import BlueprintSpec, PlateSpec, TaskRecord
+        from mfg_quote.gui.main_window import MainWindow as QuoteMainWindow
+        from mfg_quote.models import PartReviewOverride
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "quote_cfg"
+            cfg_dir.mkdir()
+            exp_a = root / "PkgA.bp2sw" / "04_工艺与报价_Cost"
+            exp_b = root / "PkgB.bp2sw" / "04_工艺与报价_Cost"
+
+            spec_a = BlueprintSpec(
+                drawing_number="DUP-01",
+                part_name="底座A",
+                material="Q235-A",
+                blueprint_weight_kg=2.0,
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=200.0, width_mm=100.0, thickness_mm=12.0),
+            )
+            spec_b = BlueprintSpec(
+                drawing_number="DUP-01",
+                part_name="盖板B",
+                material="45",
+                blueprint_weight_kg=1.5,
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=150.0, width_mm=90.0, thickness_mm=10.0),
+            )
+            dup_tasks = [
+                TaskRecord(
+                    task_id="dup1",
+                    drawing_number="DUP-01",
+                    part_name="底座A",
+                    material="Q235-A",
+                    calculated_mass_kg=2.1,
+                    image_path="",
+                    spec_json=spec_a.model_dump_json(),
+                ),
+                TaskRecord(
+                    task_id="dup2",
+                    drawing_number="DUP-01",
+                    part_name="盖板B",
+                    material="45",
+                    calculated_mass_kg=1.6,
+                    image_path="",
+                    spec_json=spec_b.model_dump_json(),
+                ),
+            ]
+            parts_a = task_records_to_part_items(dup_tasks)
+            self.assertEqual([p.drawing_no for p in parts_a], ["DUP-01", "DUP-01#2"])
+            self.assertNotEqual(parts_a[0].safe_id, parts_a[1].safe_id)
+            self.assertIn("原图号重复已区分: DUP-01", parts_a[1].verification_notes)
+
+            parts_b = task_records_to_part_items(
+                [
+                    TaskRecord(
+                        task_id="pb1",
+                        drawing_number="B-100",
+                        part_name="侧板",
+                        material="Q235-A",
+                        calculated_mass_kg=3.0,
+                        image_path="",
+                        spec_json=spec_a.model_dump_json(),
+                    )
+                ]
+            )
+
+            wb = QuoteMainWindow(config_dir=cfg_dir, auto_load_default=False, embedded=True)
+            try:
+                # 1. Embedded startup has zero hardcoded Z25-20 paths/defaults
+                self.assertIsNone(wb.blueprints_dir)
+                self.assertEqual(wb.project_name, "")
+                self.assertNotIn("Z25-20", str(wb.export_dir))
+
+                # 2. Duplicate drawing_no -> 2 distinct table rows + 2 SQLite rows + isolated overrides
+                wb.load_external_parts(parts_a, project_name="PkgA", export_dir=exp_a)
+                self.app.processEvents()
+                p_row0 = wb._part_for_table_row(0)
+                p_row1 = wb._part_for_table_row(1)
+                self.assertIsNotNone(p_row0)
+                self.assertIsNotNone(p_row1)
+                assert p_row0 is not None and p_row1 is not None
+                self.assertNotEqual(p_row0.drawing_no, p_row1.drawing_no)
+                self.assertEqual({p_row0.name, p_row1.name}, {"底座A", "盖板B"})
+
+                conn = sqlite3.connect(str(wb.db.db_path))
+                try:
+                    db_rows = conn.execute(
+                        "SELECT drawing_no, part_name FROM part_process_records ORDER BY drawing_no"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                self.assertEqual(len(db_rows), 2)
+                self.assertEqual(db_rows, [("DUP-01", "底座A"), ("DUP-01#2", "盖板B")])
+
+                # Editing DUP-01 must NOT corrupt DUP-01#2
+                wb._on_part_override_updated(
+                    "DUP-01",
+                    PartReviewOverride(review_status="已复审", reviewer_note="仅修改底座A"),
+                )
+                assert wb.result is not None
+                res_by_dno = {p.drawing_no: p for p in wb.result.parts}
+                self.assertEqual(res_by_dno["DUP-01"].review_status, "已复审")
+                self.assertEqual(res_by_dno["DUP-01#2"].review_status, "待复审")
+
+                # 3. Cross-project unsaved review persistence (including unflushed review_panel edit)
+                wb.select_part_by_drawing_no("DUP-01")
+                wb.review_panel.note_edit.setText("未保存的重要修改")
+                # Switch directly to PkgB WITHOUT clicking Save
+                wb.load_external_parts(parts_b, project_name="PkgB", export_dir=exp_b)
+                self.app.processEvents()
+                assert wb.result is not None
+                self.assertEqual(wb.result.parts[0].drawing_no, "B-100")
+                self.assertEqual(wb.result.parts[0].review_status, "待复审")
+
+                # Switch back to PkgA -> unsaved edit MUST survive intact!
+                res_a_back = wb.load_external_parts(parts_a, project_name="PkgA", export_dir=exp_a)
+                back_dup01 = next(p for p in res_a_back.parts if p.drawing_no == "DUP-01")
+                self.assertEqual(back_dup01.review_status, "已复审")
+                self.assertEqual(back_dup01.reviewer_note, "未保存的重要修改")
+
+                # 4. Save, then RESET override -> must NOT resurrect on same-project re-sync OR shutdown+reload
+                wb.save_all_reviews_and_rates()
+                manifest_a = json.loads(
+                    (exp_a / "_工艺文档" / "project_manifest.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest_a.get("blueprints_dir"), "")
+                proj_a_rec = wb.db.get_project_by_key(wb.project_key)
+                self.assertIsNotNone(proj_a_rec)
+                assert proj_a_rec is not None
+                self.assertEqual(proj_a_rec.blueprints_dir, "")
+
+                wb._on_part_override_reset("DUP-01")
+                assert wb.result is not None
+                self.assertEqual(
+                    next(p for p in wb.result.parts if p.drawing_no == "DUP-01").review_status,
+                    "待复审",
+                )
+
+                # Same-project re-sync must keep reset state (no resurrection)
+                res_after_resync = wb.load_external_parts(parts_a, project_name="PkgA", export_dir=exp_a)
+                d01_resync = next(p for p in res_after_resync.parts if p.drawing_no == "DUP-01")
+                self.assertEqual(d01_resync.review_status, "待复审")
+                self.assertEqual(d01_resync.reviewer_note, "")
+            finally:
+                # Close via shutdown_workers without clicking Save -> reset MUST persist cleanly
+                wb.shutdown_workers()
+                wb.close()
+                wb.deleteLater()
+                _drain_qt_deletes(self.app)
+
+            # Fresh QuoteMainWindow session reloading PkgA must NOT resurrect the reset review
+            wb2 = QuoteMainWindow(config_dir=cfg_dir, auto_load_default=False, embedded=True)
+            try:
+                res_reloaded = wb2.load_external_parts(parts_a, project_name="PkgA", export_dir=exp_a)
+                d01_reloaded = next(p for p in res_reloaded.parts if p.drawing_no == "DUP-01")
+                self.assertEqual(d01_reloaded.review_status, "待复审")
+                self.assertEqual(d01_reloaded.reviewer_note, "")
+            finally:
+                wb2.shutdown_workers()
+                wb2.close()
+                wb2.deleteLater()
+                _drain_qt_deletes(self.app)
+
+
+class TestV130Stage4AutoUpdaterAndReleasePrep(unittest.TestCase):
+    """Stage 4 tests: SemVer prereleases, proxy hardening, real HTTP+PS1 E2E updater, GUI & headless."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    def test_semver_prerelease_ordering_and_parse_compat(self):
+        from bp2sw.version import (
+            APP_VERSION,
+            GITHUB_RELEASES_API,
+            compare_versions,
+            is_newer_version,
+            is_prerelease_version,
+            parse_version,
+        )
+
+        self.assertEqual(APP_VERSION, "1.3.3-rc.4")
+        self.assertTrue(GITHUB_RELEASES_API.endswith("/releases?per_page=15"))
+
+        # Backward-compatible parse_version ignoring +build and -prerelease
+        self.assertEqual(parse_version("v1.0.0"), (1, 0, 0))
+        self.assertEqual(parse_version("1.2"), (1, 2, 0))
+        self.assertEqual(parse_version("1.3.0-rc.1"), (1, 3, 0))
+        self.assertEqual(parse_version("1.3.0+build.42"), (1, 3, 0))
+        self.assertEqual(parse_version("v1.3.0-rc.1+build.9"), (1, 3, 0))
+        self.assertEqual(parse_version("1.2.3.4-beta.1"), (1, 2, 3, 4))
+        self.assertEqual(parse_version(""), (0, 0, 0))
+
+        # is_prerelease_version
+        for ver in ("1.3.0-rc.1", "v1.3.0-beta.2", "1.3.0-alpha.1+build.7", "1.3.0-0"):
+            self.assertTrue(is_prerelease_version(ver), f"Expected prerelease for {ver!r}")
+        for ver in ("1.3.0", "v1.3.0", "1.3.0+build.1", "1.3.0+build-1", "1.3.0-", ""):
+            self.assertFalse(is_prerelease_version(ver), f"Expected non-prerelease for {ver!r}")
+
+        # Full SemVer 2.0 strict ascending chain
+        chain = [
+            "1.2.0",
+            "1.3.0-1",
+            "1.3.0-alpha",
+            "1.3.0-alpha.1",
+            "1.3.0-beta.1",
+            "1.3.0-rc.1",
+            "1.3.0-rc.1.1",
+            "1.3.0-rc.2",
+            "1.3.0-rc.10",
+            "1.3.0",
+        ]
+        for i in range(len(chain)):
+            self.assertFalse(is_newer_version(chain[i], chain[i]))
+            self.assertEqual(compare_versions(chain[i], chain[i]), 0)
+            for j in range(i + 1, len(chain)):
+                self.assertTrue(
+                    is_newer_version(chain[j], chain[i]),
+                    f"Expected {chain[j]} > {chain[i]}",
+                )
+                self.assertFalse(
+                    is_newer_version(chain[i], chain[j]),
+                    f"Expected {chain[i]} < {chain[j]}",
+                )
+
+        # Case-insensitive prerelease identifiers and build metadata ignored
+        self.assertFalse(is_newer_version("1.3.0-RC.1", "1.3.0-rc.1"))
+        self.assertTrue(is_newer_version("1.3.0-RC.2", "1.3.0-rc.1"))
+        self.assertFalse(is_newer_version("1.3.0+build.2", "1.3.0+build.1"))
+
+    def test_check_for_updates_channels_drafts_and_labels(self):
+        from bp2sw.updater import check_for_updates
+        from bp2sw.version import GITHUB_LATEST_RELEASE_API, GITHUB_RELEASES_API
+
+        releases_payload = [
+            {
+                "tag_name": "v1.4.0",
+                "name": "Draft v1.4.0",
+                "draft": True,
+                "prerelease": False,
+                "html_url": "https://ex/draft",
+                "body": "draft",
+                "published_at": "2026-12-31T00:00:00Z",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.3.0-rc.2",
+                "name": "Studio v1.3.0-rc.2",
+                "draft": False,
+                "prerelease": True,
+                "html_url": "https://ex/rc2",
+                "body": "rc2 notes",
+                "published_at": "2026-12-31T00:00:00Z",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.3.0-rc.1",
+                "name": "Studio v1.3.0-rc.1",
+                "draft": False,
+                "prerelease": True,
+                "html_url": "https://ex/rc1",
+                "body": "rc1 notes",
+                "published_at": "2026-12-30T00:00:00Z",
+                "assets": [],
+            },
+            {
+                "tag_name": "v1.2.0",
+                "name": "Studio v1.2.0",
+                "draft": False,
+                "prerelease": False,
+                "html_url": "https://ex/v120",
+                "body": "stable notes",
+                "published_at": "2026-12-28T00:00:00Z",
+                "assets": [],
+            },
+        ]
+
+        seen_urls = []
+
+        def fake_get(url, **_kw):
+            seen_urls.append(url)
+            if url == GITHUB_LATEST_RELEASE_API:
+                return json.dumps(releases_payload[-1]).encode("utf-8")
+            return json.dumps(releases_payload).encode("utf-8")
+
+        # 1) Stable 1.2.0 + include_prereleases=False -> queries /releases/latest and skips rc
+        with patch("bp2sw.updater._http_get_bytes", side_effect=fake_get):
+            has_upd, info, msg = check_for_updates("1.2.0", include_prereleases=False)
+        self.assertEqual(seen_urls[-1], GITHUB_LATEST_RELEASE_API)
+        self.assertFalse(has_upd)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.version, "1.2.0")
+
+        # 2) Stable 1.2.0 + include_prereleases=True -> queries /releases, skips draft, finds rc.2
+        with patch("bp2sw.updater._http_get_bytes", side_effect=fake_get):
+            has_upd, info, msg = check_for_updates("1.2.0", include_prereleases=True)
+        self.assertEqual(seen_urls[-1], GITHUB_RELEASES_API)
+        self.assertTrue(has_upd)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.version, "1.3.0-rc.2")
+        self.assertTrue(info.is_prerelease)
+        self.assertIn("发现预发布测试版 v1.3.0-rc.2", msg)
+
+        # 3) Running 1.3.0-rc.1 with include_prereleases=False STILL checks prereleases -> finds rc.2
+        with patch("bp2sw.updater._http_get_bytes", side_effect=fake_get):
+            has_upd, info, msg = check_for_updates("1.3.0-rc.1", include_prereleases=False)
+        self.assertEqual(seen_urls[-1], GITHUB_RELEASES_API)
+        self.assertTrue(has_upd)
+        self.assertEqual(info.version, "1.3.0-rc.2")
+        self.assertTrue(info.is_prerelease)
+        self.assertIn("发现预发布测试版 v1.3.0-rc.2", msg)
+
+        # 4) Running 1.3.0-rc.1 when final 1.3.0 exists -> discovers final 1.3.0 with stable label
+        with_final = [
+            {
+                "tag_name": "v1.3.0",
+                "name": "Studio v1.3.0",
+                "draft": False,
+                "prerelease": False,
+                "html_url": "https://ex/v130",
+                "body": "final notes",
+                "published_at": "2026-12-31T12:00:00Z",
+                "assets": [],
+            }
+        ] + releases_payload
+        with patch(
+            "bp2sw.updater._http_get_bytes",
+            return_value=json.dumps(with_final).encode("utf-8"),
+        ):
+            has_upd, info, msg = check_for_updates("1.3.0-rc.1", include_prereleases=None)
+        self.assertTrue(has_upd)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.version, "1.3.0")
+        self.assertFalse(info.is_prerelease)
+        self.assertIn("发现新版本 v1.3.0", msg)
+        self.assertNotIn("预发布测试版", msg)
+
+        # 5) Stable channel defensively filters prereleases if api_url_override returns a list
+        with patch(
+            "bp2sw.updater._http_get_bytes",
+            return_value=json.dumps(releases_payload).encode("utf-8"),
+        ):
+            has_upd, info, msg = check_for_updates(
+                "1.2.0",
+                include_prereleases=False,
+                api_url_override="https://example.test/releases",
+            )
+        self.assertFalse(has_upd)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.version, "1.2.0")
+
+    def test_proxy_resolution_loopback_fallback_and_credential_redaction(self):
+        import urllib.request
+        import bp2sw.updater as upd_mod
+
+        # Explicit loopback socks5 -> includes loopback http fallback
+        self.assertEqual(
+            upd_mod._resolve_proxy_candidates("socks5://127.0.0.1:7897"),
+            ["socks5://127.0.0.1:7897", "http://127.0.0.1:7897"],
+        )
+        self.assertEqual(
+            upd_mod._resolve_proxy_candidates("socks5h://localhost:10808"),
+            ["socks5h://localhost:10808", "http://localhost:10808"],
+        )
+        # Scheme-less host:port normalized to http://
+        self.assertEqual(
+            upd_mod._resolve_proxy_candidates("127.0.0.1:7897"),
+            ["http://127.0.0.1:7897"],
+        )
+        # Non-loopback socks5 does NOT synthesize loopback http fallback
+        self.assertEqual(
+            upd_mod._resolve_proxy_candidates("socks5://user:secretpass@proxy.example.com:1080"),
+            ["socks5://user:secretpass@proxy.example.com:1080"],
+        )
+
+        # Env & registry fallback when getproxies() short-circuits with non-HTTP key
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("urllib.request.getproxies", return_value={"no": "localhost"}), \
+             patch(
+                 "urllib.request.getproxies_registry",
+                 return_value={"https": "127.0.0.1:7897"},
+                 create=True,
+             ):
+            self.assertEqual(upd_mod._resolve_proxy_candidates(""), ["http://127.0.0.1:7897"])
+
+        # Pure urllib fallback must NEVER pass socks5:// into ProxyHandler and must succeed via http:// loopback
+        seen_proxy_dicts = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"ok":true}'
+
+        class _FakeOpener:
+            def open(self, _req, timeout=15.0):
+                return _FakeResp()
+
+        orig_proxy_handler = urllib.request.ProxyHandler
+
+        def fake_proxy_handler(proxies):
+            seen_proxy_dicts.append(dict(proxies))
+            for v in proxies.values():
+                self.assertFalse(str(v).lower().startswith(("socks5://", "socks5h://")))
+            return orig_proxy_handler(proxies)
+
+        with patch.object(upd_mod, "httpx", None), \
+             patch("urllib.request.ProxyHandler", side_effect=fake_proxy_handler), \
+             patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            body = upd_mod._http_get_bytes(
+                "https://api.github.com/repos/goldf2/blueprint-to-solidworks-gui/releases",
+                http_proxy="socks5://127.0.0.1:7897",
+            )
+        self.assertEqual(body, b'{"ok":true}')
+        self.assertEqual(
+            seen_proxy_dicts,
+            [{"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"}],
+        )
+
+        # Non-loopback socks5 with missing socksio must raise clear Chinese error & redact user:secretpass@
+        secret_proxy = "socks5://user:secretpass@proxy.example.com:1080"
+        has_upd, info, msg = upd_mod.check_for_updates(
+            "1.3.0-rc.1",
+            timeout_s=3.0,
+            http_proxy=secret_proxy,
+        )
+        self.assertFalse(has_upd)
+        self.assertIsNone(info)
+        self.assertIn("SOCKS5", msg)
+        self.assertIn("proxy.example.com:1080", msg)
+        self.assertNotIn("user:secretpass@", msg)
+        self.assertNotIn("secretpass", msg)
+
+        # Same redaction guarantee when httpx is unavailable (urllib fallback)
+        with patch.object(upd_mod, "httpx", None):
+            has_upd2, info2, msg2 = upd_mod.check_for_updates(
+                "1.3.0-rc.1",
+                timeout_s=3.0,
+                http_proxy=secret_proxy,
+            )
+        self.assertFalse(has_upd2)
+        self.assertIsNone(info2)
+        self.assertIn("SOCKS5", msg2)
+        self.assertNotIn("user:secretpass@", msg2)
+        self.assertNotIn("secretpass", msg2)
+
+        # Valid HTTP 4xx from remote server must NOT retry subsequent proxy candidates
+        attempts_seen = []
+
+        def fake_once(_url, headers=None, timeout_s=15.0, proxy_url=None):
+            attempts_seen.append(proxy_url)
+            raise upd_mod._HTTPStatusException(404, "HTTP 404")
+
+        with patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://127.0.0.1:7890", "HTTP_PROXY": "http://127.0.0.1:7891"},
+            clear=True,
+        ), patch.object(upd_mod, "_http_get_bytes_once", side_effect=fake_once):
+            h404, i404, m404 = upd_mod.check_for_updates("1.2.0", include_prereleases=False)
+        self.assertFalse(h404)
+        self.assertIsNone(i404)
+        self.assertIn("尚未发布正式 Release", m404)
+        self.assertEqual(attempts_seen, ["http://127.0.0.1:7890"])
+
+        # Scheme-less, typo'd, and malformed proxy URLs with '@' in password must NEVER leak credentials
+        malformed_cases = (
+            ("user:secretpass@proxy.example.com:99999", ("user:secretpass@", "secretpass")),
+            ("socks5:user:secretpass@proxy.example.com:99999", ("user:secretpass@", "secretpass")),
+            ("http://user:p@ssword@bad]host:1080", ("user:p@ssword@", "p@ssword", "ssword")),
+        )
+        for bad_proxy, forbidden_tokens in malformed_cases:
+            redacted = upd_mod._redact_proxy_url(bad_proxy)
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, redacted, f"Token {tok!r} leaked in _redact_proxy_url({bad_proxy!r}) -> {redacted!r}")
+            hu, inf, errmsg = upd_mod.check_for_updates("1.3.0-rc.1", timeout_s=2.0, http_proxy=bad_proxy)
+            self.assertFalse(hu)
+            self.assertIsNone(inf)
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, errmsg, f"Token {tok!r} leaked in check_for_updates({bad_proxy!r}) -> {errmsg!r}")
+
+        # Pure SOCKS5-only loopback proxy replying \x05\xff must surface Chinese SOCKS5/socksio error (not 'illegal request line')
+        import socket
+        import threading
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(4)
+        srv_sock.settimeout(3.0)
+        socks_port = srv_sock.getsockname()[1]
+        stop_evt = threading.Event()
+
+        def _socks_only_stub():
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(1.0)
+                    try:
+                        conn.recv(1024)
+                    except OSError:
+                        pass
+                    conn.sendall(b"\x05\xff")
+                finally:
+                    conn.close()
+
+        stub_thread = threading.Thread(target=_socks_only_stub, daemon=True)
+        stub_thread.start()
+        try:
+            hu_s, inf_s, msg_s = upd_mod.check_for_updates(
+                "1.3.0-rc.1",
+                timeout_s=2.0,
+                http_proxy=f"socks5://127.0.0.1:{socks_port}",
+            )
+            self.assertFalse(hu_s)
+            self.assertIsNone(inf_s)
+            self.assertIn("SOCKS5", msg_s)
+            self.assertIn("socksio", msg_s)
+            self.assertNotIn("illegal request line", msg_s.lower())
+        finally:
+            stop_evt.set()
+            srv_sock.close()
+            stub_thread.join(timeout=2.0)
+
+    def test_real_local_http_server_and_powershell_apply_update_e2e(self):
+        import dataclasses
+        import hashlib
+        import http.server
+        import subprocess
+        import threading
+        import time
+        import zipfile
+        from bp2sw.updater import check_for_updates, download_and_prepare_update
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Build real valid release ZIP & zip-slip ZIP in memory
+            valid_zip_path = root / "valid_release.zip"
+            with zipfile.ZipFile(valid_zip_path, "w") as zf:
+                zf.writestr("Blueprint2SolidWorksStudio/Blueprint2SolidWorksStudio.exe", b"NEW_EXE_1_3_0")
+                zf.writestr("Blueprint2SolidWorksStudio/_internal/version_marker.txt", "1.3.0")
+            valid_zip_bytes = valid_zip_path.read_bytes()
+            valid_sha = hashlib.sha256(valid_zip_bytes).hexdigest()
+
+            evil_zip_path = root / "zipslip.zip"
+            with zipfile.ZipFile(evil_zip_path, "w") as zf:
+                zf.writestr("../../evil.txt", "pwned")
+            evil_zip_bytes = evil_zip_path.read_bytes()
+            evil_sha = hashlib.sha256(evil_zip_bytes).hexdigest()
+
+            server_ref: dict = {}
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    base_url = server_ref["base"]
+                    if self.path == "/releases":
+                        payload = [
+                            {
+                                "tag_name": "v9.9.9",
+                                "name": "Draft v9.9.9",
+                                "draft": True,
+                                "prerelease": False,
+                                "html_url": f"{base_url}/draft",
+                                "body": "draft",
+                                "published_at": "2026-12-31T00:00:00Z",
+                                "assets": [],
+                            },
+                            {
+                                "tag_name": "v1.3.0-rc.1",
+                                "name": "v1.3.0-rc.1",
+                                "draft": False,
+                                "prerelease": True,
+                                "html_url": f"{base_url}/rc1",
+                                "body": "rc1",
+                                "published_at": "2026-12-30T00:00:00Z",
+                                "assets": [],
+                            },
+                            {
+                                "tag_name": "v1.3.0",
+                                "name": "Studio v1.3.0",
+                                "draft": False,
+                                "prerelease": False,
+                                "html_url": f"{base_url}/v130",
+                                "body": "Final v1.3.0 release",
+                                "published_at": "2026-12-31T08:00:00Z",
+                                "assets": [
+                                    {
+                                        "name": "Blueprint2SolidWorksStudio-v1.3.0-win64.zip",
+                                        "browser_download_url": f"{base_url}/redirect/app.zip",
+                                        "size": len(valid_zip_bytes),
+                                    },
+                                    {
+                                        "name": "Blueprint2SolidWorksStudio-v1.3.0-win64.zip.sha256",
+                                        "browser_download_url": f"{base_url}/Blueprint2SolidWorksStudio-v1.3.0-win64.zip.sha256",
+                                        "size": 100,
+                                    },
+                                ],
+                            },
+                        ]
+                        body = json.dumps(payload).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/redirect/app.zip":
+                        self.send_response(302)
+                        self.send_header("Location", f"{base_url}/Blueprint2SolidWorksStudio-v1.3.0-win64.zip")
+                        self.end_headers()
+                    elif self.path == "/Blueprint2SolidWorksStudio-v1.3.0-win64.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(len(valid_zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(valid_zip_bytes)
+                    elif self.path == "/Blueprint2SolidWorksStudio-v1.3.0-win64.zip.sha256":
+                        body = f"{valid_sha}  Blueprint2SolidWorksStudio-v1.3.0-win64.zip\n".encode("ascii")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/bad.sha256":
+                        body = ("0" * 64 + "  Blueprint2SolidWorksStudio-v1.3.0-win64.zip\n").encode("ascii")
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/zipslip.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(evil_zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(evil_zip_bytes)
+                    elif self.path == "/zipslip.zip.sha256":
+                        body = f"{evil_sha}  zipslip.zip\n".encode("ascii")
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/status403":
+                        self.send_response(403)
+                        self.end_headers()
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            port = httpd.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            server_ref["base"] = base_url
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                # Pollute env proxy to prove loopback target bypasses system/env proxies
+                with patch.dict(
+                    os.environ,
+                    {"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"},
+                    clear=False,
+                ):
+                    has_upd, info, msg = check_for_updates(
+                        "1.3.0-rc.1",
+                        api_url_override=f"{base_url}/releases",
+                    )
+                    self.assertTrue(has_upd, msg)
+                    self.assertIsNotNone(info)
+                    assert info is not None
+                    self.assertEqual(info.version, "1.3.0")
+                    self.assertFalse(info.is_prerelease)
+                    self.assertIn("发现新版本 v1.3.0", msg)
+
+                    # HTTP 404 & 403 status handling against real server
+                    h404, i404, m404 = check_for_updates("1.3.0-rc.1", api_url_override=f"{base_url}/missing")
+                    self.assertFalse(h404)
+                    self.assertIsNone(i404)
+                    self.assertIn("尚未发布正式 Release", m404)
+
+                    h403, i403, m403 = check_for_updates("1.3.0-rc.1", api_url_override=f"{base_url}/status403")
+                    self.assertFalse(h403)
+                    self.assertIsNone(i403)
+                    self.assertIn("访问频次受限", m403)
+
+                    # Stage fake installed app directory
+                    app_dir = root / "installed_app"
+                    (app_dir / "_internal").mkdir(parents=True)
+                    (app_dir / "Blueprint2SolidWorksStudio.exe").write_bytes(b"OLD_EXE_1_2_0")
+                    (app_dir / "_internal" / "version_marker.txt").write_text("1.2.0", encoding="utf-8")
+                    (app_dir / "_internal" / "old_stale.dll").write_bytes(b"stale")
+
+                    relaunch_marker = root / "relaunched.txt"
+                    relaunch_cmd = root / "relaunch_stub.cmd"
+                    relaunch_cmd.write_text(
+                        f'@echo off\r\necho RELAUNCHED_OK>"{relaunch_marker}"\r\n',
+                        encoding="ascii",
+                    )
+
+                    stage_root = root / "stage_update"
+                    progress_events = []
+
+                    with patch("bp2sw.updater.is_frozen_app", return_value=True):
+                        mode, ps1_path = download_and_prepare_update(
+                            info,
+                            progress_cb=lambda d, t, s: progress_events.append((d, t, s)),
+                            wait_pid=0,
+                            target_app_dir=app_dir,
+                            launch_exe_override=str(relaunch_cmd),
+                            stage_root_override=stage_root,
+                        )
+
+                    self.assertEqual(mode, "frozen_ps1")
+                    self.assertTrue(any(t == len(valid_zip_bytes) and d == len(valid_zip_bytes) for d, t, _ in progress_events))
+                    ps1_txt = Path(ps1_path).read_text(encoding="utf-8-sig")
+                    self.assertNotIn("Wait-Process -Id 0", ps1_txt)
+                    self.assertIn("Start-Sleep -Milliseconds 600", ps1_txt)
+
+                    # Execute real PowerShell apply_update.ps1 with cwd outside stage_root
+                    cp = subprocess.run(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            ps1_path,
+                        ],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(cp.returncode, 0, msg=f"stdout={cp.stdout}\nstderr={cp.stderr}")
+                    self.assertEqual(
+                        (app_dir / "_internal" / "version_marker.txt").read_text(encoding="utf-8"),
+                        "1.3.0",
+                    )
+                    self.assertEqual(
+                        (app_dir / "Blueprint2SolidWorksStudio.exe").read_bytes(),
+                        b"NEW_EXE_1_3_0",
+                    )
+                    self.assertFalse((app_dir / "_internal" / "old_stale.dll").exists())
+
+                    # Wait briefly for detached Start-Process .cmd to flush relaunched.txt
+                    deadline = time.monotonic() + 8.0
+                    while not relaunch_marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertTrue(relaunch_marker.exists(), "relaunch_stub.cmd did not create relaunched.txt")
+                    self.assertIn("RELAUNCHED_OK", relaunch_marker.read_text(encoding="ascii"))
+                    self.assertFalse(stage_root.exists(), "stage_root should be cleaned up by apply_update.ps1")
+
+                    # Negative 1: SHA-256 mismatch aborts BEFORE extraction
+                    bad_sha_info = dataclasses.replace(info, sha256_url=f"{base_url}/bad.sha256")
+                    stage_bad_sha = root / "stage_bad_sha"
+                    with patch("bp2sw.updater.is_frozen_app", return_value=True):
+                        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                            download_and_prepare_update(
+                                bad_sha_info,
+                                wait_pid=0,
+                                target_app_dir=app_dir,
+                                stage_root_override=stage_bad_sha,
+                            )
+                    self.assertEqual(list((stage_bad_sha / "extracted").iterdir()), [])
+
+                    # Negative 2: Zip Slip rejected cleanly even when SHA-256 matches
+                    evil_info = dataclasses.replace(
+                        info,
+                        asset_name="zipslip.zip",
+                        asset_url=f"{base_url}/zipslip.zip",
+                        sha256_url=f"{base_url}/zipslip.zip.sha256",
+                    )
+                    stage_evil = root / "stage_evil"
+                    with patch("bp2sw.updater.is_frozen_app", return_value=True):
+                        with self.assertRaisesRegex(RuntimeError, "Zip Slip"):
+                            download_and_prepare_update(
+                                evil_info,
+                                wait_pid=0,
+                                target_app_dir=app_dir,
+                                stage_root_override=stage_evil,
+                            )
+                    self.assertFalse((root / "evil.txt").exists())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_real_powershell_apply_source_update_e2e_mfg_quote_and_config_seed(self):
+        import http.server
+        import subprocess
+        import threading
+        import time
+        import zipfile
+        from bp2sw.updater import UpdateInfo, download_and_prepare_update
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_zip_path = root / "source_release.zip"
+            with zipfile.ZipFile(src_zip_path, "w") as zf:
+                zf.writestr("repo-v1.3.0/bp2sw/version.py", 'APP_VERSION = "1.3.0"\n')
+                zf.writestr("repo-v1.3.0/mfg_quote/engine.py", "# mfg_quote 1.3.0\n")
+                zf.writestr("repo-v1.3.0/config/shop_rates.json", '{"default_rate": 100}')
+                zf.writestr("repo-v1.3.0/config/equipment_catalog.json", '{"seeded_catalog": true}')
+                zf.writestr("repo-v1.3.0/main.py", "# main 1.3.0\n")
+            src_zip_bytes = src_zip_path.read_bytes()
+
+            class _SrcHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path == "/source.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(src_zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(src_zip_bytes)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SrcHandler)
+            port = httpd.server_address[1]
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                proj_dir = root / "proj_repo"
+                (proj_dir / "bp2sw").mkdir(parents=True)
+                (proj_dir / "mfg_quote").mkdir(parents=True)
+                (proj_dir / "config").mkdir(parents=True)
+                (proj_dir / ".venv").mkdir(parents=True)
+                (proj_dir / "bp2sw" / "version.py").write_text('APP_VERSION = "1.2.0"\n', encoding="utf-8")
+                (proj_dir / "mfg_quote" / "obsolete_mod.py").write_text("# stale\n", encoding="utf-8")
+                (proj_dir / "config" / "shop_rates.json").write_text('{"user_custom_rate": 888}', encoding="utf-8")
+                (proj_dir / "config" / "mfg_quote.db").write_bytes(b"SQLITE_USER_DB")
+                (proj_dir / ".venv" / "keep.txt").write_text("KEEP_VENV", encoding="utf-8")
+
+                relaunch_marker = root / "src_relaunched.txt"
+                relaunch_cmd = root / "src_relaunch.cmd"
+                relaunch_cmd.write_text(
+                    f'@echo off\r\necho SRC_RELAUNCHED>"{relaunch_marker}"\r\n',
+                    encoding="ascii",
+                )
+                stage_root = root / "stage_src_update"
+
+                info = UpdateInfo(
+                    version="1.3.0",
+                    tag_name="v1.3.0",
+                    name="v1.3.0",
+                    html_url="https://ex/v130",
+                    release_notes="notes",
+                    published_at="2026-12-31",
+                    zipball_url=f"http://127.0.0.1:{port}/source.zip",
+                )
+                with patch("bp2sw.updater.is_frozen_app", return_value=False):
+                    mode, ps1_path = download_and_prepare_update(
+                        info,
+                        wait_pid=0,
+                        target_app_dir=proj_dir,
+                        launch_exe_override=str(relaunch_cmd),
+                        stage_root_override=stage_root,
+                    )
+                self.assertEqual(mode, "source_ps1")
+                ps1_txt = Path(ps1_path).read_text(encoding="utf-8-sig")
+                self.assertIn("'mfg_quote'", ps1_txt)
+                self.assertIn("Start-Sleep -Milliseconds 600", ps1_txt)
+                self.assertNotIn("Wait-Process -Id 0", ps1_txt)
+
+                cp = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        ps1_path,
+                    ],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(cp.returncode, 0, msg=f"stdout={cp.stdout}\nstderr={cp.stderr}")
+
+                # mfg_quote synced and obsolete file removed
+                self.assertEqual(
+                    (proj_dir / "mfg_quote" / "engine.py").read_text(encoding="utf-8"),
+                    "# mfg_quote 1.3.0\n",
+                )
+                self.assertFalse((proj_dir / "mfg_quote" / "obsolete_mod.py").exists())
+                # Missing default config JSON seeded; user-customized JSON and SQLite DB untouched
+                self.assertEqual(
+                    (proj_dir / "config" / "equipment_catalog.json").read_text(encoding="utf-8"),
+                    '{"seeded_catalog": true}',
+                )
+                self.assertEqual(
+                    (proj_dir / "config" / "shop_rates.json").read_text(encoding="utf-8"),
+                    '{"user_custom_rate": 888}',
+                )
+                self.assertEqual((proj_dir / "config" / "mfg_quote.db").read_bytes(), b"SQLITE_USER_DB")
+                self.assertEqual((proj_dir / ".venv" / "keep.txt").read_text(encoding="utf-8"), "KEEP_VENV")
+
+                deadline = time.monotonic() + 8.0
+                while not relaunch_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertTrue(relaunch_marker.exists())
+                self.assertFalse(stage_root.exists())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_config_gui_prerelease_channel_and_headless_zero_qt(self):
+        import re
+        import subprocess
+        from PySide6.QtWidgets import QApplication, QLabel
+        import bp2sw.config as cfg_mod
+        from bp2sw.config import AppConfig
+        from bp2sw.gui.settings_dialog import SettingsDialog
+        from bp2sw.gui.update_dialog import UpdateCheckThread, UpdateDialog
+        from bp2sw.updater import UpdateInfo
+
+        # 1) Headless zero-Qt subprocess audit for version, config, updater
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        probe = (
+            "import sys; "
+            "import bp2sw.version, bp2sw.config, bp2sw.updater; "
+            "assert 'PySide6' not in sys.modules, 'PySide6 imported!'; "
+            "assert 'shiboken6' not in sys.modules, 'shiboken6 imported!'; "
+            "print('HEADLESS_STAGE4_OK')"
+        )
+        cp = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(cp.returncode, 0, msg=f"stderr={cp.stderr}\nstdout={cp.stdout}")
+        self.assertIn("HEADLESS_STAGE4_OK", cp.stdout)
+
+        # 2) AppConfig include_prerelease_updates default, bool coercion, JSON roundtrip
+        self.assertFalse(AppConfig().include_prerelease_updates)
+        self.assertTrue(AppConfig(include_prerelease_updates="yes").include_prerelease_updates)  # type: ignore[arg-type]
+        self.assertIs(AppConfig(include_prerelease_updates=1).include_prerelease_updates, True)  # type: ignore[arg-type]
+        self.assertIs(AppConfig(include_prerelease_updates=0).include_prerelease_updates, False)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_file):
+                c = AppConfig(include_prerelease_updates=True)
+                c.save()
+                loaded = AppConfig.load()
+                self.assertTrue(loaded.include_prerelease_updates)
+
+                # 3) SettingsDialog checkbox binding & persistence
+                app = QApplication.instance() or QApplication([])
+                dlg = SettingsDialog(AppConfig(include_prerelease_updates=False))
+                try:
+                    self.assertFalse(dlg.chk_include_prerelease.isChecked())
+                    dlg.chk_include_prerelease.setChecked(True)
+                    dlg._on_accept()
+                    self.assertTrue(dlg.cfg.include_prerelease_updates)
+                    self.assertTrue(AppConfig.load().include_prerelease_updates)
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+
+                # 4) UpdateDialog [预发布测试版] badge & zero emoji
+                emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+                pre_info = UpdateInfo(
+                    version="1.3.0-rc.2",
+                    tag_name="v1.3.0-rc.2",
+                    name="v1.3.0-rc.2",
+                    html_url="https://ex/rc2",
+                    release_notes="rc notes",
+                    published_at="2026-12-31",
+                    is_prerelease=True,
+                )
+                stable_info = UpdateInfo(
+                    version="1.3.0",
+                    tag_name="v1.3.0",
+                    name="v1.3.0",
+                    html_url="https://ex/v130",
+                    release_notes="stable notes",
+                    published_at="2026-12-31",
+                    is_prerelease=False,
+                )
+                dlg_pre = UpdateDialog(pre_info)
+                dlg_stable = UpdateDialog(stable_info)
+                try:
+                    pre_texts = [dlg_pre.windowTitle()] + [lbl.text() for lbl in dlg_pre.findChildren(QLabel)]
+                    self.assertTrue(any("[预发布测试版]" in t for t in pre_texts), pre_texts)
+                    for t in pre_texts:
+                        self.assertIsNone(emoji_re.search(t), f"Emoji in UpdateDialog: {t!r}")
+
+                    stable_texts = [dlg_stable.windowTitle()] + [lbl.text() for lbl in dlg_stable.findChildren(QLabel)]
+                    self.assertFalse(any("[预发布测试版]" in t for t in stable_texts), stable_texts)
+                finally:
+                    for d in (dlg_pre, dlg_stable):
+                        d.close()
+                        d.deleteLater()
+                    _drain_qt_deletes(app)
+
+                # 5) UpdateCheckThread forwards include_prereleases to check_for_updates
+                captured = {}
+
+                def fake_check(ver, http_proxy="", include_prereleases=None):
+                    captured["ver"] = ver
+                    captured["http_proxy"] = http_proxy
+                    captured["include_prereleases"] = include_prereleases
+                    return False, None, "up-to-date"
+
+                with patch("bp2sw.gui.update_dialog.check_for_updates", side_effect=fake_check):
+                    t = UpdateCheckThread(http_proxy="http://127.0.0.1:7897", include_prereleases=True)
+                    t.run()
+                self.assertEqual(captured["http_proxy"], "http://127.0.0.1:7897")
+                self.assertIs(captured["include_prereleases"], True)
+
+                # 6) MainWindow clears cached update info on channel toggle & forwards include_prereleases
+                import bp2sw.gui.main_window as mw_mod
+
+                AppConfig(
+                    auto_check_updates=False,
+                    show_startup_wizard=False,
+                    include_prerelease_updates=False,
+                ).save()
+                fake_sw_cls = TestV130Stage3EmbeddedQuoteWorkbench._make_fake_sw_cls()
+                with patch.object(mw_mod, "SolidWorksQueueWorker", fake_sw_cls), \
+                     patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                    win = mw_mod.MainWindow()
+                try:
+                    win._latest_update_info = pre_info
+                    win.btn_version.setText(f"新版本 {pre_info.tag_name}")
+                    win.btn_version.setProperty("hasUpdate", "true")
+
+                    class _FakeSettingsDlg:
+                        def __init__(self, cfg_copy, _parent, palette=None):
+                            self.cfg_copy = cfg_copy
+                            self.tabs = MagicMock()
+                            self.tabs.count.return_value = 3
+
+                        def exec(self):
+                            self.cfg_copy.include_prerelease_updates = True
+                            return True
+
+                    with patch.object(mw_mod, "SettingsDialog", _FakeSettingsDlg):
+                        win._open_settings()
+
+                    self.assertTrue(win.cfg.include_prerelease_updates)
+                    self.assertIsNone(win._latest_update_info)
+                    self.assertEqual(win.btn_version.property("hasUpdate"), "false")
+                    self.assertEqual(win.btn_version.text(), f"v{APP_VERSION}")
+
+                    started_threads = []
+
+                    class _SpyUpdateThread:
+                        def __init__(self, http_proxy="", include_prereleases=False, parent=None):
+                            self.http_proxy = http_proxy
+                            self.include_prereleases = include_prereleases
+                            self.result_ready = MagicMock()
+                            started_threads.append(self)
+
+                        def isRunning(self):
+                            return False
+
+                        def start(self):
+                            pass
+
+                    with patch.object(mw_mod, "UpdateCheckThread", _SpyUpdateThread):
+                        win._check_for_updates(silent=True)
+
+                    self.assertEqual(len(started_threads), 1)
+                    self.assertIs(started_threads[0].include_prereleases, True)
+                finally:
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+                # 7) Packaging spec bundles ONLY the 5 explicit catalog JSONs under config/
+                spec_txt = (Path(repo_root) / "packaging" / "bp2sw.spec").read_text(encoding="utf-8")
+                self.assertNotIn('(str(ROOT / "config"), "config")', spec_txt)
+                for cfg_json in (
+                    "equipment_catalog.json",
+                    "material_catalog.json",
+                    "operation_presets.json",
+                    "shop_rates.json",
+                    "treatment_catalog.json",
+                ):
+                    self.assertIn(cfg_json, spec_txt)
+
+
+class TestV130Rc2HotfixSettingsAndAntiFreeze(unittest.TestCase):
+    """v1.3.0-rc.2 hotfix regression suite: SettingsDialog theme/clipping pixels & GUI anti-freeze."""
+
+    def test_settings_dialog_dark_light_pixels_and_zero_horizontal_overflow(self):
+        from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
+        from bp2sw.gui.settings_dialog import SettingsDialog
+        from bp2sw.gui.styles import THEMES, get_theme_qss
+
+        app = QApplication.instance() or QApplication([])
+        prev_qss = app.styleSheet()
+        try:
+            for tid, pal in THEMES.items():
+                qss = get_theme_qss(tid)
+                self.assertIn("QToolTip", qss)
+                self.assertIn("QScrollArea#settingsScroll", qss)
+                app.setStyleSheet(qss)
+                dlg = SettingsDialog(AppConfig(theme=tid))
+                try:
+                    dlg.resize(820, 740)
+                    dlg.show()
+                    app.processEvents()
+                    self.assertEqual(dlg.tabs.count(), 3)
+                    for tab_idx in range(dlg.tabs.count()):
+                        dlg.tabs.setCurrentIndex(tab_idx)
+                        app.processEvents()
+                        scroll = dlg.tabs.widget(tab_idx)
+                        self.assertIsInstance(scroll, QScrollArea)
+                        engines = ["antigravity_cli", "openai_api", "codex_cli"] if tab_idx == 0 else [None]
+                        for eng in engines:
+                            if eng is not None:
+                                dlg.cb_engine.setCurrentIndex(dlg._engine_keys.index(eng))
+                                app.processEvents()
+                            self.assertEqual(
+                                scroll.horizontalScrollBar().maximum(),
+                                0,
+                                f"Horizontal overflow in theme={tid} tab={tab_idx} engine={eng}",
+                            )
+                            vp = scroll.viewport()
+                            self.assertIsNotNone(vp)
+                            img = vp.grab().toImage()
+                            self.assertGreater(img.width(), 100)
+                            self.assertGreater(img.height(), 100)
+                            lums = []
+                            for x in range(2, min(11, img.width())):
+                                for y in range(2, min(img.height() - 2, 220), 8):
+                                    c = img.pixelColor(x, y)
+                                    lums.append(0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue())
+                            avg_lum = sum(lums) / len(lums)
+                            if pal.is_light:
+                                self.assertGreater(
+                                    avg_lum,
+                                    200.0,
+                                    f"Light theme {tid} tab={tab_idx} eng={eng} too dark: {avg_lum:.1f}",
+                                )
+                            else:
+                                self.assertLess(
+                                    avg_lum,
+                                    70.0,
+                                    f"Dark theme {tid} tab={tab_idx} eng={eng} rendered light/white: {avg_lum:.1f}",
+                                )
+                            # Confirm no visible push button is clipped past the right viewport edge
+                            for btn in scroll.widget().findChildren(QPushButton):
+                                if btn.isVisible():
+                                    br = btn.mapTo(vp, btn.rect().bottomRight())
+                                    self.assertLessEqual(
+                                        br.x(),
+                                        vp.width() + 1,
+                                        f"Clipped button {btn.text()!r} in theme={tid} tab={tab_idx} eng={eng}",
+                                    )
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+        finally:
+            app.setStyleSheet(prev_qss)
+
+    def test_project_package_incremental_save_tasks_and_spec_sync(self):
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_dir = root / "IncrSave.bp2sw"
+            with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                tasks: List[TaskRecord] = []
+                for i in range(50):
+                    dno = f"INC-{i:03d}"
+                    spec = BlueprintSpec(
+                        drawing_number=dno,
+                        part_name=f"零件{i}",
+                        material="45钢",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=100.0 + i, width_mm=60.0, thickness_mm=10.0),
+                    )
+                    tasks.append(
+                        TaskRecord(
+                            task_id=f"tid_{i:03d}",
+                            drawing_number=dno,
+                            part_name=f"零件{i}",
+                            material="45钢",
+                            image_path=str(pkg.sources_dir / f"{dno}.png"),
+                            source_path=str(pkg.sources_dir / f"{dno}.png"),
+                            spec_json=spec.model_dump_json(indent=2),
+                            analyze_status="完成",
+                        )
+                    )
+
+                # Initial save writes all 50 spec JSONs & rows
+                spec_map_1 = pkg.save_tasks(tasks)
+                self.assertEqual(len(spec_map_1), 50)
+                unchanged_0_path = pkg.specs_dir / "INC-000.json"
+                unchanged_49_path = pkg.specs_dir / "INC-049.json"
+                mutated_17_path = pkg.specs_dir / "INC-017.json"
+                self.assertTrue(unchanged_0_path.is_file())
+                self.assertTrue(mutated_17_path.is_file())
+                mtime_0_before = unchanged_0_path.stat().st_mtime_ns
+                mtime_49_before = unchanged_49_path.stat().st_mtime_ns
+
+                # Mutate ONLY 1 task -> spy BlueprintSpec.model_validate_json must be called ONCE (not 50!)
+                spec_17_new = BlueprintSpec(
+                    drawing_number="INC-017",
+                    part_name="改版零件17",
+                    material="Q235-A",
+                    category="plate_with_holes",
+                    plate=PlateSpec(length_mm=222.0, width_mm=80.0, thickness_mm=12.0),
+                )
+                tasks[17].part_name = "改版零件17"
+                tasks[17].material = "Q235-A"
+                tasks[17].spec_json = spec_17_new.model_dump_json(indent=2)
+
+                with patch.object(
+                    BlueprintSpec,
+                    "model_validate_json",
+                    wraps=BlueprintSpec.model_validate_json,
+                ) as spy_val:
+                    pkg.save_tasks(tasks)
+                    self.assertEqual(spy_val.call_count, 1)
+
+                # Unchanged spec files were NOT rewritten
+                self.assertEqual(unchanged_0_path.stat().st_mtime_ns, mtime_0_before)
+                self.assertEqual(unchanged_49_path.stat().st_mtime_ns, mtime_49_before)
+                self.assertIn("改版零件17", mutated_17_path.read_text(encoding="utf-8"))
+
+                # Reload from SQLite confirms mutated row persisted accurately
+                reloaded = pkg.load_tasks(reingest_missing_previews=False)
+                self.assertEqual(len(reloaded), 50)
+                self.assertEqual(reloaded[17].part_name, "改版零件17")
+                self.assertEqual(reloaded[17].material, "Q235-A")
+
+                # No-op save skips validation completely
+                with patch.object(
+                    BlueprintSpec,
+                    "model_validate_json",
+                    wraps=BlueprintSpec.model_validate_json,
+                ) as spy_noop:
+                    pkg.save_tasks(tasks)
+                    self.assertEqual(spy_noop.call_count, 0)
+
+                # External deletion & external tampering on disk are detected and repaired by sync_spec_files
+                unchanged_0_path.unlink()
+                unchanged_49_path.write_text('{"tampered": true}', encoding="utf-8")
+                pkg.sync_spec_files(tasks)
+                self.assertTrue(unchanged_0_path.is_file())
+                self.assertEqual(unchanged_0_path.read_text(encoding="utf-8"), tasks[0].spec_json)
+                self.assertEqual(unchanged_49_path.read_text(encoding="utf-8"), tasks[49].spec_json)
+
+                # Deleting 1 task removes DB row and prunes its stale spec JSON
+                removed = tasks.pop(10)
+                removed_spec_file = pkg.specs_dir / f"{removed.drawing_number}.json"
+                self.assertTrue(removed_spec_file.is_file())
+                pkg.save_tasks(tasks)
+                self.assertFalse(removed_spec_file.exists())
+                self.assertEqual(len(pkg.load_tasks(reingest_missing_previews=False)), 49)
+
+                # to_rel_path fast path safety: accepts inside paths, rejects traversal & sibling-prefix dirs
+                self.assertEqual(
+                    pkg.to_rel_path(str(pkg.sources_dir / "INC-001.png")),
+                    "00_原始图纸_Sources/INC-001.png",
+                )
+                self.assertEqual(pkg.to_rel_path(str(pkg.root / ".." / "escape.png")), "")
+                sibling_evil = root / f"{pkg.root.name}_evil" / "x.png"
+                self.assertEqual(pkg.to_rel_path(str(sibling_evil)), "")
+
+    def test_mainwindow_hot_row_refresh_nonblocking_save_panel_sig_and_editor_guard(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            pkg_dir = root / "Hot150.bp2sw"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    pkg = win.create_project_package(pkg_dir, project_name="Hot150")
+                    tasks: List[TaskRecord] = []
+                    for i in range(150):
+                        dno = f"H-{i:03d}"
+                        spec = BlueprintSpec(
+                            drawing_number=dno,
+                            part_name=f"件{i}",
+                            material="Q235-A",
+                            category="plate_with_holes",
+                            plate=PlateSpec(length_mm=50.0, width_mm=40.0, thickness_mm=5.0),
+                        )
+                        tasks.append(
+                            TaskRecord(
+                                task_id=f"h_{i:03d}",
+                                drawing_number=dno,
+                                part_name=f"件{i}",
+                                material="Q235-A",
+                                image_path=str(pkg.sources_dir / f"{dno}.png"),
+                                source_path=str(pkg.sources_dir / f"{dno}.png"),
+                                spec_json=spec.model_dump_json(indent=2),
+                                analyze_status="完成",
+                            )
+                        )
+                    win.tasks = tasks
+                    win.task_map = {t.task_id: t for t in tasks}
+                    win._rebuild_table()
+                    win._save_state()
+
+                    # Select task 0 so _show_task_details populates editors once
+                    win.current_task_id = tasks[0].task_id
+                    win._show_task_details(tasks[0])
+
+                    # Mutate non-structural note on task 0 and trigger _refresh_task_row
+                    tasks[0].notes = "热更新备注"
+                    with patch.object(pkg, "save_tasks", wraps=pkg.save_tasks) as spy_save_tasks, \
+                         patch.object(win.project_panel.tree, "clear", wraps=win.project_panel.tree.clear) as spy_tree_clear, \
+                         patch.object(win.ed_spec_json, "setPlainText", wraps=win.ed_spec_json.setPlainText) as spy_set_spec, \
+                         patch.object(win.ed_custom_script, "setPlainText", wraps=win.ed_custom_script.setPlainText) as spy_set_script, \
+                         patch.object(win.txt_qa_report, "setPlainText", wraps=win.txt_qa_report.setPlainText) as spy_set_qa:
+                        win._refresh_task_row(tasks[0].task_id)
+                        # 1) No synchronous SQLite save on hot path; debounced timer scheduled instead
+                        self.assertEqual(spy_save_tasks.call_count, 0)
+                        self.assertTrue(win._save_state_timer.isActive())
+                        self.assertTrue(win._state_dirty)
+                        # 2) Deferred UI refresh scheduled
+                        self.assertTrue(win._deferred_ui_refresh_timer.isActive())
+                        # 3) Unchanged QPlainTextEdits skipped redundant setPlainText reflows
+                        self.assertEqual(spy_set_spec.call_count, 0)
+                        self.assertEqual(spy_set_script.call_count, 0)
+                        self.assertEqual(spy_set_qa.call_count, 0)
+
+                        # 4) Flushing deferred UI refresh with unchanged structural signature skips tree.clear()
+                        win._flush_deferred_ui_refresh()
+                        self.assertEqual(spy_tree_clear.call_count, 0)
+
+                    # 5) Async debounced flush persists off main thread into SQLite
+                    win._flush_save_state_async()
+                    win._wait_for_async_save_state(timeout_s=5.0)
+                    reloaded_async = pkg.load_tasks(reingest_missing_previews=False)
+                    self.assertEqual(reloaded_async[0].notes, "热更新备注")
+
+                    # 6) Explicit synchronous _save_state flushes cleanly & deterministically
+                    tasks[1].notes = "同步刷盘备注"
+                    win._schedule_save_state()
+                    win._save_state()
+                    self.assertFalse(win._state_dirty)
+                    reloaded_sync = pkg.load_tasks(reingest_missing_previews=False)
+                    self.assertEqual(reloaded_sync[1].notes, "同步刷盘备注")
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_cancel_all_running_nonblocking_terminates_procs_in_parallel(self):
+        import threading
+        import time as _time
+        import bp2sw.antigravity_agent as agy_mod
+        import bp2sw.openai_agent as oai_mod
+
+        for mod, cls in (
+            (agy_mod, agy_mod.AntigravityCLIAgent),
+            (oai_mod, oai_mod.CodexCLIAgent),
+        ):
+            cls.reset_cancel()
+            fake_procs = [object() for _ in range(4)]
+            killed: List[object] = []
+            kill_lock = threading.Lock()
+            all_done = threading.Event()
+
+            def _slow_kill(proc, _killed=killed, _lock=kill_lock, _done=all_done):
+                _time.sleep(0.25)
+                with _lock:
+                    _killed.append(proc)
+                    if len(_killed) == 4:
+                        _done.set()
+
+            with cls._proc_lock:
+                cls._active_procs.clear()
+                cls._active_procs.update(fake_procs)
+
+            try:
+                with patch.object(mod, "_kill_process_tree", side_effect=_slow_kill):
+                    t0 = _time.monotonic()
+                    cls.cancel_all_running(blocking=False)
+                    elapsed_ms = (_time.monotonic() - t0) * 1000.0
+                    self.assertLess(
+                        elapsed_ms,
+                        100.0,
+                        f"{cls.__name__}.cancel_all_running(blocking=False) took {elapsed_ms:.1f}ms",
+                    )
+                    self.assertTrue(cls.is_cancelled())
+                    with cls._proc_lock:
+                        self.assertEqual(len(cls._active_procs), 0)
+                    self.assertTrue(
+                        all_done.wait(timeout=2.0),
+                        f"{cls.__name__} background kills did not complete in time",
+                    )
+                    self.assertEqual(len(killed), 4)
+            finally:
+                cls.reset_cancel()
+                with cls._proc_lock:
+                    cls._active_procs.clear()
+
+    def test_large_package_import_batch_uses_background_archive_worker(self):
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            src_dir = root / "incoming"
+            src_dir.mkdir()
+            pkg_dir = root / "BgArchive.bp2sw"
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    pkg = win.create_project_package(pkg_dir, project_name="BgArchive")
+                    batch: List[TaskRecord] = []
+                    for i in range(8):
+                        fp = src_dir / f"BG-{i:02d}.png"
+                        fp.write_bytes(f"fake-png-bytes-{i}".encode("utf-8"))
+                        t = TaskRecord(
+                            task_id=f"bg_{i:02d}",
+                            drawing_number=f"BG-{i:02d}",
+                            image_path=str(fp),
+                            source_path=str(fp),
+                            source_kind="image",
+                        )
+                        win.tasks.append(t)
+                        win.task_map[t.task_id] = t
+                        batch.append(t)
+
+                    win._current_import_tasks = list(batch)
+                    win._current_import_scanned_dirs = [str(src_dir)]
+                    win._on_import_batch_finished(added=8, failed=0, cancelled=False)
+
+                    # Should have spawned background PackageReconcileArchiveWorker
+                    self.assertIsNotNone(win._archive_worker)
+                    deadline = _time.monotonic() + 5.0
+                    while win._archive_worker is not None and _time.monotonic() < deadline:
+                        app.processEvents()
+                        _time.sleep(0.02)
+                    app.processEvents()
+
+                    self.assertIsNone(win._archive_worker)
+                    self.assertEqual(len(win.tasks), 8)
+                    for t in win.tasks:
+                        self.assertTrue(
+                            Path(t.source_path).resolve().is_relative_to(pkg.sources_dir.resolve()),
+                            f"Task {t.task_id} was not archived into package sources: {t.source_path}",
+                        )
+                        self.assertTrue(Path(t.source_path).is_file())
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_windows_junction_rejected_by_to_rel_path_and_sync_spec_files(self):
+        import subprocess
+        from bp2sw.project_store import EquipmentProjectPackage, ProjectStoreError
+
+        if sys.platform != "win32":
+            self.skipTest("Windows NTFS junction test requires win32")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_src = root / "outside_src"
+            outside_src.mkdir()
+            outside_file = outside_src / "escape.png"
+            outside_file.write_bytes(b"outside")
+
+            outside_specs = root / "outside_specs"
+            outside_specs.mkdir()
+
+            pkg_dir = root / "JuncTest.bp2sw"
+            junc_src = pkg_dir / "00_原始图纸_Sources" / "evil_junction"
+            with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_src), str(outside_src)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res.returncode, 0, f"mklink /J failed: {res.returncode}")
+                try:
+                    # 1) to_rel_path MUST fail closed (return "") for junction dir and files inside it
+                    self.assertEqual(pkg.to_rel_path(str(junc_src)), "")
+                    self.assertEqual(pkg.to_rel_path(str(junc_src / "escape.png")), "")
+                    self.assertEqual(pkg.to_rel_path(str(junc_src / "nonexistent.png")), "")
+                finally:
+                    if junc_src.exists():
+                        os.rmdir(junc_src)
+
+                # 2) Replacing specs_dir with a junction pointing outside pkg.root MUST raise ProjectStoreError
+                os.rmdir(pkg.specs_dir)
+                res2 = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(pkg.specs_dir), str(outside_specs)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res2.returncode, 0, f"mklink /J specs failed: {res2.returncode}")
+                try:
+                    spec = BlueprintSpec(
+                        drawing_number="JUNC-01",
+                        part_name="板",
+                        material="Q235-A",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=50.0, width_mm=30.0, thickness_mm=5.0),
+                    )
+                    t = TaskRecord(
+                        task_id="jt1",
+                        drawing_number="JUNC-01",
+                        image_path="",
+                        spec_json=spec.model_dump_json(),
+                    )
+                    with self.assertRaises(ProjectStoreError):
+                        pkg.sync_spec_files([t])
+                    self.assertEqual(list(outside_specs.iterdir()), [])
+                finally:
+                    if pkg.specs_dir.exists():
+                        os.rmdir(pkg.specs_dir)
+
+    def test_rework_r1_stale_archive_worker_signals_and_wait_timeout_safety(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import ReconciliationReport
+        from bp2sw.workers import PackageReconcileResult
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    win.create_project_package(root / "StaleSig.bp2sw", project_name="StaleSig")
+                    active_w = MagicMock()
+                    active_w.is_cancelled.return_value = False
+                    active_w.isRunning.return_value = True
+                    active_w.wait.return_value = False
+                    active_w.shutdown.return_value = True
+                    win._archive_worker = active_w
+                    win._set_job_running("archive", "__archive__", "进行中...", reset_start=True)
+                    cur_gen = win._package_scope_generation
+
+                    # 1) Stale-generation finished/failed MUST NOT clobber active_w or running_jobs
+                    stale_res = PackageReconcileResult(
+                        batch_tasks=[],
+                        initial_by_id={},
+                        report=ReconciliationReport(),
+                        orig_name_low_by_id={},
+                        auto_guessed_ids=set(),
+                        copied_count=0,
+                        copy_errors=[],
+                        already_in_tasks=True,
+                        cancelled=False,
+                    )
+                    win._on_package_archive_finished(cur_gen - 1, stale_res)
+                    win._on_package_archive_failed(cur_gen - 1, "stale err")
+                    self.assertIs(win._archive_worker, active_w)
+                    active_w.deleteLater.assert_not_called()
+                    self.assertIn(("archive", "__archive__"), win._running_jobs)
+
+                    # 2) Cancelled worker or mismatched sender progress MUST NOT re-insert running_jobs
+                    active_w.is_cancelled.return_value = True
+                    win._clear_job_running("archive", "__archive__")
+                    win._on_package_archive_progress(1, 5, "a.png")
+                    self.assertNotIn(("archive", "__archive__"), win._running_jobs)
+
+                    # 3) If wait(2000) returns False on active finish, retire instead of deleteLater()
+                    active_w.is_cancelled.return_value = False
+                    with patch.object(mw_mod, "_retire_qthread") as mock_retire:
+                        win._on_package_archive_failed(cur_gen, "boom")
+                        mock_retire.assert_called_once_with(active_w)
+                        active_w.deleteLater.assert_not_called()
+                    self.assertIsNone(win._archive_worker)
+                    self.assertNotIn(("archive", "__archive__"), win._running_jobs)
+
+                    # 4) Progress after shutdown MUST NOT stick marquee progress bar
+                    win._on_package_archive_progress(2, 5, "late.png")
+                    self.assertNotIn(("archive", "__archive__"), win._running_jobs)
+                finally:
+                    win._archive_worker = None
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_archive_commit_preserves_concurrent_edits_and_serializes_raster_import(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import ReconciliationReport
+        from bp2sw.workers import PackageReconcileResult
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self): pass
+            def shutdown(self, *_a): return True
+            def update_config(self, *_a): pass
+            def enqueue_check_connection(self): return True
+            def clear_pending_builds(self): return 0
+            def is_building(self): return False
+            def is_busy_with_builds(self): return False
+            def active_build_task_id(self): return None
+            def pending_build_count(self): return 0
+            def is_stopping(self): return False
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSW), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    pkg = win.create_project_package(root / "ConcurrentEdit.bp2sw", project_name="ConcurrentEdit")
+
+                    # Pre-existing task with same MD5 as t1 to test active-task dedup guard
+                    t_pre = TaskRecord(
+                        task_id="pre_dup",
+                        drawing_number="PRE-01",
+                        image_path=str(pkg.sources_dir / "P1.png"),
+                        source_path=str(pkg.sources_dir / "P1.png"),
+                        file_md5="1" * 32,
+                    )
+                    t0 = TaskRecord(task_id="ce0", drawing_number="CE-00", image_path="/ext/0.png", source_path="/ext/0.png")
+                    t1 = TaskRecord(task_id="ce1", drawing_number="CE-01", image_path="/ext/1.png", source_path="/ext/1.png")
+                    t2 = TaskRecord(task_id="ce2", drawing_number="CE-02", image_path="/ext/2.png", source_path="/ext/2.png")
+                    t3 = TaskRecord(task_id="ce3", drawing_number="CE-03", image_path="/ext/3.png", source_path="/ext/3.png")
+                    win.tasks = [t_pre, t0, t1, t2, t3]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    initial_by_id = {t.task_id: t.model_copy(deep=True) for t in (t0, t1, t2, t3)}
+
+                    # Simulate worker output snapshots (archived paths + MD5s + cached spec on t3)
+                    a0 = t0.model_copy(deep=True)
+                    a0.source_path = str(pkg.sources_dir / "0.png")
+                    a0.image_path = a0.source_path
+                    a0.file_md5 = "0" * 32
+                    a0.md5_state = "new"
+
+                    a1 = t1.model_copy(deep=True)
+                    a1.source_path = str(pkg.sources_dir / "1.png")
+                    a1.image_path = a1.source_path
+                    a1.file_md5 = "1" * 32  # collides with t_pre, but t1 is actively analyzing!
+                    a1.md5_state = "new"
+
+                    a2 = t2.model_copy(deep=True)
+                    a2.source_path = str(pkg.sources_dir / "2.png")
+                    a2.image_path = a2.source_path
+                    a2.file_md5 = "2" * 32
+                    a2.md5_state = "new"
+
+                    spec_cached = BlueprintSpec(
+                        drawing_number="CE-03",
+                        part_name="缓存件",
+                        material="304",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=40.0, width_mm=20.0, thickness_mm=4.0),
+                    ).model_dump_json()
+                    a3 = t3.model_copy(deep=True)
+                    a3.source_path = str(pkg.sources_dir / "3.png")
+                    a3.image_path = a3.source_path
+                    a3.file_md5 = "3" * 32
+                    a3.md5_state = "exact"
+                    a3.spec_json = spec_cached
+                    a3.analyze_status = "已缓存(MD5)"
+                    a3.part_name = "缓存件"
+
+                    # Meanwhile on GUI thread, user edits t0 (tags/group/BOM/notes), starts AI on t1, finishes AI on t2!
+                    t0.tags = ["紧急"]
+                    t0.custom_group = "主轴"
+                    t0.notes = "人工备注"
+                    t0.bom_qty = "4"
+                    t0.bom_weight_kg = 12.5
+                    t0.part_name = "法兰"
+                    t0.material = "45钢"
+
+                    t1.analyze_status = "识图中..."
+                    spec_live_2 = BlueprintSpec(
+                        drawing_number="CE-02",
+                        part_name="刚识完件",
+                        material="Q235-A",
+                        category="plate_with_holes",
+                        plate=PlateSpec(length_mm=80.0, width_mm=60.0, thickness_mm=8.0),
+                    ).model_dump_json()
+                    t2.spec_json = spec_live_2
+                    t2.analyze_status = "完成"
+                    t2.calculated_mass_kg = 3.2
+
+                    res = PackageReconcileResult(
+                        batch_tasks=[a0, a1, a2, a3],
+                        initial_by_id=initial_by_id,
+                        report=ReconciliationReport(),
+                        orig_name_low_by_id={"ce0": "0.png", "ce1": "1.png", "ce2": "2.png", "ce3": "3.png"},
+                        auto_guessed_ids=set(),
+                        copied_count=4,
+                        copy_errors=[],
+                        already_in_tasks=True,
+                        cancelled=False,
+                    )
+                    win._commit_archived_package_batch(res)
+
+                    # t0: archived path applied, ALL concurrent user/BOM edits preserved
+                    self.assertEqual(t0.source_path, str(pkg.sources_dir / "0.png"))
+                    self.assertEqual(t0.tags, ["紧急"])
+                    self.assertEqual(t0.custom_group, "主轴")
+                    self.assertEqual(t0.notes, "人工备注")
+                    self.assertEqual(t0.bom_qty, "4")
+                    self.assertEqual(t0.bom_weight_kg, 12.5)
+                    self.assertEqual(t0.part_name, "法兰")
+                    self.assertEqual(t0.material, "45钢")
+
+                    # t1: active AI task NOT clobbered and NOT dropped as duplicate
+                    self.assertIn("ce1", win.task_map)
+                    self.assertEqual(t1.source_path, str(pkg.sources_dir / "1.png"))
+                    self.assertEqual(t1.analyze_status, "识图中...")
+
+                    # t2: completed AI result preserved while source_path archived
+                    self.assertEqual(t2.source_path, str(pkg.sources_dir / "2.png"))
+                    self.assertEqual(t2.spec_json, spec_live_2)
+                    self.assertEqual(t2.analyze_status, "完成")
+                    self.assertEqual(t2.calculated_mass_kg, 3.2)
+
+                    # t3: unedited task received MD5 cache reconciliation cleanly
+                    self.assertEqual(t3.source_path, str(pkg.sources_dir / "3.png"))
+                    self.assertEqual(t3.spec_json, spec_cached)
+                    self.assertEqual(t3.analyze_status, "已缓存(MD5)")
+                    self.assertEqual(t3.part_name, "缓存件")
+
+                    # Raster batch arriving while archive_worker is running queues instead of running concurrently
+                    running_arch = MagicMock()
+                    running_arch.isRunning.return_value = True
+                    running_arch.wait.return_value = True
+                    win._archive_worker = running_arch
+                    raster_p = root / "late_raster.png"
+                    raster_p.write_bytes(b"png-bytes")
+                    with patch.object(win, "_reconcile_and_commit_imported_tasks") as mock_sync_rec:
+                        win._add_image_paths([str(raster_p)])
+                        mock_sync_rec.assert_not_called()
+                    self.assertEqual(len(win._pending_import_batches), 1)
+
+                    # Finishing active archive triggers _start_next_import_batch()
+                    with patch.object(win, "_start_next_import_batch") as mock_start_next:
+                        win._on_package_archive_finished(
+                            win._package_scope_generation,
+                            PackageReconcileResult(
+                                batch_tasks=[],
+                                initial_by_id={},
+                                report=ReconciliationReport(),
+                                orig_name_low_by_id={},
+                                auto_guessed_ids=set(),
+                                copied_count=0,
+                                copy_errors=[],
+                                already_in_tasks=True,
+                                cancelled=False,
+                            ),
+                        )
+                        mock_start_next.assert_called_once()
+                finally:
+                    win._archive_worker = None
+                    win._pending_import_batches.clear()
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_sync_fs_refresh_supersedes_inflight_async_fs_scan(self):
+        import threading
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.gui.project_panel as pp_mod
+        from bp2sw.project_store import EquipmentProjectPackage
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_dir = root / "SyncSupersede.bp2sw"
+            panel = pp_mod.ProjectExplorerPanel()
+            try:
+                with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                    (pkg.sources_dir / "F1.png").write_bytes(b"1")
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[str(pkg_dir)],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                        async_fs=False,
+                    )
+                    self.assertEqual(panel.tree.topLevelItem(2).child(0).text(0), "00_原始图纸_Sources (1)")
+
+                    entered = threading.Event()
+                    release = threading.Event()
+                    orig_compute = pp_mod._compute_fs_snapshot
+                    stale_snapshot = orig_compute(pkg, [str(pkg_dir)])
+
+                    def _paused_async_compute(active_package, recent_packages):
+                        entered.set()
+                        release.wait(timeout=3.0)
+                        return stale_snapshot
+
+                    # Kick off async scan that captures stale count (1) and blocks before emitting
+                    with patch.object(pp_mod, "_compute_fs_snapshot", side_effect=_paused_async_compute):
+                        started = panel.request_async_fs_refresh(pkg, [str(pkg_dir)], throttle_s=0.0)
+                        self.assertTrue(started)
+                        self.assertTrue(entered.wait(timeout=2.0))
+
+                    # Add 2nd file and perform synchronous refresh -> immediately shows (2)
+                    (pkg.sources_dir / "F2.png").write_bytes(b"2")
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[str(pkg_dir)],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                        async_fs=False,
+                    )
+                    self.assertEqual(panel.tree.topLevelItem(2).child(0).text(0), "00_原始图纸_Sources (2)")
+
+                    # Release older async thread and process events -> stale (1) MUST be discarded!
+                    release.set()
+                    for _ in range(15):
+                        app.processEvents()
+                        _time.sleep(0.01)
+                    self.assertEqual(panel.tree.topLevelItem(2).child(0).text(0), "00_原始图纸_Sources (2)")
+            finally:
+                panel.close()
+                panel.deleteLater()
+                _drain_qt_deletes(app)
+
+
+class TestV131Rc1QuarantineAndScriptProgress(unittest.TestCase):
+    """v1.3.1-rc.1 suite: reversible duplicate quarantine, disk-model dedup, UI, and SW script progress_cb."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_fake_sw_cls(self, active_ids_ref=None):
+        active_set = active_ids_ref if active_ids_ref is not None else set()
+
+        class _FakeSW:
+            def __init__(self, _cfg):
+                self.sw_connection_changed = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_started = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_log = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_finished = type("_S", (), {"connect": lambda *_a: None})()
+                self.task_failed = type("_S", (), {"connect": lambda *_a: None})()
+
+            def start(self):
+                pass
+
+            def shutdown(self, *_a):
+                return True
+
+            def update_config(self, *_a):
+                pass
+
+            def enqueue_check_connection(self):
+                return True
+
+            def enqueue_build(self, _task, **_kw):
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+            def is_building(self):
+                return bool(active_set)
+
+            def is_busy_with_builds(self):
+                return bool(active_set)
+
+            def active_build_task_id(self):
+                return next(iter(active_set), None)
+
+            def active_build_task_ids(self):
+                return set(active_set)
+
+            def pending_build_count(self):
+                return 0
+
+            def is_stopping(self):
+                return False
+
+        return _FakeSW
+
+    def test_quarantine_duplicate_tasks_master_shared_symlink_lock_crossdev_and_empty_cleanup(self):
+        import errno as _errno
+        import subprocess
+        from bp2sw import dedup as dedup_mod
+        from bp2sw.dedup import (
+            FOLDER_QUARANTINE_DIR_NAME,
+            PACKAGE_QUARANTINE_DIR_NAME,
+            QUARANTINE_MANIFEST_NAME,
+            find_duplicate_tasks,
+            quarantine_duplicate_tasks,
+            resolve_quarantine_root,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_root = root / "Demo.bp2sw"
+            out_dir = root / "OutDir"
+            self.assertEqual(
+                resolve_quarantine_root(active_package_root=pkg_root, output_dir=out_dir),
+                pkg_root.resolve() / PACKAGE_QUARANTINE_DIR_NAME,
+            )
+            self.assertEqual(
+                resolve_quarantine_root(active_package_root=None, output_dir=out_dir),
+                out_dir.resolve() / FOLDER_QUARANTINE_DIR_NAME,
+            )
+
+            q_root = root / PACKAGE_QUARANTINE_DIR_NAME
+
+            # Master files (must NEVER be moved)
+            m_src = root / "src" / "P-01.dwg"
+            m_img = root / "src" / "P-01.png"
+            m_prt = root / "parts" / "P-01.SLDPRT"
+            shared_drw = root / "drw" / "SHARED_P-01.SLDDRW"
+
+            # Duplicate 1 files (own source + own 3D + shared drw with master + missing pdf)
+            d1_src = root / "dup1" / "P-01.png"
+            d1_prt = root / "parts_dup1" / "P-01.SLDPRT"
+            d1_step = root / "parts_dup1" / "P-01.STEP"
+            d1_prev = root / "previews" / "P-01_3d.png"
+            d1_missing_pdf = root / "drw_dup1" / "MISSING.pdf"
+
+            # Duplicate 2 points to the EXACT same physical source file as Duplicate 1 (dedup move check)
+            # Duplicate 3 has a locked file (PermissionError)
+            d3_src = root / "dup3" / "P-01_locked.png"
+
+            for fp, payload in (
+                (m_src, b"master-dwg-bytes"),
+                (m_img, b"master-img-bytes"),
+                (m_prt, b"master-prt-bytes"),
+                (shared_drw, b"shared-drawing-bytes"),
+                (d1_src, b"dup1-src-bytes"),
+                (d1_prt, b"dup1-prt-bytes"),
+                (d1_step, b"dup1-step-bytes"),
+                (d1_prev, b"dup1-prev-bytes"),
+                (d3_src, b"dup3-locked-bytes"),
+            ):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(payload)
+
+            md5_same = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+            t_master = TaskRecord(
+                task_id="m1",
+                drawing_number="P-01",
+                part_name="底座",
+                image_path=str(m_img),
+                source_path=str(m_src),
+                source_kind="dwg",
+                file_md5=md5_same,
+                part_path=str(m_prt),
+                drawing_path=str(shared_drw),
+                sw_status="完成",
+                analyze_status="完成",
+            )
+            t_dup1 = TaskRecord(
+                task_id="d1",
+                drawing_number="P-01",
+                part_name="底座副本1",
+                image_path=str(d1_src),
+                source_path=str(d1_src),
+                source_kind="image",
+                file_md5=md5_same,
+                part_path=str(d1_prt),
+                step_path=str(d1_step),
+                drawing_path=str(shared_drw),
+                pdf_path=str(d1_missing_pdf),
+                preview_3d_path=str(d1_prev),
+            )
+            t_dup2 = TaskRecord(
+                task_id="d2",
+                drawing_number="P-01",
+                part_name="底座副本2",
+                image_path=str(d1_src),
+                source_path=str(d1_src),
+                source_kind="image",
+                file_md5=md5_same,
+            )
+            t_dup3 = TaskRecord(
+                task_id="d3",
+                drawing_number="P-01",
+                part_name="底座锁定副本",
+                image_path=str(d3_src),
+                source_path=str(d3_src),
+                source_kind="image",
+                file_md5=md5_same,
+            )
+
+            dup_rep = find_duplicate_tasks([t_master, t_dup1, t_dup2, t_dup3])
+            self.assertEqual(len(dup_rep.groups), 1)
+            self.assertEqual(dup_rep.groups[0].canonical_task_id, "m1")
+
+            orig_safe_move = dedup_mod._safe_move_file
+
+            def _move_with_lock_sim(src: Path, dst: Path) -> None:
+                if src.name == "P-01_locked.png":
+                    raise PermissionError("file locked by SolidWorks")
+                orig_safe_move(src, dst)
+
+            with patch.object(dedup_mod, "_safe_move_file", side_effect=_move_with_lock_sim):
+                q_rep = quarantine_duplicate_tasks(
+                    dup_rep.groups,
+                    [t_master, t_dup1, t_dup2, t_dup3],
+                    q_root,
+                    isolate_sources=True,
+                    isolate_models=True,
+                    active_package_root=pkg_root,
+                )
+
+            # Master & shared files completely untouched
+            self.assertTrue(m_src.is_file())
+            self.assertTrue(m_img.is_file())
+            self.assertTrue(m_prt.is_file())
+            self.assertTrue(shared_drw.is_file())
+            self.assertTrue(d3_src.is_file())
+
+            # Duplicate 1 own source + 3D artifacts moved into quarantine
+            self.assertFalse(d1_src.exists())
+            self.assertFalse(d1_prt.exists())
+            self.assertFalse(d1_step.exists())
+            self.assertFalse(d1_prev.exists())
+            self.assertEqual(len(q_rep.moved_entries), 4)
+            self.assertEqual(len(q_rep.skipped_shared), 1)
+            self.assertEqual(len(q_rep.skipped_missing), 1)
+            self.assertEqual(len(q_rep.skipped_locked), 1)
+            self.assertIn("d1", q_rep.removed_task_ids)
+            self.assertIn("d2", q_rep.removed_task_ids)
+            self.assertNotIn("d3", q_rep.removed_task_ids)
+            self.assertNotIn("m1", q_rep.removed_task_ids)
+
+            # Cleared path fields on moved duplicates
+            self.assertEqual(t_dup1.source_path, "")
+            self.assertEqual(t_dup1.image_path, "")
+            self.assertEqual(t_dup1.part_path, "")
+            self.assertEqual(t_dup1.step_path, "")
+            self.assertEqual(t_dup1.preview_3d_path, "")
+            self.assertEqual(t_dup2.source_path, "")
+            self.assertEqual(t_dup2.image_path, "")
+
+            # Valid atomic manifest written
+            self.assertTrue(Path(q_rep.manifest_path).is_file())
+            self.assertEqual(Path(q_rep.manifest_path).name, QUARANTINE_MANIFEST_NAME)
+            manifest_data = json.loads(Path(q_rep.manifest_path).read_text(encoding="utf-8"))
+            self.assertEqual(manifest_data["schema_version"], "1.0")
+            self.assertEqual(len(manifest_data["entries"]), 4)
+            for entry in q_rep.moved_entries:
+                self.assertTrue(Path(entry.quarantined_path).is_file())
+                self.assertEqual(len(entry.file_md5), 32)
+            self.assertIn("已移入隔离区 4 个文件", q_rep.summary_line())
+
+            # Cross-device fallback (_safe_move_file handles EXDEV with MD5 verify)
+            x_src = root / "xdev_src.bin"
+            x_dst = root / "xdev_dir" / "xdev_dst.bin"
+            x_src.write_bytes(b"cross-device-payload-12345")
+            real_replace = os.replace
+            calls = {"count": 0}
+
+            def _exdev_first(s, d):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise OSError(_errno.EXDEV, "Invalid cross-device link")
+                return real_replace(s, d)
+
+            with patch.object(dedup_mod.os, "replace", side_effect=_exdev_first):
+                dedup_mod._safe_move_file(x_src, x_dst)
+            self.assertFalse(x_src.exists())
+            self.assertEqual(x_dst.read_bytes(), b"cross-device-payload-12345")
+
+            # Symlink/reparse point protection + empty batch cleanup when 0 files moved
+            q_root_empty = root / "empty_q"
+            t_sym_m = TaskRecord(task_id="sm", drawing_number="S-01", image_path=str(m_src), source_path=str(m_src))
+            t_sym_d = TaskRecord(task_id="sd", drawing_number="S-01", image_path=str(d3_src), source_path=str(d3_src))
+            grp_sym = find_duplicate_tasks([t_sym_m, t_sym_d]).groups
+            with patch.object(dedup_mod, "_is_link_or_reparse_point", return_value=True):
+                q_sym = quarantine_duplicate_tasks(grp_sym, [t_sym_m, t_sym_d], q_root_empty)
+            self.assertEqual(len(q_sym.moved_entries), 0)
+            self.assertEqual(len(q_sym.skipped_locked), 1)
+            self.assertEqual(q_sym.batch_dir, "")
+            self.assertEqual(q_sym.manifest_path, "")
+            self.assertTrue(d3_src.is_file())
+            if q_root_empty.exists():
+                self.assertEqual(list(q_root_empty.iterdir()), [])
+
+            # Real Windows NTFS junction directory skipped by _is_link_or_reparse_point
+            if sys.platform == "win32":
+                real_target = root / "junc_target"
+                real_target.mkdir()
+                junc_link = root / "junc_link"
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_link), str(real_target)],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0:
+                    try:
+                        self.assertTrue(dedup_mod._is_link_or_reparse_point(junc_link))
+                    finally:
+                        subprocess.run(["cmd", "/c", "rmdir", str(junc_link)], capture_output=True)
+
+    def test_find_and_quarantine_duplicate_disk_models_two_tiers_and_skips(self):
+        from bp2sw.dedup import (
+            FOLDER_QUARANTINE_DIR_NAME,
+            PACKAGE_QUARANTINE_DIR_NAME,
+            find_duplicate_disk_models,
+            quarantine_disk_model_duplicates,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parts_dir = root / "01_零件_Parts"
+            drws_dir = root / "03_工程图_Drawings"
+            q_root = root / PACKAGE_QUARANTINE_DIR_NAME
+
+            # Tier 1 (exact MD5): active task references deep file -> active task wins!
+            p1_active = parts_dir / "frame" / "P-01.SLDPRT"
+            p1_dup_new = parts_dir / "新建文件夹" / "P-01_copy.SLDPRT"
+            # Tier 1 (exact MD5, no active task): shallow non-temp beats 新建文件夹
+            d1_keep = drws_dir / "P-02.SLDDRW"
+            d1_temp = drws_dir / "新建文件夹" / "P-02.SLDDRW"
+            # Tier 2 (same drawing no, different bytes/MD5): 42202_01.pdf vs 42202-1.pdf
+            pdf_keep = drws_dir / "42202-1.pdf"
+            pdf_old = drws_dir / "old" / "42202_01.pdf"
+
+            # Ignored directories & lock files (MUST NEVER be scanned!)
+            ignored_q1 = parts_dir / PACKAGE_QUARANTINE_DIR_NAME / "P-01.SLDPRT"
+            ignored_q2 = parts_dir / FOLDER_QUARANTINE_DIR_NAME / "P-01.SLDPRT"
+            ignored_bak = parts_dir / ".bp2sw_backups" / "P-01.SLDPRT"
+            ignored_cache = parts_dir / "_cad_cache" / "P-01.SLDPRT"
+            ignored_lock = parts_dir / "~$P-01.SLDPRT"
+            ignored_dot = parts_dir / ".hidden" / "P-01.SLDPRT"
+
+            for fp, data in (
+                (p1_active, b"identical-sldprt-bytes-001"),
+                (p1_dup_new, b"identical-sldprt-bytes-001"),
+                (d1_keep, b"identical-slddrw-bytes-002"),
+                (d1_temp, b"identical-slddrw-bytes-002"),
+                (pdf_keep, b"pdf-version-new-longer-content"),
+                (pdf_old, b"pdf-version-old"),
+                (ignored_q1, b"identical-sldprt-bytes-001"),
+                (ignored_q2, b"identical-sldprt-bytes-001"),
+                (ignored_bak, b"identical-sldprt-bytes-001"),
+                (ignored_cache, b"identical-sldprt-bytes-001"),
+                (ignored_lock, b"identical-sldprt-bytes-001"),
+                (ignored_dot, b"identical-sldprt-bytes-001"),
+            ):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(data)
+
+            t_active = TaskRecord(
+                task_id="t_act",
+                drawing_number="P-01",
+                image_path=str(root / "P-01.png"),
+                part_path=str(p1_active),
+            )
+
+            disk_rep = find_duplicate_disk_models(
+                [parts_dir, drws_dir],
+                all_tasks=[t_active],
+                quarantine_root=q_root,
+            )
+
+            self.assertEqual(disk_rep.exact_group_count, 2)
+            self.assertEqual(disk_rep.drawing_no_group_count, 1)
+            self.assertEqual(len(disk_rep.groups), 3)
+            self.assertEqual(len(disk_rep.duplicate_paths), 3)
+            self.assertIn("发现 3 组已建重复 3D 模型/工程图", disk_rep.summary_line())
+
+            # Verify canonical priority
+            by_ext_tier = {(g.ext, g.match_tier): g for g in disk_rep.groups}
+            grp_prt = by_ext_tier[(".sldprt", "exact_md5")]
+            self.assertEqual(Path(grp_prt.canonical_path).resolve(), p1_active.resolve())
+            self.assertEqual(len(grp_prt.member_files), 2)  # none of the ignored dirs/locks included!
+            self.assertTrue(grp_prt.member_files[0].is_referenced_by_task)
+
+            grp_drw = by_ext_tier[(".slddrw", "exact_md5")]
+            self.assertEqual(Path(grp_drw.canonical_path).resolve(), d1_keep.resolve())
+
+            grp_pdf = by_ext_tier[(".pdf", "same_drawing_no")]
+            self.assertEqual(Path(grp_pdf.canonical_path).resolve(), pdf_keep.resolve())
+            self.assertEqual(grp_pdf.match_key, "42202-1")
+
+            # Quarantine disk duplicates -> canonicals protected, duplicates moved cleanly
+            q_rep = quarantine_disk_model_duplicates(
+                disk_rep.groups,
+                q_root,
+                all_tasks=[t_active],
+            )
+            self.assertEqual(len(q_rep.moved_entries), 3)
+            self.assertTrue(p1_active.is_file())
+            self.assertTrue(d1_keep.is_file())
+            self.assertTrue(pdf_keep.is_file())
+            self.assertFalse(p1_dup_new.exists())
+            self.assertFalse(d1_temp.exists())
+            self.assertFalse(pdf_old.exists())
+            self.assertTrue(Path(q_rep.manifest_path).is_file())
+
+            # Re-scanning finds 0 duplicates (quarantine dir strictly ignored!)
+            disk_rep_after = find_duplicate_disk_models(
+                [parts_dir, drws_dir, root],
+                all_tasks=[t_active],
+                quarantine_root=q_root,
+            )
+            self.assertEqual(len(disk_rep_after.groups), 0)
+
+    def test_list_and_restore_quarantine_batches_conflict_missing_and_traversal_guards(self):
+        from bp2sw.dedup import (
+            QUARANTINE_MANIFEST_NAME,
+            find_duplicate_tasks,
+            list_quarantine_batches,
+            quarantine_duplicate_tasks,
+            restore_quarantine_batch,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_root = root / "99_重复隔离区_Quarantine"
+
+            # Create batch 1
+            f_m1 = root / "m1.png"
+            f_d1 = root / "sub_a" / "d1.png"
+            f_d1_prt = root / "parts" / "d1.SLDPRT"
+            f_d1.parent.mkdir(parents=True, exist_ok=True)
+            f_d1_prt.parent.mkdir(parents=True, exist_ok=True)
+            f_m1.write_bytes(b"master-1")
+            f_d1.write_bytes(b"dup-1-src")
+            f_d1_prt.write_bytes(b"dup-1-prt")
+
+            tm = TaskRecord(task_id="m", drawing_number="B-01", image_path=str(f_m1), source_path=str(f_m1))
+            td1 = TaskRecord(
+                task_id="d",
+                drawing_number="B-01",
+                image_path=str(f_d1),
+                source_path=str(f_d1),
+                part_path=str(f_d1_prt),
+            )
+            q1 = quarantine_duplicate_tasks(find_duplicate_tasks([tm, td1]).groups, [tm, td1], q_root)
+            self.assertEqual(len(q1.moved_entries), 2)
+
+            # Create batch 2 (newer timestamp)
+            f_d2 = root / "sub_b" / "d2.png"
+            f_d2.parent.mkdir(parents=True, exist_ok=True)
+            f_d2.write_bytes(b"dup-2-src")
+            td2 = TaskRecord(task_id="d2", drawing_number="B-01", image_path=str(f_d2), source_path=str(f_d2))
+            q2 = quarantine_duplicate_tasks(find_duplicate_tasks([tm, td2]).groups, [tm, td2], q_root)
+            # Ensure batch 2 has strictly newer created_at for deterministic ordering test
+            m1_json = json.loads(Path(q1.manifest_path).read_text(encoding="utf-8"))
+            m1_json["created_at"] = "2026-12-30T10:00:00+00:00"
+            Path(q1.manifest_path).write_text(json.dumps(m1_json, indent=2), encoding="utf-8")
+            m2_json = json.loads(Path(q2.manifest_path).read_text(encoding="utf-8"))
+            m2_json["created_at"] = "2026-12-31T10:00:00+00:00"
+            Path(q2.manifest_path).write_text(json.dumps(m2_json, indent=2), encoding="utf-8")
+
+            # Add a corrupted batch dir -> list_quarantine_batches must skip gracefully
+            corrupt_dir = q_root / "batch_corrupt"
+            corrupt_dir.mkdir(parents=True, exist_ok=True)
+            (corrupt_dir / QUARANTINE_MANIFEST_NAME).write_text("{not valid json", encoding="utf-8")
+
+            batches = list_quarantine_batches(q_root)
+            self.assertEqual(len(batches), 2)
+            self.assertEqual(Path(batches[0]["batch_dir"]).resolve(), Path(q2.batch_dir).resolve())
+            self.assertEqual(batches[0]["restorable_count"], 1)
+            self.assertEqual(batches[0]["source_count"], 1)
+            self.assertEqual(batches[0]["model_count"], 0)
+            self.assertEqual(Path(batches[1]["batch_dir"]).resolve(), Path(q1.batch_dir).resolve())
+            self.assertEqual(batches[1]["restorable_count"], 2)
+            self.assertEqual(batches[1]["source_count"], 1)
+            self.assertEqual(batches[1]["model_count"], 1)
+
+            # Conflict guard on batch 1: recreate f_d1 so it MUST NOT be overwritten, while f_d1_prt restores!
+            f_d1.write_bytes(b"new-user-file-do-not-overwrite")
+            res1 = restore_quarantine_batch(q1.batch_dir)
+            self.assertEqual(res1.restored_count, 1)
+            self.assertEqual(len(res1.skipped_conflict), 1)
+            self.assertEqual(f_d1.read_bytes(), b"new-user-file-do-not-overwrite")
+            self.assertTrue(f_d1_prt.is_file())
+            self.assertEqual(f_d1_prt.read_bytes(), b"dup-1-prt")
+            # Batch 1 manifest still kept with 1 remaining unrestored entry
+            self.assertTrue(Path(q1.manifest_path).is_file())
+            rem1 = json.loads(Path(q1.manifest_path).read_text(encoding="utf-8"))
+            self.assertEqual(len(rem1["entries"]), 1)
+
+            # Remove conflicting file and retry -> fully restored and empty batch 1 cleaned up!
+            f_d1.unlink()
+            res1_retry = restore_quarantine_batch(q1.batch_dir)
+            self.assertEqual(res1_retry.restored_count, 1)
+            self.assertEqual(f_d1.read_bytes(), b"dup-1-src")
+            self.assertFalse(Path(q1.batch_dir).exists())
+
+            # Full restore of batch 2 cleans up empty batch 2
+            res2 = restore_quarantine_batch(q2.batch_dir)
+            self.assertEqual(res2.restored_count, 1)
+            self.assertEqual(f_d2.read_bytes(), b"dup-2-src")
+            self.assertFalse(Path(q2.batch_dir).exists())
+
+            # Path-traversal attack in crafted manifest MUST be rejected safely into `failed`!
+            secret_outside = root / "outside_secret.txt"
+            secret_outside.write_bytes(b"do-not-move-me")
+            evil_batch = q_root / "batch_evil"
+            evil_batch.mkdir(parents=True, exist_ok=True)
+            evil_manifest = {
+                "schema_version": "1.0",
+                "created_at": "2026-12-31T12:00:00+00:00",
+                "entries": [
+                    {
+                        "category": "source_drawing",
+                        "original_path": str(root / "stolen1.txt"),
+                        "quarantined_path": str(secret_outside),
+                        "file_size": 14,
+                        "file_md5": "0" * 32,
+                    },
+                    {
+                        "category": "source_drawing",
+                        "original_path": str(root / "stolen2.txt"),
+                        "quarantined_path": str(evil_batch / ".." / ".." / "outside_secret.txt"),
+                        "file_size": 14,
+                        "file_md5": "0" * 32,
+                    },
+                    {
+                        "category": "source_drawing",
+                        "original_path": "relative/escape.txt",
+                        "quarantined_path": str(evil_batch / "inside.txt"),
+                        "file_size": 1,
+                        "file_md5": "0" * 32,
+                    },
+                ],
+            }
+            (evil_batch / QUARANTINE_MANIFEST_NAME).write_text(
+                json.dumps(evil_manifest, indent=2),
+                encoding="utf-8",
+            )
+            res_evil = restore_quarantine_batch(evil_batch)
+            self.assertEqual(res_evil.restored_count, 0)
+            self.assertEqual(len(res_evil.failed), 3)
+            self.assertTrue(secret_outside.is_file())
+            self.assertFalse((root / "stolen1.txt").exists())
+            self.assertFalse((root / "stolen2.txt").exists())
+
+    def test_package_quarantine_dir_scanner_ignore_and_project_panel_display(self):
+        from bp2sw.folder_scanner import is_ignored_dir_name, scan_folders
+        from bp2sw.gui.project_panel import ProjectExplorerPanel
+        from bp2sw.project_store import (
+            FOLDER_MANIFEST_NAME,
+            INTERNAL_CACHE_DIR_NAMES,
+            QUARANTINE_DIR_NAME,
+            EquipmentProjectPackage,
+            sync_folder_manifests_for_tasks,
+        )
+
+        self.assertEqual(QUARANTINE_DIR_NAME, "99_重复隔离区_Quarantine")
+        self.assertIn(QUARANTINE_DIR_NAME.lower(), INTERNAL_CACHE_DIR_NAMES)
+        self.assertIn("_重复隔离区_quarantine", INTERNAL_CACHE_DIR_NAMES)
+        self.assertTrue(is_ignored_dir_name("99_重复隔离区_Quarantine"))
+        self.assertTrue(is_ignored_dir_name("_重复隔离区_Quarantine"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # folder_scanner ignores files in both quarantine folder names
+            scan_root = root / "scan_me"
+            (scan_root / "ok").mkdir(parents=True)
+            (scan_root / "ok" / "A-01.png").write_bytes(b"png")
+            (scan_root / "99_重复隔离区_Quarantine" / "b1").mkdir(parents=True)
+            (scan_root / "99_重复隔离区_Quarantine" / "b1" / "A-01.png").write_bytes(b"png")
+            (scan_root / "_重复隔离区_Quarantine" / "b2").mkdir(parents=True)
+            (scan_root / "_重复隔离区_Quarantine" / "b2" / "A-02.png").write_bytes(b"png")
+            scanned = scan_folders([str(scan_root)])
+            all_scanned = [f.path for r in scanned.roots for f in r.iter_files()]
+            self.assertEqual(len(all_scanned), 1)
+            self.assertTrue(all_scanned[0].endswith("A-01.png"))
+
+            # sync_folder_manifests_for_tasks skips quarantine dirs
+            q_file = scan_root / "99_重复隔离区_Quarantine" / "b1" / "A-01.png"
+            sync_folder_manifests_for_tasks(
+                [TaskRecord(task_id="q1", image_path=str(q_file), source_path=str(q_file))]
+            )
+            self.assertFalse((q_file.parent / FOLDER_MANIFEST_NAME).exists())
+
+            # Package does NOT force-create quarantine_dir; ProjectExplorerPanel lists it once created
+            pkg_dir = root / "ProjQ.bp2sw"
+            panel = ProjectExplorerPanel()
+            opened: List[Tuple[str, str]] = []
+            panel.open_path_requested.connect(lambda p, lbl: opened.append((p, lbl)))
+            try:
+                with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                    self.assertEqual(pkg.quarantine_dir, pkg.root / QUARANTINE_DIR_NAME)
+                    self.assertFalse(pkg.quarantine_dir.exists())
+
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                    )
+                    sec_dirs = panel.tree.topLevelItem(2)
+                    texts_before = [sec_dirs.child(i).text(0) for i in range(sec_dirs.childCount())]
+                    self.assertFalse(any(QUARANTINE_DIR_NAME in t for t in texts_before), texts_before)
+
+                    # Create quarantine batch files -> panel displays live count & double-click emits open
+                    b_sub = pkg.quarantine_dir / "batch_001" / "00_原始图纸_Sources"
+                    b_sub.mkdir(parents=True, exist_ok=True)
+                    (b_sub / "dup1.png").write_bytes(b"1")
+                    (b_sub / "dup2.png").write_bytes(b"2")
+                    panel.refresh_state(
+                        active_package=pkg,
+                        tasks=[],
+                        recent_packages=[],
+                        output_dir=str(pkg.root),
+                        refresh_fs=True,
+                    )
+                    sec_dirs2 = panel.tree.topLevelItem(2)
+                    q_item = next(
+                        (
+                            sec_dirs2.child(i)
+                            for i in range(sec_dirs2.childCount())
+                            if QUARANTINE_DIR_NAME in sec_dirs2.child(i).text(0)
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(q_item)
+                    self.assertIn("(2)", q_item.text(0))
+                    panel._on_tree_item_double_clicked(q_item, 0)
+                    self.assertEqual(len(opened), 1)
+                    self.assertEqual(Path(opened[0][0]).resolve(), pkg.quarantine_dir.resolve())
+            finally:
+                panel.close()
+                panel.deleteLater()
+                _drain_qt_deletes(self.app)
+
+    def test_duplicate_dialog_two_tabs_quarantine_controls_zero_emoji_and_no_overflow(self):
+        import re
+        from PySide6.QtWidgets import QAbstractButton, QDialog, QLabel
+        from bp2sw.dedup import (
+            DuplicateReport,
+            find_duplicate_disk_models,
+            find_duplicate_tasks,
+        )
+        from bp2sw.gui.duplicate_dialog import DuplicateCheckDialog, QuarantineRestoreDialog
+        from bp2sw.gui.styles import get_theme_palette, get_theme_qss
+
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+
+        prev_qss = self.app.styleSheet()
+        try:
+            self.app.setStyleSheet(get_theme_qss("dark_cad"))
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                f_a = root / "parts" / "D-01.SLDPRT"
+                f_b = root / "parts" / "新建文件夹" / "D-01.SLDPRT"
+                f_a.parent.mkdir(parents=True, exist_ok=True)
+                f_b.parent.mkdir(parents=True, exist_ok=True)
+                f_a.write_bytes(b"same-model-bytes")
+                f_b.write_bytes(b"same-model-bytes")
+
+                t1 = TaskRecord(
+                    task_id="q1",
+                    drawing_number="D-01",
+                    image_path=str(root / "a.png"),
+                    source_path=str(root / "a.png"),
+                    file_md5="a" * 32,
+                )
+                t2 = TaskRecord(
+                    task_id="q2",
+                    drawing_number="D-01",
+                    image_path=str(root / "b.png"),
+                    source_path=str(root / "b.png"),
+                    file_md5="a" * 32,
+                )
+                dup_rep = find_duplicate_tasks([t1, t2])
+                disk_rep = find_duplicate_disk_models([root / "parts"])
+                q_root = root / "99_重复隔离区_Quarantine"
+
+                dlg = DuplicateCheckDialog(
+                    dup_rep,
+                    {"q1": t1, "q2": t2},
+                    palette=get_theme_palette("dark_cad"),
+                    disk_model_report=disk_rep,
+                    quarantine_root=q_root,
+                )
+                try:
+                    dlg.show()
+                    self.app.processEvents()
+                    self.assertEqual(dlg.tabs.count(), 2)
+                    self.assertEqual(dlg.tabs.currentIndex(), 0)
+                    self.assertEqual(dlg.quarantine_options(), (True, True, True))
+                    self.assertTrue(dlg.btn_quarantine_duplicates.isEnabled())
+                    self.assertTrue(dlg.btn_quarantine_disk_models.isEnabled())
+
+                    # Unchecking both source & model disables quarantine button
+                    dlg.chk_iso_sources.setChecked(False)
+                    dlg.chk_iso_models.setChecked(False)
+                    self.app.processEvents()
+                    self.assertFalse(dlg.btn_quarantine_duplicates.isEnabled())
+                    self.assertEqual(dlg.quarantine_options(), (False, False, True))
+                    dlg.chk_iso_sources.setChecked(True)
+                    self.app.processEvents()
+                    self.assertTrue(dlg.btn_quarantine_duplicates.isEnabled())
+
+                    # Zero emoji & zero horizontal overflow/clipping across both tabs
+                    for tab_idx in (0, 1):
+                        dlg.tabs.setCurrentIndex(tab_idx)
+                        self.app.processEvents()
+                        for btn in dlg.findChildren(QAbstractButton):
+                            self.assertIsNone(emoji_re.search(btn.text()), btn.text())
+                            self.assertIsNone(emoji_re.search(btn.toolTip()), btn.toolTip())
+                            if btn.isVisible():
+                                br = btn.mapTo(dlg, btn.rect().bottomRight())
+                                self.assertLessEqual(
+                                    br.x(),
+                                    dlg.width() + 1,
+                                    f"Button clipped on tab {tab_idx}: {btn.text()!r}",
+                                )
+                        for lbl in dlg.findChildren(QLabel):
+                            self.assertIsNone(emoji_re.search(lbl.text()), lbl.text())
+
+                    # Tab 2 canonical promotion via button + context menu
+                    dlg.tabs.setCurrentIndex(1)
+                    self.app.processEvents()
+                    grp_item = dlg.disk_tree.topLevelItem(0)
+                    self.assertEqual(grp_item.childCount(), 2)
+                    self.assertFalse(dlg.btn_set_disk_canonical.isEnabled())
+                    dlg.disk_tree.setCurrentItem(grp_item.child(1))
+                    self.app.processEvents()
+                    self.assertTrue(dlg.btn_set_disk_canonical.isEnabled())
+                    dlg.btn_set_disk_canonical.click()
+                    self.app.processEvents()
+
+                    resolved_disk = dlg.resolved_disk_model_groups()
+                    self.assertEqual(Path(resolved_disk[0].canonical_path).resolve(), f_b.resolve())
+                    self.assertEqual(len(resolved_disk[0].duplicate_paths), 1)
+                    self.assertEqual(Path(resolved_disk[0].duplicate_paths[0]).resolve(), f_a.resolve())
+
+                    # Promote back via Tab 2 context menu
+                    grp_after = dlg.disk_tree.topLevelItem(0)
+                    menu2 = dlg._build_disk_item_context_menu(grp_after.child(1))
+                    self.assertIsNotNone(menu2)
+                    act_prom = next(a for a in menu2.actions() if a.text() == "设为本组保留模型")
+                    act_prom.trigger()
+                    self.app.processEvents()
+                    self.assertEqual(
+                        Path(dlg.resolved_disk_model_groups()[0].canonical_path).resolve(),
+                        f_a.resolve(),
+                    )
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                # Auto-select Tab 2 when Tab 1 has 0 groups & Tab 1 buttons disabled
+                dlg_t2_only = DuplicateCheckDialog(
+                    DuplicateReport(),
+                    {},
+                    palette=get_theme_palette("dark_cad"),
+                    disk_model_report=disk_rep,
+                    quarantine_root=q_root,
+                )
+                try:
+                    self.assertEqual(dlg_t2_only.tabs.currentIndex(), 1)
+                    self.assertFalse(dlg_t2_only.btn_reuse_and_uncheck.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_uncheck_and_tag.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_remove_duplicates.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_quarantine_duplicates.isEnabled())
+                    self.assertFalse(dlg_t2_only.btn_filter_in_main.isEnabled())
+                    self.assertTrue(dlg_t2_only.btn_quarantine_disk_models.isEnabled())
+                    dlg_t2_only.btn_quarantine_disk_models.click()
+                    self.app.processEvents()
+                    self.assertEqual(dlg_t2_only.selected_action, "quarantine_disk_models")
+                    self.assertEqual(dlg_t2_only.result(), QDialog.DialogCode.Accepted)
+                finally:
+                    dlg_t2_only.close()
+                    dlg_t2_only.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+                # QuarantineRestoreDialog zero-emoji & batch selection check
+                dlg_r = QuarantineRestoreDialog(
+                    [
+                        {
+                            "batch_dir": str(q_root / "batch_1"),
+                            "batch_name": "batch_1",
+                            "created_at": "2026-12-31T08:00:00+00:00",
+                            "total_count": 3,
+                            "restorable_count": 3,
+                            "source_count": 2,
+                            "model_count": 1,
+                        }
+                    ],
+                    quarantine_root=q_root,
+                    palette=get_theme_palette("dark_cad"),
+                )
+                try:
+                    self.assertIsNotNone(dlg_r.selected_batch())
+                    self.assertEqual(dlg_r.selected_batch()["batch_name"], "batch_1")
+                    for w_txt in (
+                        [dlg_r.windowTitle()]
+                        + [b.text() for b in dlg_r.findChildren(QAbstractButton)]
+                        + [l.text() for l in dlg_r.findChildren(QLabel)]
+                    ):
+                        self.assertIsNone(emoji_re.search(w_txt), w_txt)
+                finally:
+                    dlg_r.close()
+                    dlg_r.deleteLater()
+                    _drain_qt_deletes(self.app)
+        finally:
+            self.app.setStyleSheet(prev_qss)
+
+    def test_mainwindow_end_to_end_quarantine_and_restore_flow(self):
+        from PySide6.QtWidgets import QDialog, QMessageBox
+        from bp2sw import config as cfg_mod
+        from bp2sw.dedup import list_quarantine_batches, restore_quarantine_batch
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.project_store import QUARANTINE_DIR_NAME
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            pkg_dir = root / "E2EQuarantine.bp2sw"
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls()), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # Verify Tools menu contains file manager & Trash actions next to dedup action
+                    tools_act = next(a for a in win.menuBar().actions() if a.text() == "工具(&L)")
+                    tools_texts = [a.text() for a in tools_act.menu().actions()]
+                    self.assertIn("项目文件与目录管理...", tools_texts)
+                    self.assertIn("打开 / 管理回收站 (99_回收站_Trash)...", tools_texts)
+
+                    pkg = win.create_project_package(pkg_dir, project_name="E2EQuarantine")
+                    m_src = pkg.sources_dir / "master" / "P-100.png"
+                    m_prt = pkg.parts_dir / "master" / "P-100.SLDPRT"
+                    d_src = pkg.sources_dir / "dup" / "P-100.png"
+                    d_prt = pkg.parts_dir / "dup" / "P-100.SLDPRT"
+                    for fp, data in (
+                        (m_src, b"same-drawing-bytes"),
+                        (m_prt, b"master-part-bytes"),
+                        (d_src, b"same-drawing-bytes"),
+                        (d_prt, b"dup-part-bytes"),
+                    ):
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_bytes(data)
+
+                    md5_val = "00112233445566778899aabbccddeeff"
+                    t_m = TaskRecord(
+                        task_id="tm",
+                        drawing_number="P-100",
+                        part_name="基座",
+                        image_path=str(m_src),
+                        source_path=str(m_src),
+                        file_md5=md5_val,
+                        part_path=str(m_prt),
+                        sw_status="完成",
+                        analyze_status="完成",
+                    )
+                    t_d = TaskRecord(
+                        task_id="td",
+                        drawing_number="P-100",
+                        part_name="基座副本",
+                        image_path=str(d_src),
+                        source_path=str(d_src),
+                        file_md5=md5_val,
+                        part_path=str(d_prt),
+                    )
+                    win.tasks = [t_m, t_d]
+                    win.task_map = {"tm": t_m, "td": t_d}
+                    win._rebuild_table(refresh_fs=True)
+                    win._save_state()
+
+                    class _AutoQuarantineDlg:
+                        def __init__(self, report, _task_map, **_kw):
+                            self._groups = list(report.groups)
+                            self.selected_action = "quarantine_duplicates"
+
+                        def exec(self):
+                            return QDialog.DialogCode.Accepted
+
+                        def resolved_groups(self):
+                            return list(self._groups)
+
+                        def quarantine_options(self):
+                            return (True, True, True)
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _AutoQuarantineDlg), \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                        win._open_duplicate_check_dialog()
+
+                    # Master untouched, duplicate source & model moved to package quarantine, task removed & persisted
+                    self.assertTrue(m_src.is_file())
+                    self.assertTrue(m_prt.is_file())
+                    self.assertFalse(d_src.exists())
+                    self.assertFalse(d_prt.exists())
+                    self.assertIn("tm", win.task_map)
+                    self.assertNotIn("td", win.task_map)
+                    self.assertEqual(len(pkg.load_tasks(reingest_missing_previews=False)), 1)
+
+                    from bp2sw.dedup import list_trash_batches
+                    from bp2sw.project_store import TRASH_DIR_NAME
+
+                    batches = list_trash_batches(pkg.trash_dir, legacy_quarantine_root=pkg.quarantine_dir)
+                    self.assertEqual(len(batches), 1)
+                    self.assertEqual(batches[0]["restorable_count"], 2)
+                    self.assertEqual(batches[0]["source_root_kind"], "trash")
+
+                    # Left ProjectExplorerPanel shows 99_回收站_Trash with live count
+                    sec_dirs = win.project_panel.tree.topLevelItem(2)
+                    dir_labels = [sec_dirs.child(i).text(0) for i in range(sec_dirs.childCount())]
+                    self.assertTrue(any(TRASH_DIR_NAME in lbl for lbl in dir_labels), dir_labels)
+
+                    # Restore batch brings files right back to exact original paths
+                    res = restore_quarantine_batch(batches[0]["batch_dir"])
+                    win._on_quarantine_restored(res)
+                    self.assertEqual(res.restored_count, 2)
+                    self.assertTrue(d_src.is_file())
+                    self.assertTrue(d_prt.is_file())
+                    self.assertEqual(list_trash_batches(pkg.trash_dir, legacy_quarantine_root=pkg.quarantine_dir), [])
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_sw_worker_progress_cb_forwarding_and_legacy_mock_agent_compat(self):
+        import threading
+        from bp2sw import workers as w_mod
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput, CustomScriptExecutionError
+        from bp2sw.workers import SolidWorksQueueWorker, _call_generate_custom_sw_script
+
+        spec = BlueprintSpec(
+            drawing_number="PROG-01",
+            part_name="异形支架",
+            material="45钢",
+            category="custom_script",
+        )
+        cfg = AppConfig(
+            ai_engine="gemini_api",
+            gemini_api_key="test-key",
+            auto_repair_script_retries=1,
+            sw_task_timeout_sec=0,
+        )
+
+        # 1) Direct helper test: agent WITH progress_cb receives it; legacy agent WITHOUT progress_cb still works
+        seen_stages: List[str] = []
+
+        class _ProgressAgent:
+            def generate_custom_sw_script(self, _spec, **kw):
+                cb = kw.get("progress_cb")
+                if cb:
+                    cb("正在调用模型生成 SW 脚本...")
+                return CustomScriptResponse(python_code="def build(sw, doc): pass", explanation="ok")
+
+        class _LegacyAgentNoProgress:
+            def generate_custom_sw_script(
+                self,
+                _spec,
+                image_path=None,
+                rotation_deg=0,
+                previous_error="",
+                previous_code="",
+                source_dxf_path="",
+                vector_summary="",
+            ):
+                return CustomScriptResponse(python_code="def build_legacy(sw, doc): pass", explanation="ok")
+
+        resp1 = _call_generate_custom_sw_script(
+            _ProgressAgent(),
+            spec,
+            progress_cb=lambda msg: seen_stages.append(msg),
+        )
+        self.assertIn("def build", resp1.python_code)
+        self.assertEqual(seen_stages, ["正在调用模型生成 SW 脚本..."])
+
+        resp2 = _call_generate_custom_sw_script(
+            _LegacyAgentNoProgress(),
+            spec,
+            part_crop_path="crop.png",
+            progress_cb=lambda msg: seen_stages.append(msg),
+        )
+        self.assertIn("build_legacy", resp2.python_code)
+
+        # 2) SolidWorksQueueWorker emits live [脚本预生成] and [脚本生成] logs on all 4 call sites
+        worker = SolidWorksQueueWorker(cfg)
+        emitted_logs: List[Tuple[str, str]] = []
+        worker.task_log.connect(lambda tid, msg: emitted_logs.append((tid, msg)))
+
+        class _StageSpyAgent:
+            def __init__(self, tag: str):
+                self._tag = tag
+
+            def generate_custom_sw_script(self, _spec, progress_cb=None, **_kw):
+                if progress_cb:
+                    progress_cb(f"{self._tag}: 思考中")
+                return CustomScriptResponse(python_code="def build(sw, doc): pass", explanation="ok")
+
+        # (a) _run_prefetch emits [脚本预生成]
+        t_pref = TaskRecord(
+            task_id="tid_pref",
+            drawing_number="PROG-01",
+            image_path="img.png",
+            spec_json=spec.model_dump_json(),
+        )
+        with patch.object(w_mod, "_make_agent", return_value=_StageSpyAgent("prefetch")):
+            code = worker._run_prefetch("tid_pref", 0, t_pref, spec, cfg, threading.Event())
+        self.assertIn("def build", code)
+        self.assertTrue(
+            any(tid == "tid_pref" and "[脚本预生成] prefetch: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+
+        # (b) On-demand + script-execution auto-repair emit [脚本生成]
+        emitted_logs.clear()
+
+        class _FailOnceEngine:
+            connected_pid = None
+            _owns_sw_process = False
+
+            def __init__(self):
+                self.calls = 0
+
+            def build_part_and_drawing(self, _spec, **_kw):
+                self.calls += 1
+                if self.calls == 1:
+                    raise CustomScriptExecutionError("syntax boom")
+                return BuildOutput(
+                    part_path="out.SLDPRT",
+                    drawing_path="",
+                    pdf_path="",
+                    preview_3d_path="",
+                    preview_drw_path="",
+                    calculated_mass_kg=1.0,
+                    features=[],
+                    log_lines=[],
+                )
+
+        t_ondemand = TaskRecord(
+            task_id="tid_od",
+            drawing_number="PROG-01",
+            image_path="img.png",
+            spec_json=spec.model_dump_json(),
+            custom_script="",
+        )
+        agent_seq = iter([_StageSpyAgent("ondemand"), _StageSpyAgent("repair")])
+        with patch.object(w_mod, "_make_agent", side_effect=lambda *_a, **_kw: next(agent_seq)), \
+             patch.object(w_mod, "_can_use_ai_script", return_value=True):
+            err = worker._execute_build_task(
+                _FailOnceEngine(),
+                t_ondemand,
+                cfg,
+                0,
+                threading.Event(),
+                worker_idx=0,
+            )
+        self.assertIsNone(err)
+        self.assertTrue(
+            any(tid == "tid_od" and "[脚本生成] ondemand: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+        self.assertTrue(
+            any(tid == "tid_od" and "[脚本生成] repair: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+
+        # (c) QA-rework script generation emits [脚本生成] AND works with legacy mock agent lacking progress_cb
+        emitted_logs.clear()
+
+        class _OkEngine:
+            connected_pid = None
+            _owns_sw_process = False
+
+            def build_part_and_drawing(self, _spec, **_kw):
+                return BuildOutput(
+                    part_path="out.SLDPRT",
+                    drawing_path="",
+                    pdf_path="",
+                    preview_3d_path="",
+                    preview_drw_path="",
+                    calculated_mass_kg=1.0,
+                    features=[],
+                    log_lines=[],
+                )
+
+        t_rework = TaskRecord(
+            task_id="tid_rw",
+            drawing_number="PROG-01",
+            image_path="img.png",
+            spec_json=spec.model_dump_json(),
+            custom_script="old_code()",
+            rework_pending=True,
+            qa_last_issues="孔径偏小",
+        )
+        with patch.object(w_mod, "_make_agent", return_value=_StageSpyAgent("qa_rework")), \
+             patch.object(w_mod, "_can_use_ai_script", return_value=True):
+            err_rw = worker._execute_build_task(
+                _OkEngine(),
+                t_rework,
+                cfg,
+                0,
+                threading.Event(),
+                worker_idx=0,
+            )
+        self.assertIsNone(err_rw)
+        self.assertTrue(
+            any(tid == "tid_rw" and "[脚本生成] qa_rework: 思考中" in msg for tid, msg in emitted_logs),
+            emitted_logs,
+        )
+
+        # Legacy mock agent without progress_cb succeeds cleanly in _execute_build_task too
+        with patch.object(w_mod, "_make_agent", return_value=_LegacyAgentNoProgress()), \
+             patch.object(w_mod, "_can_use_ai_script", return_value=True):
+            err_leg = worker._execute_build_task(
+                _OkEngine(),
+                t_rework,
+                cfg,
+                0,
+                threading.Event(),
+                worker_idx=0,
+            )
+        self.assertIsNone(err_leg)
+
+    def test_mainwindow_folder_mode_confirm_guard_and_disk_model_quarantine_e2e(self):
+        from PySide6.QtWidgets import QDialog, QMessageBox
+        from bp2sw import config as cfg_mod
+        from bp2sw.dedup import FOLDER_QUARANTINE_DIR_NAME, list_quarantine_batches
+        from bp2sw.gui import main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            out_dir = root / "output"
+            ext_dir = root / "external_drawings"
+            parts_dir = out_dir / "01_零件_Parts"
+            (parts_dir / "新建文件夹").mkdir(parents=True, exist_ok=True)
+            ext_dir.mkdir(parents=True, exist_ok=True)
+
+            # External drawings outside output_dir
+            ext_m = ext_dir / "M-01.png"
+            ext_d = ext_dir / "sub" / "M-01.png"
+            ext_d.parent.mkdir(parents=True, exist_ok=True)
+            ext_m.write_bytes(b"identical-ext-bytes")
+            ext_d.write_bytes(b"identical-ext-bytes")
+
+            # Duplicate disk models inside parts_dir
+            mdl_keep = parts_dir / "M-01.SLDPRT"
+            mdl_dup_idle = parts_dir / "新建文件夹" / "M-01.SLDPRT"
+            mdl_dup_active = parts_dir / "新建文件夹" / "M-01_active.SLDPRT"
+            mdl_keep.write_bytes(b"same-3d-model-bytes")
+            mdl_dup_idle.write_bytes(b"same-3d-model-bytes")
+            mdl_dup_active.write_bytes(b"same-3d-model-bytes")
+
+            active_sw_ids: Set[str] = {"t_busy"}
+
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", self._make_fake_sw_cls(active_sw_ids)), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(out_dir), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    md5_same = "fedcba9876543210fedcba9876543210"
+                    t_m = TaskRecord(
+                        task_id="tm",
+                        drawing_number="M-01",
+                        image_path=str(ext_m),
+                        source_path=str(ext_m),
+                        file_md5=md5_same,
+                        part_path=str(mdl_keep),
+                    )
+                    t_d = TaskRecord(
+                        task_id="td",
+                        drawing_number="M-01",
+                        image_path=str(ext_d),
+                        source_path=str(ext_d),
+                        file_md5=md5_same,
+                        part_path=str(mdl_dup_idle),
+                    )
+                    t_busy = TaskRecord(
+                        task_id="t_busy",
+                        drawing_number="BUSY-99",
+                        image_path=str(out_dir / "busy.png"),
+                        part_path=str(mdl_dup_active),
+                    )
+                    win.tasks = [t_m, t_d, t_busy]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    win._rebuild_table()
+
+                    class _StubQDlg:
+                        def __init__(self, report, _task_map, *, disk_model_report=None, **_kw):
+                            self._groups = list(report.groups)
+                            self._disk_groups = list(disk_model_report.groups) if disk_model_report else []
+                            self.selected_action = "quarantine_duplicates"
+
+                        def exec(self):
+                            return QDialog.DialogCode.Accepted
+
+                        def resolved_groups(self):
+                            return list(self._groups)
+
+                        def resolved_disk_model_groups(self):
+                            return list(self._disk_groups)
+
+                        def quarantine_options(self):
+                            return (True, False, True)
+
+                    # 1) Folder mode external-source cancel aborts cleanly without moving anything
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _StubQDlg), \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as mock_q:
+                        win._open_duplicate_check_dialog()
+                        mock_q.assert_called_once()
+                    self.assertTrue(ext_d.is_file())
+                    self.assertIn("td", win.task_map)
+
+                    # 2) Confirming moves duplicate external source into output_dir/_回收站_Trash
+                    from bp2sw.dedup import FOLDER_TRASH_DIR_NAME, list_trash_batches
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _StubQDlg), \
+                         patch.object(
+                             QMessageBox,
+                             "question",
+                             side_effect=[QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No],
+                         ):
+                        win._open_duplicate_check_dialog()
+                    self.assertTrue(ext_m.is_file())
+                    self.assertFalse(ext_d.exists())
+                    self.assertNotIn("td", win.task_map)
+                    t_root = out_dir / FOLDER_TRASH_DIR_NAME
+                    self.assertEqual(len(list_trash_batches(t_root)), 1)
+                    # External directory outside output_dir must NOT be deleted when empty
+                    self.assertTrue(ext_d.parent.is_dir())
+
+                    # 3) Tab 2 disk-model quarantine guards active task's model and clears stale path on idle task
+                    t_idle_ref = TaskRecord(
+                        task_id="t_idle_ref",
+                        drawing_number="IDLE-2",
+                        image_path=str(out_dir / "idle2.png"),
+                        part_path=str(mdl_dup_idle),
+                    )
+                    win.tasks.append(t_idle_ref)
+                    win.task_map["t_idle_ref"] = t_idle_ref
+
+                    class _StubDiskQDlg(_StubQDlg):
+                        def __init__(self, report, _task_map, *, disk_model_report=None, **_kw):
+                            super().__init__(report, _task_map, disk_model_report=disk_model_report, **_kw)
+                            self.selected_action = "quarantine_disk_models"
+
+                    with patch.object(mw_mod, "DuplicateCheckDialog", _StubDiskQDlg), \
+                         patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                        win._open_duplicate_check_dialog()
+
+                    self.assertTrue(mdl_keep.is_file())
+                    self.assertFalse(mdl_dup_idle.exists())
+                    self.assertTrue(mdl_dup_active.is_file())  # Protected by active SW task guard!
+                    self.assertEqual(t_idle_ref.part_path, "")  # Stale path cleared cleanly!
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(self.app)
+
+    def test_rework_r1_disk_model_scan_and_quarantine_protect_source_blueprints_and_source_dirs(self):
+        from bp2sw.dedup import (
+            DiskModelDuplicateGroup,
+            DiskModelFile,
+            find_duplicate_disk_models,
+            quarantine_disk_model_duplicates,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "output"
+            drw_dir = out_dir / "03_工程图_Drawings"
+            src_dir = out_dir / "00_原始图纸_Sources"
+            specs_dir = out_dir / "00_图纸解析规格_Specs"
+            bom_dir = out_dir / "00_BOM"
+            for d in (drw_dir, src_dir, specs_dir, bom_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Original source blueprints sitting directly in output_dir AND in 00_原始图纸_Sources
+            src_pdf = out_dir / "V-001.pdf"
+            exp_pdf = drw_dir / "V-001.pdf"
+            src_dwg = out_dir / "V-002.dwg"
+            exp_dwg = drw_dir / "V-002.dwg"
+            archived_pdf = src_dir / "V-001.pdf"
+            specs_pdf = specs_dir / "V-001.pdf"
+            bom_pdf = bom_dir / "V-001.pdf"
+            for fp, data in (
+                (src_pdf, b"original-source-pdf-bytes"),
+                (exp_pdf, b"exported-sw-drawing-pdf-bytes"),
+                (src_dwg, b"original-source-dwg-bytes"),
+                (exp_dwg, b"exported-sw-drawing-dwg-bytes"),
+                (archived_pdf, b"original-source-pdf-bytes"),
+                (specs_pdf, b"exported-sw-drawing-pdf-bytes"),
+                (bom_pdf, b"exported-sw-drawing-pdf-bytes"),
+            ):
+                fp.write_bytes(data)
+
+            t1 = TaskRecord(
+                task_id="t_v1",
+                drawing_number="V-001",
+                image_path=str(out_dir / "_cad_cache" / "V-001.png"),
+                source_path=str(src_pdf),
+                source_kind="pdf",
+                pdf_path=str(exp_pdf),
+            )
+            t2 = TaskRecord(
+                task_id="t_v2",
+                drawing_number="V-002",
+                image_path=str(out_dir / "_cad_cache" / "V-002.png"),
+                source_path=str(src_dwg),
+                source_kind="dwg",
+                dwg_path=str(exp_dwg),
+            )
+
+            # Scanning output_dir + drawings_dir MUST NOT pair source blueprints or 00_原始图纸_Sources!
+            disk_rep = find_duplicate_disk_models([out_dir, drw_dir], all_tasks=[t1, t2])
+            self.assertEqual(len(disk_rep.groups), 0, disk_rep.groups)
+
+            # Even if manually passed to quarantine_disk_model_duplicates, source blueprints are protected!
+            q_root = out_dir / "_重复隔离区_Quarantine"
+            manual_grp = DiskModelDuplicateGroup(
+                group_id="manual_001",
+                match_tier="same_drawing_no",
+                match_label="相同图号模型/图纸",
+                match_key="V-001",
+                ext=".pdf",
+                canonical_path=str(exp_pdf),
+                member_files=[
+                    DiskModelFile(str(exp_pdf), "03/V-001.pdf", "V-001", ".pdf", 29, 1, "", True),
+                    DiskModelFile(str(src_pdf), "V-001.pdf", "V-001", ".pdf", 25, 1, "", False),
+                ],
+                duplicate_paths=[str(src_pdf)],
+            )
+            q_rep = quarantine_disk_model_duplicates([manual_grp], q_root, all_tasks=[t1, t2])
+            self.assertEqual(len(q_rep.moved_entries), 0)
+            self.assertEqual(len(q_rep.skipped_shared), 1)
+            self.assertEqual(q_rep.batch_dir, "")
+            self.assertTrue(src_pdf.is_file())
+            self.assertTrue(exp_pdf.is_file())
+
+            # Pass-1 canonical_norms protection is order-independent (Group 1 dup == Group 2 canonical)
+            f_a = drw_dir / "A.SLDPRT"
+            f_b = drw_dir / "B.SLDPRT"
+            f_c = drw_dir / "C.SLDPRT"
+            for fp in (f_a, f_b, f_c):
+                fp.write_bytes(b"model")
+            g1 = DiskModelDuplicateGroup("g1", "exact_md5", "m", "k1", ".sldprt", str(f_a), [], [str(f_b)])
+            g2 = DiskModelDuplicateGroup("g2", "same_drawing_no", "m", "k2", ".sldprt", str(f_b), [], [str(f_c)])
+            q_ord = quarantine_disk_model_duplicates([g1, g2], q_root, all_tasks=[])
+            self.assertTrue(f_a.is_file())
+            self.assertTrue(f_b.is_file())
+            self.assertFalse(f_c.exists())
+            self.assertEqual(len(q_ord.moved_entries), 1)
+            self.assertEqual(len(q_ord.skipped_shared), 1)
+
+    def test_rework_r1_unmodeled_duplicate_not_removed_when_only_models_isolated(self):
+        from bp2sw.dedup import find_duplicate_tasks, quarantine_duplicate_tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f1 = root / "a" / "U-01.png"
+            f2 = root / "b" / "U-01.png"
+            f1.parent.mkdir(parents=True, exist_ok=True)
+            f2.parent.mkdir(parents=True, exist_ok=True)
+            f1.write_bytes(b"same-unmodeled-drawing")
+            f2.write_bytes(b"same-unmodeled-drawing")
+
+            md5 = "1234567890abcdef1234567890abcdef"
+            tm = TaskRecord(task_id="m", drawing_number="U-01", image_path=str(f1), source_path=str(f1), file_md5=md5)
+            td1 = TaskRecord(task_id="d1", drawing_number="U-01", image_path=str(f2), source_path=str(f2), file_md5=md5)
+
+            q_root = root / "99_重复隔离区_Quarantine"
+            groups = find_duplicate_tasks([tm, td1]).groups
+
+            # isolate_sources=False, isolate_models=True on unmodeled duplicate -> 0 files moved & 0 tasks removed!
+            q_rep = quarantine_duplicate_tasks(
+                groups,
+                [tm, td1],
+                q_root,
+                isolate_sources=False,
+                isolate_models=True,
+            )
+            self.assertEqual(q_rep.moved_entries, [])
+            self.assertEqual(q_rep.batch_dir, "")
+            self.assertEqual(q_rep.removed_task_ids, [])
+            self.assertTrue(f2.is_file())
+
+            # Contrast: isolate_sources=True when dup shares exact same physical file as master -> file protected, dup task removable
+            td_shared = TaskRecord(
+                task_id="d_shared",
+                drawing_number="U-01",
+                image_path=str(f1),
+                source_path=str(f1),
+                file_md5=md5,
+            )
+            groups_shared = find_duplicate_tasks([tm, td_shared]).groups
+            q_shared = quarantine_duplicate_tasks(
+                groups_shared,
+                [tm, td_shared],
+                q_root,
+                isolate_sources=True,
+                isolate_models=False,
+            )
+            self.assertEqual(q_shared.moved_entries, [])
+            self.assertEqual(len(q_shared.skipped_shared), 1)
+            self.assertEqual(q_shared.removed_task_ids, ["d_shared"])
+            self.assertTrue(f1.is_file())
+
+    def test_rework_r1_restore_rejects_nonexistent_subdir_under_windows_junction_ancestor(self):
+        import subprocess
+        from bp2sw.dedup import QUARANTINE_MANIFEST_NAME, restore_quarantine_batch
+
+        if sys.platform != "win32":
+            self.skipTest("Windows NTFS junction test requires win32")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_target = root / "outside_target"
+            outside_target.mkdir()
+
+            junc_dir = root / "evil_junction"
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_dir), str(outside_target)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                self.skipTest(f"mklink /J unavailable: {res.stderr}")
+
+            batch_dir = root / "q" / "batch_001"
+            q_file = batch_dir / "00_原始图纸_Sources" / "g" / "payload.png"
+            q_file.parent.mkdir(parents=True, exist_ok=True)
+            q_file.write_bytes(b"quarantined-payload")
+
+            # Also create an internal junction inside batch_dir pointing to 00_原始图纸_Sources
+            inner_junc = batch_dir / "inner_junc"
+            res2 = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(inner_junc), str(batch_dir / "00_原始图纸_Sources")],
+                capture_output=True,
+                text=True,
+            )
+            try:
+                escaped_dest = junc_dir / "new_nonexistent_sub" / "payload.png"
+                entries = [
+                    {
+                        "category": "source_drawing",
+                        "original_path": str(escaped_dest),
+                        "quarantined_path": str(q_file),
+                        "file_size": 19,
+                        "file_md5": "0" * 32,
+                    }
+                ]
+                if res2.returncode == 0:
+                    entries.append(
+                        {
+                            "category": "source_drawing",
+                            "original_path": str(root / "normal_dest" / "payload2.png"),
+                            "quarantined_path": str(inner_junc / "g" / "payload.png"),
+                            "file_size": 19,
+                            "file_md5": "0" * 32,
+                        }
+                    )
+                manifest = {
+                    "schema_version": "1.0",
+                    "created_at": "2026-12-31T12:00:00+00:00",
+                    "entries": entries,
+                }
+                (batch_dir / QUARANTINE_MANIFEST_NAME).write_text(
+                    json.dumps(manifest, indent=2),
+                    encoding="utf-8",
+                )
+
+                rep = restore_quarantine_batch(batch_dir)
+                self.assertEqual(rep.restored_count, 0)
+                self.assertEqual(len(rep.failed), len(entries))
+                self.assertFalse((outside_target / "new_nonexistent_sub" / "payload.png").exists())
+                self.assertFalse((root / "normal_dest" / "payload2.png").exists())
+                self.assertTrue(q_file.is_file())
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(junc_dir)], capture_output=True)
+                if res2.returncode == 0:
+                    subprocess.run(["cmd", "/c", "rmdir", str(inner_junc)], capture_output=True)
+
+    def test_rework_r1_quarantine_clears_8dot3_image_path_and_dxf_path(self):
+        import ctypes
+        from bp2sw.dedup import find_duplicate_tasks, quarantine_duplicate_tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_root = root / "99_重复隔离区_Quarantine"
+
+            # 1) Image-only duplicate with Windows 8.3 short path (used_image_as_source=True)
+            m_img = root / "master_long_drawing_name.png"
+            d_img = root / "duplicate_very_long_drawing_name.png"
+            m_img.write_bytes(b"img-bytes-same")
+            d_img.write_bytes(b"img-bytes-same")
+
+            d_img_ref = str(d_img)
+            if sys.platform == "win32":
+                buf = ctypes.create_unicode_buffer(512)
+                n = ctypes.windll.kernel32.GetShortPathNameW(str(d_img), buf, len(buf))
+                if n > 0 and buf.value:
+                    d_img_ref = buf.value
+
+            md5_img = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            t_m_img = TaskRecord(
+                task_id="m_img",
+                drawing_number="S83-01",
+                image_path=str(m_img),
+                source_path=str(m_img),
+                source_kind="image",
+                file_md5=md5_img,
+            )
+            t_d_img = TaskRecord(
+                task_id="d_img",
+                drawing_number="S83-01",
+                image_path=d_img_ref,
+                source_path="",
+                source_kind="image",
+                file_md5=md5_img,
+            )
+            q1 = quarantine_duplicate_tasks(
+                find_duplicate_tasks([t_m_img, t_d_img]).groups,
+                [t_m_img, t_d_img],
+                q_root,
+                isolate_sources=True,
+                isolate_models=False,
+            )
+            self.assertEqual(len(q1.moved_entries), 1)
+            self.assertFalse(d_img.exists())
+            self.assertEqual(t_d_img.image_path, "")
+
+            # 2) DXF duplicate where source_path == dxf_path -> BOTH source_path and dxf_path cleared!
+            m_dxf = root / "master_drawing.dxf"
+            d_dxf = root / "duplicate_drawing.dxf"
+            m_dxf.write_bytes(b"0\nSECTION\n2\nEOF\n")
+            d_dxf.write_bytes(b"0\nSECTION\n2\nEOF\n")
+            md5_dxf = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            t_m_dxf = TaskRecord(
+                task_id="m_dxf",
+                drawing_number="DXF-01",
+                image_path=str(root / "_cad_cache" / "m_dxf.png"),
+                source_path=str(m_dxf),
+                dxf_path=str(m_dxf),
+                source_kind="dxf",
+                file_md5=md5_dxf,
+            )
+            t_d_dxf = TaskRecord(
+                task_id="d_dxf",
+                drawing_number="DXF-01",
+                image_path=str(root / "_cad_cache" / "d_dxf.png"),
+                source_path=str(d_dxf),
+                dxf_path=str(d_dxf),
+                source_kind="dxf",
+                file_md5=md5_dxf,
+            )
+            q2 = quarantine_duplicate_tasks(
+                find_duplicate_tasks([t_m_dxf, t_d_dxf]).groups,
+                [t_m_dxf, t_d_dxf],
+                q_root,
+                isolate_sources=True,
+                isolate_models=False,
+            )
+            self.assertEqual(len(q2.moved_entries), 1)
+            self.assertFalse(d_dxf.exists())
+            self.assertEqual(t_d_dxf.source_path, "")
+            self.assertEqual(t_d_dxf.dxf_path, "")
+            self.assertTrue(m_dxf.is_file())
+
+
+class TestV131Rc2AutoUpdaterSpawnFix(unittest.TestCase):
+    """v1.3.1-rc.2 tests: Windows 11 PowerShell spawn fix, persistent log, real E2E & modal shutdown."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    def test_resolve_powershell_exe_and_launch_flags(self):
+        import subprocess
+        import zipfile
+        from bp2sw.updater import (
+            UpdateInfo,
+            _resolve_powershell_exe,
+            download_and_prepare_update,
+            launch_updater_script,
+        )
+
+        # 1) _resolve_powershell_exe prefers %SystemRoot%, falls back to %WINDIR%, C:\Windows, then bare powershell.exe
+        with patch.dict(os.environ, {"SystemRoot": r"D:\WinSys"}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=True):
+            self.assertEqual(
+                _resolve_powershell_exe(),
+                os.path.join(r"D:\WinSys", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            )
+
+        with patch.dict(os.environ, {"WINDIR": r"E:\WinAlt"}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=True):
+            self.assertEqual(
+                _resolve_powershell_exe(),
+                os.path.join(r"E:\WinAlt", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            )
+
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=True):
+            self.assertEqual(
+                _resolve_powershell_exe(),
+                os.path.join(r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            )
+
+        with patch.dict(os.environ, {"SystemRoot": r"C:\Windows"}, clear=True), \
+             patch("bp2sw.updater.os.path.isfile", return_value=False):
+            self.assertEqual(_resolve_powershell_exe(), "powershell.exe")
+
+        # 2) launch_updater_script flags and args on Windows (.ps1 & non-.ps1)
+        fake_proc = MagicMock(name="PopenHandle")
+        resolved_ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        expected_win_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        detached_bit = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+
+        with patch("bp2sw.updater.os.name", "nt"), \
+             patch("bp2sw.updater._resolve_powershell_exe", return_value=resolved_ps), \
+             patch("bp2sw.updater.subprocess.Popen", return_value=fake_proc) as mock_popen:
+            ps1_arg = r"C:\Temp\bp2sw_auto_update\apply_update.ps1"
+            ret = launch_updater_script(ps1_arg)
+            self.assertIs(ret, fake_proc)
+            args, kwargs = mock_popen.call_args
+            self.assertEqual(
+                args[0],
+                [
+                    resolved_ps,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    ps1_arg,
+                ],
+            )
+            self.assertEqual(kwargs["cwd"], tempfile.gettempdir())
+            self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIs(kwargs["close_fds"], True)
+            self.assertEqual(kwargs["creationflags"], expected_win_flags)
+            self.assertEqual(
+                kwargs["creationflags"] & detached_bit,
+                0,
+                "DETACHED_PROCESS must NEVER be set (breaks powershell.exe on Windows 11)",
+            )
+
+            mock_popen.reset_mock()
+            bat_arg = r"C:\Temp\legacy_update.bat"
+            ret_bat = launch_updater_script(bat_arg)
+            self.assertIs(ret_bat, fake_proc)
+            b_args, b_kwargs = mock_popen.call_args
+            self.assertEqual(b_args[0], ["cmd.exe", "/c", bat_arg])
+            self.assertEqual(b_kwargs["cwd"], tempfile.gettempdir())
+            self.assertIs(b_kwargs["stdin"], subprocess.DEVNULL)
+            self.assertIs(b_kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(b_kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIs(b_kwargs["close_fds"], True)
+            self.assertEqual(b_kwargs["creationflags"], expected_win_flags)
+            self.assertEqual(b_kwargs["creationflags"] & detached_bit, 0)
+
+        # 3) On non-Windows, creationflags must be 0
+        with patch("bp2sw.updater.os.name", "posix"), \
+             patch("bp2sw.updater._resolve_powershell_exe", return_value="powershell.exe"), \
+             patch("bp2sw.updater.subprocess.Popen", return_value=fake_proc) as mock_popen:
+            launch_updater_script("/tmp/apply_update.ps1")
+            _, p_kwargs = mock_popen.call_args
+            self.assertEqual(p_kwargs["creationflags"], 0)
+            self.assertEqual(p_kwargs["cwd"], tempfile.gettempdir())
+
+        # 4) Generated frozen & source scripts harden logging, wait loop, retries, WorkingDirectory, and catch log path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def fake_frozen_dl(_url, dest, **_kw):
+                with zipfile.ZipFile(dest, "w") as zf:
+                    zf.writestr("App/Blueprint2SolidWorksStudio.exe", "exe")
+                    zf.writestr("App/_internal/a.dll", "dll")
+                return dest
+
+            with patch("bp2sw.updater.is_frozen_app", return_value=True), \
+                 patch("bp2sw.updater._download_file", side_effect=fake_frozen_dl), \
+                 patch("bp2sw.updater._verify_sha256", return_value=None):
+                mode_f, ps1_f = download_and_prepare_update(
+                    UpdateInfo(
+                        version="1.3.1-rc.2",
+                        tag_name="v1.3.1-rc.2",
+                        name="v1.3.1-rc.2",
+                        html_url="https://ex/rel",
+                        release_notes="notes",
+                        published_at="2026-12-31",
+                        asset_name="Blueprint2SolidWorksStudio-v1.3.1-rc.2-win64.zip",
+                        asset_url="https://ex/app.zip",
+                        sha256_url="https://ex/app.sha256",
+                    ),
+                    wait_pid=4242,
+                    target_app_dir=root / "app",
+                    stage_root_override=root / "stage_f",
+                )
+            self.assertEqual(mode_f, "frozen_ps1")
+            txt_f = Path(ps1_f).read_text(encoding="utf-8-sig")
+            default_log = str(Path(tempfile.gettempdir()) / "bp2sw_auto_update.log")
+            self.assertIn(default_log, txt_f)
+            self.assertLess(
+                txt_f.index("function Write-UpdateLog"),
+                txt_f.index("Wait-Process -Id 4242"),
+                "Write-UpdateLog must be defined before wait block",
+            )
+            self.assertIn("Wait-Process -Id 4242 -Timeout 45 -ErrorAction SilentlyContinue", txt_f)
+            self.assertIn("Get-Process -Id 4242 -ErrorAction SilentlyContinue", txt_f)
+            self.assertIn("Start-Sleep -Milliseconds 800", txt_f)
+            self.assertIn("/R:12 /W:1", txt_f)
+            self.assertIn("Start-Process -FilePath $launchExe -WorkingDirectory $dst | Out-Null", txt_f)
+            self.assertIn("Show-UpdateError", txt_f)
+            self.assertIn("$logPath", txt_f.split("catch {", 1)[1])
+
+            def fake_src_dl(_url, dest, **_kw):
+                with zipfile.ZipFile(dest, "w") as zf:
+                    zf.writestr("repo/main.py", "print(1)")
+                    zf.writestr("repo/bp2sw/version.py", 'APP_VERSION = "1.3.1-rc.2"\n')
+                return dest
+
+            with patch("bp2sw.updater.is_frozen_app", return_value=False), \
+                 patch("bp2sw.updater._download_file", side_effect=fake_src_dl):
+                mode_s, ps1_s = download_and_prepare_update(
+                    UpdateInfo(
+                        version="1.3.1-rc.2",
+                        tag_name="v1.3.1-rc.2",
+                        name="v1.3.1-rc.2",
+                        html_url="https://ex/rel",
+                        release_notes="notes",
+                        published_at="2026-12-31",
+                        zipball_url="https://ex/src.zip",
+                    ),
+                    wait_pid=4343,
+                    target_app_dir=root / "repo",
+                    stage_root_override=root / "stage_s",
+                )
+            self.assertEqual(mode_s, "source_ps1")
+            txt_s = Path(ps1_s).read_text(encoding="utf-8-sig")
+            self.assertLess(
+                txt_s.index("function Write-UpdateLog"),
+                txt_s.index("Wait-Process -Id 4343"),
+            )
+            self.assertIn("/R:12 /W:1", txt_s)
+            self.assertIn(
+                "Start-Process -FilePath $pyExe -ArgumentList ('\"' + $mainPy + '\"') -WorkingDirectory $dst | Out-Null",
+                txt_s,
+            )
+            self.assertIn("$logPath", txt_s.split("catch {", 1)[1])
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only real unmocked launch_updater_script E2E test")
+    def test_real_unmocked_launch_updater_script_e2e_on_windows(self):
+        import hashlib
+        import http.server
+        import subprocess
+        import threading
+        import time
+        import zipfile
+        from bp2sw.updater import UpdateInfo, download_and_prepare_update, launch_updater_script
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zip_path = root / "Blueprint2SolidWorksStudio-v1.3.1-rc.2-win64.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("Blueprint2SolidWorksStudio/Blueprint2SolidWorksStudio.exe", b"NEW_EXE_1_3_1_RC2")
+                zf.writestr("Blueprint2SolidWorksStudio/_internal/version_marker.txt", "1.3.1-rc.2")
+            zip_bytes = zip_path.read_bytes()
+            sha_line = f"{hashlib.sha256(zip_bytes).hexdigest()}  {zip_path.name}\n".encode("ascii")
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path == "/app.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                    elif self.path == "/app.zip.sha256":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(sha_line)))
+                        self.end_headers()
+                        self.wfile.write(sha_line)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            port = httpd.server_address[1]
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+
+            gate_file = root / "release_child.flag"
+            child_code = (
+                "import pathlib, time; "
+                f"p = pathlib.Path({str(gate_file)!r}); "
+                "deadline = time.monotonic() + 20.0; "
+                "while not p.exists() and time.monotonic() < deadline: time.sleep(0.05)"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            ps_proc = None
+            try:
+                fake_app_dir = root / "fake_app_dir"
+                (fake_app_dir / "_internal").mkdir(parents=True)
+                (fake_app_dir / "Blueprint2SolidWorksStudio.exe").write_bytes(b"OLD_EXE_1_3_0_RC1")
+                (fake_app_dir / "_internal" / "version_marker.txt").write_text("1.3.0-rc.1", encoding="utf-8")
+                (fake_app_dir / "_internal" / "stale_old.dll").write_bytes(b"STALE_DLL")
+
+                relaunch_marker = root / "relaunched_e2e.txt"
+                relaunch_tmp = root / "relaunched_e2e.tmp"
+                relaunch_cmd = root / "relaunch_probe.cmd"
+                relaunch_cmd.write_text(
+                    "@echo off\r\n"
+                    f'echo RELAUNCHED_OK>"{relaunch_tmp}"\r\n'
+                    f'echo %CD%>>"{relaunch_tmp}"\r\n'
+                    f'move /y "{relaunch_tmp}" "{relaunch_marker}" >nul\r\n',
+                    encoding="ascii",
+                )
+
+                stage_root = root / "stage_real_spawn"
+                # Intentionally include brackets in parent dir to verify wildcard-safe log writing
+                upd_log = root / "logs [rc2]" / "bp2sw_auto_update.log"
+
+                info = UpdateInfo(
+                    version="1.3.1-rc.2",
+                    tag_name="v1.3.1-rc.2",
+                    name="v1.3.1-rc.2",
+                    html_url="https://ex/v131rc2",
+                    release_notes="hotfix",
+                    published_at="2026-12-31",
+                    asset_name=zip_path.name,
+                    asset_url=f"http://127.0.0.1:{port}/app.zip",
+                    asset_size=len(zip_bytes),
+                    sha256_url=f"http://127.0.0.1:{port}/app.zip.sha256",
+                    is_prerelease=True,
+                )
+
+                self.assertIsNone(child.poll(), "Dummy wait_pid child process must be alive before launch")
+                with patch("bp2sw.updater.is_frozen_app", return_value=True):
+                    mode, ps1_path = download_and_prepare_update(
+                        info,
+                        wait_pid=child.pid,
+                        target_app_dir=fake_app_dir,
+                        launch_exe_override=str(relaunch_cmd),
+                        stage_root_override=stage_root,
+                        log_path_override=upd_log,
+                    )
+                self.assertEqual(mode, "frozen_ps1")
+
+                # REAL UNMOCKED launch_updater_script() call!
+                ps_proc = launch_updater_script(ps1_path)
+                self.assertIsInstance(ps_proc, subprocess.Popen)
+
+                # Give PowerShell a moment to start waiting on child.pid, then let child exit cleanly
+                time.sleep(0.4)
+                gate_file.write_text("go", encoding="ascii")
+                child.wait(timeout=10)
+
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline:
+                    if (
+                        relaunch_marker.exists()
+                        and not stage_root.exists()
+                        and ps_proc.poll() is not None
+                        and upd_log.exists()
+                    ):
+                        break
+                    time.sleep(0.15)
+
+                log_dump = upd_log.read_text(encoding="utf-8", errors="replace") if upd_log.exists() else "<missing log>"
+                self.assertEqual(
+                    ps_proc.poll(),
+                    0,
+                    msg=f"Updater PowerShell process failed or timed out (rc={ps_proc.poll()}). Log:\n{log_dump}",
+                )
+                self.assertEqual(
+                    (fake_app_dir / "Blueprint2SolidWorksStudio.exe").read_bytes(),
+                    b"NEW_EXE_1_3_1_RC2",
+                    msg=f"Exe was not replaced! Log:\n{log_dump}",
+                )
+                self.assertEqual(
+                    (fake_app_dir / "_internal" / "version_marker.txt").read_text(encoding="utf-8"),
+                    "1.3.1-rc.2",
+                    msg=f"_internal was not replaced! Log:\n{log_dump}",
+                )
+                self.assertFalse(
+                    (fake_app_dir / "_internal" / "stale_old.dll").exists(),
+                    msg=f"Stale _internal file was not removed! Log:\n{log_dump}",
+                )
+                self.assertTrue(
+                    relaunch_marker.exists(),
+                    msg=f"Relaunched marker not created! Log:\n{log_dump}",
+                )
+                marker_lines = [ln.strip() for ln in relaunch_marker.read_text(encoding="ascii").splitlines() if ln.strip()]
+                self.assertGreaterEqual(len(marker_lines), 2, msg=f"Unexpected marker content: {marker_lines!r}")
+                self.assertEqual(marker_lines[0], "RELAUNCHED_OK")
+                self.assertEqual(
+                    Path(marker_lines[1]).resolve(),
+                    fake_app_dir.resolve(),
+                    msg=f"Relaunched process WorkingDirectory mismatch: {marker_lines[1]!r} != {fake_app_dir}",
+                )
+                self.assertFalse(stage_root.exists(), f"stage_root should be cleaned up. Log:\n{log_dump}")
+                self.assertTrue(upd_log.exists(), "Update log should persist outside stage_root")
+                self.assertIn(str(child.pid), log_dump)
+                self.assertIn("robocopy", log_dump.lower())
+                self.assertIn("completed", log_dump.lower())
+            finally:
+                try:
+                    if not gate_file.exists():
+                        gate_file.write_text("cleanup", encoding="ascii")
+                except OSError:
+                    pass
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+                if ps_proc is not None and ps_proc.poll() is None:
+                    ps_proc.terminate()
+                    try:
+                        ps_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        ps_proc.kill()
+                        ps_proc.wait(timeout=5)
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_update_dialog_on_ready_failure_guard_and_success_order(self):
+        from PySide6.QtWidgets import QApplication, QDialog
+        from bp2sw.gui.update_dialog import UpdateDialog
+        from bp2sw.updater import UpdateInfo
+
+        app = QApplication.instance() or QApplication([])
+        info = UpdateInfo(
+            version="1.3.1-rc.2",
+            tag_name="v1.3.1-rc.2",
+            name="v1.3.1-rc.2",
+            html_url="https://ex/v131rc2",
+            release_notes="hotfix notes",
+            published_at="2026-12-31",
+            is_prerelease=True,
+        )
+
+        # 1) Failure guard: launch_updater_script raises OSError -> no accept, no restart_requested, UI re-enabled
+        dlg_fail = UpdateDialog(info)
+        try:
+            self.assertIs(dlg_fail._update_launched, False)
+            dlg_fail.btn_update.setEnabled(False)
+            dlg_fail.btn_later.setEnabled(False)
+            dlg_fail.progress.setVisible(True)
+            self.assertFalse(dlg_fail.progress.isHidden())
+
+            restarts = []
+            dlg_fail.restart_requested.connect(lambda: restarts.append("restart"))
+            accepted = []
+            orig_accept = dlg_fail.accept
+
+            def spy_accept():
+                accepted.append("accept")
+                orig_accept()
+
+            dlg_fail.accept = spy_accept  # type: ignore[method-assign]
+
+            with patch("bp2sw.gui.update_dialog.launch_updater_script", side_effect=OSError("spawn blocked")), \
+                 patch("bp2sw.gui.update_dialog.QMessageBox.warning") as mock_warn:
+                dlg_fail._on_ready("frozen_ps1", r"C:\Temp\apply_update.ps1")
+
+            self.assertEqual(restarts, [])
+            self.assertEqual(accepted, [])
+            self.assertIs(dlg_fail._update_launched, False)
+            self.assertTrue(dlg_fail.btn_update.isEnabled())
+            self.assertTrue(dlg_fail.btn_later.isEnabled())
+            self.assertTrue(dlg_fail.progress.isHidden())
+            self.assertFalse(dlg_fail.progress.isVisible())
+            self.assertIn("无法启动自动更新脚本", dlg_fail.lbl_status.text())
+            self.assertIn("spawn blocked", dlg_fail.lbl_status.text())
+            mock_warn.assert_called_once()
+        finally:
+            dlg_fail.close()
+            dlg_fail.deleteLater()
+            _drain_qt_deletes(app)
+
+        # 2) Success order: _dl_thread waited -> launch -> _update_launched=True -> accept() BEFORE restart_requested
+        dlg_ok = UpdateDialog(info)
+        try:
+            events = []
+            fake_thread = MagicMock()
+            fake_thread.isRunning.return_value = True
+            fake_thread.wait.side_effect = lambda ms: events.append(("wait", ms))
+            dlg_ok._dl_thread = fake_thread
+
+            orig_accept_ok = dlg_ok.accept
+
+            def spy_accept_ok():
+                events.append(("accept", dlg_ok._update_launched))
+                orig_accept_ok()
+
+            dlg_ok.accept = spy_accept_ok  # type: ignore[method-assign]
+            dlg_ok.restart_requested.connect(lambda: events.append(("restart", dlg_ok._update_launched)))
+
+            with patch("bp2sw.gui.update_dialog.launch_updater_script", side_effect=lambda p: events.append(("launch", p))):
+                dlg_ok._on_ready("frozen_ps1", r"C:\Temp\apply_update.ps1")
+
+            self.assertIs(dlg_ok._update_launched, True)
+            self.assertEqual(dlg_ok.result(), int(QDialog.DialogCode.Accepted))
+            self.assertEqual(
+                events,
+                [
+                    ("wait", 2000),
+                    ("launch", r"C:\Temp\apply_update.ps1"),
+                    ("accept", True),
+                    ("restart", True),
+                ],
+            )
+            dlg_ok._dl_thread = None
+        finally:
+            dlg_ok.close()
+            dlg_ok.deleteLater()
+            _drain_qt_deletes(app)
+
+    def test_main_window_deferred_update_shutdown_and_closing_idempotency(self):
+        import time
+        from PySide6.QtCore import QObject, QTimer, Signal
+        from PySide6.QtWidgets import QApplication, QDialog
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.config import AppConfig
+        from bp2sw.updater import UpdateInfo
+
+        app = QApplication.instance() or QApplication([])
+        info = UpdateInfo(
+            version="1.3.1-rc.2",
+            tag_name="v1.3.1-rc.2",
+            name="v1.3.1-rc.2",
+            html_url="https://ex/v131rc2",
+            release_notes="hotfix",
+            published_at="2026-12-31",
+            is_prerelease=True,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_file):
+                AppConfig(
+                    auto_check_updates=False,
+                    show_startup_wizard=False,
+                ).save()
+                fake_sw_cls = TestV130Stage3EmbeddedQuoteWorkbench._make_fake_sw_cls()
+                with patch.object(mw_mod, "SolidWorksQueueWorker", fake_sw_cls), \
+                     patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None):
+                    win = mw_mod.MainWindow()
+                try:
+                    # 1) Deferred scheduling: restart_requested inside dlg.exec() must NOT run _shutdown_for_update synchronously
+                    events = []
+
+                    class _StubUpdateDialog(QObject):
+                        restart_requested = Signal()
+
+                        def __init__(self, _info, http_proxy="", parent=None, palette=None):
+                            super().__init__(parent)
+
+                        def exec(self):
+                            events.append("exec_enter")
+                            self.restart_requested.emit()
+                            events.append("exec_after_emit")
+                            return int(QDialog.DialogCode.Accepted)
+
+                    with patch.object(mw_mod, "UpdateDialog", _StubUpdateDialog), \
+                         patch.object(win, "_shutdown_for_update", side_effect=lambda: events.append("shutdown")):
+                        win._open_update_dialog(info)
+                        # Must still be deferred right after dlg.exec() returned!
+                        self.assertEqual(events, ["exec_enter", "exec_after_emit"])
+
+                        deadline = time.monotonic() + 2.0
+                        while "shutdown" not in events and time.monotonic() < deadline:
+                            app.processEvents()
+                            time.sleep(0.01)
+
+                    self.assertEqual(events, ["exec_enter", "exec_after_emit", "shutdown"])
+
+                    # 2) Real UpdateDialog modal exec(): accept() exits modal loop before _shutdown_for_update fires
+                    real_events = []
+                    orig_update_dlg_cls = mw_mod.UpdateDialog
+
+                    class _TriggeringRealUpdateDialog(orig_update_dlg_cls):
+                        def exec(self):
+                            real_events.append("modal_enter")
+                            QTimer.singleShot(0, lambda: self._on_ready("frozen_ps1", r"C:\Temp\apply_update.ps1"))
+                            rc = super().exec()
+                            real_events.append(("modal_exit", rc, self._update_launched))
+                            return rc
+
+                    with patch.object(mw_mod, "UpdateDialog", _TriggeringRealUpdateDialog), \
+                         patch("bp2sw.gui.update_dialog.launch_updater_script", return_value=MagicMock()), \
+                         patch.object(win, "_shutdown_for_update", side_effect=lambda: real_events.append("shutdown")):
+                        win._open_update_dialog(info)
+                        self.assertEqual(
+                            real_events,
+                            ["modal_enter", ("modal_exit", int(QDialog.DialogCode.Accepted), True)],
+                        )
+                        deadline = time.monotonic() + 2.0
+                        while "shutdown" not in real_events and time.monotonic() < deadline:
+                            app.processEvents()
+                            time.sleep(0.01)
+
+                    self.assertEqual(
+                        real_events,
+                        ["modal_enter", ("modal_exit", int(QDialog.DialogCode.Accepted), True), "shutdown"],
+                    )
+
+                    # 3) _shutdown_for_update() _closing idempotency guard
+                    log_msgs = []
+                    close_calls = []
+
+                    def fake_close():
+                        close_calls.append("close")
+                        win._closing = True
+                        return True
+
+                    self.assertFalse(win._closing)
+                    with patch.object(win, "log", side_effect=lambda m: log_msgs.append(m)), \
+                         patch.object(win, "close", side_effect=fake_close), \
+                         patch.object(mw_mod.QApplication, "quit") as mock_quit:
+                        win._shutdown_for_update()
+                        win._shutdown_for_update()
+
+                    self.assertEqual(log_msgs, ["正在退出以应用最新版本更新..."])
+                    self.assertEqual(close_calls, ["close"])
+                    mock_quit.assert_called_once()
+                    self.assertTrue(win._closing)
+                    # Reset _closing so real closeEvent in finally performs clean teardown
+                    win._closing = False
+                finally:
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only PowerShell release workflow evaluation test")
+    def test_release_workflow_notes_powershell_verbatim_no_corruption(self):
+        import re
+        import subprocess
+        import textwrap
+        from bp2sw.updater import _ps_quote, _resolve_powershell_exe
+
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
+        wf_lines = wf_path.read_text(encoding="utf-8").splitlines()
+
+        step_idx = next(
+            (i for i, ln in enumerate(wf_lines) if "- name: Publish GitHub Release" in ln),
+            None,
+        )
+        self.assertIsNotNone(step_idx, "Publish GitHub Release step not found in release.yml")
+        assert step_idx is not None
+
+        run_idx = next(
+            (i for i in range(step_idx + 1, len(wf_lines)) if wf_lines[i].strip() == "run: |"),
+            None,
+        )
+        self.assertIsNotNone(run_idx, "run: | block not found in Publish GitHub Release step")
+        assert run_idx is not None
+
+        run_indent = len(wf_lines[run_idx]) - len(wf_lines[run_idx].lstrip(" "))
+        block_lines = []
+        for ln in wf_lines[run_idx + 1 :]:
+            if ln.strip() and (len(ln) - len(ln.lstrip(" "))) <= run_indent:
+                break
+            block_lines.append(ln)
+
+        ps_body = textwrap.dedent("\n".join(block_lines))
+        marker = '$notesFile = "release_notes.md"'
+        self.assertIn(marker, ps_body)
+        notes_setup_ps = ps_body.split(marker, 1)[0]
+        notes_setup_ps = notes_setup_ps.replace("${{ steps.meta.outputs.tag }}", "v1.3.1-rc.2")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ps1_file = root / "eval_notes.ps1"
+            out_file = root / "rendered_notes.md"
+            script_text = (
+                "$ErrorActionPreference = 'Stop'\n"
+                + notes_setup_ps.replace("\r\n", "\n")
+                + "\n"
+                + "$enc = New-Object System.Text.UTF8Encoding($false)\n"
+                + f"[System.IO.File]::WriteAllText({_ps_quote(str(out_file))}, $notes, $enc)\n"
+            )
+            ps1_file.write_text(script_text, encoding="utf-8-sig", newline="\r\n")
+
+            cp = subprocess.run(
+                [
+                    _resolve_powershell_exe(),
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps1_file),
+                ],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, msg=f"PowerShell failed:\nstdout={cp.stdout}\nstderr={cp.stderr}")
+            self.assertTrue(out_file.is_file(), "Rendered release notes file was not written")
+
+            raw_bytes = out_file.read_bytes()
+            rendered = raw_bytes.decode("utf-8")
+
+            # Must not contain ASCII control characters (\x07 BEL from `a, stray \r from `r, etc.)
+            self.assertNotIn("\x07", rendered, "Found ASCII BEL (\\x07) from unescaped PowerShell `a")
+            normalized_lf = rendered.replace("\r\n", "\n")
+            self.assertNotIn("\r", normalized_lf, "Found stray CR (\\r) from unescaped PowerShell `r")
+            bad_ctrl = re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", normalized_lf)
+            self.assertIsNone(bad_ctrl, f"Found unexpected ASCII control char: {bad_ctrl.group(0)!r}" if bad_ctrl else "")
+
+            # Interpolated release metadata
+            self.assertIn("Blueprint-to-SolidWorks Studio v1.3.1-rc.2", rendered)
+            self.assertIn("**Blueprint2SolidWorksStudio-v1.3.1-rc.2-win64.zip**", rendered)
+
+            # Literal Markdown backticks and $dst preserved verbatim
+            for token in (
+                "`accept()`",
+                "`apply_update.ps1`",
+                "`apply_source_update.ps1`",
+                "`robocopy`",
+                "`-WorkingDirectory $dst`",
+            ):
+                self.assertIn(token, rendered, f"Missing literal token {token!r} in rendered release notes")
+
+            # Zero emojis
+            emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+            self.assertIsNone(emoji_re.search(rendered), "Found emoji in rendered release notes")
+
+
+class TestV132Stage1QualityScoreDetailAndDefaults(unittest.TestCase):
+    """v1.3.2-rc.1 Stage 1: default agy helium model, prefetch timeout anti-stall, 3D/2D QA split,
+    headless quality_score engine, QADetailDialog, and MainWindow 9-col sortable quality score column."""
+
+    def setUp(self):
+        AntigravityCLIAgent.reset_cancel()
+
+    def tearDown(self):
+        AntigravityCLIAgent.reset_cancel()
+
+    def test_default_agy_model_resolution_and_cli_flags(self):
+        from bp2sw.config import DEFAULT_AGY_MODEL
+
+        self.assertEqual(DEFAULT_AGY_MODEL, "gemini-helium-medium")
+
+        cfg_empty = AppConfig(agy_model="", agy_script_model="")
+        self.assertEqual(cfg_empty.resolve_agy_model(for_script=False), "gemini-helium-medium")
+        self.assertEqual(cfg_empty.resolve_agy_model(for_script=True), "gemini-helium-medium")
+
+        cfg_main_only = AppConfig(agy_model="gemini-4-neon-medium", agy_script_model="")
+        self.assertEqual(cfg_main_only.resolve_agy_model(for_script=False), "gemini-4-neon-medium")
+        self.assertEqual(cfg_main_only.resolve_agy_model(for_script=True), "gemini-4-neon-medium")
+
+        cfg_split = AppConfig(agy_model="gemini-helium-low", agy_script_model="gemini-4-carbon-high")
+        self.assertEqual(cfg_split.resolve_agy_model(for_script=False), "gemini-helium-low")
+        self.assertEqual(cfg_split.resolve_agy_model(for_script=True), "gemini-4-carbon-high")
+
+        cfg_spaces = AppConfig(agy_model="  ", agy_script_model="  ")
+        self.assertEqual(cfg_spaces.resolve_agy_model(for_script=False), "gemini-helium-medium")
+        self.assertEqual(cfg_spaces.resolve_agy_model(for_script=True), "gemini-helium-medium")
+
+        # Verify AntigravityCLIAgent._run_agy passes --model gemini-helium-medium when agy_model=""
+        with tempfile.TemporaryDirectory() as td:
+            schema = Path(td) / "schema.json"
+            schema.write_text("{}", encoding="utf-8")
+            agent = AntigravityCLIAgent(AppConfig(output_dir=td, agy_model="", agy_script_model=""))
+            seen_cmds: List[List[str]] = []
+
+            def fake_popen(cmd, **_kw):
+                p = MagicMock()
+                p.returncode = 0
+                p.communicate.return_value = (json.dumps({"status": "SUCCESS", "response": '{"ok": true}'}), "")
+                seen_cmds.append(list(cmd))
+                return p
+
+            orig_stagger = AntigravityCLIAgent._spawn_stagger_s
+            AntigravityCLIAgent._spawn_stagger_s = 0.0
+            try:
+                with patch.object(agent, "resolve_cli", return_value=r"C:\fake\agy.exe"), \
+                     patch.object(agent, "ensure_server_started"), \
+                     patch("bp2sw.antigravity_agent.subprocess.Popen", side_effect=fake_popen):
+                    agent._run_agy("hi", schema, [td])
+                    agent._run_agy("hi", schema, [td], model_override="gemini-4-neon")
+            finally:
+                AntigravityCLIAgent._spawn_stagger_s = orig_stagger
+
+            self.assertEqual(len(seen_cmds), 2)
+            # First call: empty agy_model -> defaults to gemini-helium-medium (already has -medium suffix -> no --effort)
+            self.assertIn("--model", seen_cmds[0])
+            idx0 = seen_cmds[0].index("--model")
+            self.assertEqual(seen_cmds[0][idx0 + 1], "gemini-helium-medium")
+            self.assertNotIn("--effort", seen_cmds[0])
+            # Second call: explicit model_override without effort suffix -> passes model & --effort
+            idx1 = seen_cmds[1].index("--model")
+            self.assertEqual(seen_cmds[1][idx1 + 1], "gemini-4-neon")
+            self.assertIn("--effort", seen_cmds[1])
+
+            # Verify generate_custom_sw_script passes resolve_agy_model(for_script=True)
+            spec = BlueprintSpec(drawing_number="CS-9", part_name="异形座", category="custom_script")
+            captured_overrides: List[Optional[str]] = []
+
+            def fake_run_agy(_prompt, _schema_path, _add_dirs, **kw):
+                captured_overrides.append(kw.get("model_override"))
+                return {"explanation": "ok", "python_code": "pass"}
+
+            agent_split = AntigravityCLIAgent(
+                AppConfig(output_dir=td, agy_model="", agy_script_model="gemini-4-carbon-high")
+            )
+            with patch.object(agent_split, "_run_agy", side_effect=fake_run_agy):
+                agent_split.generate_custom_sw_script(spec)
+            with patch.object(agent, "_run_agy", side_effect=fake_run_agy):
+                agent.generate_custom_sw_script(spec)
+            self.assertEqual(captured_overrides, ["gemini-4-carbon-high", "gemini-helium-medium"])
+
+    def test_prefetch_timeout_anti_stall_skips_same_gen_and_allows_new_gen_or_rework(self):
+        import threading
+        from bp2sw.schemas import CustomScriptResponse
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw.workers import SolidWorksQueueWorker
+
+        spec = BlueprintSpec(
+            drawing_number="CAST-01",
+            part_name="复杂铸件",
+            material="HT250",
+            category="custom_script",
+            custom_geometry_summary="complex housing",
+        )
+        task = TaskRecord(
+            task_id="t_stall_1",
+            drawing_number="CAST-01",
+            part_name="复杂铸件",
+            image_path="",
+            spec_json=spec.model_dump_json(),
+            custom_script="",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(
+                output_dir=td,
+                ai_engine="antigravity_cli",
+                sw_prefetch_custom_scripts=True,
+                auto_repair_script_retries=0,
+            )
+            worker = SolidWorksQueueWorker(cfg)
+            logs: List[Tuple[str, str]] = []
+            failed: List[Tuple[str, str]] = []
+            finished: List[Tuple[str, object, str]] = []
+            worker.task_log.connect(lambda tid, msg: logs.append((tid, msg)))
+            worker.task_failed.connect(lambda tid, err: failed.append((tid, err)))
+            worker.task_finished.connect(lambda tid, out, scr: finished.append((tid, out, scr)))
+
+            call_count = 0
+
+            class _FakeAgent:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def generate_custom_sw_script(self, *_a, **_kw):
+                    nonlocal call_count
+                    call_count += 1
+                    if call_count == 1:
+                        raise RuntimeError("agy CLI 调用超时（>240s）")
+                    return CustomScriptResponse(explanation="ok", python_code="x = 1")
+
+            class _FakeEngine:
+                connected_pid = None
+                _owns_sw_process = False
+
+                def build_part_and_drawing(self, _spec, **_kw):
+                    return BuildOutput(
+                        part_path="",
+                        drawing_path="",
+                        pdf_path="",
+                        preview_3d_path="",
+                        preview_drw_path="",
+                        calculated_mass_kg=1.0,
+                        features=[],
+                        log_lines=[],
+                    )
+
+            with patch("bp2sw.workers._make_agent", _FakeAgent), \
+                 patch("bp2sw.workers._can_use_ai_script", return_value=True):
+                # 1) Same generation: _run_prefetch times out -> _execute_build_task must skip redundant call
+                gen0 = worker._build_generation
+                worker._run_prefetch(task.task_id, gen0, task.model_copy(deep=True), spec, cfg, threading.Event())
+                self.assertEqual(call_count, 1)
+                self.assertIn(task.task_id, worker._prefetch_failed_timeouts)
+
+                err = worker._execute_build_task(
+                    _FakeEngine(),
+                    task.model_copy(deep=True),
+                    cfg,
+                    gen0,
+                    threading.Event(),
+                    worker_idx=0,
+                )
+                self.assertIsNotNone(err)
+                self.assertIn("超时", err)
+                self.assertEqual(call_count, 1, "Must NOT re-invoke AI script generator after same-gen prefetch timeout")
+                self.assertTrue(
+                    any("[防空等]" in m and "gemini-helium-medium" in m for _t, m in logs),
+                    f"Expected [防空等] log, got {logs}",
+                )
+                self.assertNotIn(task.task_id, worker._prefetch_failed_timeouts)
+
+                # 2) Generation mismatch: stale timeout must NOT block a newer generation
+                worker._prefetch_failed_timeouts[task.task_id] = (gen0, "Request timeout after 240s")
+                worker._build_generation = gen0 + 1
+                err_new_gen = worker._execute_build_task(
+                    _FakeEngine(),
+                    task.model_copy(deep=True),
+                    cfg,
+                    gen0 + 1,
+                    threading.Event(),
+                    worker_idx=0,
+                )
+                self.assertIsNone(err_new_gen)
+                self.assertEqual(call_count, 2, "Newer generation must ignore stale timeout and invoke script generator")
+
+                # 3) Rework feedback present in same generation: must NOT skip
+                worker._prefetch_failed_timeouts[task.task_id] = (gen0 + 1, "agy CLI 调用超时（>240s）")
+                rework_task = task.model_copy(
+                    deep=True,
+                    update={"qa_last_issues": "[CRITICAL] 漏掉键槽", "rework_pending": False},
+                )
+                err_rw = worker._execute_build_task(
+                    _FakeEngine(),
+                    rework_task,
+                    cfg,
+                    gen0 + 1,
+                    threading.Event(),
+                    worker_idx=0,
+                )
+                self.assertIsNone(err_rw)
+                self.assertEqual(call_count, 3, "Rework feedback must NOT be blocked by earlier prefetch timeout")
+
+                # 4) update_config() switching agy_model clears _prefetch_failed_timeouts & _prefetch_ready in same gen
+                cur_gen = worker._build_generation
+                worker._prefetch_failed_timeouts[task.task_id] = (cur_gen, "agy CLI 调用超时（>240s）")
+                worker._prefetch_ready["other_tid"] = (cur_gen, "cached_code = 1")
+                new_cfg = AppConfig(
+                    output_dir=td,
+                    ai_engine="antigravity_cli",
+                    agy_model="gemini-helium-medium",
+                    sw_prefetch_custom_scripts=True,
+                    auto_repair_script_retries=0,
+                )
+                worker.update_config(new_cfg)
+                self.assertNotIn(task.task_id, worker._prefetch_failed_timeouts)
+                self.assertNotIn("other_tid", worker._prefetch_ready)
+                err_after_switch = worker._execute_build_task(
+                    _FakeEngine(),
+                    task.model_copy(deep=True),
+                    new_cfg,
+                    cur_gen,
+                    threading.Event(),
+                    worker_idx=0,
+                )
+                self.assertIsNone(err_after_switch)
+                self.assertEqual(call_count, 4, "Same-gen retry must proceed after switching agy_model via update_config()")
+
+                # 5) Fresh enqueue_build() clears any stale timeout entry for that tid
+                worker._prefetch_failed_timeouts[task.task_id] = (cur_gen, "agy CLI 调用超时（>240s）")
+                self.assertTrue(worker.enqueue_build(task.model_copy(deep=True)))
+                self.assertNotIn(task.task_id, worker._prefetch_failed_timeouts)
+                worker.clear_pending_builds()
+
+                # 6) _schedule_prefetches_locked skips tasks with non-empty qa_last_issues (rework_pending=False)
+                t_issue_1 = task.model_copy(
+                    deep=True,
+                    update={"task_id": "t_qi_1", "qa_last_issues": "[CRITICAL] 漏孔", "rework_pending": False},
+                )
+                t_issue_2 = task.model_copy(
+                    deep=True,
+                    update={"task_id": "t_qi_2", "qa_last_issues": "[WARNING] 倒角偏差", "rework_pending": False},
+                )
+                worker.enqueue_build(t_issue_1)
+                worker.enqueue_build(t_issue_2)
+                self.assertNotIn("t_qi_1", worker._prefetch_inflight)
+                self.assertNotIn("t_qi_2", worker._prefetch_inflight)
+                worker.clear_pending_builds()
+
+    def test_headless_quality_score_engine_and_zero_pyside6_import(self):
+        import ast
+        import subprocess
+        from bp2sw.antigravity_agent import inline_json_schema
+        from bp2sw.gemini_agent import QA_SYSTEM_PROMPT
+        from bp2sw.openai_agent import _build_qa_composite_prompt, _build_qa_multi_image_prompt
+        from bp2sw.quality_score import compute_task_quality_score, parse_task_qa_issues
+        from bp2sw.schemas import QAIssue, QAReport
+
+        # 0) Verify bp2sw/quality_score.py has zero PySide6 or bp2sw.gui imports (AST + clean subprocess)
+        qs_src = (Path(__file__).resolve().parent.parent / "bp2sw" / "quality_score.py").read_text(encoding="utf-8")
+        tree = ast.parse(qs_src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(alias.name.startswith("PySide6"))
+                    self.assertFalse("bp2sw.gui" in alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                self.assertFalse(mod.startswith("PySide6"))
+                self.assertFalse("gui" in mod)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, bp2sw.quality_score; assert 'PySide6' not in sys.modules, list(sys.modules)",
+            ],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Subprocess check failed: {proc.stderr}")
+
+        # 1) QAReport / QAIssue backward compat & new 3D/2D split fields
+        legacy_rep = QAReport.model_validate({"passed": True, "score": 88, "summary": "旧版报告", "issues": [{"severity": "warning", "description": "轻微重叠"}]})
+        self.assertIsNone(legacy_rep.geometry_3d_score)
+        self.assertIsNone(legacy_rep.drawing_2d_score)
+        self.assertEqual(legacy_rep.issues[0].category, "")
+
+        split_rep = QAReport.model_validate(
+            {
+                "passed": False,
+                "score": 68,
+                "geometry_3d_score": 86.4,
+                "drawing_2d_score": 42,
+                "orig_dim_count": 24,
+                "gen_dim_count": 11,
+                "summary": "3D 几何良好，但 2D 工程图缺漏标注",
+                "issues": [
+                    {"severity": "critical", "category": "drawing_2d", "description": "漏标 13 个尺寸", "suggested_fix": "补标尺寸"}
+                ],
+            }
+        )
+        self.assertEqual(split_rep.geometry_3d_score, 86)
+        self.assertEqual(split_rep.drawing_2d_score, 42)
+        self.assertEqual(split_rep.orig_dim_count, 24)
+        self.assertEqual(split_rep.gen_dim_count, 11)
+        self.assertEqual(split_rep.issues[0].category, "drawing_2d")
+
+        # Verify inlined JSON schema & QA prompts include new 3D/2D split & dim count fields
+        inlined_qa = inline_json_schema(QAReport.model_json_schema())
+        for field_name in ("geometry_3d_score", "drawing_2d_score", "orig_dim_count", "gen_dim_count"):
+            self.assertIn(field_name, inlined_qa["properties"])
+            self.assertIn(field_name, QA_SYSTEM_PROMPT)
+            self.assertIn(field_name, _build_qa_composite_prompt(has_drw=True, has_3d=True, spec=None))
+            self.assertIn(field_name, _build_qa_multi_image_prompt(has_crop=True, has_drw=True, has_3d=True, spec=None))
+        self.assertIn("category", inlined_qa["properties"]["issues"]["items"]["properties"])
+
+        # 2) Visual QA with 3D/2D split & dim counts
+        t_vis = TaskRecord(
+            task_id="q_vis",
+            drawing_number="Q-01",
+            image_path="",
+            qa_status="未通过(58)",
+            qa_score=58,
+            qa_3d_score=82,
+            qa_2d_score=40,
+            qa_orig_dim_count=20,
+            qa_gen_dim_count=9,
+            qa_summary="3D良好，2D缺标注",
+        )
+        r_vis = compute_task_quality_score(t_vis)
+        self.assertEqual(r_vis.source, "qa_visual")
+        self.assertEqual(r_vis.score, 58)
+        self.assertEqual(r_vis.grade, "C")
+        self.assertEqual(r_vis.score_3d, 82)
+        self.assertEqual(r_vis.score_2d, 40)
+        self.assertEqual(r_vis.short_label, "C 58 (3D:82/2D:40)")
+        self.assertEqual(r_vis.sort_key, 58)
+        self.assertEqual(r_vis.tier, "warn")
+        self.assertIn("9 / 20", r_vis.tooltip)
+
+        # 3) Legacy QA score retained even when qa_status == "未质检"
+        t_legacy_hidden = TaskRecord(
+            task_id="q_leg",
+            drawing_number="Q-02",
+            image_path="",
+            qa_status="未质检",
+            qa_score=82,
+        )
+        r_leg = compute_task_quality_score(t_legacy_hidden)
+        self.assertEqual(r_leg.source, "qa_visual")
+        self.assertEqual(r_leg.score, 82)
+        self.assertEqual(r_leg.grade, "B")
+        self.assertEqual(r_leg.short_label, "B 82")
+
+        # 4) Physics auto-score: good mass vs +97.9% mass outlier
+        plate_spec = BlueprintSpec(
+            drawing_number="P-OK",
+            part_name="端板",
+            category="plate_with_holes",
+            confidence=0.92,
+            plate=PlateSpec(length_mm=100, width_mm=80, thickness_mm=10),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            prt = Path(td) / "P-OK.SLDPRT"
+            drw = Path(td) / "P-OK.SLDDRW"
+            prt.write_bytes(b"prt")
+            drw.write_bytes(b"drw")
+
+            t_good = TaskRecord(
+                task_id="q_good",
+                drawing_number="P-OK",
+                image_path="",
+                sw_status="完成",
+                part_path=str(prt),
+                drawing_path=str(drw),
+                spec_json=plate_spec.model_dump_json(),
+                calculated_mass_kg=1.02,
+                bom_weight_kg=1.00,
+                mass_diff_pct=2.0,
+            )
+            r_good = compute_task_quality_score(t_good)
+            self.assertEqual(r_good.source, "physics_auto")
+            self.assertGreaterEqual(r_good.score, 85)
+            self.assertLessEqual(r_good.score, 96)
+            self.assertEqual(r_good.tier, "ok")
+            self.assertTrue(r_good.short_label.startswith("初评 "))
+
+            t_outlier = t_good.model_copy(
+                update={
+                    "task_id": "q_out",
+                    "drawing_number": "P-OUT",
+                    "mass_diff_pct": 97.9,
+                }
+            )
+            r_out = compute_task_quality_score(t_outlier)
+            self.assertEqual(r_out.source, "physics_auto")
+            self.assertLess(r_out.score, 55)
+            self.assertIn(r_out.tier, ("err", "warn"))
+            self.assertLess(r_out.score, r_good.score - 35)
+
+        # 5) SW failed task -> score 0, grade F, tier err
+        t_fail = TaskRecord(task_id="q_fail", drawing_number="F-01", image_path="", sw_status="失败")
+        r_fail = compute_task_quality_score(t_fail)
+        self.assertEqual(r_fail.score, 0)
+        self.assertEqual(r_fail.grade, "F")
+        self.assertEqual(r_fail.sort_key, 0)
+        self.assertEqual(r_fail.tier, "err")
+        self.assertEqual(r_fail.short_label, "建模失败")
+
+        # 6) Non-part skipped -> unscored "-"
+        t_np = TaskRecord(task_id="q_np", drawing_number="ASM-01", image_path="", manual_non_part=True, qa_score=90)
+        r_np = compute_task_quality_score(t_np)
+        self.assertIsNone(r_np.score)
+        self.assertEqual(r_np.grade, "-")
+        self.assertEqual(r_np.short_label, "-")
+        self.assertEqual(r_np.sort_key, -1)
+        self.assertEqual(r_np.tier, "none")
+
+        # 7) parse_task_qa_issues: structured JSON, malformed JSON fallback, and legacy summary bullets
+        t_json = TaskRecord(
+            task_id="qi1",
+            image_path="",
+            qa_issues_json=json.dumps(
+                [{"severity": "critical", "category": "geometry_3d", "description": "漏孔", "suggested_fix": "补孔"}],
+                ensure_ascii=False,
+            ),
+        )
+        parsed_json = parse_task_qa_issues(t_json)
+        self.assertEqual(len(parsed_json), 1)
+        self.assertEqual(parsed_json[0].category, "geometry_3d")
+
+        t_bad = TaskRecord(
+            task_id="qi2",
+            image_path="",
+            qa_issues_json="{not-json",
+            qa_summary="评分：62/100 | 结论：需修改\n摘要：有缺陷\n- [CRITICAL] 外径偏差 -> 建议：改为 50\n- [WARNING] 缺粗糙度标注",
+        )
+        parsed_leg = parse_task_qa_issues(t_bad)
+        self.assertEqual(len(parsed_leg), 2)
+        self.assertEqual(parsed_leg[0].severity, "critical")
+        self.assertIn("外径偏差", parsed_leg[0].description)
+        self.assertIn("改为 50", parsed_leg[0].suggested_fix)
+        self.assertEqual(parsed_leg[1].severity, "warning")
+
+    def test_qa_detail_dialog_themes_zero_emoji_and_actions(self):
+        import re
+        from PySide6.QtWidgets import QAbstractButton, QApplication, QLabel, QTabWidget
+        from bp2sw.gui.qa_detail_dialog import QADetailDialog
+        from bp2sw.gui.styles import get_theme_palette
+
+        app = QApplication.instance() or QApplication([])
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2460-\u2473]")
+
+        spec = BlueprintSpec(
+            drawing_number="QD-01",
+            part_name="轴承端盖",
+            material="45",
+            category="bushing_or_flange",
+            bushing_or_flange=BushingOrFlangeSpec(outer_diameter_mm=80, bore_diameter_mm=30, total_length_mm=20),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdf_file = Path(td) / "QD-01.pdf"
+            pdf_file.write_bytes(b"%PDF-1.4")
+
+            task_json = TaskRecord(
+                task_id="qd1",
+                drawing_number="QD-01",
+                part_name="轴承端盖",
+                material="45",
+                image_path="",
+                pdf_path=str(pdf_file),
+                spec_json=spec.model_dump_json(),
+                calculated_mass_kg=0.72,
+                bom_weight_kg=0.70,
+                mass_diff_pct=2.9,
+                qa_status="未通过(64)",
+                qa_score=64,
+                qa_3d_score=88,
+                qa_2d_score=44,
+                qa_orig_dim_count=16,
+                qa_gen_dim_count=8,
+                qa_issues_json=json.dumps(
+                    [
+                        {
+                            "severity": "critical",
+                            "category": "drawing_2d",
+                            "description": "2D 工程图缺 8 处尺寸标注",
+                            "suggested_fix": "补齐主要外形及孔距尺寸",
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                qa_summary="评分：64/100 | 3D:88 / 2D:44 | 结论：需修改\n摘要：3D良好，2D缺标",
+            )
+
+            for tid in ("dark_cad", "solidworks_light"):
+                dlg = QADetailDialog(task_json, palette=get_theme_palette(tid))
+                try:
+                    self.assertEqual(dlg.tbl_issues.rowCount(), 1)
+                    self.assertEqual(dlg.tbl_issues.item(0, 1).text(), "2D 工程图")
+                    self.assertTrue(dlg.btn_open_pdf.isEnabled())
+                    self.assertEqual(len(dlg.kpi_cards), 5)
+                    for lbl in dlg.findChildren(QLabel):
+                        self.assertIsNone(emoji_re.search(lbl.text()), f"Emoji in label: {lbl.text()!r}")
+                    for btn in dlg.findChildren(QAbstractButton):
+                        self.assertIsNone(emoji_re.search(btn.text()), f"Emoji in button: {btn.text()!r}")
+                    for tw in dlg.findChildren(QTabWidget):
+                        for i in range(tw.count()):
+                            self.assertIsNone(emoji_re.search(tw.tabText(i)), f"Emoji in tab: {tw.tabText(i)!r}")
+                    # Seed non-null pixmaps on all 3 viewers; accept() via button must clear them & bump _load_gen
+                    from PySide6.QtGui import QPixmap
+                    gens_before = []
+                    for vw in (dlg.viewer_orig, dlg.viewer_3d, dlg.viewer_drw):
+                        vw.pixmap_item.setPixmap(QPixmap(16, 16))
+                        self.assertFalse(vw.pixmap_item.pixmap().isNull())
+                        gens_before.append(vw._load_gen)
+                    dlg.btn_rework_3d.click()
+                    self.assertEqual(dlg.selected_action, "rework_3d")
+                    for vw, g_prev in zip((dlg.viewer_orig, dlg.viewer_3d, dlg.viewer_drw), gens_before):
+                        self.assertTrue(vw.pixmap_item.pixmap().isNull(), "accept() must clear viewer pixmaps via done()")
+                        self.assertGreater(vw._load_gen, g_prev)
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+
+            # Verify reject() via btn_close also clears all 3 viewers' pixmaps & bumps _load_gen
+            dlg_rej = QADetailDialog(task_json, palette=get_theme_palette("dark_cad"))
+            try:
+                from PySide6.QtGui import QPixmap
+                gens_rej = []
+                for vw in (dlg_rej.viewer_orig, dlg_rej.viewer_3d, dlg_rej.viewer_drw):
+                    vw.pixmap_item.setPixmap(QPixmap(16, 16))
+                    self.assertFalse(vw.pixmap_item.pixmap().isNull())
+                    gens_rej.append(vw._load_gen)
+                dlg_rej.btn_close.click()
+                self.assertEqual(dlg_rej.selected_action, "")
+                for vw, g_prev in zip((dlg_rej.viewer_orig, dlg_rej.viewer_3d, dlg_rej.viewer_drw), gens_rej):
+                    self.assertTrue(vw.pixmap_item.pixmap().isNull(), "reject() must clear viewer pixmaps via done()")
+                    self.assertGreater(vw._load_gen, g_prev)
+            finally:
+                dlg_rej.close()
+                dlg_rej.deleteLater()
+                _drain_qt_deletes(app)
+
+            # Legacy task without qa_issues_json and missing PDF disables open_pdf
+            task_legacy = TaskRecord(
+                task_id="qd2",
+                drawing_number="QD-02",
+                part_name="垫板",
+                image_path="",
+                pdf_path=str(Path(td) / "missing.pdf"),
+                spec_json=spec.model_dump_json(),
+                qa_status="未通过(70)",
+                qa_score=70,
+                qa_summary="评分：70/100\n摘要：缺倒角\n- [WARNING] 缺 C2 倒角 -> 建议：添加倒角",
+            )
+            dlg_leg = QADetailDialog(task_legacy, palette=get_theme_palette("dark_cad"))
+            try:
+                self.assertEqual(dlg_leg.tbl_issues.rowCount(), 1)
+                self.assertFalse(dlg_leg.btn_open_pdf.isEnabled())
+                dlg_leg.btn_reannotate_2d.click()
+                self.assertEqual(dlg_leg.selected_action, "reannotate_2d")
+            finally:
+                dlg_leg.close()
+                dlg_leg.deleteLater()
+                _drain_qt_deletes(app)
+
+    def test_main_window_9col_quality_score_sorting_and_double_click_dialog(self):
+        from PySide6.QtCore import QObject, Qt, Signal
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.project_store import EquipmentProjectPackage, load_folder_manifest, save_folder_manifest
+        from bp2sw.schemas import QAIssue, QAReport
+
+        app = QApplication.instance() or QApplication([])
+
+        class _FakeSWWorker(QObject):
+            sw_connection_changed = Signal(bool, str)
+            sw_pool_status_changed = Signal(int, int, bool)
+            task_started = Signal(str)
+            task_log = Signal(str, str)
+            task_usage = Signal(str, object)
+            task_finished = Signal(str, object, str)
+            task_skipped = Signal(str, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, _cfg):
+                super().__init__()
+
+            def start(self):
+                pass
+
+            def enqueue_check_connection(self):
+                return True
+
+            def update_config(self, _cfg):
+                pass
+
+            def is_busy_with_builds(self):
+                return False
+
+            def shutdown(self, timeout_ms=1000):
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(output_dir=str(root), auto_check_updates=False).save()
+                win = mw_mod.MainWindow()
+                try:
+                    self.assertEqual(win.tbl.columnCount(), 9)
+                    headers = [win.tbl.horizontalHeaderItem(c).text() for c in range(9)]
+                    self.assertEqual(
+                        headers,
+                        ["选", "图号", "名称", "识图", "SW建模", "质检", "质量评分", "重量偏差", "分组/标记"],
+                    )
+                    self.assertFalse(win.tbl.isSortingEnabled())
+
+                    t_high = TaskRecord(
+                        task_id="s_high",
+                        drawing_number="B-02",
+                        part_name="高分件",
+                        image_path="",
+                        qa_status="通过(92)",
+                        qa_score=92,
+                        qa_3d_score=95,
+                        qa_2d_score=88,
+                        mass_diff_pct=1.5,
+                    )
+                    t_low = TaskRecord(
+                        task_id="s_low",
+                        drawing_number="A-01",
+                        part_name="低分件",
+                        image_path="",
+                        qa_status="未通过(42)",
+                        qa_score=42,
+                        qa_3d_score=50,
+                        qa_2d_score=30,
+                        mass_diff_pct=65.0,
+                    )
+                    t_unscored = TaskRecord(
+                        task_id="s_none",
+                        drawing_number="C-03",
+                        part_name="未评件",
+                        image_path="",
+                    )
+                    win.tasks = [t_high, t_unscored, t_low]
+                    win.task_map = {t.task_id: t for t in win.tasks}
+                    win._rebuild_table(refresh_fs=False)
+
+                    # Uncheck s_low and select s_high before sorting
+                    win.tbl.item(win._find_task_row("s_low"), 0).setCheckState(Qt.CheckState.Unchecked)
+                    win.tbl.selectRow(win._find_task_row("s_high"))
+                    app.processEvents()
+                    self.assertEqual(win.current_task_id, "s_high")
+
+                    # Click col 6 header -> Ascending (lowest score first, unscored at bottom)
+                    win.tbl.horizontalHeader().sectionClicked.emit(6)
+                    self.assertEqual([t.task_id for t in win.tasks], ["s_low", "s_high", "s_none"])
+                    self.assertEqual(win._task_row_index, {"s_low": 0, "s_high": 1, "s_none": 2})
+                    self.assertEqual(win.current_task_id, "s_high")
+                    self.assertEqual(win.tbl.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+                    self.assertEqual(win.tbl.item(1, 0).checkState(), Qt.CheckState.Checked)
+                    self.assertEqual(win.tbl.item(1, 6).text(), "A 92 (3D:95/2D:88)")
+
+                    # Click col 6 header again -> Descending (highest score first, unscored still at bottom)
+                    win.tbl.horizontalHeader().sectionClicked.emit(6)
+                    self.assertEqual([t.task_id for t in win.tasks], ["s_high", "s_low", "s_none"])
+                    self.assertEqual(win._task_row_index, {"s_high": 0, "s_low": 1, "s_none": 2})
+                    self.assertEqual(win.current_task_id, "s_high")
+                    self.assertEqual(win.tbl.item(1, 0).checkState(), Qt.CheckState.Unchecked)
+
+                    # _on_qa_finished populates all 5 new fields
+                    rep = QAReport(
+                        passed=True,
+                        score=91,
+                        geometry_3d_score=94,
+                        drawing_2d_score=86,
+                        orig_dim_count=18,
+                        gen_dim_count=17,
+                        summary="整体准确",
+                        issues=[QAIssue(severity="info", category="title_block", description="字体略小", suggested_fix="调大字号")],
+                    )
+                    win._on_qa_finished("s_none", rep)
+                    self.assertEqual(t_unscored.qa_3d_score, 94)
+                    self.assertEqual(t_unscored.qa_2d_score, 86)
+                    self.assertEqual(t_unscored.qa_orig_dim_count, 18)
+                    self.assertEqual(t_unscored.qa_gen_dim_count, 17)
+                    self.assertIn("title_block", t_unscored.qa_issues_json)
+
+                    # Double-clicking col 5 or col 6 opens QADetailDialog via _open_qa_detail_dialog
+                    opened: List[str] = []
+                    with patch.object(win, "_open_qa_detail_dialog", side_effect=lambda t: opened.append(t.task_id)):
+                        win.tbl.cellDoubleClicked.emit(0, 6)
+                        win.tbl.cellDoubleClicked.emit(1, 5)
+                    self.assertEqual(opened, ["s_high", "s_low"])
+
+                    # Col 7 (mass diff) & Col 1 (drawing_number) header sorting
+                    win.tbl.horizontalHeader().sectionClicked.emit(7)
+                    self.assertEqual([t.task_id for t in win.tasks], ["s_high", "s_low", "s_none"])
+                    win.tbl.horizontalHeader().sectionClicked.emit(7)
+                    self.assertEqual([t.task_id for t in win.tasks], ["s_low", "s_high", "s_none"])
+                    win.tbl.horizontalHeader().sectionClicked.emit(1)
+                    self.assertEqual([t.task_id for t in win.tasks], ["s_low", "s_high", "s_none"])
+
+                    # Verify QADetailDialog action dispatch wiring & deleteLater cleanup inside MainWindow._open_qa_detail_dialog
+                    from PySide6.QtWidgets import QDialog
+                    from bp2sw.gui.qa_detail_dialog import QADetailDialog
+                    from bp2sw.openai_agent import CodexCLIAgent
+
+                    # Real QADetailDialog child must be cleaned up via deleteLater() after exec()
+                    with patch.object(QADetailDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+                        win._open_qa_detail_dialog(t_high)
+                    _drain_qt_deletes(app)
+                    self.assertEqual(
+                        win.findChildren(QADetailDialog),
+                        [],
+                        "Closed QADetailDialog leaked as child of MainWindow",
+                    )
+
+                    class _FakeQADlg:
+                        next_action = ""
+                        next_result = QDialog.DialogCode.Accepted
+                        delete_later_count = 0
+
+                        def __init__(self, *_a, **_kw):
+                            self.selected_action = self.next_action
+
+                        def exec(self):
+                            return self.next_result
+
+                        def deleteLater(self):
+                            _FakeQADlg.delete_later_count += 1
+
+                    with patch.object(mw_mod, "QADetailDialog", _FakeQADlg):
+                        _FakeQADlg.next_result = QDialog.DialogCode.Accepted
+                        _FakeQADlg.next_action = "mark_pass"
+                        win._open_qa_detail_dialog(t_low)
+                        self.assertEqual(t_low.qa_status, "通过(人工)")
+
+                        _FakeQADlg.next_action = "run_qa"
+                        with patch.object(win, "_dispatch_qa") as mock_qa:
+                            win._open_qa_detail_dialog(t_high)
+                            mock_qa.assert_called_once_with([t_high], interactive=True)
+
+                        _FakeQADlg.next_action = "rework_3d"
+                        with patch.object(win, "_rework_tasks") as mock_rw:
+                            win._open_qa_detail_dialog(t_high)
+                            mock_rw.assert_called_once_with([t_high])
+
+                        # reannotate_2d must reset cancel flags, qa_repair_round, and rework_pending before dispatching SW
+                        _FakeQADlg.next_action = "reannotate_2d"
+                        win._queues_cancelled = True
+                        AntigravityCLIAgent._cancel_event.set()
+                        CodexCLIAgent._cancel_event.set()
+                        t_high.qa_repair_round = 2
+                        t_high.rework_pending = True
+                        win._qa_repair_pending_build.add(t_high.task_id)
+                        with patch.object(win, "_dispatch_sw") as mock_sw:
+                            win._open_qa_detail_dialog(t_high)
+                            mock_sw.assert_called_once_with(
+                                [t_high], high_priority=True, repair_mode="reannotate_2d"
+                            )
+                        self.assertFalse(win._queues_cancelled)
+                        self.assertFalse(AntigravityCLIAgent.is_cancelled())
+                        self.assertFalse(CodexCLIAgent.is_cancelled())
+                        self.assertEqual(t_high.qa_repair_round, 0)
+                        self.assertFalse(t_high.rework_pending)
+                        self.assertNotIn(t_high.task_id, win._qa_repair_pending_build)
+
+                        _FakeQADlg.next_action = "open_pdf"
+                        t_high.pdf_path = str(root / "B-02.pdf")
+                        with patch.object(win, "_open_path_external") as mock_open:
+                            win._open_qa_detail_dialog(t_high)
+                            mock_open.assert_called_once_with(t_high.pdf_path, "PDF")
+
+                        # Removed task_id returns early without dispatching
+                        ghost = TaskRecord(task_id="ghost_removed", drawing_number="G-1", image_path="")
+                        _FakeQADlg.next_action = "reannotate_2d"
+                        with patch.object(win, "_dispatch_sw") as mock_sw_ghost:
+                            win._open_qa_detail_dialog(ghost)
+                            mock_sw_ghost.assert_not_called()
+
+                        self.assertEqual(_FakeQADlg.delete_later_count, 6)
+
+                    # Verify Mode 1 SQLite & Mode 2 folder manifest preserve all 5 new optional QA fields
+                    src_img = root / "C-03.png"
+                    src_img.write_bytes(b"png")
+                    t_unscored.image_path = str(src_img)
+                    t_unscored.source_path = str(src_img)
+                    pkg_dir = root / "Stage1QA.bp2sw"
+                    with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                        pkg.save_tasks([t_unscored])
+                        reloaded_tasks = pkg.load_tasks(reingest_missing_previews=False)
+                        self.assertEqual(len(reloaded_tasks), 1)
+                        rt = reloaded_tasks[0]
+                        self.assertEqual(rt.qa_3d_score, 94)
+                        self.assertEqual(rt.qa_2d_score, 86)
+                        self.assertEqual(rt.qa_orig_dim_count, 18)
+                        self.assertEqual(rt.qa_gen_dim_count, 17)
+                        self.assertIn("title_block", rt.qa_issues_json)
+
+                    ok_m, err_m = save_folder_manifest(root, [t_unscored])
+                    self.assertTrue(ok_m, err_m)
+                    mf = load_folder_manifest(root)
+                    self.assertIsNotNone(mf)
+                    entry = mf["files"]["C-03.png"]
+                    self.assertEqual(entry["qa_3d_score"], 94)
+                    self.assertEqual(entry["qa_2d_score"], 86)
+                    self.assertEqual(entry["qa_orig_dim_count"], 18)
+                    self.assertEqual(entry["qa_gen_dim_count"], 17)
+                    self.assertIn("title_block", entry["qa_issues_json"])
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+
+class TestV132Stage2UnifiedPolishAnd2DEngine(unittest.TestCase):
+    """v1.3.2-rc.1 Stage 2 integration tests covering reliability, 2D engine, excluded dir, UI & previews."""
+
+    def test_schemas_drawing_annotations_and_views_compat_and_resilience(self):
+        from bp2sw.schemas import (
+            BlueprintSpec,
+            CustomScriptResponse,
+            DrawingDimensionItem,
+            DrawingViewPlan,
+        )
+
+        # Backward compat: absent fields default cleanly
+        spec_old = BlueprintSpec(
+            drawing_number="S2-OLD",
+            part_name="旧规格板",
+            category="custom_script",
+            custom_geometry_summary="100x50x10",
+        )
+        self.assertEqual(spec_old.drawing_annotations, [])
+        self.assertIsNone(spec_old.drawing_views)
+
+        # Valid + malformed mixed items: valid kept, malformed dropped cleanly
+        spec_mix = BlueprintSpec.model_validate(
+            {
+                "drawing_number": "S2-MIX",
+                "part_name": "混合规格",
+                "category": "custom_script",
+                "drawing_annotations": [
+                    {
+                        "label": "Φ20",
+                        "view": "front",
+                        "dim_type": "diameter",
+                        "value_mm": 20.0,
+                        "tolerance": "H7",
+                        "count_prefix": "2×",
+                        "anchor_mm": [10, 20, 0],
+                        "notes": "通孔",
+                    },
+                    "not_a_dict",
+                    {"label": "   "},
+                    {"value_mm": 15},
+                    {"label": "R5", "anchor_mm": [1, 2], "value_mm": float("nan")},
+                ],
+                "drawing_views": {
+                    "need_top_view": True,
+                    "need_side_view": False,
+                    "need_section_aa": True,
+                    "section_axis": "HORIZONTAL",
+                    "section_offset_mm": float("inf"),
+                },
+            }
+        )
+        self.assertEqual(len(spec_mix.drawing_annotations), 2)
+        self.assertEqual(spec_mix.drawing_annotations[0].anchor_mm, (10.0, 20.0, 0.0))
+        self.assertIsNone(spec_mix.drawing_annotations[1].anchor_mm)
+        self.assertIsNone(spec_mix.drawing_annotations[1].value_mm)
+        self.assertIsInstance(spec_mix.drawing_views, DrawingViewPlan)
+        self.assertTrue(spec_mix.drawing_views.need_top_view)
+        self.assertFalse(spec_mix.drawing_views.need_side_view)
+        self.assertTrue(spec_mix.drawing_views.need_section_aa)
+        self.assertEqual(spec_mix.drawing_views.section_axis, "horizontal")
+        self.assertEqual(spec_mix.drawing_views.section_offset_mm, 0.0)
+
+        # CustomScriptResponse with bad drawing_annotations / drawing_views falls back cleanly
+        resp_bad = CustomScriptResponse.model_validate(
+            {
+                "explanation": "ok",
+                "python_code": "pass",
+                "drawing_annotations": "oops",
+                "drawing_views": [1, 2, 3],
+            }
+        )
+        self.assertEqual(resp_bad.drawing_annotations, [])
+        self.assertIsNone(resp_bad.drawing_views)
+
+        resp_ok = CustomScriptResponse(
+            explanation="ok",
+            python_code="pass",
+            drawing_annotations=[DrawingDimensionItem(label="M8", dim_type="thread")],
+            drawing_views=DrawingViewPlan(need_section_aa=True),
+        )
+        self.assertEqual(resp_ok.drawing_annotations[0].label, "M8")
+        self.assertTrue(resp_ok.drawing_views.need_section_aa)
+
+        # Ensure inline_json_schema rewrites Tuple prefixItems -> items for Gemini / agy CLI compatibility
+        from bp2sw.antigravity_agent import inline_json_schema
+
+        for schema_cls in (BlueprintSpec, CustomScriptResponse):
+            inlined = inline_json_schema(schema_cls.model_json_schema())
+            anchor = inlined["properties"]["drawing_annotations"]["items"]["properties"]["anchor_mm"]
+            self.assertNotIn("prefixItems", anchor)
+            self.assertEqual(anchor.get("items"), {"type": "number"})
+
+    def test_sw_engine_extrude_cut_blind_auto_flip_and_failure_tracking(self):
+        from bp2sw.config import AppConfig
+        from bp2sw.sw_engine import SolidWorksEngine
+
+        eng = SolidWorksEngine(AppConfig(), manage_com=False)
+        doc = MagicMock()
+
+        # Case 1: first dir returns None, auto-flip returns a feature
+        feat_ok = MagicMock(name="CutFeat")
+        dirs_seen = []
+
+        def _fc3_recover(_sd, _fc, flip_dir, *_args):
+            dirs_seen.append(flip_dir)
+            return feat_ok if len(dirs_seen) == 2 else None
+
+        doc.FeatureManager.FeatureCut3.side_effect = _fc3_recover
+        eng._active_logs = []
+        eng._failed_cut_count = 0
+        res1 = eng._extrude_cut_blind(doc, "Sketch2", 12.0, flip_dir=False, allow_auto_flip=True)
+        self.assertIs(res1, feat_ok)
+        self.assertEqual(dirs_seen, [False, True])
+        self.assertEqual(eng._failed_cut_count, 0)
+        self.assertTrue(any("自动翻转" in ln for ln in eng._active_logs))
+
+        # Case 2: both directions fail -> increments _failed_cut_count & logs warning
+        doc.FeatureManager.FeatureCut3.side_effect = lambda *_a: None
+        eng._active_logs = []
+        eng._failed_cut_count = 0
+        res2 = eng._extrude_cut_blind(doc, "Sketch3", 8.0, flip_dir=True, allow_auto_flip=True)
+        self.assertIsNone(res2)
+        self.assertEqual(eng._failed_cut_count, 1)
+        self.assertTrue(any("警告" in ln and "Sketch3" in ln for ln in eng._active_logs))
+
+        # Case 3: allow_auto_flip=False -> single attempt only
+        dirs_single = []
+
+        def _fc3_none(_sd, _fc, flip_dir, *_args):
+            dirs_single.append(flip_dir)
+            return None
+
+        doc.FeatureManager.FeatureCut3.side_effect = _fc3_none
+        eng._active_logs = []
+        eng._failed_cut_count = 0
+        res3 = eng._extrude_cut_blind(doc, "Sketch4", 5.0, flip_dir=False, allow_auto_flip=False)
+        self.assertIsNone(res3)
+        self.assertEqual(dirs_single, [False])
+        self.assertEqual(eng._failed_cut_count, 1)
+
+    def test_count_unconsumed_sketches_hide_sketches_and_build_output_fields(self):
+        from bp2sw.config import AppConfig
+        from bp2sw.sw_engine import BuildOutput, SolidWorksEngine
+
+        class _FakeFeat:
+            def __init__(self, name, ftype, *, children=None, nxt=None, sub=None, owner=None):
+                self.Name = name
+                self._ftype = ftype
+                self._children = children
+                self._nxt = nxt
+                self._sub = sub
+                self._owner = owner
+
+            def GetTypeName2(self):
+                return self._ftype
+
+            def GetChildren(self):
+                return self._children
+
+            def GetNextFeature(self):
+                return self._nxt
+
+            def GetFirstSubFeature(self):
+                return self._sub
+
+            def GetOwnerFeature(self):
+                return self._owner
+
+        eng = SolidWorksEngine(AppConfig(), manage_com=False)
+
+        sk_consumed = _FakeFeat("Sketch1", "ProfileFeature")
+        sk_unconsumed = _FakeFeat("Sketch2", "ProfileFeature")
+        origin = _FakeFeat("Origin", "OriginProfileFeature", nxt=sk_consumed)
+        sk_consumed._nxt = sk_unconsumed
+        boss = _FakeFeat("Boss1", "Extrusion", children=[sk_consumed], nxt=None)
+        sk_unconsumed._nxt = boss
+        # Cycle guard check
+        boss._nxt = origin
+
+        class _FakeDoc:
+            FirstFeature = origin
+
+            def __init__(self):
+                self.toggles = []
+
+            def SetUserPreferenceToggle(self, pref_id, val):
+                self.toggles.append((pref_id, val))
+
+        fdoc = _FakeDoc()
+        self.assertEqual(eng._count_unconsumed_sketches(fdoc), 1)
+        eng._hide_sketches(fdoc)
+        self.assertEqual(fdoc.toggles, [(198, False)])
+
+        # MagicMock safety: auto-created MagicMock GetOwnerFeature must not hide unconsumed sketches
+        mock_sk = MagicMock()
+        mock_sk.Name = "SketchOrphan"
+        mock_sk.GetTypeName2.return_value = "ProfileFeature"
+        mock_sk.GetNextFeature.return_value = None
+        mock_doc = MagicMock()
+        mock_doc.FirstFeature = lambda: mock_sk
+        self.assertEqual(eng._count_unconsumed_sketches(mock_doc), 1)
+
+        out = BuildOutput(
+            part_path="",
+            drawing_path="",
+            pdf_path="",
+            preview_3d_path="",
+            preview_drw_path="",
+            calculated_mass_kg=1.0,
+            features=[],
+            log_lines=[],
+            failed_cut_count=2,
+            unconsumed_sketch_count=3,
+        )
+        self.assertEqual(out.failed_cut_count, 2)
+        self.assertEqual(out.unconsumed_sketch_count, 3)
+
+    def test_fallback_annotations_and_dimension_slot_allocator(self):
+        from bp2sw.schemas import (
+            BlueprintSpec,
+            BushingOrFlangeSpec,
+            HoleSpec,
+            PlateSpec,
+            ShaftOrBoltSpec,
+            ShaftStepSpec,
+            VPulleySpec,
+        )
+        from bp2sw.sw_engine import _DimensionSlotAllocator, _extract_fallback_drawing_annotations
+
+        plate_spec = BlueprintSpec(
+            drawing_number="P-10",
+            part_name="底板",
+            category="plate_with_holes",
+            default_roughness="Ra6.3",
+            plate=PlateSpec(
+                length_mm=200,
+                width_mm=100,
+                thickness_mm=12,
+                corner_chamfer_mm=2,
+                holes=[
+                    HoleSpec(x_mm=20, y_mm=20, diameter_mm=10),
+                    HoleSpec(x_mm=180, y_mm=20, diameter_mm=10),
+                ],
+            ),
+        )
+        p_anns = _extract_fallback_drawing_annotations(plate_spec, (200, 100, 12))
+        labels = [a.label for a in p_anns]
+        self.assertIn("200", labels)
+        self.assertIn("100", labels)
+        self.assertIn("t=12", labels)
+        self.assertIn("C2", labels)
+        self.assertTrue(any(a.label == "Φ10" and a.count_prefix == "2×" for a in p_anns))
+        self.assertTrue(any(a.dim_type == "roughness" for a in p_anns))
+
+        vp_spec = BlueprintSpec(
+            drawing_number="V-1",
+            part_name="带轮",
+            category="v_pulley",
+            v_pulley=VPulleySpec(
+                total_width_mm=60,
+                rim_width_mm=45,
+                outer_diameter_mm=125,
+                pitch_diameter_mm=120,
+                root_diameter_mm=100,
+                hub_diameter_mm=55,
+                bore_diameter_mm=28,
+                keyway_width_mm=8,
+                keyway_total_height_mm=31.3,
+            ),
+        )
+        vp_anns = _extract_fallback_drawing_annotations(vp_spec, (60, 125, 125))
+        self.assertTrue(any("125" in a.label for a in vp_anns))
+        self.assertTrue(any("键槽" in a.label for a in vp_anns))
+
+        sh_spec = BlueprintSpec(
+            drawing_number="SH-1",
+            part_name="阶梯轴",
+            category="shaft_or_bolt",
+            shaft_or_bolt=ShaftOrBoltSpec(
+                total_length_mm=100,
+                steps=[ShaftStepSpec(length_mm=40, diameter_mm=20, is_threaded=True, thread_spec="M20")],
+            ),
+        )
+        self.assertTrue(any(a.dim_type == "thread" for a in _extract_fallback_drawing_annotations(sh_spec, (100, 20, 20))))
+
+        bf_spec = BlueprintSpec(
+            drawing_number="BF-1",
+            part_name="法兰",
+            category="bushing_or_flange",
+            bushing_or_flange=BushingOrFlangeSpec(
+                outer_diameter_mm=100,
+                bore_diameter_mm=40,
+                total_length_mm=25,
+                bolt_circle_diameter_mm=76,
+                bolt_hole_count=4,
+                bolt_hole_diameter_mm=9,
+            ),
+        )
+        self.assertTrue(any("PCD" in a.notes for a in _extract_fallback_drawing_annotations(bf_spec, (25, 100, 100))))
+
+        # Allocator: non-overlapping slots clear of title block, border, and view box
+        title_block = (112.0, 5.0, 292.0, 61.0)
+        view_box = (55.0, 110.0, 130.0, 165.0)
+        alloc = _DimensionSlotAllocator(
+            297.0,
+            210.0,
+            margin_left_mm=25.0,
+            margin_right_mm=10.0,
+            margin_top_mm=10.0,
+            margin_bottom_mm=10.0,
+            reserved_rects=[title_block, view_box],
+        )
+        placed = []
+        for idx in range(12):
+            bw, bh = 22.0, 6.0
+            ax, ay = alloc.allocate(view_box, ("top", "right", "bottom", "left")[idx % 4], bw, bh)
+            rect = (ax, ay - bh, ax + bw, ay)
+            # Strictly inside printable border
+            self.assertGreaterEqual(rect[0], alloc.min_x - 1e-6)
+            self.assertGreaterEqual(rect[1], alloc.min_y - 1e-6)
+            self.assertLessEqual(rect[2], alloc.max_x + 1e-6)
+            self.assertLessEqual(rect[3], alloc.max_y + 1e-6)
+            # Disjoint from title block and view box
+            self.assertEqual(alloc._overlap_area(rect, title_block), 0.0)
+            self.assertEqual(alloc._overlap_area(rect, view_box), 0.0)
+            # Disjoint from previously placed boxes
+            for prev in placed:
+                self.assertEqual(alloc._overlap_area(rect, prev), 0.0)
+            placed.append(rect)
+
+        # Graceful fallback when sheet is heavily crowded: never crashes & stays in bounds
+        tiny_alloc = _DimensionSlotAllocator(
+            80.0,
+            60.0,
+            margin_left_mm=10.0,
+            margin_right_mm=10.0,
+            margin_top_mm=10.0,
+            margin_bottom_mm=10.0,
+            reserved_rects=[(10.0, 10.0, 70.0, 50.0)],
+        )
+        fb_x, fb_y = tiny_alloc.allocate((20.0, 20.0, 40.0, 35.0), "top", 15.0, 6.0)
+        self.assertGreaterEqual(fb_x, tiny_alloc.min_x - 1e-6)
+        self.assertLessEqual(fb_x + 15.0, tiny_alloc.max_x + 1e-6)
+
+    def test_rebuild_drawing_only_direct_open_cleanup_and_missing_file(self):
+        from bp2sw.config import AppConfig
+        from bp2sw.schemas import BlueprintSpec
+        from bp2sw.sw_engine import NonPartDrawingError, SolidWorksEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prt = root / "P-01.SLDPRT"
+            out_drw = root / "P-01.SLDDRW"
+            out_pdf = root / "P-01.pdf"
+            out_dwg = root / "P-01.dwg"
+            prev_drw = root / "P-01_drw.png"
+            spec = BlueprintSpec(
+                drawing_number="P-01",
+                part_name="支架",
+                category="custom_script",
+                custom_geometry_summary="50x40x20",
+            )
+            cfg = AppConfig(
+                output_dir=str(root),
+                sw_headless_mode=False,
+                export_slddrw=True,
+                export_pdf=True,
+                export_dwg=False,
+            )
+            eng = SolidWorksEngine(cfg, manage_com=False)
+
+            # Non-part spec must fail fast BEFORE calling ensure_connected()
+            np_spec = BlueprintSpec(
+                drawing_number="NP-01",
+                part_name="装配总图",
+                category="non_part_drawing",
+            )
+            with patch.object(eng, "ensure_connected") as mock_conn:
+                with self.assertRaises(NonPartDrawingError):
+                    eng.rebuild_drawing_only(prt, np_spec, out_drw, out_pdf, out_dwg, prev_drw)
+                mock_conn.assert_not_called()
+
+            with self.assertRaises(FileNotFoundError):
+                eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+
+            prt.write_bytes(b"fake-sldprt")
+            closed_titles = []
+            mock_doc = MagicMock()
+            mock_doc.GetTitle = "P-01.SLDPRT"
+            mock_doc.GetPathName = str(prt)
+            mock_doc.GetModelViewNames = ["*前视", "*左视", "*右视", "*上视", "*等轴测"]
+            mock_doc.GetPartBox.return_value = (0.0, 0.0, 0.0, 0.05, 0.04, 0.02)
+            mock_doc.FirstFeature = None
+            mp = MagicMock()
+            mp.Mass = 0.312
+            mock_doc.Extension.CreateMassProperty2 = mp
+
+            mock_sw = MagicMock()
+            mock_sw.RevisionNumber = "34.0.0"
+            mock_sw.GetDocuments.return_value = []
+            mock_sw.GetOpenDocumentByName.return_value = None
+            mock_sw.OpenDoc6.return_value = mock_doc
+            mock_sw.CloseDoc.side_effect = lambda title: closed_titles.append(title)
+            eng.sw = mock_sw
+
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)) as mock_drw, \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
+                out = eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+
+            mock_drw.assert_called_once()
+            # Must open with Silent (1) | ReadOnly (2) = 3
+            self.assertEqual(mock_sw.OpenDoc6.call_args.args[1], 1)
+            self.assertEqual(mock_sw.OpenDoc6.call_args.args[2], 3)
+            mock_hp.assert_called_once()
+            mock_hs.assert_called_once()
+            mock_hu.assert_called_once()
+            self.assertEqual(out.part_path, str(prt))
+            self.assertEqual(out.drawing_path, str(out_drw))
+            self.assertEqual(out.pdf_path, str(out_pdf))
+            self.assertEqual(out.dwg_path, "")
+            self.assertAlmostEqual(out.calculated_mass_kg, 0.312, places=3)
+            self.assertEqual(closed_titles, ["P-01.SLDPRT"])
+
+            # Pre-existing open doc via GetDocuments MUST NOT be mutated or closed
+            closed_titles.clear()
+            mock_sw.GetDocuments.return_value = [mock_doc]
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)), \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
+                eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+            mock_hp.assert_not_called()
+            mock_hs.assert_not_called()
+            mock_hu.assert_not_called()
+            self.assertEqual(closed_titles, [])
+
+            # Pre-existing open doc via GetOpenDocumentByName MUST NOT be mutated or closed
+            closed_titles.clear()
+            mock_sw.GetDocuments.return_value = []
+            mock_sw.GetOpenDocumentByName.return_value = mock_doc
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)), \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
+                eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+            mock_hp.assert_not_called()
+            mock_hs.assert_not_called()
+            mock_hu.assert_not_called()
+            self.assertEqual(closed_titles, [])
+
+            # Pre-existing open doc via OpenDoc6 warns & 128 (swFileLoadWarning_AlreadyOpen)
+            closed_titles.clear()
+            mock_sw.GetDocuments.return_value = []
+            mock_sw.GetOpenDocumentByName.return_value = None
+
+            def _open_with_warn(_p, _t, _opt, _cfg, _e, warns_var):
+                warns_var.value = 128
+                return mock_doc
+
+            mock_sw.OpenDoc6.side_effect = _open_with_warn
+            with patch.object(eng, "_create_gb_drawing", return_value=str(prev_drw)), \
+                 patch.object(eng, "_hide_reference_planes") as mock_hp, \
+                 patch.object(eng, "_hide_sketches") as mock_hs, \
+                 patch.object(eng, "_count_unconsumed_sketches", return_value=1), \
+                 patch.object(eng, "_hide_unconsumed_sketches") as mock_hu:
+                eng.rebuild_drawing_only(prt, spec, out_drw, out_pdf, out_dwg, prev_drw)
+            mock_hp.assert_not_called()
+            mock_hs.assert_not_called()
+            mock_hu.assert_not_called()
+            self.assertEqual(closed_titles, [])
+
+    def test_classify_qa_repair_action_and_needs_qa_repair_compat(self):
+        from bp2sw.physics_validator import classify_qa_repair_action, needs_qa_repair
+        from bp2sw.schemas import QAIssue, QAReport
+
+        rep_pass = QAReport(passed=True, score=92, geometry_3d_score=95, drawing_2d_score=90, summary="全部一致")
+        self.assertEqual(classify_qa_repair_action(rep_pass, threshold=85), "none")
+        self.assertEqual(needs_qa_repair(rep_pass, pass_threshold=85), (False, ""))
+
+        rep_2d_high_3d = QAReport(
+            passed=False,
+            score=70,
+            geometry_3d_score=91,
+            drawing_2d_score=48,
+            summary="3D造型准确，工程图漏标多处尺寸",
+            issues=[QAIssue(severity="critical", category="drawing_2d", description="漏标8处孔径尺寸")],
+        )
+        self.assertEqual(classify_qa_repair_action(rep_2d_high_3d, threshold=85), "reannotate_2d")
+
+        rep_3d_crit = QAReport(
+            passed=False,
+            score=72,
+            geometry_3d_score=90,
+            drawing_2d_score=60,
+            summary="缺孔",
+            issues=[QAIssue(severity="critical", category="geometry_3d", description="漏建键槽")],
+        )
+        self.assertEqual(classify_qa_repair_action(rep_3d_crit, threshold=85), "rebuild_3d")
+
+        rep_3d_low = QAReport(
+            passed=False,
+            score=62,
+            geometry_3d_score=60,
+            drawing_2d_score=68,
+            summary="实体尺寸偏差",
+            issues=[],
+        )
+        self.assertEqual(classify_qa_repair_action(rep_3d_low, threshold=85), "rebuild_3d")
+
+        rep_only_2d_no_score = QAReport(
+            passed=False,
+            score=78,
+            geometry_3d_score=None,
+            drawing_2d_score=None,
+            summary="工程图缺少俯视图标注",
+            issues=[QAIssue(severity="warning", category="drawing_2d", description="未标注孔距")],
+        )
+        self.assertEqual(classify_qa_repair_action(rep_only_2d_no_score, threshold=85), "reannotate_2d")
+
+    def test_worker_reannotate_2d_fallback_warnings_and_metadata_propagation(self):
+        import threading
+        from bp2sw.config import AppConfig
+        from bp2sw.schemas import (
+            BlueprintSpec,
+            CustomScriptResponse,
+            DrawingDimensionItem,
+            DrawingViewPlan,
+            TaskRecord,
+        )
+        from bp2sw.sw_engine import BuildOutput
+        from bp2sw.workers import SolidWorksQueueWorker, _merge_script_drawing_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig(
+                output_dir=str(root),
+                sw_task_timeout_sec=0,
+                sw_prefetch_custom_scripts=False,
+                ai_engine="gemini_api",
+            )
+            worker = SolidWorksQueueWorker(cfg)
+            spec = BlueprintSpec(
+                drawing_number="W-01",
+                part_name="支架",
+                category="custom_script",
+                custom_geometry_summary="50x30x10",
+            )
+            scr_resp = CustomScriptResponse(
+                explanation="ok",
+                python_code="pass",
+                drawing_annotations=[DrawingDimensionItem(label="Φ12", view="front", dim_type="diameter")],
+                drawing_views=DrawingViewPlan(need_top_view=True, need_section_aa=True),
+            )
+            merged = _merge_script_drawing_metadata(spec, scr_resp)
+            self.assertEqual(len(merged.drawing_annotations), 1)
+            self.assertTrue(merged.drawing_views.need_section_aa)
+
+            # Case 1: .SLDPRT exists -> repair_mode='reannotate_2d' calls rebuild_drawing_only
+            prt = root / "W-01.SLDPRT"
+            prt.write_bytes(b"prt")
+            t_ok = TaskRecord(
+                task_id="wk_re2d",
+                drawing_number="W-01",
+                part_name="支架",
+                image_path="",
+                spec_json=merged.model_dump_json(),
+                part_path=str(prt),
+            )
+            logs = []
+            worker.task_log.connect(lambda _tid, msg: logs.append(msg))
+            fake_out = BuildOutput(
+                part_path=str(prt),
+                drawing_path=str(root / "W-01.SLDDRW"),
+                pdf_path=str(root / "W-01.pdf"),
+                preview_3d_path="",
+                preview_drw_path=str(root / "W-01_drw.png"),
+                calculated_mass_kg=0.5,
+                features=[],
+                log_lines=[],
+                failed_cut_count=1,
+                unconsumed_sketch_count=2,
+            )
+            mock_eng = MagicMock()
+            mock_eng.rebuild_drawing_only.return_value = fake_out
+            worker.enqueue_build(t_ok, high_priority=True, repair_mode="reannotate_2d")
+            err = worker._execute_build_task(
+                mock_eng, t_ok, cfg, worker._build_generation, threading.Event(), worker_idx=0
+            )
+            self.assertIsNone(err)
+            mock_eng.rebuild_drawing_only.assert_called_once()
+            mock_eng.build_part_and_drawing.assert_not_called()
+            self.assertTrue(any("1 处盲孔/切除特征失败" in m for m in logs))
+            self.assertTrue(any("2 个未消耗草图" in m for m in logs))
+
+            # Case 2: .SLDPRT missing -> falls back to full build_part_and_drawing
+            logs.clear()
+            t_miss = TaskRecord(
+                task_id="wk_miss",
+                drawing_number="W-02",
+                part_name="缺实体件",
+                image_path="",
+                spec_json=merged.model_dump_json(),
+                custom_script="pass",
+                part_path=str(root / "missing.SLDPRT"),
+            )
+            mock_eng2 = MagicMock()
+            mock_eng2.build_part_and_drawing.return_value = fake_out
+            worker.enqueue_build(t_miss, high_priority=True, repair_mode="reannotate_2d")
+            err2 = worker._execute_build_task(
+                mock_eng2, t_miss, cfg, worker._build_generation, threading.Event(), worker_idx=0
+            )
+            self.assertIsNone(err2)
+            mock_eng2.rebuild_drawing_only.assert_not_called()
+            mock_eng2.build_part_and_drawing.assert_called_once()
+            self.assertTrue(any("未找到已有 .SLDPRT" in m for m in logs))
+
+    def test_excluded_package_dir_move_restore_sync_and_scanner_dedup_skip(self):
+        from bp2sw.dedup import _DISK_SCAN_SKIP_DIRS
+        from bp2sw.folder_scanner import is_ignored_dir_name
+        from bp2sw.project_store import (
+            EXCLUDED_DIR_NAME,
+            EquipmentProjectPackage,
+        )
+        from bp2sw.schemas import TaskRecord
+
+        self.assertIn(EXCLUDED_DIR_NAME.lower(), _DISK_SCAN_SKIP_DIRS)
+        self.assertTrue(is_ignored_dir_name(EXCLUDED_DIR_NAME))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "ExclDemo.bp2sw"
+            ext_src = root / "external_keep.png"
+            ext_src.write_bytes(b"ext")
+
+            with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                self.assertTrue(pkg.is_package_mode())
+                src_a = pkg.sources_dir / "A-01.png"
+                src_a.parent.mkdir(parents=True, exist_ok=True)
+                src_a.write_bytes(b"srcA")
+                prt_a = pkg.parts_dir / "A-01.SLDPRT"
+                prt_a.parent.mkdir(parents=True, exist_ok=True)
+                prt_a.write_bytes(b"prtA")
+                shared_src = pkg.sources_dir / "SHARED.png"
+                shared_src.write_bytes(b"shared")
+
+                t_excl = TaskRecord(
+                    task_id="t_ex",
+                    drawing_number="A-01",
+                    image_path=str(src_a),
+                    source_path=str(src_a),
+                    part_path=str(prt_a),
+                    manual_non_part=True,
+                )
+                t_shared = TaskRecord(
+                    task_id="t_sh",
+                    drawing_number="S-01",
+                    image_path=str(shared_src),
+                    source_path=str(shared_src),
+                    manual_non_part=False,
+                )
+                t_excl_shared_and_ext = TaskRecord(
+                    task_id="t_ex2",
+                    drawing_number="A-02",
+                    image_path=str(shared_src),
+                    source_path=str(ext_src),
+                    manual_non_part=True,
+                )
+                all_tasks = [t_excl, t_shared, t_excl_shared_and_ext]
+
+                mv = pkg.move_task_to_excluded(t_excl, all_tasks)
+                self.assertEqual(mv["status"], "ok")
+                self.assertFalse(src_a.exists())
+                self.assertFalse(prt_a.exists())
+                self.assertTrue(Path(t_excl.source_path).is_relative_to(pkg.excluded_dir))
+                self.assertTrue(Path(t_excl.part_path).is_relative_to(pkg.excluded_dir))
+
+                # Shared file protected & external file skipped
+                mv2 = pkg.move_task_to_excluded(t_excl_shared_and_ext, all_tasks)
+                self.assertTrue(shared_src.exists())
+                self.assertTrue(ext_src.exists())
+                self.assertGreaterEqual(len(mv2["protected"]), 1)
+                self.assertGreaterEqual(len(mv2["skipped_external"]), 1)
+
+                # DB save & reload preserves excluded rel paths
+                pkg.save_tasks(all_tasks)
+                reloaded = pkg.load_tasks(reingest_missing_previews=False)
+                r_map = {t.task_id: t for t in reloaded}
+                self.assertTrue(Path(r_map["t_ex"].part_path).is_relative_to(pkg.excluded_dir))
+
+                # Collision non-overwrite on restore
+                src_a.write_bytes(b"blocker")
+                res_coll = pkg.restore_task_from_excluded(t_excl, all_tasks)
+                self.assertEqual(res_coll["status"], "partial")
+                self.assertGreaterEqual(len(res_coll["collisions"]), 1)
+                self.assertEqual(src_a.read_bytes(), b"blocker")
+                # Clean blocker and restore via sync_excluded_package_files
+                src_a.unlink()
+                t_excl.manual_non_part = False
+                sync_res = pkg.sync_excluded_package_files(all_tasks)
+                self.assertGreaterEqual(sync_res["restored_count"], 1)
+                self.assertTrue(src_a.exists())
+                self.assertTrue(prt_a.exists())
+
+    def test_duplicate_dialog_sldprt_preview_extraction_and_panels(self):
+        import struct
+        import zipfile
+        import zlib
+        from PySide6.QtWidgets import QApplication
+        from bp2sw.dedup import (
+            DiskModelDuplicateGroup,
+            DiskModelDuplicateReport,
+            DiskModelFile,
+            DuplicateGroup,
+            DuplicateReport,
+        )
+        from bp2sw.gui.duplicate_dialog import (
+            DuplicateCheckDialog,
+            extract_sldprt_preview_png,
+            load_3d_preview_bytes,
+        )
+        from bp2sw.schemas import TaskRecord
+
+        def _make_png(w: int, h: int) -> bytes:
+            def _chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            raw = b"".join(b"\x00" + b"\x40\x80\xc0" * w for _ in range(h))
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+
+        small_png = _make_png(2, 2)
+        large_png = _make_png(6, 6)
+        corrupt_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x04BAD!"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Embedded scan picks largest valid PNG and skips corrupt header
+            raw_prt = root / "embed.SLDPRT"
+            raw_prt.write_bytes(b"hdr" + corrupt_png + b"mid" + small_png + b"pad" + large_png + b"tail")
+            self.assertEqual(extract_sldprt_preview_png(raw_prt), large_png)
+
+            # ZIP container with preview.png
+            zip_prt = root / "zipped.SLDPRT"
+            with zipfile.ZipFile(zip_prt, "w") as zf:
+                zf.writestr("preview.png", large_png)
+            self.assertEqual(extract_sldprt_preview_png(zip_prt), large_png)
+
+            # Missing / junk
+            self.assertIsNone(extract_sldprt_preview_png(root / "missing.SLDPRT"))
+            junk_prt = root / "junk.SLDPRT"
+            junk_prt.write_bytes(b"not a png at all" * 5)
+            self.assertIsNone(extract_sldprt_preview_png(junk_prt))
+
+            # Priority: explicit preview_path > _previews/<stem>_3d.png > .SLDPRT embed
+            explicit_prev = root / "explicit.png"
+            explicit_prev.write_bytes(small_png)
+            prev_dir = root / "_previews"
+            prev_dir.mkdir()
+            companion_prev = prev_dir / "embed_3d.png"
+            companion_prev.write_bytes(small_png)
+            self.assertEqual(
+                load_3d_preview_bytes(part_path=raw_prt, preview_path=explicit_prev, workspace_dir=root),
+                small_png,
+            )
+            self.assertEqual(
+                load_3d_preview_bytes(part_path=raw_prt, preview_path=None, workspace_dir=root),
+                small_png,
+            )
+            companion_prev.unlink()
+            self.assertEqual(
+                load_3d_preview_bytes(part_path=raw_prt, preview_path=None, workspace_dir=root),
+                large_png,
+            )
+
+            app = QApplication.instance() or QApplication([])
+            t1 = TaskRecord(task_id="d1", drawing_number="D-1", image_path=str(explicit_prev))
+            t2 = TaskRecord(task_id="d2", drawing_number="D-1", image_path=str(explicit_prev))
+            rep = DuplicateReport(
+                groups=[
+                    DuplicateGroup(
+                        group_id="g1",
+                        match_tier="same_drawing_no",
+                        match_label="相同图号",
+                        match_key="D1",
+                        canonical_task_id="d1",
+                        member_task_ids=["d1", "d2"],
+                        duplicate_task_ids=["d2"],
+                    )
+                ]
+            )
+            dm1 = DiskModelFile(
+                path=str(raw_prt),
+                rel_display="embed.SLDPRT",
+                drawing_no="D-1",
+                ext=".sldprt",
+                size=raw_prt.stat().st_size,
+                mtime_ns=raw_prt.stat().st_mtime_ns,
+                file_md5="aa",
+                is_referenced_by_task=False,
+            )
+            dm2 = DiskModelFile(
+                path=str(zip_prt),
+                rel_display="zipped.SLDPRT",
+                drawing_no="D-1",
+                ext=".sldprt",
+                size=zip_prt.stat().st_size,
+                mtime_ns=zip_prt.stat().st_mtime_ns,
+                file_md5="bb",
+                is_referenced_by_task=False,
+            )
+            drep = DiskModelDuplicateReport(
+                groups=[
+                    DiskModelDuplicateGroup(
+                        group_id="dg1",
+                        match_tier="same_drawing_no",
+                        match_label="相同图号",
+                        match_key="D1",
+                        ext=".sldprt",
+                        canonical_path=str(raw_prt),
+                        member_files=[dm1, dm2],
+                        duplicate_paths=[str(zip_prt)],
+                    )
+                ]
+            )
+            dlg = DuplicateCheckDialog(rep, {"d1": t1, "d2": t2}, disk_model_report=drep)
+            try:
+                self.assertTrue(hasattr(dlg.task_preview_panel, "left_card"))
+                self.assertTrue(hasattr(dlg.task_preview_panel, "right_card"))
+                self.assertTrue(hasattr(dlg.disk_preview_panel, "left_card"))
+                self.assertTrue(hasattr(dlg.disk_preview_panel, "right_card"))
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+                _drain_qt_deletes(app)
+
+    def test_qa_detail_dialog_all_themes_and_deferred_row_resize(self):
+        from PySide6.QtWidgets import QApplication
+        from bp2sw.gui.qa_detail_dialog import QADetailDialog
+        from bp2sw.gui.styles import THEME_ORDER, get_theme_palette
+        from bp2sw.schemas import QAIssue, TaskRecord
+
+        app = QApplication.instance() or QApplication([])
+        t = TaskRecord(
+            task_id="qd_theme",
+            drawing_number="TH-01",
+            part_name="主题测试件",
+            image_path="",
+            qa_score=76,
+            qa_3d_score=90,
+            qa_2d_score=58,
+            qa_orig_dim_count=12,
+            qa_gen_dim_count=7,
+            qa_issues_json=json.dumps(
+                [QAIssue(severity="warning", category="drawing_2d", description="漏标若干尺寸", suggested_fix="补充标注").model_dump()],
+                ensure_ascii=False,
+            ),
+        )
+        self.assertEqual(len(THEME_ORDER), 4)
+        for tid in THEME_ORDER:
+            pal = get_theme_palette(tid)
+            dlg = QADetailDialog(t, palette=pal)
+            try:
+                self.assertFalse(dlg._rows_resized_once)
+                dlg.show()
+                app.processEvents()
+                self.assertTrue(dlg._rows_resized_once)
+                self.assertEqual(dlg.tbl_issues.rowCount(), 1)
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+                _drain_qt_deletes(app)
+
+    def test_quality_score_counts_dwg_path_in_has_2d(self):
+        from bp2sw.quality_score import compute_task_quality_score
+        from bp2sw.schemas import BlueprintSpec, PlateSpec, TaskRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prt = root / "Q.SLDPRT"
+            prt.write_bytes(b"p")
+            dwg = root / "Q.dwg"
+            dwg.write_bytes(b"d")
+            spec = BlueprintSpec(
+                drawing_number="Q-1",
+                part_name="板",
+                category="plate_with_holes",
+                confidence=0.95,
+                plate=PlateSpec(length_mm=100, width_mm=50, thickness_mm=10),
+            )
+            t_dwg = TaskRecord(
+                task_id="q_dwg",
+                drawing_number="Q-1",
+                image_path="",
+                sw_status="完成",
+                spec_json=spec.model_dump_json(),
+                part_path=str(prt),
+                dwg_path=str(dwg),
+            )
+            res_dwg = compute_task_quality_score(t_dwg)
+            self.assertNotIn("缺少 2D", res_dwg.tooltip)
+            self.assertEqual(res_dwg.score, 92)
+
+    def test_main_window_stage2_layout_sort_reset_menu_and_reannotate_wiring(self):
+        from PySide6.QtCore import QObject, Qt, Signal
+        from PySide6.QtWidgets import QApplication, QHeaderView
+        from bp2sw import config as cfg_mod
+        from bp2sw.config import AppConfig
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.schemas import BlueprintSpec, QAIssue, QAReport, TaskRecord
+
+        class _FakeSWWorker(QObject):
+            sw_connection_changed = Signal(bool, str)
+            sw_pool_status_changed = Signal(int, int, bool)
+            task_started = Signal(str)
+            task_log = Signal(str, str)
+            task_usage = Signal(str, object)
+            task_finished = Signal(str, object, str)
+            task_skipped = Signal(str, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, _cfg):
+                super().__init__()
+
+            def start(self):
+                pass
+
+            def update_config(self, _cfg):
+                pass
+
+            def enqueue_check_connection(self):
+                return True
+
+            def enqueue_build(self, *_a, **_kw):
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+            def is_busy_with_builds(self):
+                return False
+
+            def shutdown(self, timeout_ms=1000):
+                return True
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(
+                    output_dir=str(root),
+                    auto_check_updates=False,
+                    auto_qa_after_sw=True,
+                    auto_qa_repair_rounds=2,
+                    ai_engine="gemini_api",
+                ).save()
+                win = mw_mod.MainWindow()
+                try:
+                    # Resizable columns: 0 Fixed, 1..8 Interactive
+                    hdr = win.tbl.horizontalHeader()
+                    self.assertEqual(hdr.sectionResizeMode(0), QHeaderView.ResizeMode.Fixed)
+                    for col in range(1, 9):
+                        self.assertEqual(hdr.sectionResizeMode(col), QHeaderView.ResizeMode.Interactive)
+
+                    # Two-row right_panel buttons & lowered h_split minimumWidths
+                    self.assertTrue(hasattr(win, "chip_row_files"))
+                    self.assertTrue(hasattr(win, "chip_row_meta"))
+                    self.assertTrue(hasattr(win, "btn_quick_qa_detail"))
+                    for idx in range(win.h_split.count()):
+                        w = win.h_split.widget(idx)
+                        self.assertLessEqual(w.minimumWidth(), 240)
+
+                    # Menu action present
+                    self.assertTrue(hasattr(win, "act_sync_excluded"))
+                    self.assertEqual(win.act_sync_excluded.text(), "整理同步屏蔽与非零件目录")
+
+                    # Sort reset helper clears column/order/indicator
+                    win._sort_column = 6
+                    win._sort_order = Qt.SortOrder.DescendingOrder
+                    hdr.setSortIndicatorShown(True)
+                    hdr.setSortIndicator(6, Qt.SortOrder.DescendingOrder)
+                    win._reset_table_sort_state()
+                    self.assertIsNone(win._sort_column)
+                    self.assertFalse(hdr.isSortIndicatorShown())
+
+                    # Auto-QA routes reannotate_2d without triggering _dispatch_qa_repair_analyze
+                    img = root / "R.png"
+                    img.write_bytes(b"png")
+                    spec = BlueprintSpec(
+                        drawing_number="R-01",
+                        part_name="件",
+                        category="custom_script",
+                        custom_geometry_summary="50x30x10",
+                    )
+                    t = TaskRecord(
+                        task_id="t_r2d",
+                        drawing_number="R-01",
+                        image_path=str(img),
+                        spec_json=spec.model_dump_json(),
+                    )
+                    win.tasks = [t]
+                    win.task_map = {t.task_id: t}
+                    rep_2d = QAReport(
+                        passed=False,
+                        score=70,
+                        geometry_3d_score=93,
+                        drawing_2d_score=50,
+                        summary="3D造型准确，2D漏标多处",
+                        issues=[QAIssue(severity="critical", category="drawing_2d", description="漏标多处尺寸")],
+                    )
+                    with patch.object(win, "_check_engine_ready", return_value=True), \
+                         patch.object(win, "_dispatch_sw") as mock_sw, \
+                         patch.object(win, "_dispatch_qa_repair_analyze") as mock_ra:
+                        win._on_qa_finished(t.task_id, rep_2d)
+                    mock_sw.assert_called_once_with([t], high_priority=True, repair_mode="reannotate_2d")
+                    mock_ra.assert_not_called()
+                    self.assertIn("重出2D", t.qa_status)
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_on_sw_finished_drawing_only_preserves_3d_fields_and_resets_status(self):
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtWidgets import QApplication
+        from bp2sw import config as cfg_mod
+        from bp2sw.config import AppConfig
+        from bp2sw.gui import main_window as mw_mod
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sw_engine import BuildOutput
+
+        class _FakeSWWorker(QObject):
+            sw_connection_changed = Signal(bool, str)
+            sw_pool_status_changed = Signal(int, int, bool)
+            task_started = Signal(str)
+            task_log = Signal(str, str)
+            task_usage = Signal(str, object)
+            task_finished = Signal(str, object, str)
+            task_skipped = Signal(str, str)
+            task_failed = Signal(str, str)
+
+            def __init__(self, _cfg):
+                super().__init__()
+
+            def start(self):
+                pass
+
+            def update_config(self, _cfg):
+                pass
+
+            def enqueue_check_connection(self):
+                return True
+
+            def enqueue_build(self, *_a, **_kw):
+                return True
+
+            def clear_pending_builds(self):
+                return 0
+
+            def is_busy_with_builds(self):
+                return False
+
+            def shutdown(self, timeout_ms=1000):
+                return True
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "cfg.json"
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path), \
+                 patch.object(mw_mod, "SolidWorksQueueWorker", _FakeSWWorker), \
+                 patch.object(mw_mod.MainWindow, "_check_for_updates", lambda *_a, **_kw: None):
+                AppConfig(
+                    output_dir=str(root),
+                    auto_check_updates=False,
+                    auto_qa_after_sw=False,
+                ).save()
+                win = mw_mod.MainWindow()
+                try:
+                    t = TaskRecord(
+                        task_id="rw1_d2",
+                        drawing_number="D2-01",
+                        part_name="支架",
+                        image_path="",
+                        bom_weight_kg=2.0,
+                        part_path=str(root / "D2-01.SLDPRT"),
+                        step_path=str(root / "D2-01.STEP"),
+                        drawing_path=str(root / "old.SLDDRW"),
+                        pdf_path=str(root / "old.pdf"),
+                        dwg_path="",
+                        preview_3d_path=str(root / "D2-01_3d.png"),
+                        preview_drw_path=str(root / "old_drw.png"),
+                        calculated_mass_kg=2.1,
+                        mass_diff_pct=5.0,
+                        notes="原始特征备注",
+                        qa_status="重出2D(1/2)",
+                        qa_score=72,
+                    )
+                    win.tasks = [t]
+                    win.task_map = {t.task_id: t}
+                    out_2d = BuildOutput(
+                        part_path=str(root / "D2-01.SLDPRT"),
+                        step_path="",
+                        drawing_path=str(root / "new.SLDDRW"),
+                        pdf_path=str(root / "new.pdf"),
+                        dwg_path=str(root / "new.dwg"),
+                        preview_3d_path="",
+                        preview_drw_path=str(root / "new_drw.png"),
+                        calculated_mass_kg=0.0,
+                        features=[],
+                        log_lines=[],
+                        drawing_only=True,
+                    )
+                    win._on_sw_finished(t.task_id, out_2d, "")
+                    self.assertEqual(t.step_path, str(root / "D2-01.STEP"))
+                    self.assertEqual(t.preview_3d_path, str(root / "D2-01_3d.png"))
+                    self.assertEqual(t.notes, "原始特征备注")
+                    self.assertAlmostEqual(t.calculated_mass_kg, 2.1, places=3)
+                    self.assertAlmostEqual(t.mass_diff_pct, 5.0, places=1)
+                    self.assertEqual(t.drawing_path, str(root / "new.SLDDRW"))
+                    self.assertEqual(t.pdf_path, str(root / "new.pdf"))
+                    self.assertEqual(t.dwg_path, str(root / "new.dwg"))
+                    self.assertEqual(t.preview_drw_path, str(root / "new_drw.png"))
+                    # When qa_dispatched is False, "重出2D" status resets to previous score
+                    self.assertEqual(t.qa_status, "未通过(72)")
+
+                    # On full 3D rebuild (drawing_only=False), disabled exports are still cleared
+                    out_full = BuildOutput(
+                        part_path=str(root / "D2-01.SLDPRT"),
+                        step_path="",
+                        drawing_path=str(root / "full.SLDDRW"),
+                        pdf_path="",
+                        dwg_path="",
+                        preview_3d_path="",
+                        preview_drw_path=str(root / "full_drw.png"),
+                        calculated_mass_kg=1.8,
+                        features=["Boss1(Extrusion)"],
+                        log_lines=[],
+                        drawing_only=False,
+                    )
+                    win._on_sw_finished(t.task_id, out_full, "")
+                    self.assertEqual(t.step_path, "")
+                    self.assertEqual(t.preview_3d_path, "")
+                    self.assertEqual(t.pdf_path, "")
+                    self.assertEqual(t.notes, "特征: Boss1(Extrusion)")
+                finally:
+                    win.bridge_timer.stop()
+                    win.activity_timer.stop()
+                    win.close()
+                    win.deleteLater()
+                    _drain_qt_deletes(app)
+
+    def test_rework_r1_reannotate_2d_watchdog_registration_and_timeout(self):
+        import threading
+        from bp2sw.config import AppConfig
+        from bp2sw.schemas import BlueprintSpec, TaskRecord
+        from bp2sw.workers import SolidWorksQueueWorker, _SW_TIMEOUT_ERROR_PREFIX
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prt = root / "WD-01.SLDPRT"
+            prt.write_bytes(b"prt")
+            spec = BlueprintSpec(
+                drawing_number="WD-01",
+                part_name="看门狗测试件",
+                category="custom_script",
+                custom_geometry_summary="50x30x10",
+            )
+            t = TaskRecord(
+                task_id="wd_r2d",
+                drawing_number="WD-01",
+                part_name="看门狗测试件",
+                image_path="",
+                spec_json=spec.model_dump_json(),
+                part_path=str(prt),
+            )
+            cfg = AppConfig(
+                output_dir=str(root),
+                sw_task_timeout_sec=1,
+                sw_prefetch_custom_scripts=False,
+                ai_engine="gemini_api",
+            )
+            worker = SolidWorksQueueWorker(cfg)
+            worker._watchdog_timeout_override = 0.2
+            worker._watchdog_poll_interval = 0.05
+            seen_entries = []
+            mock_eng = MagicMock()
+            mock_eng._owns_sw_process = True
+            mock_eng.connected_pid = 99999
+
+            def _hang_rebuild(*_a, **_kw):
+                with worker._watchdog_lock:
+                    seen_entries.append(worker._watchdog_entries.get(0))
+                time.sleep(0.6)
+                return MagicMock()
+
+            mock_eng.rebuild_drawing_only.side_effect = _hang_rebuild
+            with patch("bp2sw.workers._terminate_owned_sw_process") as mock_kill:
+                worker.enqueue_build(t, high_priority=True, repair_mode="reannotate_2d")
+                err = worker._execute_build_task(
+                    mock_eng, t, cfg, worker._build_generation, threading.Event(), worker_idx=0
+                )
+            worker.shutdown(timeout_ms=2000)
+            self.assertEqual(len(seen_entries), 1)
+            self.assertIsNotNone(seen_entries[0])
+            self.assertEqual(seen_entries[0].task_id, "wd_r2d")
+            self.assertNotIn(0, worker._watchdog_entries)
+            self.assertIsNotNone(err)
+            self.assertIn(_SW_TIMEOUT_ERROR_PREFIX, err)
+            mock_kill.assert_called_once()
+
+    def test_rework_r1_zip_preview_spoofed_file_size_bounded_read(self):
+        import io
+        import struct
+        import zipfile
+        import zlib
+        from bp2sw.gui.duplicate_dialog import _extract_zip_preview_png
+
+        def _make_png(w: int, h: int) -> bytes:
+            def _chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            raw = b"".join(b"\x00" + b"\x10\x20\x30" * w for _ in range(h))
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+
+        valid_png = _make_png(4, 4)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("preview_big.png", b"\x00" * 512)
+            zf.writestr("preview_ok.png", valid_png)
+        zip_bytes = buf.getvalue()
+
+        with patch("bp2sw.gui.duplicate_dialog._MAX_ZIP_PREVIEW_ENTRY_BYTES", 200), \
+             patch("bp2sw.gui.duplicate_dialog._MAX_ZIP_PREVIEW_TOTAL_BYTES", 2048):
+            # Spoofed/smaller metadata bypasses infolist check; streaming cap still rejects 512 > 200
+            orig_infolist = zipfile.ZipFile.infolist
+
+            def _spoofed_infolist(self_zf):
+                infos = orig_infolist(self_zf)
+                for inf in infos:
+                    if inf.filename == "preview_big.png":
+                        inf.file_size = 64  # spoof tiny size below 200
+                return infos
+
+            with patch.object(zipfile.ZipFile, "infolist", _spoofed_infolist):
+                res = _extract_zip_preview_png(zip_bytes)
+            self.assertEqual(res, valid_png)
+
+    def test_rework_r1_restore_excluded_rejects_tampered_paths_and_attrs(self):
+        from bp2sw.project_store import EquipmentProjectPackage
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "TamperTest.bp2sw"
+            with EquipmentProjectPackage(pkg_dir, create_if_missing=True, decorate=False) as pkg:
+                src_a = pkg.sources_dir / "T-01.png"
+                src_a.parent.mkdir(parents=True, exist_ok=True)
+                src_a.write_bytes(b"img")
+                t = TaskRecord(
+                    task_id="t_tmp",
+                    drawing_number="T-01",
+                    image_path=str(src_a),
+                    source_path=str(src_a),
+                    manual_non_part=True,
+                    qa_status="未质检",
+                    notes="keep_note",
+                )
+                mv = pkg.move_task_to_excluded(t, [t])
+                self.assertEqual(mv["status"], "ok")
+                ex_abs = Path(mv["moved"][0]["to"])
+                ex_rel = ex_abs.resolve().relative_to(pkg.root.resolve()).as_posix()
+                self.assertTrue(ex_abs.is_file())
+
+                # Case 1: tampered original_rel_path pointing into forbidden internal dir
+                tampered_manifest = {
+                    "version": "1.0",
+                    "tasks": {
+                        t.task_id: {
+                            "files": [
+                                {
+                                    "excluded_rel_path": ex_rel,
+                                    "original_rel_path": ".bp2sw_backups/evil.sqlite",
+                                    "category": "source",
+                                    "attrs": ["source_path"],
+                                }
+                            ]
+                        }
+                    },
+                }
+                pkg._save_excluded_manifest(tampered_manifest)
+                res1 = pkg.restore_task_from_excluded(t, [t])
+                self.assertEqual(res1["status"], "error")
+                self.assertTrue(ex_abs.is_file())
+                self.assertFalse((pkg.root / ".bp2sw_backups" / "evil.sqlite").exists())
+
+                # Case 2: tampered attrs containing disallowed TaskRecord field names
+                tampered_manifest["tasks"][t.task_id]["files"][0]["original_rel_path"] = "00_原始图纸_Sources/T-01.png"
+                tampered_manifest["tasks"][t.task_id]["files"][0]["attrs"] = ["qa_status", "notes"]
+                pkg._save_excluded_manifest(tampered_manifest)
+                res2 = pkg.restore_task_from_excluded(t, [t])
+                self.assertEqual(res2["status"], "error")
+                self.assertEqual(t.qa_status, "未质检")
+                self.assertEqual(t.notes, "keep_note")
+                self.assertTrue(ex_abs.is_file())
+
+                # Case 3: mixed valid + disallowed attrs -> restores file, mutates ONLY allowlisted attr
+                tampered_manifest["tasks"][t.task_id]["files"][0]["attrs"] = ["source_path", "qa_status", "notes"]
+                pkg._save_excluded_manifest(tampered_manifest)
+                res3 = pkg.restore_task_from_excluded(t, [t])
+                self.assertEqual(res3["status"], "ok")
+                self.assertTrue(src_a.is_file())
+                self.assertEqual(t.qa_status, "未质检")
+                self.assertEqual(t.notes, "keep_note")
+                self.assertEqual(Path(t.source_path).resolve(), src_a.resolve())
+
+    def test_rework_r1_sw_engine_in_build_reset_on_open_or_new_failure(self):
+        from bp2sw.config import AppConfig
+        from bp2sw.schemas import BlueprintSpec
+        from bp2sw.sw_engine import SolidWorksEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prt = root / "E-01.SLDPRT"
+            prt.write_bytes(b"p")
+            spec = BlueprintSpec(
+                drawing_number="E-01",
+                part_name="异常件",
+                category="custom_script",
+                custom_geometry_summary="10x10x10",
+            )
+            cfg = AppConfig(output_dir=str(root), sw_headless_mode=False)
+            eng = SolidWorksEngine(cfg, manage_com=False)
+            mock_sw = MagicMock()
+            mock_sw.RevisionNumber = "34.0.0"
+            mock_sw.OpenDoc6.side_effect = RuntimeError("open boom")
+            mock_sw.NewDocument.side_effect = RuntimeError("new boom")
+            eng.sw = mock_sw
+
+            with self.assertRaises(RuntimeError):
+                eng.rebuild_drawing_only(prt, spec, "", "", "", "")
+            self.assertFalse(eng._in_build)
+
+            with self.assertRaises((RuntimeError, FileNotFoundError)):
+                eng.build_part_and_drawing(spec, custom_script="pass")
+            self.assertFalse(eng._in_build)
+
+    def test_assoc_dim_exclusion_strips_and_callout_dedup(self):
+        from bp2sw.schemas import DrawingDimensionItem
+        from bp2sw.sw_engine import (
+            _DimensionSlotAllocator,
+            _build_assoc_dim_reserved_rects,
+            _should_skip_redundant_assoc_callout,
+        )
+
+        views = {
+            "front": (60.0, 95.0, 145.0, 175.0),
+            "right": (185.0, 95.0, 225.0, 175.0),
+            "section_aa": (235.0, 95.0, 270.0, 175.0),
+            "top": (60.0, 25.0, 145.0, 65.0),
+        }
+
+        # Zero associative dims -> no exclusion strips generated at all
+        self.assertEqual(_build_assoc_dim_reserved_rects(views, 0), [])
+        self.assertEqual(_build_assoc_dim_reserved_rects(views, -1), [])
+
+        # Active associative dims -> exact front 22mm strips + 10mm strips for right/section_aa/top
+        strips = _build_assoc_dim_reserved_rects(views, 2)
+        front_bottom_strip = (56.0, 73.0, 149.0, 95.0)
+        front_right_strip = (145.0, 91.0, 167.0, 179.0)
+        self.assertEqual(
+            strips,
+            [
+                front_bottom_strip,
+                front_right_strip,
+                # right
+                (183.0, 85.0, 227.0, 95.0),
+                (225.0, 93.0, 235.0, 177.0),
+                # section_aa
+                (233.0, 85.0, 272.0, 95.0),
+                (270.0, 93.0, 280.0, 177.0),
+                # top
+                (58.0, 15.0, 147.0, 25.0),
+                (145.0, 23.0, 155.0, 67.0),
+            ],
+        )
+
+        # Verify single-view subset omits absent views
+        self.assertEqual(
+            _build_assoc_dim_reserved_rects({"right": (10.0, 20.0, 40.0, 60.0)}, 1),
+            [
+                (8.0, 10.0, 42.0, 20.0),
+                (40.0, 18.0, 50.0, 62.0),
+            ],
+        )
+
+        # Allocator must keep all front callouts disjoint from bottom/right associative dim strips
+        front_rect = (60.0, 110.0, 140.0, 180.0)
+        right_rect = (185.0, 110.0, 230.0, 180.0)
+        title_block = (112.0, 5.0, 292.0, 61.0)
+        active_views = {"front": front_rect, "right": right_rect}
+        assoc_strips = _build_assoc_dim_reserved_rects(active_views, 3)
+        fb_strip = assoc_strips[0]
+        fr_strip = assoc_strips[1]
+        self.assertEqual(fb_strip, (56.0, 88.0, 144.0, 110.0))
+        self.assertEqual(fr_strip, (140.0, 106.0, 162.0, 184.0))
+
+        alloc = _DimensionSlotAllocator(
+            297.0,
+            210.0,
+            margin_left_mm=25.0,
+            margin_right_mm=10.0,
+            margin_top_mm=10.0,
+            margin_bottom_mm=10.0,
+            reserved_rects=[title_block, front_rect, right_rect] + assoc_strips,
+        )
+        callouts = [
+            ("Φ640", "top"),
+            ("R215", "right"),
+            ("885 (外形高Y)", "bottom"),
+            ("715 (外形长X)", "left"),
+            ("Φ42", "top"),
+            ("4×Φ18", "right"),
+            ("R35", "bottom"),
+            ("M16", "left"),
+            ("C5", "right"),
+            ("120", "bottom"),
+        ]
+        placed_rects = []
+        for label, side in callouts:
+            bw, bh = alloc.estimate_box(label, font_mm=2.6)
+            ax, ay = alloc.allocate(
+                front_rect,
+                side,
+                bw,
+                bh,
+                gap_mm=4.0,
+                lane_step_mm=6.0,
+            )
+            rect = (ax, ay - bh, ax + bw, ay)
+            self.assertEqual(alloc._overlap_area(rect, fb_strip), 0.0, f"{label} hit bottom strip")
+            self.assertEqual(alloc._overlap_area(rect, fr_strip), 0.0, f"{label} hit right strip")
+            self.assertEqual(alloc._overlap_area(rect, front_rect), 0.0, f"{label} hit front view")
+            self.assertEqual(alloc._overlap_area(rect, title_block), 0.0, f"{label} hit title block")
+            for prev_lbl, prev_rect in placed_rects:
+                self.assertEqual(alloc._overlap_area(rect, prev_rect), 0.0, f"{label} hit {prev_lbl}")
+            placed_rects.append((label, rect))
+
+        # Deduplication rules for redundant front X/Y envelope fallback notes
+        bbox = (715.0, 885.0, 210.0)
+        item_x = DrawingDimensionItem(label="715", view="front", dim_type="linear", value_mm=715.0, notes="外形长X")
+        item_y = DrawingDimensionItem(label="885", view="front", dim_type="linear", value_mm=885.0, notes="外形高Y")
+        item_z = DrawingDimensionItem(label="210", view="right", dim_type="linear", value_mm=210.0, notes="外形深Z")
+        item_x_bare = DrawingDimensionItem(label="715", view="front", dim_type="linear", value_mm=715.0, notes="")
+        item_y_short = DrawingDimensionItem(label="885", view="front", dim_type="linear", value_mm=885.0, notes="外形Y")
+        item_x_feature_note = DrawingDimensionItem(
+            label="715", view="front", dim_type="linear", value_mm=715.0, notes="安装孔距"
+        )
+        item_phi = DrawingDimensionItem(label="Φ640", view="front", dim_type="diameter", value_mm=640.0, notes="")
+        item_r = DrawingDimensionItem(label="R215", view="front", dim_type="radius", value_mm=215.0, notes="")
+        item_m = DrawingDimensionItem(label="M16", view="front", dim_type="thread", value_mm=16.0, notes="")
+        item_c = DrawingDimensionItem(label="C5", view="front", dim_type="chamfer", value_mm=5.0, notes="")
+        item_phi_same_num = DrawingDimensionItem(
+            label="715", view="front", dim_type="diameter", value_mm=715.0, notes=""
+        )
+        item_x_tol = DrawingDimensionItem(
+            label="715", view="front", dim_type="linear", value_mm=715.0, tolerance="+0.1/-0.1", notes=""
+        )
+        item_x_right = DrawingDimensionItem(label="715", view="right", dim_type="linear", value_mm=715.0, notes="")
+        item_z_same_as_x = DrawingDimensionItem(
+            label="715", view="front", dim_type="linear", value_mm=715.0, notes="外形深Z"
+        )
+
+        # assoc_dim_count >= 2: drop redundant X/Y envelope notes, preserve Z & all feature dims
+        self.assertTrue(_should_skip_redundant_assoc_callout(item_x, 2, bbox))
+        self.assertTrue(_should_skip_redundant_assoc_callout(item_y, 2, bbox))
+        self.assertTrue(_should_skip_redundant_assoc_callout(item_x_bare, 3, bbox))
+        self.assertTrue(_should_skip_redundant_assoc_callout(item_y_short, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_z, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_z_same_as_x, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_x_feature_note, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_phi, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_r, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_m, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_c, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_phi_same_num, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_x_tol, 2, bbox))
+        self.assertFalse(_should_skip_redundant_assoc_callout(item_x_right, 2, bbox))
+
+        # assoc_dim_count < 2: keep X/Y envelope notes so nothing is lost
+        for cnt in (0, 1):
+            self.assertFalse(_should_skip_redundant_assoc_callout(item_x, cnt, bbox))
+            self.assertFalse(_should_skip_redundant_assoc_callout(item_y, cnt, bbox))
+            self.assertFalse(_should_skip_redundant_assoc_callout(item_x_bare, cnt, bbox))
+            self.assertFalse(_should_skip_redundant_assoc_callout(item_z, cnt, bbox))
+
+
+class TestV133Rc4P0P1Fixes(unittest.TestCase):
+    """Zero-COM unit tests for P0/P1 fixes (redraw-only, smart QA skip, live-session safety, queue cancel, reannotate round)."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started_patches = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started_patches.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                auto_check_updates=False,
+                sw_parallel_workers=4,
+                export_slddrw=True,
+                export_pdf=True,
+                export_dwg=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started_patches):
+                p.stop()
+            raise
+        win._p_patches = tuple(started_patches)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_redraw_button_placement_counts_and_qa_not_passed_check(self):
+        from PySide6.QtCore import Qt
+        from bp2sw.schemas import BlueprintSpec, TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                tb_actions = win.main_toolbar.actions()
+                tb_widgets = [win.main_toolbar.widgetForAction(a) for a in tb_actions]
+                idx_sw = tb_widgets.index(win.btn_sw_batch)
+                idx_rd = tb_widgets.index(win.btn_redrw_batch)
+                self.assertEqual(idx_rd, idx_sw + 1)
+
+                # Verify 任务(&T) menu has the redraw-only action
+                task_menu = next(
+                    a.menu() for a in win.menuBar().actions() if a.text() == "任务(&T)"
+                )
+                task_labels = [a.text() for a in task_menu.actions()]
+                self.assertIn("仅重出工程图（复用3D·0 Token）", task_labels)
+
+                spec = BlueprintSpec(drawing_number="D-1", part_name="块", category="custom_script")
+                prt = root / "D-1.SLDPRT"
+                prt.write_bytes(b"prt")
+                img = root / "D-1.png"
+                img.write_bytes(b"png")
+
+                t_pass = TaskRecord(
+                    task_id="t_pass", drawing_number="D-1", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    sw_status="完成", qa_status="通过(92)",
+                )
+                t_fail = TaskRecord(
+                    task_id="t_fail", drawing_number="D-2", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    sw_status="完成", qa_status="未通过(65)",
+                )
+                t_none = TaskRecord(
+                    task_id="t_none", drawing_number="D-3", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path="",
+                    sw_status="完成", qa_status="未质检",
+                )
+                t_skip = TaskRecord(
+                    task_id="t_skip", drawing_number="D-4", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    sw_status="已跳过(非零件)", qa_status="未质检",
+                )
+                t_np = TaskRecord(
+                    task_id="t_np", drawing_number="D-5", image_path=str(img),
+                    manual_non_part=True, part_path=str(prt),
+                    sw_status="完成", qa_status="未质检",
+                )
+                win.tasks = [t_pass, t_fail, t_none, t_skip, t_np]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                win._batch_check("all")
+                self.assertEqual(win.btn_redrw_batch.text(), "重出图 (2)")
+
+                win._batch_check("qa_not_passed")
+                states = {
+                    win.tasks[r].task_id: win.tbl.item(r, 0).checkState() == Qt.CheckState.Checked
+                    for r in range(len(win.tasks))
+                }
+                self.assertEqual(
+                    states,
+                    {"t_pass": False, "t_fail": True, "t_none": True, "t_skip": False, "t_np": False},
+                )
+            finally:
+                self._close_window(win)
+
+    def test_run_batch_redraw_only_and_batch_qa_smart_split_and_fail_closed(self):
+        from PySide6.QtWidgets import QMessageBox
+        import bp2sw.gui.main_window as mw_mod
+        from bp2sw.schemas import BlueprintSpec, TaskRecord
+
+        class _FakeMsgBox:
+            Icon = QMessageBox.Icon
+            ButtonRole = QMessageBox.ButtonRole
+            click_index = 0  # 0=btn_first, 1=btn_second, 2=cancel, None=X close
+
+            def __init__(self, *_a, **_kw):
+                self._buttons = []
+                self._clicked = None
+
+            def setIcon(self, *_a): pass
+            def setWindowTitle(self, *_a): pass
+            def setText(self, *_a): pass
+            def setDefaultButton(self, *_a): pass
+            def setEscapeButton(self, *_a): pass
+
+            def addButton(self, text, role):
+                btn = (text, role)
+                self._buttons.append(btn)
+                return btn
+
+            def exec(self):
+                idx = _FakeMsgBox.click_index
+                self._clicked = self._buttons[idx] if (idx is not None and 0 <= idx < len(self._buttons)) else None
+                return 0
+
+            def clickedButton(self):
+                return self._clicked
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                spec = BlueprintSpec(drawing_number="R-1", part_name="件", category="custom_script")
+                prt = root / "R-1.SLDPRT"
+                prt.write_bytes(b"prt")
+                img = root / "R-1.png"
+                img.write_bytes(b"png")
+                drw_png = root / "R-1_drw.png"
+                drw_png.write_bytes(b"png")
+
+                t_pass = TaskRecord(
+                    task_id="p1", drawing_number="R-1", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    preview_drw_path=str(drw_png), sw_status="完成",
+                    qa_status="通过(95)", qa_repair_round=2, qa_reannotate_round=1, rework_pending=True,
+                )
+                t_fail = TaskRecord(
+                    task_id="f1", drawing_number="R-2", image_path=str(img),
+                    spec_json=spec.model_dump_json(), part_path=str(prt),
+                    preview_drw_path=str(drw_png), sw_status="完成",
+                    qa_status="未通过(60)", qa_repair_round=2, qa_reannotate_round=1, rework_pending=True,
+                )
+                win.tasks = [t_pass, t_fail]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+                win._batch_check("all")
+
+                # 1) Disabled export formats block redraw
+                win.cfg.export_slddrw = False
+                win.cfg.export_pdf = False
+                win.cfg.export_dwg = False
+                with patch.object(QMessageBox, "information") as mock_info, \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_info.assert_called_once()
+                    mock_sw.assert_not_called()
+                win.cfg.export_slddrw = True
+                win.cfg.export_pdf = True
+
+                # 2) Mixed redraw: X close fails closed
+                _FakeMsgBox.click_index = None
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_sw.assert_not_called()
+                self.assertEqual(t_pass.qa_repair_round, 2)
+                self.assertEqual(t_fail.qa_repair_round, 2)
+
+                # 3) Mixed redraw: default button dispatches ONLY need_redraw and leaves passed item untouched
+                _FakeMsgBox.click_index = 0
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_sw.assert_called_once_with([t_fail], high_priority=False, repair_mode="reannotate_2d")
+                self.assertEqual(t_pass.qa_repair_round, 2)
+                self.assertEqual(t_pass.qa_reannotate_round, 1)
+                self.assertTrue(t_pass.rework_pending)
+                self.assertEqual(t_fail.qa_repair_round, 0)
+                self.assertEqual(t_fail.qa_reannotate_round, 0)
+                self.assertFalse(t_fail.rework_pending)
+
+                # 4) All passed redraw defaults to No
+                win.tasks = [t_pass]
+                win.task_map = {t_pass.task_id: t_pass}
+                win._rebuild_table()
+                win._batch_check("all")
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as mock_q, \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_q.assert_called_once()
+                    self.assertEqual(mock_q.call_args.args[4], QMessageBox.StandardButton.No)
+                    mock_sw.assert_not_called()
+
+                # 5) Zero passed single item dispatches directly without confirmation
+                win.tasks = [t_fail]
+                win.task_map = {t_fail.task_id: t_fail}
+                win._rebuild_table()
+                win._batch_check("all")
+                with patch.object(QMessageBox, "question") as mock_q, \
+                     patch.object(win, "_dispatch_sw") as mock_sw:
+                    win._run_batch_redraw_only()
+                    mock_q.assert_not_called()
+                    mock_sw.assert_called_once_with([t_fail], high_priority=False, repair_mode="reannotate_2d")
+
+                # 6) _run_batch_qa mixed smart split + X fail-closed
+                win.tasks = [t_pass, t_fail]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+                win._batch_check("all")
+                _FakeMsgBox.click_index = None
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_qa") as mock_qa:
+                    win._run_batch_qa()
+                    mock_qa.assert_not_called()
+
+                _FakeMsgBox.click_index = 0
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_qa") as mock_qa:
+                    win._run_batch_qa()
+                    mock_qa.assert_called_once_with([t_fail])
+
+                _FakeMsgBox.click_index = 1
+                with patch.object(mw_mod, "QMessageBox", _FakeMsgBox), \
+                     patch.object(win, "_dispatch_qa") as mock_qa:
+                    win._run_batch_qa()
+                    mock_qa.assert_called_once_with([t_pass, t_fail])
+            finally:
+                self._close_window(win)
+
+    def test_sw_conn_pool_display_drawing_only_finish_stop_manual_pass_and_decoupled_reannotate(self):
+        from bp2sw.schemas import BlueprintSpec, QAIssue, QAReport, TaskRecord
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                # 1) _on_sw_connection_changed updates [并发 1/4 实例] and resets on disconnect
+                win.sw_worker.ready_worker_count = MagicMock(return_value=1)
+                win._on_sw_connection_changed(True, "已连接 SolidWorks 2026")
+                self.assertEqual(win._sw_target_workers, 4)
+                self.assertEqual(win._sw_ready_workers, 1)
+                self.assertIn("[并发 1/4 实例]", win.btn_sw_status.text())
+
+                win._on_sw_connection_changed(False, "未连接")
+                self.assertEqual(win._sw_ready_workers, 0)
+                self.assertFalse(win._sw_aux_fallback)
+
+                # 2) _on_sw_finished with drawing_only=True preserves 3D fields & resets failed QA to 待复检
+                t_fail = TaskRecord(
+                    task_id="tf", drawing_number="F-1", image_path="",
+                    part_path="orig.SLDPRT", step_path="orig.STEP",
+                    preview_3d_path="orig_3d.png", custom_script="# keep",
+                    qa_status="未通过(60)", qa_last_issues="缺尺寸",
+                )
+                t_pass = TaskRecord(
+                    task_id="tp", drawing_number="P-1", image_path="",
+                    part_path="p.SLDPRT", step_path="p.STEP",
+                    preview_3d_path="p_3d.png", custom_script="# keep2",
+                    qa_status="通过(92)", qa_last_issues="",
+                )
+                win.tasks = [t_fail, t_pass]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                out_drw = BuildOutput(
+                    part_path="orig.SLDPRT", step_path="", drawing_path="new.SLDDRW",
+                    pdf_path="new.pdf", dwg_path="", preview_3d_path="",
+                    preview_drw_path="new_drw.png", calculated_mass_kg=1.2,
+                    features=["Boss1"], log_lines=[], drawing_only=True,
+                )
+                win.cfg.auto_qa_after_sw = False
+                win._on_sw_finished("tf", out_drw, "")
+                self.assertEqual(t_fail.part_path, "orig.SLDPRT")
+                self.assertEqual(t_fail.step_path, "orig.STEP")
+                self.assertEqual(t_fail.preview_3d_path, "orig_3d.png")
+                self.assertEqual(t_fail.custom_script, "# keep")
+                self.assertEqual(t_fail.qa_status, "待复检")
+                self.assertEqual(t_fail.qa_last_issues, "")
+
+                win._on_sw_finished("tp", out_drw, "")
+                self.assertEqual(t_pass.qa_status, "通过(92)")
+
+                # 3) _stop_queues preserves 通过(人工) across QA and repair/reannotate cancellations
+                t_m1 = TaskRecord(task_id="m1", drawing_number="M-1", image_path="", qa_status="通过(人工)")
+                win._remember_prior_qa_status(t_m1)
+                t_m1.qa_status = "质检中..."
+
+                t_m2 = TaskRecord(task_id="m2", drawing_number="M-2", image_path="", qa_status="通过(人工)")
+                win._remember_prior_qa_status(t_m2)
+                t_m2.qa_status = "自愈纠错(1)"
+
+                t_m3 = TaskRecord(
+                    task_id="m3", drawing_number="M-3", image_path="",
+                    qa_status="重出2D(1/1)", qa_summary="旧摘要\n[人工复核] 已手动标记通过。",
+                )
+                win.tasks = [t_m1, t_m2, t_m3]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+                win._stop_queues()
+                self.assertEqual(t_m1.qa_status, "通过(人工)")
+                self.assertEqual(t_m2.qa_status, "通过(人工)")
+                self.assertEqual(t_m3.qa_status, "通过(人工)")
+
+                # 4) qa_reannotate_round is decoupled from qa_repair_round
+                img = root / "bp.png"
+                img.write_bytes(b"png")
+                spec = BlueprintSpec(drawing_number="DEC-1", part_name="件", category="custom_script")
+                t_dec = TaskRecord(
+                    task_id="dec", drawing_number="DEC-1", image_path=str(img),
+                    spec_json=spec.model_dump_json(), mass_diff_pct=0.5,
+                    qa_repair_round=0, qa_reannotate_round=0,
+                )
+                win.tasks = [t_dec]
+                win.task_map = {"dec": t_dec}
+                win.cfg.auto_qa_after_sw = True
+                win.cfg.auto_qa_repair_rounds = 2
+                win.cfg.qa_pass_score_threshold = 85
+                win._queues_cancelled = False
+                win._project_cancel_event.clear()
+                rep_2d = QAReport(
+                    passed=False, score=70, geometry_3d_score=93, drawing_2d_score=50,
+                    summary="2D漏标", issues=[QAIssue(severity="warning", category="drawing_2d", description="漏标")],
+                )
+                rep_3d = QAReport(
+                    passed=False, score=55, geometry_3d_score=40, drawing_2d_score=70,
+                    summary="3D缺孔", issues=[QAIssue(severity="critical", category="geometry_3d", description="缺孔")],
+                )
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_dispatch_sw") as mock_sw, \
+                     patch.object(win, "_dispatch_qa_repair_analyze") as mock_ra:
+                    win._on_qa_finished("dec", rep_2d)
+                    self.assertEqual(t_dec.qa_reannotate_round, 1)
+                    self.assertEqual(t_dec.qa_repair_round, 0)
+                    mock_sw.assert_called_once_with([t_dec], high_priority=True, repair_mode="reannotate_2d")
+
+                    # Subsequent rebuild_3d still gets full repair rounds!
+                    win._on_qa_finished("dec", rep_3d)
+                    self.assertEqual(t_dec.qa_reannotate_round, 1)
+                    self.assertEqual(t_dec.qa_repair_round, 1)
+                    mock_ra.assert_called_once()
+            finally:
+                self._close_window(win)
+
+
+class TestAntiFreezeUXAndSidecarLayout(unittest.TestCase):
+    """Tests for heartbeat/rate/ETA/slow warning, active filter, toolbar stage highlights, completion alert, and sidecar GUI hooks."""
+
+    def _make_window(self, root: Path, *, layout_mode: str = "centralized"):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                output_layout_mode=layout_mode,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_heartbeat_rate_eta_slow_amber_and_toolbar_stage_active(self):
+        import time
+        from PySide6.QtWidgets import QToolButton
+        from bp2sw.gui.styles import THEME_ORDER
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                win.resize(1280, 760)
+                win.show()
+                win._app_ref.processEvents()
+
+                # Populate 4 tasks
+                for idx in range(4):
+                    t = TaskRecord(
+                        task_id=f"u{idx}",
+                        drawing_number=f"UX-{idx:02d}",
+                        part_name=f"件{idx}",
+                        image_path="",
+                    )
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._rebuild_table(refresh_fs=False)
+
+                # Simulate running AI batch with 2 completed over 30s and 2 remaining
+                now = time.time()
+                win._running_jobs = {
+                    ("ai", "u2"): ("AI读取蓝图尺寸中...", now - 15),
+                    ("ai", "u3"): ("AI读取蓝图尺寸中...", now - 10),
+                }
+                win._batch_was_active = True
+                win._batch_run_started_at = now - 30
+                win._batch_last_progress_at = now - 5
+                win._batch_completed_count = 2
+                win._batch_ok_count = 2
+                win._batch_total_target = 4
+                win._tick_running_progress()
+
+                txt = win.lbl_activity.text()
+                self.assertIn("识图", txt)
+                self.assertIn("2/4", txt)
+                self.assertIn("张/分", txt)
+                self.assertIn("约剩", txt)
+                self.assertIn("上次完成", txt)
+                self.assertEqual(win.lbl_activity.property("slow"), "false")
+                self.assertEqual(win.progress_bar.maximum(), 4)
+                self.assertEqual(win.progress_bar.value(), 2)
+                self.assertEqual(win.btn_analyze_batch.property("stageActive"), "true")
+                self.assertEqual(win.btn_sw_batch.property("stageActive"), "false")
+                self.assertIn("当前运行中", win.btn_analyze_batch.toolTip())
+                self.assertIn("当前未运行", win.btn_sw_batch.toolTip())
+
+                # Toolbar fits <= 1280px across all 4 themes even with active stage border
+                for tid in THEME_ORDER:
+                    win._apply_theme(tid, save=False)
+                    win._app_ref.processEvents()
+                    self.assertLessEqual(win.main_toolbar.sizeHint().width(), 1280)
+                    ext_btn = win.main_toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
+                    if ext_btn is not None:
+                        self.assertFalse(ext_btn.isVisible())
+
+                # Slow item amber warning when both since_last_progress >= 90s and longest >= 90s
+                win._running_jobs = {("ai", "u2"): ("AI读取蓝图尺寸中...", now - 120)}
+                win._batch_last_progress_at = now - 95
+                win._tick_running_progress()
+                self.assertEqual(win.lbl_activity.property("slow"), "true")
+                self.assertIn("当前件耗时较长", win.lbl_activity.text())
+            finally:
+                self._close_window(win)
+
+    def test_active_filter_button_filters_and_updates_count(self):
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t0 = TaskRecord(task_id="a0", drawing_number="F-00", part_name="空闲件", image_path="", analyze_status="完成")
+                t1 = TaskRecord(task_id="a1", drawing_number="F-01", part_name="排队件", image_path="", analyze_status="排队中")
+                t2 = TaskRecord(task_id="a2", drawing_number="F-02", part_name="运行件", image_path="", sw_status="建模中...")
+                for t in (t0, t1, t2):
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._running_jobs = {("sw", "a2"): ("SW建模", 100.0)}
+                win._rebuild_table(refresh_fs=False)
+                win._refresh_active_filter_button()
+
+                self.assertEqual(win.btn_filter_active.text(), "进行中 (2)")
+                win.btn_filter_active.setChecked(True)
+                win._app_ref.processEvents()
+                self.assertTrue(win.tbl.isRowHidden(0))
+                self.assertFalse(win.tbl.isRowHidden(1))
+                self.assertFalse(win.tbl.isRowHidden(2))
+
+                win.btn_filter_active.setChecked(False)
+                win._app_ref.processEvents()
+                self.assertFalse(win.tbl.isRowHidden(0))
+            finally:
+                self._close_window(win)
+
+    def test_batch_completion_notification_and_cancel_skip(self):
+        import time
+        from PySide6.QtWidgets import QApplication
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t1 = TaskRecord(task_id="b1", drawing_number="B-01", part_name="件1", image_path="")
+                t2 = TaskRecord(task_id="b2", drawing_number="B-02", part_name="件2", image_path="")
+                for t in (t1, t2):
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._rebuild_table(refresh_fs=False)
+
+                # Non-cancelled completion of >= 2 items triggers summary log + QApplication.alert
+                win._running_jobs = {("sw", "b1"): ("建模", time.time() - 5), ("sw", "b2"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                win._batch_ok_count = 1
+                win._batch_fail_count = 1
+                win._batch_completed_count = 2
+                win._running_jobs.clear()
+                with patch.object(QApplication, "alert") as mock_alert:
+                    win._tick_running_progress()
+                mock_alert.assert_called_once()
+                self.assertIn("[批次完成]", win.log_box.toPlainText())
+                self.assertIn("成功 1", win.log_box.toPlainText())
+                self.assertIn("失败 1", win.log_box.toPlainText())
+
+                # User-cancelled batch MUST NOT alert
+                win.log_box.clear()
+                win._running_jobs = {("sw", "b1"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                win._batch_ok_count = 2
+                win._batch_completed_count = 2
+                win._batch_cancelled_by_user = True
+                win._running_jobs.clear()
+                with patch.object(QApplication, "alert") as mock_alert_cancel:
+                    win._tick_running_progress()
+                mock_alert_cancel.assert_not_called()
+                self.assertNotIn("[批次完成]", win.log_box.toPlainText())
+            finally:
+                self._close_window(win)
+
+    def test_sidecar_gui_hooks_save_hydrate_and_open_folder(self):
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sidecar_store import load_sidecar_json, resolve_companion_layout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "SC-01.png"
+            src.write_bytes(b"fake-png-data")
+            win = self._make_window(root, layout_mode="sidecar")
+            try:
+                t = TaskRecord(
+                    task_id="sc1",
+                    drawing_number="SC-01",
+                    part_name="挡板",
+                    image_path=str(src),
+                    source_path=str(src),
+                )
+                win.tasks.append(t)
+                win.task_map[t.task_id] = t
+                win.current_task_id = t.task_id
+                win._rebuild_table(refresh_fs=False)
+
+                # Manual QA pass saves sidecar
+                win._mark_task_qa_passed_manually(t)
+                data = load_sidecar_json(src)
+                self.assertIsNotNone(data)
+                assert data is not None
+                self.assertEqual(data["qa_status"], "通过(人工)")
+
+                # _open_output_folder opens companion dir in sidecar mode
+                comp_dir = resolve_companion_layout(src).companion_dir
+                with patch.object(win, "_open_path_external") as mock_open:
+                    win._open_output_folder()
+                mock_open.assert_called_once_with(str(comp_dir), "伴生输出文件夹")
+            finally:
+                self._close_window(win)
+
+    def test_reannotate_only_job_highlights_only_redraw_button(self):
+        import time
+        from bp2sw.schemas import TaskRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t = TaskRecord(task_id="r1", drawing_number="RD-01", part_name="端盖", image_path="")
+                win.tasks.append(t)
+                win.task_map[t.task_id] = t
+                win._running_jobs = {("sw", "r1"): ("重出工程图...", time.time() - 3)}
+                with patch.object(
+                    win.sw_worker,
+                    "list_queue_snapshot",
+                    return_value=[{"task_id": "r1", "state": "running", "repair_mode": "reannotate_2d"}],
+                    create=True,
+                ):
+                    stage_label, flags, _cnt = win._compute_active_stage_state()
+                    win._refresh_toolbar_stage_indicators(flags)
+                self.assertEqual(stage_label, "仅重出工程图")
+                self.assertTrue(flags["redrw"])
+                self.assertFalse(flags["sw"])
+                self.assertEqual(win.btn_redrw_batch.property("stageActive"), "true")
+                self.assertEqual(win.btn_sw_batch.property("stageActive"), "false")
+            finally:
+                self._close_window(win)
+
+    def test_sw_finish_order_and_auto_qa_defers_batch_completion_alert(self):
+        import time
+        from PySide6.QtWidgets import QApplication
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sw_engine import BuildOutput
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src1 = root / "S-01.png"
+            src2 = root / "S-02.png"
+            prev1 = root / "S-01_drw.png"
+            src1.write_bytes(b"img1")
+            src2.write_bytes(b"img2")
+            prev1.write_bytes(b"drw1")
+            win = self._make_window(root)
+            try:
+                win.cfg.auto_qa_after_sw = False
+                t1 = TaskRecord(task_id="s1", drawing_number="S-01", part_name="件1", image_path=str(src1), source_path=str(src1))
+                t2 = TaskRecord(task_id="s2", drawing_number="S-02", part_name="件2", image_path=str(src2), source_path=str(src2))
+                for t in (t1, t2):
+                    win.tasks.append(t)
+                    win.task_map[t.task_id] = t
+                win._rebuild_table(refresh_fs=False)
+
+                # Start batch of 2 SW tasks; finish t1 then t2
+                win._running_jobs = {("sw", "s1"): ("建模", time.time() - 5), ("sw", "s2"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                out1 = BuildOutput(part_path="", step_path="", drawing_path="", pdf_path="", dwg_path="", preview_3d_path="", preview_drw_path="", calculated_mass_kg=1.0, features=[], log_lines=[])
+                win._on_sw_finished("s1", out1, "")
+                win.log_box.clear()
+                with patch.object(QApplication, "alert") as mock_alert:
+                    win._on_sw_finished("s2", out1, "")
+                mock_alert.assert_called_once()
+                log_txt = win.log_box.toPlainText()
+                self.assertEqual(t2.sw_status, "完成")
+                self.assertIn("[SW完成]", log_txt)
+                self.assertIn("[批次完成]", log_txt)
+                self.assertLess(log_txt.index("[SW完成]"), log_txt.index("[批次完成]"))
+
+                # When auto_qa_after_sw dispatches QA, batch completion MUST NOT fire prematurely
+                win.log_box.clear()
+                win.cfg.auto_qa_after_sw = True
+                win.cfg.ai_engine = "gemini_api"
+                win._running_jobs = {("sw", "s1"): ("建模", time.time() - 5)}
+                win._tick_running_progress()
+                win._batch_ok_count = 1
+                win._batch_completed_count = 1
+                out_qa = BuildOutput(part_path="", step_path="", drawing_path="", pdf_path="", dwg_path="", preview_3d_path="", preview_drw_path=str(prev1), calculated_mass_kg=1.0, features=[], log_lines=[])
+
+                def _fake_dispatch_qa(tasks, interactive=False):
+                    win._running_jobs[("qa", tasks[0].task_id)] = ("质检中...", time.time())
+
+                with patch.object(win, "_check_engine_ready", return_value=True), patch.object(
+                    win, "_dispatch_qa", side_effect=_fake_dispatch_qa
+                ), patch.object(QApplication, "alert") as mock_alert_qa:
+                    win._on_sw_finished("s1", out_qa, "")
+                mock_alert_qa.assert_not_called()
+                self.assertNotIn("[批次完成]", win.log_box.toPlainText())
+            finally:
+                self._close_window(win)
+
+    def test_sidecar_warning_dedupe_by_parent_and_stale_snapshot_guard(self):
+        from bp2sw.schemas import TaskRecord
+        from bp2sw.sidecar_store import load_sidecar_json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ro_dir = root / "ro_folder"
+            ro_dir.mkdir()
+            f1 = ro_dir / "W-01.png"
+            f2 = ro_dir / "W-02.png"
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+            win = self._make_window(root, layout_mode="sidecar")
+            try:
+                msgs = win._format_sidecar_skip_warnings([(str(f1), "denied"), (str(f2), "denied")])
+                self.assertEqual(len(msgs), 1)
+                self.assertIn("[伴生元数据跳过]", msgs[0])
+                self.assertIn("*.bp2sw.json", msgs[0])
+                self.assertNotIn(".bp2sw_folder.json", msgs[0])
+
+                # Stale snapshot in _run_save_state_worker must NOT overwrite newer GUI sidecar write
+                t_old = TaskRecord(task_id="st1", drawing_number="OLD-01", image_path=str(f1), source_path=str(f1))
+                t_new = TaskRecord(task_id="st1", drawing_number="NEW-01", image_path=str(f1), source_path=str(f1))
+                win.tasks.append(t_new)
+                win.task_map["st1"] = t_new
+                snap_vers = dict(win._sidecar_write_versions)
+                win._save_task_sidecar_if_enabled(t_new)
+                win._run_save_state_worker(
+                    seq=1,
+                    snap_tasks=[t_old],
+                    pkg_ref=None,
+                    state_file=win._state_file(),
+                    out_dir=str(win.cfg.output_dir),
+                    bom_path="",
+                    layout_mode="sidecar",
+                    snap_sidecar_vers=snap_vers,
+                )
+                saved = load_sidecar_json(f1)
+                assert saved is not None
+                self.assertEqual(saved["drawing_number"], "NEW-01")
+            finally:
+                self._close_window(win)
+
+
+class TestGhostRunnableCleanup(unittest.TestCase):
+    """Regressions for ghost running jobs after _stop_queues(), cancel-only settled, and same-tid restarts."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="gemini_api",
+                gemini_api_key="test-key",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow()
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def _make_tasks_and_spec(self, root: Path):
+        img_ai = root / "GA-01.png"
+        img_qa = root / "GQ-01.png"
+        drw_qa = root / "GQ-01_drw.png"
+        img_ai.write_bytes(b"img-ai")
+        img_qa.write_bytes(b"img-qa")
+        drw_qa.write_bytes(b"drw-qa")
+        spec_plate = BlueprintSpec(
+            drawing_number="GA-01",
+            part_name="底板",
+            material="Q235-A",
+            category="plate_with_holes",
+            plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=10),
+        )
+        t_ai = TaskRecord(
+            task_id="g_ai",
+            drawing_number="GA-01",
+            part_name="底板",
+            image_path=str(img_ai),
+            source_path=str(img_ai),
+        )
+        t_qa = TaskRecord(
+            task_id="g_qa",
+            drawing_number="GQ-01",
+            part_name="端盖",
+            image_path=str(img_qa),
+            source_path=str(img_qa),
+            preview_drw_path=str(drw_qa),
+        )
+        return t_ai, t_qa, spec_plate, validate_blueprint_spec(spec_plate)
+
+    def test_late_signals_after_stop_do_not_resurrect_running_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, spec_plate, val = self._make_tasks_and_spec(root)
+                spec_json = spec_plate.model_dump_json(indent=2)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started = []
+                with patch.object(win.thread_pool, "start", side_effect=started.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                self.assertEqual(len(started), 2)
+                r_ai, r_qa = started
+                r_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+
+                # Stop while both runnables remain in-flight (tryTake returns False)
+                with patch.object(win.thread_pool, "tryTake", return_value=False), \
+                     patch.object(win.thread_pool, "clear"):
+                    win._stop_queues()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [r_ai, r_qa])
+
+                # Late queued signals from cancelled runnables must NOT resurrect _running_jobs
+                r_ai.signals.started.emit(t_ai.task_id)
+                r_ai.signals.progress.emit(t_ai.task_id, "晚到的AI进度")
+                r_ai.signals.spec_ready.emit(t_ai.task_id, spec_json, 0, val)
+                r_qa.signals.progress.emit(t_qa.task_id, "晚到的QA进度")
+                win._app_ref.processEvents()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(t_ai.analyze_status, "待识图")
+                self.assertEqual(t_qa.qa_status, "未质检")
+
+                # Settled releases Python references cleanly
+                r_ai.signals.settled.emit()
+                r_qa.signals.settled.emit()
+                win._app_ref.processEvents()
+                self.assertEqual(win._active_runnables, [])
+            finally:
+                self._close_window(win)
+
+    def test_cancelled_runnables_emitting_only_settled_clear_running_jobs_and_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, _spec_plate, _val = self._make_tasks_and_spec(root)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started = []
+                with patch.object(win.thread_pool, "start", side_effect=started.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                self.assertEqual(len(started), 2)
+                r_ai, r_qa = started
+                r_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertEqual(len(win._running_jobs), 2)
+                self.assertTrue(win.btn_stop.isEnabled())
+
+                # Simulate cancelled worker threads returning early with ONLY settled emitted
+                r_ai._cancel_event.set()
+                r_qa._cancel_event.set()
+                r_ai.signals.settled.emit()
+                r_qa.signals.settled.emit()
+                win._app_ref.processEvents()
+
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [])
+                self.assertEqual(win._live_runnable_ids, set())
+                self.assertEqual(win.progress_bar.maximum(), 100)
+                self.assertEqual(win.progress_bar.value(), 0)
+            finally:
+                self._close_window(win)
+
+    def test_restarted_same_tid_is_isolated_from_old_cancelled_runnable_signals(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t_ai, t_qa, spec_plate, val = self._make_tasks_and_spec(root)
+                spec_json = spec_plate.model_dump_json(indent=2)
+                win.tasks = [t_ai, t_qa]
+                win.task_map = {t_ai.task_id: t_ai, t_qa.task_id: t_qa}
+                win._rebuild_table(refresh_fs=False)
+
+                started_old = []
+                with patch.object(win.thread_pool, "start", side_effect=started_old.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                old_ai, old_qa = started_old
+
+                # Stop while old runnables are still in-flight
+                with patch.object(win.thread_pool, "tryTake", return_value=False), \
+                     patch.object(win.thread_pool, "clear"):
+                    win._stop_queues()
+
+                # Immediately restart the SAME task_ids
+                started_new = []
+                with patch.object(win.thread_pool, "start", side_effect=started_new.append):
+                    win._dispatch_analyze([t_ai])
+                    win._dispatch_qa([t_qa], interactive=True)
+                new_ai, new_qa = started_new
+                new_ai.signals.started.emit(t_ai.task_id)
+                win._app_ref.processEvents()
+                self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+                self.assertTrue(win._run_queue.is_active("ai", t_ai.task_id))
+                self.assertTrue(win._run_queue.is_active("qa", t_qa.task_id))
+
+                new_ai_stage = win._running_jobs[("ai", t_ai.task_id)][0]
+                new_qa_stage = win._running_jobs[("qa", t_qa.task_id)][0]
+
+                with patch.object(win, "_on_ai_finished") as mock_ai_fin, \
+                     patch.object(win, "_on_qa_finished") as mock_qa_fin:
+                    old_ai.signals.started.emit(t_ai.task_id)
+                    old_ai.signals.progress.emit(t_ai.task_id, "旧AI进度")
+                    old_ai.signals.spec_ready.emit(t_ai.task_id, spec_json, 0, val)
+                    old_ai.signals.finished.emit(t_ai.task_id, spec_json, 0, val, "")
+                    old_ai.signals.settled.emit()
+
+                    old_qa.signals.progress.emit(t_qa.task_id, "旧QA进度")
+                    old_qa.signals.finished.emit(t_qa.task_id, QAReport(passed=True, score=99, summary="old", issues=[]))
+                    old_qa.signals.settled.emit()
+                    win._app_ref.processEvents()
+
+                    mock_ai_fin.assert_not_called()
+                    mock_qa_fin.assert_not_called()
+                    self.assertIn(("ai", t_ai.task_id), win._running_jobs)
+                    self.assertIn(("qa", t_qa.task_id), win._running_jobs)
+                    self.assertEqual(win._running_jobs[("ai", t_ai.task_id)][0], new_ai_stage)
+                    self.assertEqual(win._running_jobs[("qa", t_qa.task_id)][0], new_qa_stage)
+                    self.assertTrue(win._run_queue.is_active("ai", t_ai.task_id))
+                    self.assertTrue(win._run_queue.is_active("qa", t_qa.task_id))
+                    self.assertEqual(win._active_runnables, [new_ai, new_qa])
+
+                    # Now the NEW live runnables complete normally
+                    new_ai.signals.finished.emit(t_ai.task_id, spec_json, 0, val, "")
+                    new_ai.signals.settled.emit()
+                    new_qa.signals.finished.emit(t_qa.task_id, QAReport(passed=True, score=95, summary="new", issues=[]))
+                    new_qa.signals.settled.emit()
+                    win._app_ref.processEvents()
+
+                    mock_ai_fin.assert_called_once()
+                    mock_qa_fin.assert_called_once()
+                self.assertEqual(win._running_jobs, {})
+                self.assertEqual(win._active_runnables, [])
+                self.assertEqual(win._run_queue.counts(), (0, 0))
+            finally:
+                self._close_window(win)
+
+
+class TestStateOverwriteAndManifestGuards(unittest.TestCase):
+    """Regressions preventing accidental empty state overwrites and blank manifest clobbering."""
+
+    def _make_window(self, root: Path, *, skip_startup_restore: bool = False):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="gemini_api",
+                gemini_api_key="test-key",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow(skip_startup_restore=skip_startup_restore)
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def _sample_spec_json(self, drawing_number: str = "G-01") -> str:
+        return BlueprintSpec(
+            drawing_number=drawing_number,
+            part_name="安装板",
+            material="Q235",
+            category="plate_with_holes",
+            plate=PlateSpec(
+                length_mm=100.0,
+                width_mm=60.0,
+                thickness_mm=10.0,
+            ),
+        ).model_dump_json()
+
+    def _write_large_state_file(self, out_dir: Path) -> Tuple[Path, str]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        spec_j = self._sample_spec_json("ST-01")
+        tasks = [
+            TaskRecord(
+                task_id=f"t{i}",
+                drawing_number=f"ST-{i:02d}",
+                part_name="安装板",
+                material="Q235",
+                image_path="",
+                spec_json=spec_j,
+                analyze_status="完成",
+                sw_status="完成",
+                part_path=str(out_dir / f"ST-{i:02d}.SLDPRT"),
+            )
+            for i in range(4)
+        ]
+        raw = json.dumps([t.model_dump() for t in tasks], indent=2, ensure_ascii=False)
+        self.assertGreater(len(raw.encode("utf-8")), 1024)
+        sf = out_dir / "bp2sw_project_state.json"
+        sf.write_text(raw, encoding="utf-8")
+        return sf, raw
+
+    def test_close_empty_untouched_window_preserves_state_and_skips_manifest_sync(self):
+        import bp2sw.gui.main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf, orig_raw = self._write_large_state_file(root / "out")
+            win = self._make_window(root, skip_startup_restore=True)
+            self.assertEqual(len(win.tasks), 0)
+            self.assertFalse(win._user_cleared_all_tasks)
+            with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf, patch.object(
+                mw_mod, "sync_sidecars_for_tasks"
+            ) as mock_sync_sc:
+                self._close_window(win)
+            self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+            mock_sync_mf.assert_not_called()
+            mock_sync_sc.assert_not_called()
+
+    def test_direct_empty_save_state_and_worker_block_overwrite_and_skip_sync(self):
+        import bp2sw.gui.main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf, orig_raw = self._write_large_state_file(root / "out")
+            win = self._make_window(root, skip_startup_restore=True)
+            try:
+                win.cfg.output_layout_mode = "sidecar"
+                win.log_box.clear()
+                with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf, patch.object(
+                    mw_mod, "sync_sidecars_for_tasks"
+                ) as mock_sync_sc:
+                    win._save_state()
+                self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+                self.assertIn("[状态保护]", win.log_box.toPlainText())
+                mock_sync_mf.assert_not_called()
+                mock_sync_sc.assert_not_called()
+
+                async_logs = []
+                win._async_log_requested.connect(async_logs.append)
+                with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf, patch.object(
+                    mw_mod, "sync_sidecars_for_tasks"
+                ) as mock_sync_sc:
+                    win._run_save_state_worker(
+                        seq=1,
+                        snap_tasks=[],
+                        pkg_ref=None,
+                        state_file=sf,
+                        out_dir=str(root / "out"),
+                        bom_path="",
+                        layout_mode="sidecar",
+                        snap_sidecar_vers={},
+                        allow_empty_overwrite=False,
+                    )
+                win._app_ref.processEvents()
+                self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+                self.assertTrue(any("[状态保护]" in m for m in async_logs))
+                mock_sync_mf.assert_not_called()
+                mock_sync_sc.assert_not_called()
+            finally:
+                self._close_window(win)
+
+    def test_explicit_remove_all_persists_empty_and_creates_bak_then_resets_flag(self):
+        from PySide6.QtWidgets import QMessageBox
+        import bp2sw.gui.main_window as mw_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf, orig_raw = self._write_large_state_file(root / "out")
+            win = self._make_window(root, skip_startup_restore=False)
+            try:
+                self.assertEqual(len(win.tasks), 4)
+                win.tbl.selectAll()
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    win._remove_selected_task()
+                self.assertEqual(len(win.tasks), 0)
+                self.assertEqual(json.loads(sf.read_text(encoding="utf-8")), [])
+                bak = sf.with_name(sf.name + ".bak")
+                self.assertTrue(bak.is_file())
+                self.assertEqual(bak.read_text(encoding="utf-8"), orig_raw)
+                self.assertFalse(win._user_cleared_all_tasks)
+
+                # Once reset, a subsequent blank-state _save_state() on a restored non-empty file is blocked again
+                sf.write_text(orig_raw, encoding="utf-8")
+                with patch.object(mw_mod, "sync_folder_manifests_for_tasks") as mock_sync_mf:
+                    win._save_state()
+                self.assertEqual(sf.read_text(encoding="utf-8"), orig_raw)
+                mock_sync_mf.assert_not_called()
+            finally:
+                self._close_window(win)
+
+    def test_save_folder_manifest_protects_rich_entry_from_blank_stub(self):
+        from bp2sw.project_store import (
+            compute_file_md5,
+            load_folder_manifest,
+            save_folder_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "drawings"
+            folder.mkdir()
+            img = folder / "M-01.png"
+            img.write_bytes(b"fake-png-content-v1")
+            md5_v1, sz_v1, mt_v1 = compute_file_md5(img)
+            rich_spec = self._sample_spec_json("M-01")
+            rich_part = str(folder / "M-01.SLDPRT")
+
+            t_rich = TaskRecord(
+                task_id="r1",
+                drawing_number="M-01",
+                part_name="安装板",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5=md5_v1,
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                spec_json=rich_spec,
+                part_path=rich_part,
+                analyze_status="完成",
+                sw_status="完成",
+            )
+            ok, err = save_folder_manifest(folder, [t_rich], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+
+            # 1) Blank stub with matching MD5 (case-insensitive) preserves rich entry
+            t_stub_md5 = TaskRecord(
+                task_id="s1",
+                drawing_number="M-01",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5=md5_v1.upper(),
+                file_size=0,
+                file_mtime_ns=0,
+                analyze_status="待识图",
+                sw_status="待建模",
+            )
+            ok, err = save_folder_manifest(folder, [t_stub_md5], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertIsNotNone(loaded)
+            entry = loaded["files"]["M-01.png"]
+            self.assertEqual(entry["spec_json"], rich_spec)
+            self.assertEqual(entry["part_path"], rich_part)
+            self.assertEqual(entry["sw_status"], "完成")
+
+            # 2) Blank stub with missing MD5 but matching (file_size, mtime_ns) preserves rich entry
+            t_stub_stat = TaskRecord(
+                task_id="s2",
+                drawing_number="M-01",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5="",
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                analyze_status="待识图",
+                sw_status="待建模",
+            )
+            with patch("bp2sw.project_store.compute_file_md5", side_effect=OSError("skip hash")):
+                ok, err = save_folder_manifest(folder, [t_stub_stat], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertEqual(loaded["files"]["M-01.png"]["spec_json"], rich_spec)
+
+            # 3) Blank stub with DIFFERENT MD5 (even if size/mtime match) updates normally
+            t_stub_diff = TaskRecord(
+                task_id="s3",
+                drawing_number="M-01",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5="deadbeef" * 4,
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                analyze_status="待识图",
+                sw_status="待建模",
+            )
+            ok, err = save_folder_manifest(folder, [t_stub_diff], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertEqual(loaded["files"]["M-01.png"]["spec_json"], "")
+            self.assertEqual(loaded["files"]["M-01.png"]["analyze_status"], "待识图")
+
+            # Restore rich entry, then verify incoming task with real progress updates normally
+            ok, err = save_folder_manifest(folder, [t_rich], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            updated_spec = self._sample_spec_json("M-01-REV")
+            t_prog = TaskRecord(
+                task_id="p1",
+                drawing_number="M-01-REV",
+                image_path=str(img),
+                source_path=str(img),
+                file_md5=md5_v1,
+                file_size=sz_v1,
+                file_mtime_ns=mt_v1,
+                spec_json=updated_spec,
+                analyze_status="完成",
+                sw_status="待建模",
+            )
+            ok, err = save_folder_manifest(folder, [t_prog], output_dir=td, merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertEqual(loaded["files"]["M-01.png"]["drawing_number"], "M-01-REV")
+            self.assertEqual(loaded["files"]["M-01.png"]["spec_json"], updated_spec)
+
+    def test_manual_non_part_reset_and_flag_flips_persist_in_manifest(self):
+        from bp2sw.project_store import (
+            compute_file_md5,
+            load_folder_manifest,
+            save_folder_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / "drawings"
+            folder.mkdir()
+            img_ai = folder / "NP-01.png"
+            img_ai.write_bytes(b"fake-non-part-png")
+            md5_ai, sz_ai, mt_ai = compute_file_md5(img_ai)
+            np_spec_json = BlueprintSpec(
+                drawing_number="NP-01",
+                part_name="总装图",
+                material="",
+                category="non_part_drawing",
+                non_part_reason="总装配图",
+            ).model_dump_json()
+
+            img_flip = folder / "FL-01.png"
+            img_flip.write_bytes(b"fake-flip-png")
+            md5_fl, sz_fl, mt_fl = compute_file_md5(img_flip)
+            rich_spec = self._sample_spec_json("FL-01")
+
+            # 1) AI non-part prev explicitly reset via _set_tasks_manual_non_part(..., False)
+            t_ai_np = TaskRecord(
+                task_id="np1",
+                drawing_number="NP-01",
+                part_name="总装图",
+                image_path=str(img_ai),
+                source_path=str(img_ai),
+                file_md5=md5_ai,
+                file_size=sz_ai,
+                file_mtime_ns=mt_ai,
+                spec_json=np_spec_json,
+                analyze_status="完成(非零件图)",
+                sw_status="已跳过",
+                qa_status="已跳过",
+                manual_non_part=False,
+            )
+            ok, err = save_folder_manifest(folder, [t_ai_np], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+
+            win = self._make_window(root, skip_startup_restore=True)
+            try:
+                win.tasks.append(t_ai_np)
+                win.task_map[t_ai_np.task_id] = t_ai_np
+                win._rebuild_table(refresh_fs=False)
+                changed = win._set_tasks_manual_non_part([t_ai_np], False)
+                self.assertEqual(changed, 1)
+                loaded = load_folder_manifest(folder)
+                self.assertIsNotNone(loaded)
+                np_entry = loaded["files"]["NP-01.png"]
+                self.assertEqual(np_entry["analyze_status"], "待识图")
+                self.assertEqual(np_entry["sw_status"], "待建模")
+                self.assertEqual(np_entry["spec_json"], "")
+            finally:
+                self._close_window(win)
+
+            # 2) Same-MD5 manual_non_part flips (False -> True and True -> False) must persist
+            t_base = TaskRecord(
+                task_id="fl0",
+                drawing_number="FL-01",
+                part_name="安装板",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                spec_json=rich_spec,
+                analyze_status="完成",
+                sw_status="完成",
+                manual_non_part=False,
+            )
+            ok, err = save_folder_manifest(folder, [t_base], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+
+            t_flip_true = TaskRecord(
+                task_id="fl1",
+                drawing_number="FL-01",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                analyze_status="待识图",
+                sw_status="待建模",
+                manual_non_part=True,
+            )
+            ok, err = save_folder_manifest(folder, [t_flip_true], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            self.assertTrue(loaded["files"]["FL-01.png"]["manual_non_part"])
+
+            # Seed a rich entry with manual_non_part=True, then flip True -> False with a blank stub
+            t_rich_np = TaskRecord(
+                task_id="fl2",
+                drawing_number="FL-01",
+                part_name="安装板",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                spec_json=rich_spec,
+                analyze_status="完成",
+                sw_status="完成",
+                manual_non_part=True,
+            )
+            ok, err = save_folder_manifest(folder, [t_rich_np], output_dir=str(root / "out"), merge_existing=True, protect_rich=False)
+            self.assertTrue(ok, err)
+
+            t_flip_false = TaskRecord(
+                task_id="fl3",
+                drawing_number="FL-01",
+                image_path=str(img_flip),
+                source_path=str(img_flip),
+                file_md5=md5_fl,
+                file_size=sz_fl,
+                file_mtime_ns=mt_fl,
+                analyze_status="待识图",
+                sw_status="待建模",
+                manual_non_part=False,
+            )
+            ok, err = save_folder_manifest(folder, [t_flip_false], output_dir=str(root / "out"), merge_existing=True)
+            self.assertTrue(ok, err)
+            loaded = load_folder_manifest(folder)
+            fl_entry = loaded["files"]["FL-01.png"]
+            self.assertFalse(fl_entry["manual_non_part"])
+            self.assertEqual(fl_entry["analyze_status"], "待识图")
+            self.assertEqual(fl_entry["spec_json"], "")
+
+
+class TestBatchDispatchPerformanceAndQuotaAlert(unittest.TestCase):
+    """Tests for cached/optional image probing, batched dispatch UI guards, and quota rollback/alert."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="antigravity_cli",
+                agy_model="gemini-helium-low",
+                max_gemini_workers=4,
+                auto_check_updates=False,
+            ).save()
+            win = mw_mod.MainWindow(skip_startup_restore=True)
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_probe_image_flag_and_stat_keyed_cache(self):
+        from PIL import Image
+        import bp2sw.model_router as mr
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "bp_sample.png"
+            im = Image.new("RGB", (64, 64), (255, 255, 255))
+            im.save(img_path, format="PNG")
+            im.close()
+
+            with patch.object(mr, "_probe_image_complexity") as mock_probe:
+                mr.assess_analyze_complexity(image_path=str(img_path), probe_image=False)
+                mock_probe.assert_not_called()
+                mr.route_model_for_analyze("antigravity_cli", image_path=str(img_path), probe_image=False)
+                mock_probe.assert_not_called()
+
+            with mr._IMAGE_PROBE_CACHE_LOCK:
+                mr._IMAGE_PROBE_CACHE.clear()
+
+            orig_open = Image.open
+            open_calls = []
+
+            def spy_open(*args, **kwargs):
+                open_calls.append(args[0])
+                return orig_open(*args, **kwargs)
+
+            with patch("PIL.Image.open", side_effect=spy_open):
+                r1 = mr._probe_image_complexity(str(img_path))
+                r2 = mr._probe_image_complexity(str(img_path))
+                self.assertEqual(r1, r2)
+                self.assertEqual(len(open_calls), 1)
+
+                # Changing mtime_ns invalidates cache and forces re-decode
+                st = os.stat(img_path)
+                os.utime(img_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+                mr._probe_image_complexity(str(img_path))
+                self.assertEqual(len(open_calls), 2)
+
+                # Changing size invalidates cache and forces re-decode
+                im2 = Image.new("RGB", (160, 160), (20, 20, 20))
+                im2.save(img_path, format="PNG")
+                im2.close()
+                r4 = mr._probe_image_complexity(str(img_path))
+                self.assertEqual(len(open_calls), 3)
+                self.assertGreater(r4[0], 0)
+
+    def test_dispatch_qa_55_tasks_skips_image_probe_schedules_save_and_batches_table(self):
+        import bp2sw.model_router as mr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_img = root / "orig.png"
+            drw_img = root / "drw.png"
+            src_img.write_bytes(b"png-src")
+            drw_img.write_bytes(b"png-drw")
+
+            win = self._make_window(root)
+            try:
+                tasks = [
+                    TaskRecord(
+                        task_id=f"qa_{i:02d}",
+                        drawing_number=f"QA-{i:02d}",
+                        part_name="底板",
+                        image_path=str(src_img),
+                        source_path=str(src_img),
+                        preview_drw_path=str(drw_img),
+                        analyze_status="完成",
+                        sw_status="完成",
+                        qa_status="未质检",
+                    )
+                    for i in range(55)
+                ]
+                win.tasks = tasks
+                win.task_map = {t.task_id: t for t in tasks}
+                win._rebuild_table()
+                self.assertTrue(win.tbl.updatesEnabled())
+
+                updates_seen = []
+                orig_populate = win._populate_row
+
+                def spy_populate(row, task, **kwargs):
+                    updates_seen.append(win.tbl.updatesEnabled())
+                    return orig_populate(row, task, **kwargs)
+
+                with patch.object(mr, "_probe_image_complexity") as mock_probe, \
+                     patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_drain_run_queue"), \
+                     patch.object(win, "_save_state") as mock_sync_save, \
+                     patch.object(win, "_schedule_save_state") as mock_async_save, \
+                     patch.object(win, "_populate_row", side_effect=spy_populate):
+                    win._dispatch_qa(tasks, interactive=True)
+
+                mock_probe.assert_not_called()
+                mock_sync_save.assert_not_called()
+                mock_async_save.assert_called()
+                self.assertEqual(len(updates_seen), 55)
+                self.assertTrue(all(v is False for v in updates_seen))
+                self.assertTrue(win.tbl.updatesEnabled())
+            finally:
+                self._close_window(win)
+
+    def test_quota_markers_and_qa_rollback_with_persistent_amber_banner(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent, is_quota_exhausted_error
+
+        for marker in (
+            "Individual quota reached",
+            "quota reached",
+            "quota exhausted",
+            "usage limit exceeded",
+            "exceeded your current quota",
+            "too many requests",
+            "配额已达上限",
+            "配额不足",
+            "额度受限",
+            "额度不足",
+        ):
+            self.assertTrue(is_quota_exhausted_error(marker), f"missed marker: {marker!r}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                t1 = TaskRecord(
+                    task_id="q1",
+                    drawing_number="D-01",
+                    image_path=str(root / "d1.png"),
+                    qa_status="未质检",
+                    qa_summary="历史备注保留1",
+                    qa_score=None,
+                )
+                t2 = TaskRecord(
+                    task_id="q2",
+                    drawing_number="D-02",
+                    image_path=str(root / "d2.png"),
+                    qa_status="待复检",
+                    qa_summary="历史备注保留2",
+                    qa_score=78,
+                )
+                win.tasks = [t1, t2]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                # Simulate queued QA transition remembering prior statuses
+                win._remember_prior_qa_status(t1, "未质检")
+                win._remember_prior_qa_status(t2, "待复检")
+                t1.qa_status = "质检中..."
+                t2.qa_status = "排队中"
+
+                stop_calls = []
+                orig_stop = win._stop_queues
+
+                def spy_stop(reason=None, *, preserve_quota_banner=False):
+                    stop_calls.append((reason, preserve_quota_banner))
+                    return orig_stop(reason=reason, preserve_quota_banner=preserve_quota_banner)
+
+                with patch.object(win, "_stop_queues", side_effect=spy_stop), \
+                     patch.object(AntigravityCLIAgent, "cancel_all_running"):
+                    win._on_qa_failed("q1", "Individual quota reached for this account")
+                    win._on_qa_failed("q2", "quota exhausted")
+
+                self.assertEqual(len(stop_calls), 1)
+                self.assertTrue(stop_calls[0][1])
+                self.assertIn("质检", stop_calls[0][0])
+                self.assertEqual(t1.qa_status, "未质检")
+                self.assertEqual(t1.qa_summary, "历史备注保留1")
+                self.assertEqual(t2.qa_status, "待复检")
+                self.assertEqual(t2.qa_summary, "历史备注保留2")
+                self.assertEqual(t2.qa_score, 78)
+
+                # Banner stays visible with amber warning style while idle
+                self.assertIn("配额受限已暂停", win._quota_paused_banner)
+                self.assertIn("Antigravity CLI / gemini-helium-low", win._quota_paused_banner)
+                win._tick_running_progress()
+                self.assertEqual(win.lbl_activity.text(), win._quota_paused_banner)
+                self.assertEqual(win.lbl_activity.property("slow"), "true")
+
+                # New dispatch clears banner
+                src_img = root / "bp.png"
+                src_img.write_bytes(b"png")
+                t1.image_path = str(src_img)
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_drain_run_queue"), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._dispatch_analyze([t1])
+                self.assertEqual(win._quota_paused_banner, "")
+                win._tick_running_progress()
+                self.assertTrue(win.lbl_activity.text().startswith("就绪"))
+                self.assertEqual(win.lbl_activity.property("slow"), "false")
+            finally:
+                self._close_window(win)
+
+    def test_sw_quota_error_restores_status_and_rework_qa_status(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                part_file = root / "done.SLDPRT"
+                part_file.write_bytes(b"sldprt-placeholder")
+
+                t_done = TaskRecord(
+                    task_id="sw_done",
+                    drawing_number="S-01",
+                    image_path=str(root / "s1.png"),
+                    part_path=str(part_file),
+                    sw_status="建模中...",
+                    qa_status="自愈纠错(1)",
+                    qa_score=72,
+                    rework_pending=True,
+                )
+                win._remember_prior_qa_status(t_done, "未通过(72)")
+                t_new = TaskRecord(
+                    task_id="sw_new",
+                    drawing_number="S-02",
+                    image_path=str(root / "s2.png"),
+                    part_path="",
+                    sw_status="建模中...",
+                    qa_status="未质检",
+                )
+                win.tasks = [t_done, t_new]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                with patch.object(AntigravityCLIAgent, "cancel_all_running"):
+                    win._on_sw_failed("sw_done", "usage limit reached")
+                    win._on_sw_failed("sw_new", "quota exhausted")
+
+                self.assertTrue(win._quota_breaker_tripped)
+                self.assertEqual(t_done.sw_status, "完成")
+                self.assertFalse(t_done.rework_pending)
+                self.assertEqual(t_done.qa_status, "未通过(72)")
+                self.assertEqual(t_new.sw_status, "待建模")
+                self.assertIn("SW建模脚本", win._quota_paused_banner)
+            finally:
+                self._close_window(win)
+
+    def test_on_ai_finished_respects_quota_trip_and_manual_dispatch_rearms_breaker(self):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.physics_validator import validate_blueprint_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_img = root / "bp.png"
+            src_img.write_bytes(b"png")
+            spec_obj = BlueprintSpec(
+                drawing_number="QR-01",
+                part_name="安装板",
+                material="Q235-A",
+                category="plate_with_holes",
+                plate=PlateSpec(length_mm=100, width_mm=60, thickness_mm=10),
+            )
+            spec_json = spec_obj.model_dump_json()
+
+            win = self._make_window(root)
+            try:
+                win.cfg.auto_build_sw_after_analyze = True
+                t_ai = TaskRecord(
+                    task_id="ai_fin",
+                    drawing_number="QR-01",
+                    image_path=str(src_img),
+                    source_path=str(src_img),
+                    analyze_status="识图中...",
+                    sw_status="待建模",
+                )
+                t_sw = TaskRecord(
+                    task_id="sw_man",
+                    drawing_number="QR-02",
+                    image_path=str(src_img),
+                    source_path=str(src_img),
+                    spec_json=spec_json,
+                    analyze_status="完成",
+                    sw_status="待建模",
+                )
+                t_prio = TaskRecord(
+                    task_id="ai_prio",
+                    drawing_number="QR-03",
+                    image_path=str(src_img),
+                    source_path=str(src_img),
+                    analyze_status="待识图",
+                    sw_status="待建模",
+                )
+                win.tasks = [t_ai, t_sw, t_prio]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                # 1) In-flight _on_ai_finished after quota trip must NOT clear banner or call _dispatch_sw
+                banner = "配额受限已暂停 (蓝图识图 · Antigravity CLI / gemini-helium-low) · 请切换模型/引擎或等待重置"
+                win._queues_cancelled = True
+                win._quota_breaker_tripped = True
+                win._quota_paused_banner = banner
+                fake_val = validate_blueprint_spec(spec_obj)
+                with patch.object(win, "_dispatch_sw") as mock_dispatch_sw:
+                    win._on_ai_finished(
+                        "ai_fin",
+                        spec_json,
+                        0,
+                        fake_val,
+                        "",
+                        force_auto_build=True,
+                    )
+                mock_dispatch_sw.assert_not_called()
+                self.assertEqual(win._quota_paused_banner, banner)
+                self.assertTrue(win._quota_breaker_tripped)
+
+                # 2) Manual _dispatch_sw re-arms _quota_breaker_tripped so a subsequent quota error trips again
+                with patch.object(win.sw_worker, "enqueue_build", return_value=True), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._dispatch_sw([t_sw])
+                self.assertFalse(win._quota_breaker_tripped)
+                self.assertEqual(win._quota_paused_banner, "")
+
+                with patch.object(AntigravityCLIAgent, "cancel_all_running"), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._on_sw_failed("sw_man", "quota exhausted")
+                self.assertTrue(win._quota_breaker_tripped)
+                self.assertIn("SW建模脚本", win._quota_paused_banner)
+
+                # 3) _enqueue_selected_priority also re-arms _quota_breaker_tripped so a subsequent quota error trips again
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_drain_run_queue"), \
+                     patch.object(win, "_schedule_save_state"):
+                    win._enqueue_selected_priority([t_prio])
+                self.assertFalse(win._quota_breaker_tripped)
+                self.assertEqual(win._quota_paused_banner, "")
+
+                with patch.object(AntigravityCLIAgent, "cancel_all_running"):
+                    win._on_ai_failed("ai_prio", "quota exhausted")
+                self.assertTrue(win._quota_breaker_tripped)
+                self.assertIn("蓝图识图", win._quota_paused_banner)
+            finally:
+                self._close_window(win)
+
+
+class TestQAAcceptanceModeAnd3DSelection(unittest.TestCase):
+    """Tests for 3D-first QA acceptance mode, 0-token instant re-evaluation, and 3D score selection."""
+
+    def _make_window(self, root: Path):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        import bp2sw.gui.main_window as mw_mod
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = root / "cfg.json"
+        out_dir = root / "out"
+        out_dir.mkdir(exist_ok=True)
+        p_cfg = patch.object(cfg_mod, "CONFIG_PATH", cfg_path)
+        p_sw = patch.object(mw_mod.SolidWorksQueueWorker, "start", lambda self: None)
+        p_upd = patch.object(mw_mod.MainWindow, "_check_for_updates", lambda self, silent=False: None)
+        started = []
+        try:
+            for p in (p_cfg, p_sw, p_upd):
+                p.start()
+                started.append(p)
+            assert cfg_mod.CONFIG_PATH == cfg_path
+            cfg_mod.AppConfig(
+                output_dir=str(out_dir),
+                ai_engine="antigravity_cli",
+                agy_model="gemini-helium-low",
+                auto_check_updates=False,
+                auto_qa_after_sw=True,
+                auto_qa_repair_rounds=2,
+                qa_pass_score_threshold=85,
+                qa_acceptance_mode="3d_and_2d",
+            ).save()
+            win = mw_mod.MainWindow(skip_startup_restore=True)
+        except Exception:
+            for p in reversed(started):
+                p.stop()
+            raise
+        win._p_patches = tuple(started)
+        win._app_ref = app
+        win._cfg_path = cfg_path
+        return win
+
+    def _close_window(self, win):
+        from bp2sw.antigravity_agent import AntigravityCLIAgent
+        from bp2sw.openai_agent import CodexCLIAgent
+
+        win.bridge_timer.stop()
+        win.activity_timer.stop()
+        win.close()
+        win.deleteLater()
+        _drain_qt_deletes(win._app_ref)
+        for p in win._p_patches:
+            p.stop()
+        AntigravityCLIAgent.reset_cancel()
+        CodexCLIAgent.reset_cancel()
+
+    def test_config_validation_and_settings_dialog_roundtrip(self):
+        from PySide6.QtWidgets import QApplication
+        import bp2sw.config as cfg_mod
+        from bp2sw.gui.settings_dialog import SettingsDialog
+
+        self.assertEqual(cfg_mod.AppConfig().qa_acceptance_mode, "3d_and_2d")
+        self.assertEqual(cfg_mod.AppConfig(qa_acceptance_mode="3d_only").qa_acceptance_mode, "3d_only")
+        self.assertEqual(cfg_mod.AppConfig(qa_acceptance_mode="bogus_mode").qa_acceptance_mode, "3d_and_2d")
+        self.assertIn("3d_and_2d", cfg_mod.QA_ACCEPTANCE_MODES)
+        self.assertIn("3d_only", cfg_mod.QA_ACCEPTANCE_MODES)
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+            with patch.object(cfg_mod, "CONFIG_PATH", cfg_path):
+                cfg = cfg_mod.AppConfig(output_dir=str(out_dir), qa_acceptance_mode="3d_and_2d")
+                dlg = SettingsDialog(cfg)
+                try:
+                    idx_3d = dlg.cb_qa_acceptance_mode.findData("3d_only")
+                    self.assertGreaterEqual(idx_3d, 0)
+                    dlg.cb_qa_acceptance_mode.setCurrentIndex(idx_3d)
+                    dlg._on_accept()
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    _drain_qt_deletes(app)
+
+                loaded = cfg_mod.AppConfig.load()
+                self.assertEqual(loaded.qa_acceptance_mode, "3d_only")
+
+    def test_evaluate_report_and_task_acceptance(self):
+        from bp2sw.physics_validator import (
+            evaluate_qa_report_acceptance,
+            evaluate_task_qa_acceptance,
+        )
+        from bp2sw.schemas import QAIssue
+
+        # 3D:92 / 2D:35 with critical 2D issue
+        rep_2d_crit = QAReport(
+            passed=False,
+            score=58,
+            geometry_3d_score=92,
+            drawing_2d_score=35,
+            summary="3D一致，2D漏标",
+            issues=[
+                QAIssue(
+                    severity="critical",
+                    category="drawing_2d",
+                    description="工程图缺少关键尺寸标注",
+                )
+            ],
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_2d_crit, mode="3d_only", threshold=85),
+            (True, "通过(3D:92)"),
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_2d_crit, mode="3d_and_2d", threshold=85),
+            (False, "未通过(58)"),
+        )
+
+        # 3D:92 with critical geometry_3d issue must fail even in 3d_only
+        rep_3d_crit = QAReport(
+            passed=False,
+            score=70,
+            geometry_3d_score=92,
+            drawing_2d_score=60,
+            summary="3D孔位错误",
+            issues=[
+                QAIssue(
+                    severity="critical",
+                    category="geometry_3d",
+                    description="3D实体少一个安装孔",
+                )
+            ],
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_3d_crit, mode="3d_only", threshold=85),
+            (False, "未通过(3D:92)"),
+        )
+
+        # Legacy report without geometry_3d_score
+        rep_legacy_pass = QAReport(passed=True, score=88, summary="ok", issues=[])
+        rep_legacy_fail = QAReport(passed=False, score=82, summary="bad", issues=[])
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_legacy_pass, mode="3d_only", threshold=85),
+            (True, "通过(88)"),
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_legacy_fail, mode="3d_only", threshold=85),
+            (False, "未通过(82)"),
+        )
+        self.assertEqual(
+            evaluate_qa_report_acceptance(rep_legacy_pass, mode="3d_only", threshold=90),
+            (False, "未通过(88)"),
+        )
+
+        # Task-level evaluation with 2D critical vs 3D critical vs legacy vs malformed JSON
+        t_2d_only = TaskRecord(
+            task_id="t1",
+            drawing_number="P-01",
+            image_path="p1.png",
+            qa_status="未通过(58)",
+            qa_score=58,
+            qa_3d_score=92,
+            qa_2d_score=35,
+            qa_issues_json=json.dumps([{"severity": "critical", "category": "drawing_2d", "description": "2D漏标"}]),
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_2d_only, mode="3d_only", threshold=85), (True, "通过(3D:92)"))
+        self.assertEqual(evaluate_task_qa_acceptance(t_2d_only, mode="3d_and_2d", threshold=85), (False, "未通过(58)"))
+
+        t_3d_crit = TaskRecord(
+            task_id="t2",
+            drawing_number="P-02",
+            image_path="p2.png",
+            qa_status="未通过(70)",
+            qa_score=70,
+            qa_3d_score=92,
+            qa_issues_json=json.dumps([{"severity": "critical", "category": "geometry_3d", "description": "3D少孔"}]),
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_3d_crit, mode="3d_only", threshold=85), (False, "未通过(3D:92)"))
+
+        t_legacy_bad_json = TaskRecord(
+            task_id="t3",
+            drawing_number="P-03",
+            image_path="p3.png",
+            qa_status="未通过(86)",
+            qa_score=86,
+            qa_3d_score=None,
+            qa_issues_json="{not-valid-json",
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_bad_json, mode="3d_only", threshold=85), (True, "通过(86)"))
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_bad_json, mode="3d_and_2d", threshold=85), (True, "通过(86)"))
+
+        t_legacy_3d_crit = TaskRecord(
+            task_id="t3c",
+            drawing_number="P-03C",
+            image_path="p3c.png",
+            qa_status="未通过(86)",
+            qa_score=86,
+            qa_3d_score=None,
+            qa_issues_json='[{"severity":"critical","category":"geometry_3d","description":"3D少孔"}]',
+        )
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_3d_crit, mode="3d_only", threshold=85), (False, "未通过(86)"))
+        self.assertEqual(evaluate_task_qa_acceptance(t_legacy_3d_crit, mode="3d_and_2d", threshold=85), (False, "未通过(86)"))
+
+        # Untouched statuses
+        for st in ("", "未质检", "待复检", "已跳过", "质检失败", "排队中", "质检中...", "等待AGY", "自愈纠错(1/2)", "重出2D(1/1)", "通过(人工)"):
+            t_skip = TaskRecord(task_id="ts", drawing_number="S-01", image_path="s1.png", qa_status=st, qa_score=90, qa_3d_score=95)
+            self.assertIsNone(evaluate_task_qa_acceptance(t_skip, mode="3d_only", threshold=85), f"should skip status {st!r}")
+
+        t_manual_summary = TaskRecord(
+            task_id="tm",
+            drawing_number="M-01",
+            image_path="m1.png",
+            qa_status="未通过(40)",
+            qa_score=40,
+            qa_3d_score=40,
+            qa_summary="[人工复核] 已手动标记通过。",
+        )
+        self.assertIsNone(evaluate_task_qa_acceptance(t_manual_summary, mode="3d_only", threshold=85))
+
+        t_no_scores = TaskRecord(task_id="tn", drawing_number="N-01", image_path="n1.png", qa_status="未通过(0)", qa_score=None, qa_3d_score=None)
+        self.assertIsNone(evaluate_task_qa_acceptance(t_no_scores, mode="3d_only", threshold=85))
+
+    def test_on_qa_finished_3d_only_gating_and_rebuild_priority(self):
+        from bp2sw.schemas import QAIssue
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_img = root / "bp.png"
+            src_img.write_bytes(b"png")
+            win = self._make_window(root)
+            try:
+                win.cfg.qa_acceptance_mode = "3d_only"
+                t_pass = TaskRecord(
+                    task_id="p1",
+                    drawing_number="D-PASS",
+                    image_path=str(src_img),
+                    qa_status="质检中...",
+                    qa_last_issues="old issue",
+                    rework_pending=True,
+                )
+                t_fail = TaskRecord(
+                    task_id="f1",
+                    drawing_number="D-FAIL",
+                    image_path=str(src_img),
+                    qa_status="质检中...",
+                    mass_diff_pct=1.0,  # would otherwise satisfy objective_3d_strong -> reannotate_2d
+                    failed_boss_count=0,
+                    failed_cut_count=0,
+                    unconsumed_sketch_count=0,
+                )
+                win.tasks = [t_pass, t_fail]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                rep_pass = QAReport(
+                    passed=False,
+                    score=58,
+                    geometry_3d_score=92,
+                    drawing_2d_score=35,
+                    summary="3D良好，2D缺标注",
+                    issues=[QAIssue(severity="critical", category="drawing_2d", description="缺少尺寸标注")],
+                )
+                rep_fail = QAReport(
+                    passed=False,
+                    score=55,
+                    geometry_3d_score=55,
+                    drawing_2d_score=50,
+                    summary="3D几何严重偏差",
+                    issues=[QAIssue(severity="warning", category="drawing_2d", description="标注不全")],
+                )
+
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_dispatch_sw") as mock_sw, \
+                     patch.object(win, "_dispatch_qa_repair_analyze") as mock_rebuild, \
+                     patch.object(win, "_schedule_save_state"):
+                    win._on_qa_finished("p1", rep_pass)
+                    self.assertEqual(t_pass.qa_status, "通过(3D:92)")
+                    self.assertIn("通过(3D达标)", t_pass.qa_summary)
+                    self.assertEqual(t_pass.qa_last_issues, "")
+                    self.assertFalse(t_pass.rework_pending)
+                    mock_sw.assert_not_called()
+                    mock_rebuild.assert_not_called()
+
+                    win._on_qa_finished("f1", rep_fail)
+                    self.assertEqual(t_fail.qa_status, "自愈纠错(1/2)")
+                    mock_sw.assert_not_called()
+                    mock_rebuild.assert_called_once()
+
+                # Legacy report (geometry_3d_score=None) with score>=threshold, passed=False, 2D-only warning
+                # must NOT trigger unintended full rebuild_3d or reannotate_2d in 3d_only mode.
+                t_legacy_2d_warn = TaskRecord(
+                    task_id="l1",
+                    drawing_number="D-LEGACY",
+                    image_path=str(src_img),
+                    qa_status="质检中...",
+                )
+                win.tasks.append(t_legacy_2d_warn)
+                win.task_map["l1"] = t_legacy_2d_warn
+                win._rebuild_table()
+                rep_legacy_2d_warn = QAReport(
+                    passed=False,
+                    score=88,
+                    geometry_3d_score=None,
+                    summary="仅2D标注不全",
+                    issues=[QAIssue(severity="warning", category="drawing_2d", description="标注不全")],
+                )
+                with patch.object(win, "_check_engine_ready", return_value=True), \
+                     patch.object(win, "_dispatch_sw") as mock_sw, \
+                     patch.object(win, "_dispatch_qa_repair_analyze") as mock_rebuild, \
+                     patch.object(win, "_schedule_save_state"):
+                    win._on_qa_finished("l1", rep_legacy_2d_warn)
+                    self.assertEqual(t_legacy_2d_warn.qa_status, "未通过(88)")
+                    mock_sw.assert_not_called()
+                    mock_rebuild.assert_not_called()
+            finally:
+                self._close_window(win)
+
+    def test_mode_switch_lossless_roundtrip_and_action_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                issues_json = json.dumps([{"severity": "warning", "category": "drawing_2d", "description": "2D少标注"}])
+                t_flip = TaskRecord(
+                    task_id="a1",
+                    drawing_number="A-01",
+                    image_path="a1.png",
+                    qa_status="未通过(58)",
+                    qa_score=58,
+                    qa_3d_score=92,
+                    qa_2d_score=35,
+                    qa_summary="原始摘要保留",
+                    qa_issues_json=issues_json,
+                    qa_last_issues="原始返工反馈保留",
+                )
+                t_manual = TaskRecord(
+                    task_id="m1",
+                    drawing_number="M-01",
+                    image_path="m1.png",
+                    qa_status="通过(人工)",
+                    qa_score=40,
+                    qa_3d_score=40,
+                    qa_summary="人工复核说明",
+                )
+                win.tasks = [t_flip, t_manual]
+                win.task_map = {t.task_id: t for t in win.tasks}
+                win._rebuild_table()
+
+                self.assertFalse(win.act_qa_3d_only_mode.isChecked())
+                self.assertFalse(win.act_sel_qa_3d_only_mode.isChecked())
+
+                # 3d_and_2d -> 3d_only
+                win._set_qa_acceptance_mode("3d_only")
+                self.assertTrue(win.act_qa_3d_only_mode.isChecked())
+                self.assertTrue(win.act_sel_qa_3d_only_mode.isChecked())
+                self.assertEqual(t_flip.qa_status, "通过(3D:92)")
+                self.assertEqual(t_manual.qa_status, "通过(人工)")
+                self.assertEqual(t_flip.qa_summary, "原始摘要保留")
+                self.assertEqual(t_flip.qa_issues_json, issues_json)
+                self.assertEqual(t_flip.qa_last_issues, "原始返工反馈保留")
+
+                # 3d_only -> 3d_and_2d (lossless revert)
+                win._set_qa_acceptance_mode("3d_and_2d")
+                self.assertFalse(win.act_qa_3d_only_mode.isChecked())
+                self.assertFalse(win.act_sel_qa_3d_only_mode.isChecked())
+                self.assertEqual(t_flip.qa_status, "未通过(58)")
+                self.assertEqual(t_manual.qa_status, "通过(人工)")
+                self.assertEqual(t_flip.qa_summary, "原始摘要保留")
+                self.assertEqual(t_flip.qa_issues_json, issues_json)
+                self.assertEqual(t_flip.qa_last_issues, "原始返工反馈保留")
+
+                # _restore_prior_qa_status honors manual pass and 3d_only evaluation
+                self.assertEqual(win._restore_prior_qa_status(t_manual), "通过(人工)")
+                win.cfg.qa_acceptance_mode = "3d_only"
+                t_trans = TaskRecord(
+                    task_id="tr1",
+                    drawing_number="TR-01",
+                    image_path="tr1.png",
+                    qa_status="质检中...",
+                    qa_score=58,
+                    qa_3d_score=92,
+                )
+                self.assertEqual(win._restore_prior_qa_status(t_trans), "通过(3D:92)")
+            finally:
+                self._close_window(win)
+
+    def test_batch_check_3d_score_selection_modes(self):
+        from PySide6.QtCore import Qt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win = self._make_window(root)
+            try:
+                win.cfg.qa_pass_score_threshold = 85
+                tasks = [
+                    TaskRecord(task_id="s1", drawing_number="S1", image_path="s1.png", qa_3d_score=65, qa_status="未通过(65)"),
+                    TaskRecord(task_id="s2", drawing_number="S2", image_path="s2.png", qa_3d_score=78, qa_status="未通过(78)"),
+                    TaskRecord(task_id="s3", drawing_number="S3", image_path="s3.png", qa_3d_score=90, qa_status="通过(90)"),
+                    TaskRecord(task_id="s4", drawing_number="S4", image_path="s4.png", qa_3d_score=50, qa_status="通过(人工)"),
+                    TaskRecord(task_id="s5", drawing_number="S5", image_path="s5.png", qa_3d_score=55, sw_status="已跳过(非零件图)", manual_non_part=True),
+                    TaskRecord(task_id="s6", drawing_number="S6", image_path="s6.png", qa_3d_score=None, qa_status="未质检"),
+                ]
+                win.tasks = tasks
+                win.task_map = {t.task_id: t for t in tasks}
+                win._rebuild_table()
+
+                def _checked_ids():
+                    return [
+                        win.tasks[r].task_id
+                        for r in range(win.tbl.rowCount())
+                        if win.tbl.item(r, 0).checkState() == Qt.CheckState.Checked
+                    ]
+
+                win._batch_check("qa_3d_severe")
+                self.assertEqual(_checked_ids(), ["s1"])
+
+                win._batch_check("qa_3d_below_pass")
+                self.assertEqual(_checked_ids(), ["s1", "s2"])
+
+                win._batch_check("qa_3d_passed")
+                self.assertEqual(_checked_ids(), ["s3"])
+            finally:
+                self._close_window(win)
 
 
 def tearDownModule() -> None:

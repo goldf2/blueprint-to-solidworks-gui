@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
-from .schemas import BlueprintSpec, QAIssue, QAReport
+from .schemas import BlueprintSpec, QAIssue, QAReport, TaskRecord
+
+
+QA_CAD_SIMPLIFICATION_RULE: str = (
+    "工程标准简化口径：齿轮（直齿/斜齿/锥齿/蜗轮）按齿顶圆/分度圆光坯加准确轮毂、腹板、内孔、键槽与质量建模属 SolidWorks 常规标准做法，"
+    "不得仅因未切真实渐开线螺旋齿廓而判定 3D 不合格或扣超 5 分（记为 info 即可）；"
+    "外螺纹/内螺孔按标准光杆/底孔加退刀槽与倒角建模、未切物理螺旋牙亦属标准做法，不得据此判 3D 不合格。"
+)
 
 
 _PARAMETRIC_CATEGORY_ATTR: Dict[str, str] = {
@@ -59,6 +67,8 @@ class ValidationResult:
 
 def validate_blueprint_spec(spec: BlueprintSpec) -> ValidationResult:
     """Compute theoretical volume/mass and check dimensional consistency before invoking SolidWorks."""
+    if spec.category == "non_part_drawing":
+        return ValidationResult(estimated_mass_kg=None, mass_diff_pct=None, warnings=[], ok=True)
     warnings: List[str] = []
     rho = estimate_density_g_cm3(spec.material)  # g/cm^3 -> kg/dm^3; mm^3 * 1e-6 * rho = kg
     vol_mm3: Optional[float] = None
@@ -383,3 +393,180 @@ def needs_qa_repair(
         "修复重点：请聚焦修正 3D 实体几何造型与 BlueprintSpec 参数（尺寸/孔位/特征/类别），无需尝试修改 2D 工程图自动标注逻辑。"
     )
     return True, "\n".join(lines)
+
+
+def classify_qa_repair_action(
+    report: QAReport,
+    threshold: float = 85.0,
+    *,
+    mass_diff_pct: Optional[float] = None,
+    failed_boss_count: int = 0,
+    failed_cut_count: int = 0,
+    unconsumed_sketch_count: int = 0,
+) -> Literal["none", "reannotate_2d", "rebuild_3d"]:
+    """Classify the minimal QA repair action for a QAReport.
+
+    Returns:
+      - "none": report passes threshold with no critical defects and no failed solid features.
+      - "reannotate_2d": 3D geometry is sound (score >= threshold with no critical 3D defects,
+        only 2D annotation/view defects with no critical 3D defects, or objective 3D metrics
+        confirm an accurate solid while 2D score is below threshold) so only the 2D drawing
+        needs regeneration.
+      - "rebuild_3d": 3D geometry rebuild is required.
+    """
+    safe_failed_bosses = int(failed_boss_count or 0)
+    if safe_failed_bosses > 0:
+        return "rebuild_3d"
+
+    has_critical = any(issue.severity == "critical" for issue in report.issues)
+    if report.passed and report.score >= threshold and not has_critical:
+        return "none"
+
+    score_3d = report.geometry_3d_score
+    score_2d = report.drawing_2d_score
+    safe_failed_cuts = int(failed_cut_count or 0)
+    safe_unconsumed = int(unconsumed_sketch_count or 0)
+    objective_3d_strong = (
+        mass_diff_pct is not None
+        and math.isfinite(float(mass_diff_pct))
+        and abs(float(mass_diff_pct)) <= 8.0
+        and safe_failed_bosses == 0
+        and safe_failed_cuts == 0
+        and safe_unconsumed == 0
+    )
+    if (
+        objective_3d_strong
+        and (score_3d is None or score_3d >= 50)
+        and (score_2d is not None and score_2d < threshold)
+    ):
+        return "reannotate_2d"
+
+    has_3d_critical = False
+    for issue in report.issues:
+        if issue.severity != "critical":
+            continue
+        if issue.category == "geometry_3d":
+            has_3d_critical = True
+            break
+        if issue.category in ("drawing_2d", "title_block"):
+            continue
+        if not _is_pure_2d_drawing_annotation_omission(issue):
+            has_3d_critical = True
+            break
+
+    if has_3d_critical:
+        return "rebuild_3d"
+
+    if score_3d is not None:
+        return "reannotate_2d" if score_3d >= threshold else "rebuild_3d"
+
+    actionable = [i for i in report.issues if i.severity in ("critical", "warning")]
+    only_2d_issues = bool(actionable) and all(
+        i.category in ("drawing_2d", "title_block") or _is_pure_2d_drawing_annotation_omission(i)
+        for i in actionable
+    )
+    summary_has_3d = _has_3d_or_value_defect_signal(
+        report.summary or "", strip_positive_negations=True
+    )
+    if only_2d_issues and not summary_has_3d:
+        return "reannotate_2d"
+
+    return "rebuild_3d"
+
+
+_QA_TRANSIENT_TOKENS = ("排队", "质检中", "等待AGY", "自愈纠错", "重出2D")
+_QA_UNSCORED_STATUSES = frozenset({"", "未质检", "待复检", "已跳过", "质检失败"})
+
+
+def _has_3d_critical_issue(issues: Sequence[QAIssue]) -> bool:
+    """Return True if any critical issue concerns 3D geometry or non-pure-2D defects."""
+    for iss in issues:
+        if iss.severity != "critical":
+            continue
+        if iss.category == "geometry_3d":
+            return True
+        if iss.category not in ("drawing_2d", "title_block") and not _is_pure_2d_drawing_annotation_omission(iss):
+            return True
+    return False
+
+
+def _parse_qa_issues_json_safe(raw_json: str) -> List[QAIssue]:
+    """Best-effort parse of serialized TaskRecord.qa_issues_json into QAIssue items."""
+    text = (raw_json or "").strip()
+    if not text:
+        return []
+    try:
+        loaded = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+    parsed: List[QAIssue] = []
+    for item in loaded:
+        if not isinstance(item, dict):
+            continue
+        try:
+            parsed.append(QAIssue.model_validate(item))
+        except (ValueError, TypeError):
+            continue
+    return parsed
+
+
+def evaluate_qa_report_acceptance(
+    report: QAReport,
+    *,
+    mode: str = "3d_and_2d",
+    threshold: int = 85,
+) -> Tuple[bool, str]:
+    """Evaluate a QAReport under the selected acceptance mode ('3d_and_2d' or '3d_only')."""
+    if mode == "3d_only":
+        if report.geometry_3d_score is not None:
+            passed = (int(report.geometry_3d_score) >= int(threshold)) and (not _has_3d_critical_issue(report.issues))
+            return (
+                passed,
+                f"通过(3D:{report.geometry_3d_score})" if passed else f"未通过(3D:{report.geometry_3d_score})",
+            )
+        passed = bool(report.passed) and (int(report.score) >= int(threshold)) and (not _has_3d_critical_issue(report.issues))
+        return (passed, f"通过({report.score})" if passed else f"未通过({report.score})")
+    passed = bool(report.passed)
+    return (passed, f"通过({report.score})" if passed else f"未通过({report.score})")
+
+
+def evaluate_task_qa_acceptance(
+    task: TaskRecord,
+    *,
+    mode: str = "3d_and_2d",
+    threshold: int = 85,
+) -> Optional[Tuple[bool, str]]:
+    """Re-evaluate a TaskRecord's QA acceptance status without calling any AI model.
+
+    Returns None when the task should be left untouched (manual pass, transient,
+    unscored, skipped, or failed QA execution).
+    """
+    status = (task.qa_status or "").strip()
+    if status == "通过(人工)" or "[人工复核] 已手动标记通过。" in (task.qa_summary or ""):
+        return None
+    if status in _QA_UNSCORED_STATUSES or any(tok in status for tok in _QA_TRANSIENT_TOKENS):
+        return None
+    if task.qa_score is None and task.qa_3d_score is None:
+        return None
+
+    parsed_issues = _parse_qa_issues_json_safe(task.qa_issues_json)
+    if mode == "3d_only":
+        has_3d_crit = _has_3d_critical_issue(parsed_issues)
+        if task.qa_3d_score is not None:
+            passed = (int(task.qa_3d_score) >= int(threshold)) and (not has_3d_crit)
+            return (
+                passed,
+                f"通过(3D:{task.qa_3d_score})" if passed else f"未通过(3D:{task.qa_3d_score})",
+            )
+        if task.qa_score is None:
+            return None
+        passed = (int(task.qa_score) >= int(threshold)) and (not has_3d_crit)
+        return (passed, f"通过({task.qa_score})" if passed else f"未通过({task.qa_score})")
+
+    if task.qa_score is None:
+        return None
+    has_any_critical = any(iss.severity == "critical" for iss in parsed_issues)
+    passed = (int(task.qa_score) >= int(threshold)) and (not has_any_critical)
+    return (passed, f"通过({task.qa_score})" if passed else f"未通过({task.qa_score})")

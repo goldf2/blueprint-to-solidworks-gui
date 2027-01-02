@@ -1,0 +1,162 @@
+[
+  {
+    "code": "EQ-SAW",
+    "name": "金属带锯床 GZ4230",
+    "workcenter": "下料切割",
+    "hourly_rate": 35.0,
+    "notes": "棒料、型材、扁钢及厚坯定尺锯切下料",
+    "image_path": "assets/equipment/EQ-SAW.jpg"
+  },
+  {
+    "code": "EQ-LASER",
+    "name": "光纤激光切割机 3000W",
+    "workcenter": "下料切割",
+    "hourly_rate": 85.0,
+    "notes": "碳钢板外轮廓与通孔套料激光切割（t1~t16）",
+    "image_path": "assets/equipment/EQ-LASER.jpg"
+  },
+  {
+    "code": "EQ-BEND",
+    "name": "数控折弯机 WC67Y",
+    "workcenter": "下料切割",
+    "hourly_rate": 65.0,
+    "notes": "钣金及中厚板折弯成形与角度校核",
+    "image_path": "assets/equipment/EQ-BEND.jpg"
+  },
+  {
+    "code": "EQ-LATHE-MAN",
+    "name": "普通车床 CA6140",
+    "workcenter": "车削",
+    "hourly_rate": 45.0,
+    "notes": "垫片、短套、焊前坡口倒角及简单粗车修整",
+    "image_path": "assets/equipment/EQ-LATHE-MAN.jpg"
+  },
+  {
+    "code": "EQ-LATHE-CNC",
+    "name": "数控车床 CK6150",
+    "workcenter": "车削",
+    "hourly_rate": 60.0,
+    "notes": "V带轮、多台阶轴、曲盘、精密螺纹与基准孔车削",
+    "image_path": "assets/equipment/EQ-LATHE-CNC.jpg"
+  },
+  {
+    "code": "EQ-MILL-MAN",
+    "name": "万能升降台铣床 X6132",
+    "workcenter": "铣削/CNC",
+    "hourly_rate": 50.0,
+    "notes": "管件端面铣平、粗铣六面、键槽扁方及焊件轻修整",
+    "image_path": "assets/equipment/EQ-MILL-MAN.jpg"
+  },
+  {
+    "code": "EQ-VMC850",
+    "name": "立式加工中心 VMC850",
+    "workcenter": "铣削/CNC",
+    "hourly_rate": 75.0,
+    "notes": "多件联铣、斜面/轮廓/分度铣齿、轴承座精密镗铣",
+    "image_path": "assets/equipment/EQ-VMC850.jpg"
+  },
+  {
+    "code": "EQ-GANTRY",
+    "name": "数控龙门铣镗床 2500×1800",
+    "workcenter": "大型龙门镗铣",
+    "hourly_rate": 130.0,
+    "notes": "大型焊接主框架去应力后精铣基准面与导轨安装面",
+    "image_path": "assets/equipment/EQ-GANTRY.jpg"
+  },
+  {
+    "code": "EQ-DRILL",
+    "name": "摇臂钻床 Z3050",
+    "workcenter": "钻攻插槽",
+    "hourly_rate": 40.0,
+    "notes": "孔系钻削、锪平底沉孔、攻丝与合装配铰销孔",
+    "image_path": "assets/equipment/EQ-DRILL.jpg"
+  },
+  {
+    "code": "EQ-SLOTTER",
+    "name": "立式插床 B5032",
+    "workcenter": "钻攻插槽",
+    "hourly_rate": 45.0,
+    "notes": "皮带轮、曲盘及齿轮内孔键槽插削",
+    "image_path": "assets/equipment/EQ-SLOTTER.jpg"
+  },
+  {
+    "code": "EQ-GRIND-SURF",
+    "name": "精密平面磨床 M7130",
+    "workcenter": "精密磨削",
+    "hourly_rate": 65.0,
+    "notes": "导轨板、滑板头及平板类淬火后电磁吸盘联磨",
+    "image_path": "assets/equipment/EQ-GRIND-SURF.jpg"
+  },
+  {
+    "code": "EQ-GRIND-CYL",
+    "name": "万能外圆磨床 M1432",
+    "workcenter": "精密磨削",
+    "hourly_rate": 75.0,
+    "notes": "主轴配合轴颈、精密衬套与齿轮基准面热后精磨",
+    "image_path": "assets/equipment/EQ-GRIND-CYL.jpg"
+  },
+  {
+    "code": "EQ-WELD-CO2",
+    "name": "CO2气保焊机/铆焊平台",
+    "workcenter": "铆焊",
+    "hourly_rate": 55.0,
+    "notes": "焊接结构件工装组对点焊、CO2满焊、校形与清渣",
+    "image_path": "assets/equipment/EQ-WELD-CO2.jpg"
+  },
+  {
+    "code": "EQ-ASM",
+    "name": "钳工装配与试车工位",
+    "workcenter": "装配调试",
+    "hourly_rate": 50.0,
+    "notes": "整机机械总装、传动调试、电气接线与空载试车",
+    "image_path": "assets/equipment/EQ-ASM.jpg"
+  },
+  {
+    "code": "EQ-FLAME",
+    "name": "数控火焰/等离子切割机",
+    "workcenter": "下料切割",
+    "hourly_rate": 60.0,
+    "notes": "中厚碳钢板（t16~t80）外轮廓切割与焊前坡口下料",
+    "image_path": "assets/equipment/EQ-FLAME.jpg"
+  },
+  {
+    "code": "EQ-SHEAR",
+    "name": "液压剪板机 QC12Y",
+    "workcenter": "下料切割",
+    "hourly_rate": 45.0,
+    "notes": "薄板与中板直线条料批量剪裁下料（t1~t12）",
+    "image_path": "assets/equipment/EQ-SHEAR.jpg"
+  },
+  {
+    "code": "EQ-BORING",
+    "name": "卧式数显镗床 T611",
+    "workcenter": "铣削/CNC",
+    "hourly_rate": 95.0,
+    "notes": "箱体、轴承座与焊接支架大型精密同轴孔系精镗",
+    "image_path": "assets/equipment/EQ-BORING.jpg"
+  },
+  {
+    "code": "EQ-WEDM",
+    "name": "中走丝线切割 DK7740",
+    "workcenter": "钻攻插槽",
+    "hourly_rate": 50.0,
+    "notes": "淬火件异形孔、窄键槽、精密通槽及齿形线切割",
+    "image_path": "assets/equipment/EQ-WEDM.jpg"
+  },
+  {
+    "code": "EQ-TAP",
+    "name": "气动/电动攻丝机 M3-M24",
+    "workcenter": "钻攻插槽",
+    "hourly_rate": 35.0,
+    "notes": "多孔位工件 M3~M24 批量垂直攻丝与回丝清理",
+    "image_path": "assets/equipment/EQ-TAP.jpg"
+  },
+  {
+    "code": "EQ-TIG",
+    "name": "氩弧焊机 TIG-315",
+    "workcenter": "铆焊",
+    "hourly_rate": 65.0,
+    "notes": "不锈钢、薄壁件及精密焊缝氩弧打底与美观成形焊",
+    "image_path": "assets/equipment/EQ-TIG.jpg"
+  }
+]

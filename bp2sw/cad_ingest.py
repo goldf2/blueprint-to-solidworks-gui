@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 import zipfile
@@ -476,7 +477,9 @@ def _create_ascii_staging_dir() -> Path:
     p = Path(tempfile.mkdtemp(prefix="bp2sw_cad_"))
     if str(p).isascii():
         return p
-    if os.name == "nt":
+    if sys.platform != "win32":
+        return p
+    if sys.platform == "win32" and hasattr(ctypes, "windll"):
         try:
             buf = ctypes.create_unicode_buffer(32768)
             res = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, len(buf))

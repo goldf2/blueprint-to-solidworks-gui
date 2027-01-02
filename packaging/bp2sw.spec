@@ -8,13 +8,24 @@ ROOT = Path(SPECPATH).resolve().parent
 
 datas = [
     (str(ROOT / "assets" / "app_icon.ico"), "assets"),
+    (str(ROOT / "assets" / "equipment"), "assets/equipment"),
+    (str(ROOT / "config" / "equipment_catalog.json"), "config"),
+    (str(ROOT / "config" / "material_catalog.json"), "config"),
+    (str(ROOT / "config" / "operation_presets.json"), "config"),
+    (str(ROOT / "config" / "shop_rates.json"), "config"),
+    (str(ROOT / "config" / "treatment_catalog.json"), "config"),
     (str(ROOT / "README.md"), "."),
 ]
 datas += collect_data_files("ezdxf")
 
 hiddenimports = [
     "PySide6.QtSvg",
+    "bp2sw.platform_utils",
     "bp2sw.headless_runner",
+    "bp2sw.sw_remote",
+    "bp2sw.gui.sw_server_dialog",
+    "bp2sw.gui.multi_project_window",
+    "pymupdf",
     "shiboken6",
     "ezdxf.recover",
     "win32com.client",
@@ -31,6 +42,7 @@ hiddenimports = [
 ]
 hiddenimports += collect_submodules("ezdxf.addons.drawing")
 hiddenimports += collect_submodules("google.genai")
+hiddenimports += collect_submodules("mfg_quote")
 
 excludes = [
     "tkinter",

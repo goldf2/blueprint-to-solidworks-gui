@@ -36,7 +36,7 @@ jobs:
 
       - name: Run unit tests before packaging
         run: |
-          python -m compileall -q main.py bp2sw tests
+          python -m compileall -q main.py bp2sw mfg_quote tests
           python tests/test_unit.py
 
       - name: Resolve release tag & verify version sync
@@ -94,33 +94,57 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $zipName = "Blueprint2SolidWorksStudio-$tag-win64.zip"
           $shaName = "$zipName.sha256"
-          $notes = @"
-          ## Blueprint-to-SolidWorks Studio $tag (Windows x64 Portable App)
+          $notes = @'
+          ## Blueprint-to-SolidWorks Studio __TAG__ (Windows x64 Portable App)
 
           ### 使用说明
-          1. 下载下方 **$zipName** 并解压到任意英文/中文目录（无需安装 Python）；
+          1. 下载下方 **__ZIP_NAME__** 并解压到任意英文/中文目录（无需安装 Python）；
           2. 确保本机已安装 **SolidWorks 2025 / 2026**（或兼容版本），双击目录内的 **`Blueprint2SolidWorksStudio.exe`** 即可使用；
           3. 本版本已内置 **GitHub Releases 自动检查更新与一键自更新**（状态栏右下角显示当前版本与更新提示）。
 
-          ### 核心特性（v1.2.0 全新升级）
-          - **工作区向导 + DEVONthink 风格左侧项目面板 + 双模式持久化**：
-            - 启动与工具栏内置「工作区与导入向导」（`Ctrl+N`），明确区分 **设备项目包模式（`*.bp2sw\`）**（新导入原图自动归档至包内 `00_原始图纸_Sources\`、SQLite 数据库、自动滚动备份、支持 ZIP 导出与合并，包内文件可直接用 SolidWorks 打开）与 **临时/现有目录模式**（原图保留原地不复制，仅写 `.bp2sw_folder.json` 缓存）
-            - 顶部常驻模式提示横幅、动态窗口标题、上下文感知导入提示与任务存储归属标识；支持拖入 `.bp2sw` 目录直接打开
-            - 可折叠左侧项目面板（`Ctrl+B`）：智能状态视图筛选、来源目录分组、项目包物理目录实时计数双击打开、最近项目包快速切换、基于 **MD5** 的 4 态追踪与缺失图纸比对
-          - **3 阶段全自动闭环纠错引擎**：Stage 1 物理自检重读 → Stage 2 异形件 3D 脚本报错自动修复 → Stage 3 高清 2×2 拼图视觉 QA 自动返工重建（支持自定义返工轮数与及格分）
-          - **跨格式蓝图预处理与台湾繁体 DWG 兼容**：支持 `JPG/PNG/WMF/EMF/DWG/DXF/DWF/DWFx/PDF`，自动映射中文字体、滤除实心 Logo 遮挡、解析 `INSERT` 标题栏属性、识别矢量化扫描假样条、自动剥离图框双图送审；内置 `HYSWLongFangSong.ttf` 真字形 `cmap` 校验 + 繁转简映射，彻底解决国标 PDF 导出缺字崩溃
-          - **SolidWorks 2025 / 2026 精准建模与国标工程图**：优化回转件自动标注与防误选倒角、动态避让防文字重叠、隐藏参考基准面、支持无头静默模式与零 Qt 依赖 `--headless` SaaS Worker CLI
-          - **4 套工业 CAD 主题与 3 种 AI 智能体引擎**：支持 `dark_cad / solidworks_light / graphite_pro / blueprint_slate` 实时切换，内置 Antigravity CLI 并发代理容错与代理自动探测
-          "@
+          ### v1.3.1-rc.2 自动更新热修复
+          - **修复 Windows 11 便携版一键自动更新点击后脚本未执行且未重启的缺陷**：
+            - 移除 `launch_updater_script()` 中与 `CREATE_NO_WINDOW` 互斥的 `DETACHED_PROCESS` 标志（Windows 11 下会导致 Windows PowerShell 5.1 立即以退出码 0 静默退出），改为 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`、显式解析 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 并将 `stdin/stdout/stderr` 重定向至 `DEVNULL`
+            - 修复更新弹窗与主窗口退出时序：校验启动失败时拦截并返回错误提示；启动成功后先 `accept()` 关闭模态弹窗，再通过 `QTimer.singleShot(0, self._shutdown_for_update)` 延迟触发主窗口关闭与 `QApplication.quit()`，并增加 `_closing` 幂等保护
+            - 强化 `apply_update.ps1` / `apply_source_update.ps1`：持久化写入 `%TEMP%\bp2sw_auto_update.log` 诊断日志（在临时目录清理后仍保留）、增强父进程退出等待循环、提高 `robocopy` 重试至 `/R:12 /W:1` 并在重启时显式传入 `-WorkingDirectory $dst`
+
+          ### v1.3.1-rc.1 重点新增与修复
+          - **重复原始图纸 + 已建重复 3D 模型/工程图安全隔离与一键还原**：
+            - 升级「图纸查重与隔离」为双标签页工作台：既可一键隔离重复副本的原图与关联 `.SLDPRT/.STEP/.SLDDRW/.pdf/.dwg`，也可独立扫描输出目录中历史遗留的重复 3D 模型与工程图
+            - 隔离文件统一移入 `99_重复隔离区_Quarantine\<批次>\`（临时模式为 `_重复隔离区_Quarantine`）并自动写入 `quarantine_manifest.json`，内置主本/共享文件硬保护（绝不误伤主本）与一键无损还原
+          - **500+ 大项目界面防卡死彻底重构**：
+            - SQLite 项目数据库启用 WAL `synchronous=NORMAL` 与增量差量保存（跳过未变更规格重校验与冗余全表写入），并改为后台异步防抖落盘线程
+            - 左侧项目树增加结构签名 diff 与后台节流目录扫描、行状态更新 O(1) 刷新与 180ms 合并防抖、路径存在性 TTL 缓存、点击「停止」非阻塞后台终止子进程、批量导入项目包后台归档线程
+          - **设置弹窗深色主题与布局彻底修复**：修复 Windows 深色模式下 `QScrollArea` 白底白字与右侧裁切问题，全部 3 个设置页统一深浅主题滚动容器且零横向溢出
+          - **SW 异形件脚本生成实时进度日志**：建模队列按需生成、预生成与自动修复脚本时实时回显 `[脚本生成]` / `[脚本预生成]` 阶段与重试信息，不再静默干等
+
+          ### v1.3.x 统一工作台核心特性
+          - **4 实例并发 SolidWorks 建模、Token 消耗统计与文件名快速预筛（PR #4）**：支持 1–4 个独立最小化 SolidWorks 进程并发建模（ROT PID 精准绑定）、全链路 Token 统计与非零件图快速预筛
+          - **零卡顿异步/惰性预览 + 防卡死看门狗**：后台异步图片解码、单件 SW/AI 超时看门狗（只回收工具自启子实例，绝不误杀手动打开的 SW）
+          - **多选操作、自定义分组/标签与分类选图工具**：支持 `Shift` / `Ctrl` 批量多选、按识图/SW/质检状态一键勾选、自定义分组与多标签筛选
+          - **OpenAI / GPT 兼容 API 与 Codex CLI 双引擎**：支持官方/中转站/Ollama/vLLM 多模态 API 及 ChatGPT 订阅 Codex CLI 免 Key 自动并发
+          - **双工作区制造工艺与成本报价（`mfg_quote`）**：顶部选项卡实时同步零件并落地工艺路线与成本报价，内置 5 套设备/材料/工序参数库
+          - **加固版自动更新器**：完整支持 `http/https/socks5/socks5h` 与回环混合端口回退、SemVer 2.0 预发布通道与 Windows 原子替换脚本
+          '@
+          $notes = $notes.Replace('__TAG__', $tag).Replace('__ZIP_NAME__', $zipName)
           $notesFile = "release_notes.md"
           $notes | Out-File -FilePath $notesFile -Encoding utf8
+          $isPrerelease = $tag.Contains("-")
           $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
           if ($exists) {
             gh release upload $tag $zipName $shaName --clobber
-            gh release edit $tag --notes-file $notesFile
+            if ($isPrerelease) {
+              gh release edit $tag --notes-file $notesFile --prerelease
+            } else {
+              gh release edit $tag --notes-file $notesFile --prerelease=false
+            }
           } else {
-            gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile
+            if ($isPrerelease) {
+              gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile --prerelease
+            } else {
+              gh release create $tag $zipName $shaName --title "Blueprint-to-SolidWorks Studio $tag" --notes-file $notesFile
+            }
           }

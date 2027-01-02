@@ -15,6 +15,7 @@ Antigravity subscription-powered concurrent blueprint recognition backends:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -26,22 +27,148 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .config import AVAILABLE_AGY_MODELS, AppConfig, atomic_write_text
-from .image_utils import compose_qa_comparison_sheet, save_oriented_copy, save_part_region_crop
-from .schemas import BlueprintSpec, CustomScriptResponse, QAReport, TaskRecord
+from .config import AVAILABLE_AGY_MODELS, DEFAULT_AGY_MODEL, AppConfig, atomic_write_text
+from .model_router import (
+    is_auto_model,
+    recommended_timeout_s_for_model,
+    route_model_for_analyze,
+    route_model_for_script,
+)
+from .image_utils import (
+    compose_dual_3d_preview,
+    compose_qa_comparison_sheet,
+    save_oriented_copy,
+    save_part_region_crop,
+)
+from .defect_patch import build_script_patch_prompt
+from .physics_validator import QA_CAD_SIMPLIFICATION_RULE
+from .schemas import (
+    BlueprintSpec,
+    CustomScriptResponse,
+    QAReport,
+    ScriptPatchResponse,
+    TaskRecord,
+    TokenUsageStats,
+    coerce_non_neg_float,
+    coerce_non_neg_int,
+)
 
 
 logger = logging.getLogger(__name__)
 _schema_lock = threading.Lock()
 
 
+def _kill_process_tree(proc: Optional[subprocess.Popen]) -> None:
+    """Terminate a subprocess and its entire child process tree cleanly."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("taskkill /PID %s /T /F skipped: %s", pid, exc)
+    try:
+        poll_fn = getattr(proc, "poll", None)
+        rc = poll_fn() if callable(poll_fn) else None
+        if rc is None or not isinstance(rc, int):
+            proc.kill()
+    except OSError:
+        pass
+
+_VALID_AGY_EFFORTS: Tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_MODEL_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:-(?:none|low|medium|high|xhigh|max)|\((?:none|low|medium|high|xhigh|max)\))\s*$",
+    re.IGNORECASE,
+)
+_AGY_STREAM_STDIN_PROMPT_THRESHOLD: int = 8000
+_AGY_MAX_CMDLINE_CHARS: int = 12000
+
+
+def _should_use_stream_json_stdin(cmd_args_without_prompt: Sequence[str], prompt: str) -> bool:
+    """Return True when passing `prompt` via `-p` risks exceeding OS command-line limits."""
+    if len(prompt) >= _AGY_STREAM_STDIN_PROMPT_THRESHOLD:
+        return True
+    try:
+        cmdline_len = len(subprocess.list2cmdline(list(cmd_args_without_prompt) + ["-p", prompt]))
+    except (TypeError, ValueError):
+        return False
+    return cmdline_len >= _AGY_MAX_CMDLINE_CHARS
+
+
+def _is_cmdline_too_long_oserror(exc: OSError) -> bool:
+    """Return True when `exc` indicates Windows WinError 206 or POSIX E2BIG."""
+    return getattr(exc, "winerror", None) == 206 or getattr(exc, "errno", None) == errno.E2BIG
+
+
+def _build_stream_json_user_input(prompt: str) -> str:
+    """Serialize a prompt as a single-line NDJSON user event for `agy --input-format stream-json`."""
+    return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+
+
+def _extract_stream_json_envelope(stdout_text: str) -> Optional[dict]:
+    """Extract the final result (or error) envelope from `agy --output-format stream-json` NDJSON."""
+    last_result: Optional[dict] = None
+    last_error: Optional[dict] = None
+    for raw_line in (stdout_text or "").split("\n"):
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(ev, dict):
+            continue
+        event_kind = ev.get("event")
+        if event_kind == "result" and isinstance(ev.get("result"), dict):
+            last_result = ev["result"]
+        elif event_kind == "error":
+            last_error = ev
+    if last_result is not None:
+        return last_result
+    if last_error is not None:
+        err_val = last_error.get("error") or last_error.get("message")
+        if not err_val:
+            err_val = json.dumps(last_error, ensure_ascii=False)
+        return {"status": "ERROR", "error": err_val}
+    return None
+
+
+def _has_stream_json_event_line(stdout_text: str) -> bool:
+    """Return True when any NDJSON line parses as a JSON object carrying an `event` key."""
+    for raw_line in (stdout_text or "").split("\n"):
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(ev, dict) and "event" in ev:
+            return True
+    return False
+
+
+def _model_has_effort_suffix(model: str) -> bool:
+    """Return True when `model` already encodes an effort level suffix."""
+    return bool(_MODEL_EFFORT_SUFFIX_RE.search((model or "").strip()))
+
+
 def _write_schema_if_changed(path: Path, schema_dict: dict) -> None:
-    """Atomically write a JSON schema file only when content differs from disk."""
-    content = json.dumps(schema_dict, indent=2, ensure_ascii=False)
+    """Atomically write a compact JSON schema file only when content differs from disk."""
+    content = json.dumps(schema_dict, ensure_ascii=False, separators=(",", ":"))
     with _schema_lock:
         try:
             if path.exists() and path.read_text(encoding="utf-8") == content:
@@ -55,8 +182,19 @@ _QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
     "individual quota reached",
     "resource_exhausted",
     "quota exceeded",
+    "insufficient_quota",
+    "rate_limit_exceeded",
     "code 429",
     "rate limit",
+    "quota reached",
+    "quota exhausted",
+    "usage limit",
+    "exceeded your current quota",
+    "too many requests",
+    "配额已达上限",
+    "配额不足",
+    "额度受限",
+    "额度不足",
 )
 
 
@@ -127,9 +265,16 @@ def is_transient_cli_error(err_text: str, configured_model: str = "") -> bool:
 
 
 def inline_json_schema(schema: dict) -> dict:
-    """Recursively dereference local $defs/$ref and unwrap nullable two-branch anyOf."""
+    """Recursively dereference local $defs/$ref, unwrap nullable anyOf, and strip metadata titles/additionalProperties."""
     root_defs = schema.get("$defs")
     defs: Dict[str, dict] = root_defs if isinstance(root_defs, dict) else {}
+
+    def _resolve_value(key: str, val: object, seen: Set[str]) -> object:
+        if key == "properties" and isinstance(val, dict):
+            return {pk: _resolve(pv, seen) for pk, pv in val.items()}
+        if key in ("default", "enum", "const"):
+            return val
+        return _resolve(val, seen)
 
     def _resolve(node: object, seen: Set[str]) -> object:
         if isinstance(node, list):
@@ -145,15 +290,19 @@ def inline_json_schema(schema: dict) -> dict:
                 resolved_target = _resolve(target, seen | {def_name})
                 merged: dict = dict(resolved_target) if isinstance(resolved_target, dict) else {}
                 for k, v in node.items():
-                    if k in ("$ref", "$defs"):
+                    if k in ("$ref", "$defs", "title", "additionalProperties"):
                         continue
                     if k == "default" and v is None:
                         continue
-                    merged[k] = _resolve(v, seen)
+                    merged[k] = _resolve_value(k, v, seen)
                 if "default" in merged and merged["default"] is None:
                     merged.pop("default")
                 return merged
-            out_ref = {k: _resolve(v, seen) for k, v in node.items() if k != "$defs"}
+            out_ref = {
+                k: _resolve_value(k, v, seen)
+                for k, v in node.items()
+                if k not in ("$defs", "title", "additionalProperties")
+            }
             if "default" in out_ref and out_ref["default"] is None:
                 out_ref.pop("default")
             return out_ref
@@ -165,12 +314,12 @@ def inline_json_schema(schema: dict) -> dict:
                 base = _resolve(non_null[0], seen)
                 merged = dict(base) if isinstance(base, dict) else {}
                 for k, v in node.items():
-                    if k in ("anyOf", "$defs"):
+                    if k in ("anyOf", "$defs", "title", "additionalProperties"):
                         continue
                     if k == "default" and v is None:
                         continue
                     if v is not None:
-                        merged[k] = _resolve(v, seen)
+                        merged[k] = _resolve_value(k, v, seen)
                 if "default" in merged and merged["default"] is None:
                     merged.pop("default")
                 desc = merged.get("description")
@@ -183,11 +332,23 @@ def inline_json_schema(schema: dict) -> dict:
 
         out: dict = {}
         for k, v in node.items():
-            if k == "$defs":
+            if k in ("$defs", "title", "additionalProperties"):
                 continue
             if k == "default" and v is None:
                 continue
-            out[k] = _resolve(v, seen)
+            out[k] = _resolve_value(k, v, seen)
+        # Gemini / Antigravity CLI tool-schema validator rejects array schemas with prefixItems
+        # and no items field (HTTP 400 INVALID_ARGUMENT). Rewrite homogeneous prefixItems -> items.
+        prefix_items = out.pop("prefixItems", None)
+        if isinstance(prefix_items, list) and prefix_items and "items" not in out:
+            unique_items: List[dict] = []
+            for pi in prefix_items:
+                if isinstance(pi, dict) and pi not in unique_items:
+                    unique_items.append(pi)
+            if len(unique_items) == 1:
+                out["items"] = unique_items[0]
+            elif unique_items:
+                out["items"] = {"anyOf": unique_items}
         return out
 
     result = _resolve(schema, set())
@@ -307,6 +468,7 @@ class AntigravityBridgeManager:
         prompt = (
             f"请使用 `bp2sw-concurrent-reader` 技能，读取 `{batch_path}` 中的 {len(items)} 张待识图蓝图，"
             f"开启最多 {max(1, int(max_parallel))} 个并发子代理完成扶正识图与重量验算，"
+            f"若遇多零件装配图、布置图、电气/气动原理图或无单件加工尺寸的示意图，请将 `category` 设为 `non_part_drawing` 并填写 `non_part_reason`；"
             f"每完成一张立即按 Schema 写入对应的 `output_result_path`（JSON 文件），桌面 GUI 正在实时监听自动导入。"
         )
         return batch_path, prompt
@@ -531,6 +693,7 @@ class AntigravityCLIAgent:
     _agents_cache: Dict[str, List[str]] = {}
     _proc_lock = threading.Lock()
     _active_procs: Set[subprocess.Popen] = set()
+    _procs_by_cancel_id: Dict[int, Tuple[weakref.ref[threading.Event], Set[subprocess.Popen]]] = {}
     _cancel_event = threading.Event()
     _spawn_gate_lock = threading.Lock()
     _last_spawn_monotonic: float = 0.0
@@ -539,6 +702,25 @@ class AntigravityCLIAgent:
     def __init__(self, cfg: AppConfig, ignore_global_cancel: bool = False):
         self.cfg = cfg
         self._ignore_global_cancel = bool(ignore_global_cancel)
+        self._usage_lock = threading.Lock()
+        self._accumulated_usage = TokenUsageStats()
+
+    @property
+    def last_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            return self._accumulated_usage.model_copy()
+
+    def consume_usage(self) -> TokenUsageStats:
+        with self._usage_lock:
+            snap = self._accumulated_usage.model_copy()
+            self._accumulated_usage = TokenUsageStats()
+            return snap
+
+    def _record_usage(self, call_usage: Optional[TokenUsageStats]) -> None:
+        if call_usage is None or not call_usage.has_usage():
+            return
+        with self._usage_lock:
+            self._accumulated_usage = self._accumulated_usage.merged(call_usage)
 
     @classmethod
     def reset_cancel(cls):
@@ -549,16 +731,111 @@ class AntigravityCLIAgent:
         return cls._cancel_event.is_set()
 
     @classmethod
-    def cancel_all_running(cls):
-        """Terminate all in-flight agy CLI subprocesses cleanly."""
+    def _register_proc_locked(
+        cls,
+        proc: subprocess.Popen,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        cls._active_procs.add(proc)
+        if cancel_event is not None:
+            dead_keys = [k for k, (ref, procs) in cls._procs_by_cancel_id.items() if ref() is None or not procs]
+            for dk in dead_keys:
+                cls._procs_by_cancel_id.pop(dk, None)
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            if bucket is None or bucket[0]() is not cancel_event:
+                cls._procs_by_cancel_id[ev_id] = (weakref.ref(cancel_event), {proc})
+            else:
+                bucket[1].add(proc)
+
+    @classmethod
+    def _unregister_proc_locked(
+        cls,
+        proc: subprocess.Popen,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        cls._active_procs.discard(proc)
+        if cancel_event is not None:
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            if bucket is not None:
+                ev_obj = bucket[0]()
+                if ev_obj is cancel_event:
+                    bucket[1].discard(proc)
+                    if not bucket[1]:
+                        cls._procs_by_cancel_id.pop(ev_id, None)
+                elif ev_obj is None:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+        else:
+            empty_keys: List[int] = []
+            for k, (ref, procs) in cls._procs_by_cancel_id.items():
+                procs.discard(proc)
+                if ref() is None or not procs:
+                    empty_keys.append(k)
+            for ek in empty_keys:
+                cls._procs_by_cancel_id.pop(ek, None)
+
+    @classmethod
+    def _terminate_procs(cls, procs: List[subprocess.Popen], *, blocking: bool) -> None:
+        if not procs:
+            return
+        if len(procs) == 1 and blocking:
+            _kill_process_tree(procs[0])
+            return
+
+        def _kill_one(proc: subprocess.Popen) -> None:
+            try:
+                _kill_process_tree(proc)
+            except Exception as exc:
+                logger.debug("Background agy process termination skipped: %s", exc)
+
+        threads: List[threading.Thread] = []
+        for p in procs:
+            th = threading.Thread(
+                target=_kill_one,
+                args=(p,),
+                name="KillAgyProc",
+                daemon=True,
+            )
+            th.start()
+            threads.append(th)
+        if blocking:
+            for th in threads:
+                th.join(timeout=6.0)
+
+    @classmethod
+    def cancel_for_event(cls, cancel_event: Optional[threading.Event], blocking: bool = False) -> None:
+        """Terminate only in-flight agy CLI subprocesses registered for the exact `cancel_event`."""
+        if cancel_event is None:
+            return
+        cancel_event.set()
+        with cls._proc_lock:
+            ev_id = id(cancel_event)
+            bucket = cls._procs_by_cancel_id.get(ev_id)
+            procs: List[subprocess.Popen] = []
+            if bucket is not None:
+                if bucket[0]() is cancel_event:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+                    procs = list(bucket[1])
+                    for p in procs:
+                        cls._active_procs.discard(p)
+                elif bucket[0]() is None:
+                    cls._procs_by_cancel_id.pop(ev_id, None)
+        cls._terminate_procs(procs, blocking=blocking)
+
+    @classmethod
+    def cancel_all_running(cls, blocking: bool = True) -> None:
+        """Terminate all in-flight agy CLI subprocesses and their child trees cleanly.
+
+        When `blocking=False`, process-tree termination executes concurrently on daemon
+        threads so callers on the GUI main thread return immediately.
+        """
         cls._cancel_event.set()
         with cls._proc_lock:
-            for p in list(cls._active_procs):
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
+            procs = list(cls._active_procs)
             cls._active_procs.clear()
+            cls._procs_by_cancel_id.clear()
+        cls._terminate_procs(procs, blocking=blocking)
 
     def _build_agy_env(self, *, prefer_socks5_loopback: bool = False) -> Dict[str, str]:
         """Build subprocess env for agy.exe with resolved proxy vars and loopback NO_PROXY."""
@@ -673,25 +950,24 @@ class AntigravityCLIAgent:
         with AntigravityCLIAgent._agents_lock:
             if not force_refresh and exe in AntigravityCLIAgent._agents_cache:
                 return list(AntigravityCLIAgent._agents_cache[exe])
-        try:
-            res = subprocess.run(
-                [exe, "agent"],
-                env=self._build_agy_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return []
-        if res.returncode != 0:
-            return []
-        agents = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
-        with AntigravityCLIAgent._agents_lock:
+            try:
+                res = subprocess.run(
+                    [exe, "agent"],
+                    env=self._build_agy_env(),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return []
+            if res.returncode != 0:
+                return []
+            agents = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
             AntigravityCLIAgent._agents_cache[exe] = list(agents)
-        return agents
+            return agents
 
     def _resolve_agent_name(self, configured_name: str) -> Optional[str]:
         cleaned = (configured_name or "").strip()
@@ -726,16 +1002,103 @@ class AntigravityCLIAgent:
             return dicts[-1]
         raise RuntimeError(f"无法解析 JSON 内容：{s[:400]}")
 
-    def _extract_json_from_cli_stdout(self, stdout_text: str) -> dict:
+    def _extract_agy_usage(
+        self,
+        obj: object,
+        *,
+        fallback_duration_sec: float = 0.0,
+        model_name: Optional[str] = None,
+    ) -> TokenUsageStats:
+        model_used = (
+            model_name.strip()
+            if isinstance(model_name, str) and model_name.strip()
+            else self.cfg.resolve_agy_model(for_script=False)
+        )
+        safe_fallback_dur = coerce_non_neg_float(fallback_duration_sec)
+        env_dur = coerce_non_neg_float(obj.get("duration_seconds")) if isinstance(obj, dict) else 0.0
+        duration_sec = round(env_dur if env_dur > 0 else safe_fallback_dur, 3)
+        raw_usage = obj.get("usage") if isinstance(obj, dict) else None
+        if isinstance(raw_usage, dict):
+            return TokenUsageStats(
+                input_tokens=coerce_non_neg_int(raw_usage.get("input_tokens")),
+                output_tokens=coerce_non_neg_int(raw_usage.get("output_tokens")),
+                thinking_tokens=coerce_non_neg_int(raw_usage.get("thinking_tokens")),
+                cache_read_tokens=coerce_non_neg_int(raw_usage.get("cache_read_tokens")),
+                total_tokens=coerce_non_neg_int(raw_usage.get("total_tokens")),
+                call_count=1,
+                duration_sec=duration_sec,
+                model_used=model_used,
+            )
+        return TokenUsageStats(
+            call_count=1,
+            duration_sec=duration_sec,
+            model_used=model_used,
+        )
+
+    def _try_record_usage_from_stdout(
+        self,
+        stdout_text: str,
+        *,
+        fallback_duration_sec: float = 0.0,
+        model_name: Optional[str] = None,
+        stream_json: bool = False,
+    ) -> None:
+        text = (stdout_text or "").strip()
+        if not text:
+            return
+        obj: Optional[dict] = None
+        if stream_json or '"event"' in text:
+            obj = _extract_stream_json_envelope(text)
+            if obj is None and stream_json and _has_stream_json_event_line(text):
+                return
+        if obj is None:
+            try:
+                obj = self._parse_json_str(text)
+            except RuntimeError:
+                return
+        if isinstance(obj, dict) and (isinstance(obj.get("usage"), dict) or obj.get("duration_seconds")):
+            self._record_usage(
+                self._extract_agy_usage(
+                    obj,
+                    fallback_duration_sec=fallback_duration_sec,
+                    model_name=model_name,
+                )
+            )
+
+    def _extract_json_and_usage_from_cli_stdout(
+        self,
+        stdout_text: str,
+        *,
+        fallback_duration_sec: float = 0.0,
+        model_name: Optional[str] = None,
+        record_on_error: bool = False,
+        stream_json: bool = False,
+    ) -> Tuple[dict, TokenUsageStats]:
         text = stdout_text.strip()
         if not text:
             raise RuntimeError("agy CLI 未返回任何输出。")
-        obj = self._parse_json_str(text)
+        obj: Optional[dict] = None
+        if stream_json or '"event"' in text:
+            obj = _extract_stream_json_envelope(text)
+            if obj is None and stream_json and _has_stream_json_event_line(text):
+                raise RuntimeError("agy CLI stream-json 未返回最终 result 事件")
+        if obj is None:
+            obj = self._parse_json_str(text)
+        call_usage = self._extract_agy_usage(
+            obj,
+            fallback_duration_sec=fallback_duration_sec,
+            model_name=model_name,
+        )
 
         # Unwrap official `agy --output-format json` envelope:
-        # {"conversation_id": ..., "status": "SUCCESS", "response": "...", ...}
+        # {"conversation_id": ..., "status": "SUCCESS", "response": "...",
+        #  "duration_seconds": float, "num_turns": int,
+        #  "usage": {"input_tokens": int, "output_tokens": int,
+        #            "thinking_tokens": int, "cache_read_tokens": int, "total_tokens": int}}
         if isinstance(obj, dict):
             if obj.get("status") and str(obj.get("status")).upper() not in ("SUCCESS", "OK", "COMPLETED"):
+                if record_on_error:
+                    self._record_usage(call_usage)
                 raise RuntimeError(f"agy 返回状态异常: {obj.get('status')} | {obj.get('error') or obj.get('response')}")
             for key in ("structured_output", "response", "output", "result", "text"):
                 if key in obj and obj[key]:
@@ -743,15 +1106,25 @@ class AntigravityCLIAgent:
                     if isinstance(inner, str) and not inner.strip():
                         continue
                     if isinstance(inner, dict):
-                        return inner
+                        return inner, call_usage
                     if isinstance(inner, str):
-                        return self._parse_json_str(inner)
+                        try:
+                            return self._parse_json_str(inner), call_usage
+                        except RuntimeError:
+                            if record_on_error:
+                                self._record_usage(call_usage)
+                            raise
             if (
                 "status" in obj
                 and any(k in obj for k in ("conversation_id", "session_id", "response", "structured_output"))
             ):
+                if record_on_error:
+                    self._record_usage(call_usage)
                 raise RuntimeError("agy CLI 返回空结构化响应（未提交结果，可能因工具权限受限或会话提前中止）")
-        return obj
+        return obj, call_usage
+
+    def _extract_json_from_cli_stdout(self, stdout_text: str) -> dict:
+        return self._extract_json_and_usage_from_cli_stdout(stdout_text)[0]
 
     def _is_cancelled(self, cancel_event: Optional[threading.Event] = None) -> bool:
         return (not self._ignore_global_cancel and self._cancel_event.is_set()) or (
@@ -796,6 +1169,83 @@ class AntigravityCLIAgent:
                     AntigravityCLIAgent._last_spawn_monotonic = prev_slot
             raise RuntimeError("任务已被用户取消。")
 
+    def _communicate_agy_proc(
+        self,
+        proc: subprocess.Popen,
+        *,
+        stdin_payload: Optional[str],
+        timeout_s: float,
+        cancel_event: Optional[threading.Event],
+        use_stream_stdin: bool,
+    ) -> Tuple[str, str, float, bool]:
+        """Run `proc.communicate` with cancellation and stream-stdin write-deadline watchdog."""
+        stop_watch = threading.Event()
+        timed_out = threading.Event()
+        watch_thread: Optional[threading.Thread] = None
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+        if cancel_event is not None or use_stream_stdin:
+            def _watch_cancel() -> None:
+                while not stop_watch.wait(0.05):
+                    if cancel_event is not None and cancel_event.is_set():
+                        _kill_process_tree(proc)
+                        return
+                    if use_stream_stdin and time.monotonic() >= deadline:
+                        poll_fn = getattr(proc, "poll", None)
+                        if callable(poll_fn) and isinstance(poll_fn(), int):
+                            return
+                        timed_out.set()
+                        _kill_process_tree(proc)
+                        return
+
+            watch_thread = threading.Thread(
+                target=_watch_cancel,
+                name="AgyCancelWatch",
+                daemon=True,
+            )
+            watch_thread.start()
+
+        def _reap_and_close_pipes() -> None:
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+
+        t0 = time.monotonic()
+        try:
+            if use_stream_stdin:
+                stdout_s, stderr_s = proc.communicate(input=stdin_payload, timeout=timeout_s)
+            else:
+                stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+        except OSError:
+            if self._is_cancelled(cancel_event):
+                _reap_and_close_pipes()
+                raise RuntimeError("任务已被用户取消。")
+            if timed_out.is_set():
+                _reap_and_close_pipes()
+                raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+            raise
+        finally:
+            stop_watch.set()
+            if watch_thread is not None:
+                watch_thread.join(timeout=0.5)
+
+        return stdout_s, stderr_s, time.monotonic() - t0, timed_out.is_set()
+
     def _run_agy(
         self,
         prompt: str,
@@ -804,6 +1254,8 @@ class AntigravityCLIAgent:
         progress_cb: Optional[Callable[[str], None]] = None,
         agent_name: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        model_override: Optional[str] = None,
+        timeout_floor_s: int = 0,
     ) -> dict:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
@@ -815,15 +1267,21 @@ class AntigravityCLIAgent:
         if self._is_cancelled(cancel_event):
             raise RuntimeError("任务已被用户取消。")
 
-        cmd = [
-            exe,
-            "-p", prompt,
-            "--output-format", "json",
+        common_flags: List[str] = [
             "--json-schema", str(schema_path),
             "--disable-slash-commands",
         ]
-        if self.cfg.agy_model.strip():
-            cmd.extend(["--model", self.cfg.agy_model.strip()])
+        if isinstance(model_override, str) and model_override.strip():
+            effective_model = model_override.strip()
+        else:
+            effective_model = self.cfg.resolve_agy_model(for_script=False)
+        if is_auto_model(effective_model):
+            effective_model = DEFAULT_AGY_MODEL
+        if effective_model:
+            common_flags.extend(["--model", effective_model])
+        effort = (self.cfg.agy_effort or "").strip().lower()
+        if effort in _VALID_AGY_EFFORTS and not _model_has_effort_suffix(effective_model):
+            common_flags.extend(["--effort", effort])
         if agent_name and agent_name.strip():
             cleaned_agent = agent_name.strip()
             resolved_agent = self._resolve_agent_name(cleaned_agent)
@@ -844,78 +1302,149 @@ class AntigravityCLIAgent:
                     if progress_cb:
                         progress_cb(f"未检测到脚本智能体 {cleaned_agent}，回退只读智能体 {resolved_agent}...")
             if resolved_agent:
-                cmd.extend(["--agent", resolved_agent])
+                common_flags.extend(["--agent", resolved_agent])
                 if progress_cb and not used_fallback:
                     progress_cb(f"调用智能体 {resolved_agent} 执行中...")
             elif progress_cb:
                 progress_cb(f"未检测到智能体 {cleaned_agent}，回退默认引擎...")
         for d in add_dirs:
             if d and os.path.isdir(d):
-                cmd.extend(["--add-dir", d])
+                common_flags.extend(["--add-dir", d])
 
-        timeout_s = max(240, int(self.cfg.timeout_ms / 1000))
+        use_stream_stdin = _should_use_stream_json_stdin(
+            [exe, "--output-format", "json", *common_flags],
+            prompt,
+        )
+
+        timeout_s = max(
+            240,
+            int(self.cfg.timeout_ms / 1000),
+            recommended_timeout_s_for_model(effective_model, self.cfg.timeout_ms),
+            int(timeout_floor_s or 0),
+        )
         cwd = add_dirs[0] if add_dirs and os.path.isdir(add_dirs[0]) else None
         max_retries = 2
         backoff_delays: Tuple[float, ...] = (1.5, 3.5)
         timeout_retries = 0
         attempt = 0
+        skip_spawn_slot = False
 
         initial_agy_env = self._build_agy_env()
         agy_env = initial_agy_env
         while True:
             try:
-                self._wait_for_spawn_slot(cancel_event=cancel_event)
+                if skip_spawn_slot:
+                    skip_spawn_slot = False
+                    if self._is_cancelled(cancel_event):
+                        raise RuntimeError("任务已被用户取消。")
+                else:
+                    self._wait_for_spawn_slot(cancel_event=cancel_event)
+
+                if use_stream_stdin:
+                    cmd = [
+                        exe,
+                        "--input-format", "stream-json",
+                        "--output-format", "stream-json",
+                        *common_flags,
+                    ]
+                    stdin_payload: Optional[str] = _build_stream_json_user_input(prompt)
+                else:
+                    cmd = [
+                        exe,
+                        "-p", prompt,
+                        "--output-format", "json",
+                        *common_flags,
+                    ]
+                    stdin_payload = None
+
                 cancelled_after_spawn = False
+                cmdline_fallback = False
                 with self._proc_lock:
                     if self._is_cancelled(cancel_event):
                         raise RuntimeError("任务已被用户取消。")
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=cwd,
-                        env=agy_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    if self._is_cancelled(cancel_event):
-                        cancelled_after_spawn = True
-                        try:
-                            proc.terminate()
-                        except OSError:
-                            pass
-                    else:
-                        self._active_procs.add(proc)
+                    try:
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=cwd,
+                            env=agy_env,
+                            stdin=subprocess.PIPE if use_stream_stdin else None,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except OSError as os_exc:
+                        if (not use_stream_stdin) and _is_cmdline_too_long_oserror(os_exc):
+                            use_stream_stdin = True
+                            cmdline_fallback = True
+                            skip_spawn_slot = True
+                            logger.info(
+                                "Prompt command line too long (%s); switching to agy stream-json stdin.",
+                                os_exc,
+                            )
+                        else:
+                            raise
+                    if not cmdline_fallback:
+                        if self._is_cancelled(cancel_event):
+                            cancelled_after_spawn = True
+                        else:
+                            self._register_proc_locked(proc, cancel_event)
+                if cmdline_fallback:
+                    if progress_cb:
+                        progress_cb("提示词较长，自动切换 stdin 流式模式执行...")
+                    continue
                 if cancelled_after_spawn:
+                    _kill_process_tree(proc)
                     try:
                         proc.communicate(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.communicate()
-                    except OSError:
+                    except (subprocess.TimeoutExpired, OSError):
                         pass
                     raise RuntimeError("任务已被用户取消。")
                 try:
-                    stdout_s, stderr_s = proc.communicate(timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
-                    raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
+                    stdout_s, stderr_s, elapsed_s, timed_out_flag = self._communicate_agy_proc(
+                        proc,
+                        stdin_payload=stdin_payload,
+                        timeout_s=timeout_s,
+                        cancel_event=cancel_event,
+                        use_stream_stdin=use_stream_stdin,
+                    )
                 finally:
                     with self._proc_lock:
-                        self._active_procs.discard(proc)
-
+                        self._unregister_proc_locked(proc, cancel_event)
+                model_label = effective_model or "antigravity_cli"
                 if self._is_cancelled(cancel_event):
+                    self._try_record_usage_from_stdout(
+                        stdout_s,
+                        fallback_duration_sec=elapsed_s,
+                        model_name=model_label,
+                        stream_json=use_stream_stdin,
+                    )
                     raise RuntimeError("任务已被用户取消。")
+                if timed_out_flag:
+                    raise RuntimeError(f"agy CLI 调用超时（>{timeout_s}s）")
                 if proc.returncode != 0:
+                    self._try_record_usage_from_stdout(
+                        stdout_s,
+                        fallback_duration_sec=elapsed_s,
+                        model_name=model_label,
+                        stream_json=use_stream_stdin,
+                    )
                     raise RuntimeError(f"agy 执行失败 (exit {proc.returncode}): {(stderr_s or stdout_s)[:500]}")
-                return self._extract_json_from_cli_stdout(stdout_s)
+                payload, call_usage = self._extract_json_and_usage_from_cli_stdout(
+                    stdout_s,
+                    fallback_duration_sec=elapsed_s,
+                    model_name=model_label,
+                    record_on_error=True,
+                    stream_json=use_stream_stdin,
+                )
+                self._record_usage(call_usage)
+                return payload
             except RuntimeError as exc:
                 err_text = str(exc)
                 if self._is_cancelled(cancel_event) or not is_transient_cli_error(
-                    err_text, configured_model=self.cfg.agy_model
+                    err_text, configured_model=effective_model
                 ):
                     raise
                 if "agy cli 调用超时" in err_text.lower():
@@ -985,6 +1514,24 @@ class AntigravityCLIAgent:
         precomputed_crop = str((bom_hint or {}).get("part_crop_path") or "")
         cleaned_feedback = (repair_feedback or "").strip()
 
+        raw_analyze_model = self.cfg.resolve_agy_model(for_script=False)
+        analyze_model_override: Optional[str] = None
+        analyze_timeout_floor_s = 0
+        if is_auto_model(raw_analyze_model):
+            decision = route_model_for_analyze(
+                "antigravity_cli",
+                self.cfg.timeout_ms,
+                image_path=image_path,
+                bom_hint=bom_hint,
+                vector_summary=str((bom_hint or {}).get("vector_summary") or ""),
+                repair_feedback=cleaned_feedback,
+                previous_spec=previous_spec,
+            )
+            analyze_model_override = decision.model
+            analyze_timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+
         def _once(rot: int, stage_label: str) -> BlueprintSpec:
             if progress_cb:
                 progress_cb(stage_label)
@@ -1051,16 +1598,27 @@ class AntigravityCLIAgent:
                     f"文字规范：若原图零件名称、材料或技术要求含繁体中文，请统一转写为简体中文输出。\n"
                     f"参数化模板优先：含扳手扁方(`wrench_flats`)、端面孔/PCD螺孔(`end_bolt_holes`)、径向孔(`radial_holes`)的轴请优先选 `shaft_or_bolt`；"
                     f"套筒/法兰请使用 `bushing_or_flange` 并按图填写 `chamfer_mm`、`bore_fillet_mm`、`step_fillet_mm`，避免不必要地回退到 `custom_script`。\n"
+                    f"完整 2D 标注与视图规划：请同步填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、PCD、倒角、圆角、公差与粗糙度，数量匹配原蓝图）"
+                    f"与 `drawing_views`（`need_top_view`、`need_side_view`、`need_section_aa`、`section_axis`、`section_offset_mm`）。\n"
+                    f"可选填写 `machining_features` 对象（如 `blank_type`、`gear_teeth`、`gear_module`、`hole_count`、`tapped_count`、`keyway`、`oil_groove`），在同一次识图中记录典型机加工特征。\n"
+                    f"若为多零件装配图、布置图、电气/气动原理图或无单件制造尺寸的示意图，请设 `category=\"non_part_drawing\"` 并填写简明 `non_part_reason`（勿强行套用零件模板）。\n"
                     f"请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，未知或未用到的可选字段请直接省略，勿传 null。不要读取无关技能文档。"
                     f"{repair_block}"
                 )
+                run_agy_kwargs: Dict[str, object] = {
+                    "progress_cb": progress_cb,
+                    "agent_name": self.cfg.agy_agent,
+                    "cancel_event": cancel_event,
+                }
+                if analyze_model_override is not None:
+                    run_agy_kwargs["model_override"] = analyze_model_override
+                if analyze_timeout_floor_s > 0:
+                    run_agy_kwargs["timeout_floor_s"] = analyze_timeout_floor_s
                 data = self._run_agy(
                     prompt,
                     spec_schema,
                     [str(dirs["tmp"])],
-                    progress_cb=progress_cb,
-                    agent_name=self.cfg.agy_agent,
-                    cancel_event=cancel_event,
+                    **run_agy_kwargs,  # type: ignore[arg-type]
                 )
                 return BlueprintSpec.model_validate(data)
             finally:
@@ -1141,32 +1699,63 @@ class AntigravityCLIAgent:
             )
             vec_block = f"\nCAD 矢量解析摘要：{vector_summary}" if vector_summary.strip() else ""
             prompt = (
-                "你是中文 SolidWorks 2025/2026 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
+                "你是中文 SolidWorks 2016–2026 Python COM (pywin32) 建模专家。请根据以下机械零件规格生成直接可执行的纯 Python 代码（放入 python_code 字段，不含 markdown 围栏）。\n"
+                "跨版本兼容要求：避免使用仅 SW 2020+/2021+ 可用的 API（如 CreateMassProperty2、SaveAs3、SetDisplayMode4、FeatureCut4、HoleWizard6），优先使用已提供的辅助函数或 SW 2016+ 通用 API（如 FeatureExtrusion2、FeatureCut3、FeatureRevolve2、InsertRefPlane）。\n"
                 "执行环境已提供变量与辅助函数（禁止重新 import 或新建/保存/关闭 doc）：\n"
                 "- sw, doc, sm (=doc.SketchManager, 已设 AddToDB=True), fm (=doc.FeatureManager), math, unwrap\n"
                 "- empty: VARIANT(VT_DISPATCH, None)（已提供 VARIANT、make_variant(vt, val) 及 VT_ARRAY/VT_DISPATCH/VT_R8/VT_I4/VT_BSTR/VT_BYREF 常量；严禁 import 或引用 win32com/pythoncom）\n"
                 "- select_plane(doc, ['前视基准面']) / ['上视基准面'] / ['右视基准面']\n"
                 "- find_last_sketch(doc)\n"
-                "- extrude_boss(doc, sk_name, depth_mm, mid_plane=False)\n"
-                "- extrude_cut_through_all(doc, sk_name)\n"
-                "- extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False)\n"
+                "- extrude_boss(doc, sk_name, depth_mm, mid_plane=False)（沿 +Normal 拉伸）\n"
+                "- extrude_cut_through_all(doc, sk_name)（双向完全贯穿切除，通孔/通窗优先使用）\n"
+                "- extrude_cut_blind(doc, sk_name, depth_mm, flip_dir=False, allow_auto_flip=True)（SolidWorks 盲孔切除默认沿 -Normal；未切入时会自动翻转方向重试）\n"
                 f"- revolve_boss(doc, sk_name, angle_deg=360.0){dxf_block}\n"
                 "关键规则：\n"
                 "1. 所有草图坐标单位为【米】（mm / 1000.0）！\n"
-                "2. 画半圆弧槽或圆弧请优先使用 sm.Create3PointArc(x1, y1, 0, x2, y2, 0, xm, ym, 0)（起点、终点、弧上中点），绝对不要反转方向！\n"
-                "3. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
-                "4. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
-                "5. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
-                "6. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation 与 python_code（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
+                "2. 方向陷阱：`extrude_boss(..., mid_plane=False)` 沿 `+Normal` 拉伸，而 SolidWorks 盲孔切除（`FeatureCut3`）默认沿 `-Normal`（反方向）！通孔/通窗/贯穿开口请优先使用 `extrude_cut_through_all`；盲孔/盲槽请使用 `extrude_cut_blind`（已内置 `allow_auto_flip=True` 自动翻转重试）。\n"
+                "3. 画半圆弧槽或圆弧请优先使用 sm.Create3PointArc(x1, y1, 0, x2, y2, 0, xm, ym, 0)（起点、终点、弧上中点），绝对不要反转方向！\n"
+                "4. 旋转体轮廓必须在前视基准面 (XY) 绕水平 X 轴旋转（sm.CreateCenterLine(-0.01, 0, 0, L+0.01, 0, 0)），所有点严格在 Y>=0 一侧且首尾闭合；倒角可直接画在旋转轮廓的斜边上，最稳妥不易选边失败！\n"
+                "5. 轮毂径向孔/顶丝孔：可在上视基准面 (XZ，草图 x 对应模型 X，草图 y 对应 -Z) 或前视基准面画圆后单向/双向切除；注意若只需要打穿轮毂一侧壁，可用 extrude_cut_blind 从轴心向上切穿外圆，或从外圆向内切。\n"
+                "6. 基准面坐标系与禁止 SelectByRay：严禁调用 `SelectByRay` 选任意实体面直接草绘孔或凸台（反向实体面局部坐标轴与标准基准面相反，极易把孔画到实体外空气中导致悬空）；统一在三大标准基准面或用 `fm.InsertRefPlane(8 / 264, dist_m, 0, 0, 0, 0)` 偏置标准基准面上草绘。三大标准基准面草图局部 `(u, v)` 与模型 `(X, Y, Z)` 精确对照：\n"
+                "   - `前视基准面` (XY): `u = +X, v = +Y, +Normal = +Z`\n"
+                "   - `上视基准面` (XZ): `u = +X, v = -Z, +Normal = +Y`（注意局部 `v` 轴指向模型 `-Z`！）\n"
+                "   - `右视基准面` (YZ): `u = -Z, v = +Y, +Normal = +X`（注意局部 `u` 轴指向模型 `-Z`！）\n"
+                "7. 钣金/薄板接缝防零厚度：相邻折板/补强板与主壳交接处请重叠 `0.1~0.5mm` 或保证实体面重合，避免仅边线接触触发零厚度拉伸失败。\n"
+                "8. 所有 0 参 COM 方法禁止加括号（如 doc.EditRebuild3() 会报错），一律用 unwrap(doc.EditRebuild3)。\n"
+                "9. 请同步在提交 JSON 中填写 `drawing_annotations`（完整覆盖原蓝图每一项尺寸、孔径/孔数、螺纹、倒角、圆角、PCD、公差，匹配原图标注总数）与 `drawing_views`（推荐是否需要俯视图、侧视图、A-A 剖视图及剖切方向/偏移）。\n"
+                "10. 严禁调用任何终端命令（run_command）或读写文件工具！如需参考图纸仅可在第一轮调用 read_file 读取上述 PNG（若同时提供了完整图与放大图请在第一轮并行同时读取），随后立即调用 finish 工具提交 explanation、python_code、drawing_annotations 与 drawing_views（source_dxf_path 仅用于在生成代码中传给 import_dxf_sketch，切勿在终端里查看或解析 DXF）。\n"
                 f"{img_note}{vec_block}\n规格 JSON：\n{spec.model_dump_json(indent=2)}{err_block}"
             )
+            raw_script_model = self.cfg.resolve_agy_model(for_script=True)
+            script_model_override: str = raw_script_model
+            script_timeout_floor_s = 0
+            if is_auto_model(raw_script_model):
+                decision = route_model_for_script(
+                    "antigravity_cli",
+                    self.cfg.timeout_ms,
+                    spec=spec,
+                    vector_summary=vector_summary,
+                    previous_error=previous_error,
+                    previous_code=previous_code,
+                    image_path=image_path or "",
+                )
+                script_model_override = decision.model
+                script_timeout_floor_s = decision.timeout_floor_s
+                if progress_cb:
+                    progress_cb(decision.summary_line())
+            script_run_kwargs: Dict[str, object] = {
+                "progress_cb": progress_cb,
+                "agent_name": self.cfg.agy_script_agent,
+                "cancel_event": cancel_event,
+                "model_override": script_model_override,
+            }
+            if script_timeout_floor_s > 0:
+                script_run_kwargs["timeout_floor_s"] = script_timeout_floor_s
             data = self._run_agy(
                 prompt,
                 script_schema,
                 add_dirs,
-                progress_cb=progress_cb,
-                agent_name=self.cfg.agy_script_agent,
-                cancel_event=cancel_event,
+                **script_run_kwargs,  # type: ignore[arg-type]
             )
             return CustomScriptResponse.model_validate(data)
         finally:
@@ -1175,6 +1764,106 @@ class AntigravityCLIAgent:
                     os.remove(tmp_f)
                 except OSError:
                     pass
+
+    def patch_custom_sw_script(
+        self,
+        spec: BlueprintSpec,
+        base_script: str,
+        defect_instructions: str,
+        *,
+        overview_image_path: str = "",
+        crop_image_paths: Sequence[str] = (),
+        crop_labels: Sequence[str] = (),
+        source_dxf_path: str = "",
+        vector_summary: str = "",
+        previous_patch_error: str = "",
+        progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> ScriptPatchResponse:
+        if progress_cb:
+            progress_cb("生成局部增量补丁脚本中...")
+        dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
+        patch_schema = dirs["root"] / "script_patch_schema.json"
+        _write_schema_if_changed(
+            patch_schema, inline_json_schema(ScriptPatchResponse.model_json_schema())
+        )
+        add_dirs: List[str] = [str(dirs["tmp"])]
+        seen_dirs: Set[str] = {os.path.normcase(os.path.abspath(str(dirs["tmp"])))}
+        img_paths_for_prompt: List[str] = []
+        used_labels: List[str] = []
+        has_overview = False
+
+        if overview_image_path and os.path.isfile(overview_image_path):
+            img_paths_for_prompt.append(overview_image_path)
+            has_overview = True
+            ov_dir = str(Path(overview_image_path).parent)
+            norm_ov = os.path.normcase(os.path.abspath(ov_dir))
+            if norm_ov not in seen_dirs and os.path.isdir(ov_dir):
+                seen_dirs.add(norm_ov)
+                add_dirs.append(ov_dir)
+
+        for idx, cp in enumerate(crop_image_paths):
+            if cp and os.path.isfile(cp):
+                img_paths_for_prompt.append(cp)
+                used_labels.append(crop_labels[idx] if idx < len(crop_labels) else f"局部图#{idx + 1}")
+                cdir = str(Path(cp).parent)
+                norm_cd = os.path.normcase(os.path.abspath(cdir))
+                if norm_cd not in seen_dirs and os.path.isdir(cdir):
+                    seen_dirs.add(norm_cd)
+                    add_dirs.append(cdir)
+
+        img_read_lines = "\n".join(f"- `{p}`" for p in img_paths_for_prompt)
+        read_instr = (
+            "请在第一轮并行调用 `read_file`（`MediaResolution: high`）同时读取以下所有图片，"
+            "并在第二轮立即调用 `finish` 提交符合 `ScriptPatchResponse` Schema 的补丁 JSON，严禁分多轮串行读取或调用终端命令：\n"
+            f"{img_read_lines}\n\n"
+            if img_paths_for_prompt
+            else "请直接调用 `finish` 提交符合 `ScriptPatchResponse` Schema 的补丁 JSON，严禁调用终端命令：\n\n"
+        )
+        prompt = read_instr + build_script_patch_prompt(
+            spec=spec,
+            base_script=base_script,
+            defect_instructions=defect_instructions,
+            has_overview=has_overview,
+            crop_labels=used_labels,
+            source_dxf_path=source_dxf_path,
+            vector_summary=vector_summary,
+            previous_patch_error=previous_patch_error,
+        )
+
+        raw_script_model = self.cfg.resolve_agy_model(for_script=True)
+        script_model_override: str = raw_script_model
+        script_timeout_floor_s = 0
+        if is_auto_model(raw_script_model):
+            decision = route_model_for_script(
+                "antigravity_cli",
+                self.cfg.timeout_ms,
+                spec=spec,
+                vector_summary=vector_summary,
+                previous_error=previous_patch_error or defect_instructions,
+                previous_code=base_script,
+                image_path=overview_image_path or "",
+            )
+            script_model_override = decision.model
+            script_timeout_floor_s = decision.timeout_floor_s
+            if progress_cb:
+                progress_cb(decision.summary_line())
+
+        script_run_kwargs: Dict[str, object] = {
+            "progress_cb": progress_cb,
+            "agent_name": self.cfg.agy_script_agent,
+            "cancel_event": cancel_event,
+            "model_override": script_model_override,
+        }
+        if script_timeout_floor_s > 0:
+            script_run_kwargs["timeout_floor_s"] = script_timeout_floor_s
+        data = self._run_agy(
+            prompt,
+            patch_schema,
+            add_dirs,
+            **script_run_kwargs,  # type: ignore[arg-type]
+        )
+        return ScriptPatchResponse.model_validate(data)
 
     def qa_compare_drawing(
         self,
@@ -1186,17 +1875,24 @@ class AntigravityCLIAgent:
         cancel_event: Optional[threading.Event] = None,
         generated_3d_png_path: str = "",
         part_crop_path: str = "",
+        generated_3d_back_png_path: str = "",
+        qa_context: str = "",
     ) -> QAReport:
         if progress_cb:
             progress_cb("AI视觉对比质检中...")
         has_drw = bool(generated_drw_png_path and os.path.isfile(generated_drw_png_path))
         has_3d = bool(generated_3d_png_path and os.path.isfile(generated_3d_png_path))
-        if has_drw and has_3d:
-            if os.path.normcase(os.path.abspath(generated_3d_png_path)) == os.path.normcase(
-                os.path.abspath(generated_drw_png_path)
+        norm_drw = os.path.normcase(os.path.abspath(generated_drw_png_path)) if has_drw else ""
+        if has_drw and has_3d and os.path.normcase(os.path.abspath(generated_3d_png_path)) == norm_drw:
+            has_3d = False
+        has_3d_back = bool(generated_3d_back_png_path and os.path.isfile(generated_3d_back_png_path))
+        if has_3d_back:
+            norm_back = os.path.normcase(os.path.abspath(generated_3d_back_png_path))
+            if (has_drw and norm_back == norm_drw) or (
+                has_3d and norm_back == os.path.normcase(os.path.abspath(generated_3d_png_path))
             ):
-                has_3d = False
-        if not has_drw and not has_3d:
+                has_3d_back = False
+        if not has_drw and not has_3d and not has_3d_back:
             raise FileNotFoundError("视觉 QA 缺少可用的 SolidWorks 生成预览图（工程图与 3D 预览均不存在）。")
 
         dirs = AntigravityBridgeManager.ensure_dirs(self.cfg.output_dir)
@@ -1204,54 +1900,22 @@ class AntigravityCLIAgent:
         uid = uuid.uuid4().hex[:8]
         tmp_sheet = str(dirs["tmp"] / f"qa_sheet_{uid}.png")
         tmp_orig = str(dirs["tmp"] / f"qa_orig_{uid}.png")
+        tmp_dual_3d = str(dirs["tmp"] / f"qa_dual3d_{uid}.png")
         tmp_crop_cand = str(dirs["tmp"] / f"qa_orig_{uid}_partcrop.png")
         tmp_crop_created: Optional[str] = None
         crop_ref: Optional[str] = None
+        dual_ref: Optional[str] = None
         ctx = f"\n参考零件：{spec.drawing_number} {spec.part_name} ({spec.material})" if spec else ""
+        qa_ctx_block = f"\n{qa_context.strip()}" if (qa_context or "").strip() else ""
+        qa_angle_rule = (
+            "务必同时检查正面与背面两个 3D 视角（如提供）后再判定任何孔、止口、台阶或凹槽是否缺失；"
+            "请在高分辨率原图上直接核对尺寸数字，避免因缩放误读。"
+            f"\n{QA_CAD_SIMPLIFICATION_RULE}"
+        )
         try:
-            sheet_ready = False
+            # Prefer separate high-resolution images; fall back to composite sheet only if multi-image fails
+            multi_ready = False
             try:
-                compose_qa_comparison_sheet(
-                    orig_image_path=orig_image_path,
-                    orig_rotation_deg=orig_rotation_deg,
-                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
-                    dst_path=tmp_sheet,
-                    part_crop_path=part_crop_path,
-                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
-                )
-                sheet_ready = os.path.isfile(tmp_sheet) and os.path.getsize(tmp_sheet) > 0
-            except Exception as exc:
-                logger.debug(
-                    "QA composite sheet generation failed, falling back to multi-path prompt: %s",
-                    exc,
-                )
-                try:
-                    os.remove(tmp_sheet)
-                except OSError:
-                    pass
-                sheet_ready = False
-
-            if sheet_ready:
-                panel_descs: List[str] = [
-                    "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
-                    "- `2. Original Part-Entity Zoom`（如有）：原始去图框放大零件主体图（高分辨率核对原图几何细节、孔槽与尺寸公差）",
-                ]
-                if has_drw:
-                    panel_descs.append("- `3. SolidWorks Generated GB Drawing`：SolidWorks 生成的新国标 2D 工程图")
-                if has_3d:
-                    panel_descs.append("- `4. SolidWorks 3D Model Preview`：SolidWorks 生成的 3D 实体等轴测预览图")
-
-                prompt = (
-                    f"请仅调用一次 `read_file` 读取单张多宫格视觉对比拼图 `{os.path.basename(tmp_sheet)}`（完整路径 `{tmp_sheet}`），"
-                    "各面板顶部深色标题栏说明如下：\n"
-                    + "\n".join(panel_descs)
-                    + f"{ctx}\n"
-                    "逐项核对 3D 实体几何造型与 2D 国标工程图的几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
-                    "若存在偏差请逐条写入 `issues`（注明 severity 与可执行 suggested_fix），"
-                    "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
-                )
-                add_dirs = [str(dirs["tmp"])]
-            else:
                 save_oriented_copy(orig_image_path, tmp_orig, rotation_cw_deg=orig_rotation_deg, max_side=2400)
                 if part_crop_path and os.path.isfile(part_crop_path):
                     if (orig_rotation_deg % 360) == 0:
@@ -1275,6 +1939,35 @@ class AntigravityCLIAgent:
                     )
                     crop_ref = tmp_crop_created
 
+                if has_3d and has_3d_back:
+                    try:
+                        compose_dual_3d_preview(
+                            generated_3d_png_path,
+                            generated_3d_back_png_path,
+                            tmp_dual_3d,
+                        )
+                        if os.path.isfile(tmp_dual_3d) and os.path.getsize(tmp_dual_3d) > 0:
+                            dual_ref = tmp_dual_3d
+                    except Exception as exc:
+                        logger.debug("compose_dual_3d_preview failed in agy agent: %s", exc)
+                        try:
+                            os.remove(tmp_dual_3d)
+                        except OSError:
+                            pass
+                        dual_ref = None
+                multi_ready = os.path.isfile(tmp_orig) and os.path.getsize(tmp_orig) > 0
+            except Exception as exc:
+                logger.debug(
+                    "Multi-image QA preparation failed, falling back to composite sheet: %s",
+                    exc,
+                )
+                try:
+                    os.remove(tmp_orig)
+                except OSError:
+                    pass
+                multi_ready = False
+
+            if multi_ready:
                 img_items: List[str] = [f"1) 原始完整蓝图：`{tmp_orig}`（用于核对总貌、标题栏与技术要求）"]
                 idx = 2
                 if crop_ref:
@@ -1285,18 +1978,36 @@ class AntigravityCLIAgent:
                 if has_drw:
                     img_items.append(f"{idx}) SolidWorks 生成的新国标 2D 工程图：`{generated_drw_png_path}`")
                     idx += 1
-                if has_3d:
+                if dual_ref:
                     img_items.append(
-                        f"{idx}) SolidWorks 生成的 3D 实体等轴测预览图：`{generated_3d_png_path}`（用于核对 3D 立体造型、台阶、孔槽穿透方向与实体特征）"
+                        f"{idx}) SolidWorks 双角度 3D 实体预览图（左：主视角 | 右：背面视角）：`{dual_ref}`"
                     )
+                    idx += 1
+                else:
+                    if has_3d:
+                        img_items.append(
+                            f"{idx}) SolidWorks 生成的 3D 实体主视角预览图：`{generated_3d_png_path}`"
+                        )
+                        idx += 1
+                    if has_3d_back:
+                        img_items.append(
+                            f"{idx}) SolidWorks 生成的 3D 实体背面视角预览图：`{generated_3d_back_png_path}`"
+                        )
+                        idx += 1
 
                 prompt = (
-                    "请仔细对比以下图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
+                    "请并行调用 `read_file` 读取以下高分辨率独立图片，同时审查 3D 实体几何造型与 2D 国标工程图精度：\n"
                     + "\n".join(img_items)
-                    + f"{ctx}\n"
+                    + f"{ctx}\n{qa_angle_rule}\n"
                     "逐项核对几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
-                    "若存在偏差请逐条写入 `issues`（注明 severity 与可执行 suggested_fix），"
+                    "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
+                    "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
+                    "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
+                    "对于每条 `critical`/`warning` 缺陷请同时填写 `defect_type`（`missing_feature`/`wrong_dimension`/`missing_annotation`/`layout_overlap`）、"
+                    "`bbox_orig`（严格基于图片1【扶正后完整原始蓝图】的 `[y1, x1, y2, x2]` 0-1000 归一化坐标，切勿使用裁剪放大图坐标）"
+                    "及 `bbox_gen`（SW 生成工程图中可见时的 `[y1, x1, y2, x2]` 0-1000 归一化坐标），"
                     "请通过 finish 工具（或仅输出纯 JSON）严格按 JSON Schema 提交结果，不要读取无关技能文档。"
+                    + qa_ctx_block
                 )
 
                 add_dirs = []
@@ -1305,13 +2016,50 @@ class AntigravityCLIAgent:
                     str(dirs["tmp"]),
                     str(Path(crop_ref).parent) if crop_ref else "",
                     str(Path(generated_drw_png_path).parent) if has_drw else "",
-                    str(Path(generated_3d_png_path).parent) if has_3d else "",
+                    str(Path(generated_3d_png_path).parent) if (has_3d and not dual_ref) else "",
+                    str(Path(generated_3d_back_png_path).parent) if (has_3d_back and not dual_ref) else "",
                 ):
                     if cand_dir and os.path.isdir(cand_dir):
                         norm_d = os.path.normcase(os.path.abspath(cand_dir))
                         if norm_d not in seen_dirs:
                             seen_dirs.add(norm_d)
                             add_dirs.append(cand_dir)
+            else:
+                compose_qa_comparison_sheet(
+                    orig_image_path=orig_image_path,
+                    orig_rotation_deg=orig_rotation_deg,
+                    generated_drw_png_path=generated_drw_png_path if has_drw else "",
+                    dst_path=tmp_sheet,
+                    part_crop_path=part_crop_path,
+                    generated_3d_png_path=generated_3d_png_path if has_3d else "",
+                    generated_3d_back_png_path=generated_3d_back_png_path if has_3d_back else "",
+                )
+                panel_descs: List[str] = [
+                    "- `1. Original Full Blueprint`：原始完整蓝图（核对总貌、标题栏与技术要求）",
+                    "- `2. Original Part-Entity Zoom`（如有）：原始去图框放大零件主体图（高分辨率核对原图几何细节、孔槽与尺寸公差）",
+                ]
+                if has_drw:
+                    panel_descs.append("- `3. SolidWorks Generated GB Drawing`：SolidWorks 生成的新国标 2D 工程图")
+                if has_3d and has_3d_back:
+                    panel_descs.append("- `4. SolidWorks 3D Dual-Angle (Front | Back)`：SolidWorks 双角度 3D 预览（左主视 | 右背面）")
+                elif has_3d or has_3d_back:
+                    panel_descs.append("- `4. SolidWorks 3D Model Preview`：SolidWorks 生成的 3D 实体等轴测预览图")
+
+                prompt = (
+                    f"请仅调用一次 `read_file` 读取单张多宫格视觉对比拼图 `{os.path.basename(tmp_sheet)}`（完整路径 `{tmp_sheet}`），"
+                    "各面板顶部深色标题栏说明如下：\n"
+                    + "\n".join(panel_descs)
+                    + f"{ctx}\n{qa_angle_rule}\n"
+                    "逐项核对 3D 实体几何造型与 2D 国标工程图的几何形状、孔数/孔位、带槽/键槽、台阶/倒角、关键尺寸公差、标题栏与文字遮挡；"
+                    "请分别填写 `geometry_3d_score`（0-100，仅评 3D 几何造型还原度）、`drawing_2d_score`（0-100，仅评 2D 视图/标注完整度/公差/标题栏）、"
+                    "`orig_dim_count`（原蓝图标注总数估算，含尺寸/孔标/粗糙度/倒角）与 `gen_dim_count`（SW 工程图已标出标注总数，重点清点漏标）；"
+                    "若存在偏差请逐条写入 `issues`（注明 `severity`、`category` [`geometry_3d`/`drawing_2d`/`title_block`] 与可执行 `suggested_fix`），"
+                    "对于每条 `critical`/`warning` 缺陷请同时填写 `defect_type`（`missing_feature`/`wrong_dimension`/`missing_annotation`/`layout_overlap`）；"
+                    "由于当前为多宫格拼接图回退模式（整图坐标不对应单一扶正原图/工程图坐标系），请将 `bbox_orig` 与 `bbox_gen` 留空（`null`），切勿填写面板局部坐标，"
+                    "读取该单图后立即通过 `finish` 工具（或仅输出纯 JSON）严格按 JSON Schema 提交 QAReport，不要读取无关技能文档。"
+                    + qa_ctx_block
+                )
+                add_dirs = [str(dirs["tmp"])]
 
             data = self._run_agy(
                 prompt,
@@ -1323,7 +2071,9 @@ class AntigravityCLIAgent:
             )
             return QAReport.model_validate(data)
         finally:
-            for tmp_f in dict.fromkeys(p for p in (tmp_sheet, tmp_orig, tmp_crop_created, tmp_crop_cand) if p):
+            for tmp_f in dict.fromkeys(
+                p for p in (tmp_sheet, tmp_orig, tmp_dual_3d, tmp_crop_created, tmp_crop_cand) if p
+            ):
                 try:
                     os.remove(tmp_f)
                 except OSError:
